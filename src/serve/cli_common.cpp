@@ -99,8 +99,12 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.dense_bf16 = parse_dense_bf16(value("--dense"));
     } else if (arg == "--fp8-gdp") {
         options.fp8_gdp = true;
+    } else if (arg == "--bf16-gdp") {
+        options.fp8_gdp = false;
     } else if (arg == "--fp8-lm-head" || arg == "--fp8-head") {
         options.fp8_lm_head = true;
+    } else if (arg == "--bf16-lm-head" || arg == "--bf16-head") {
+        options.fp8_lm_head = false;
     } else if (arg == "--no-cuda-graph") {
         options.use_cuda_graph = false;
     } else if (arg == "--no-vision") {
@@ -203,8 +207,8 @@ std::string engine_flags_usage() {
            "  --mtp-drafts N            cap built-in MTP drafts per step [1,3] (default 3)\n"
            "  --kv fp8|bf16             DSA KV cache storage (default fp8 = fp8_ds_mla)\n"
            "  --dense fp8|bf16          scaled dense weights (bf16 = validation mode; default fp8)\n"
-           "  --fp8-gdp                 quantize unscaled BF16 GDP layers to OCP MXFP8 (opt-in speed)\n"
-           "  --fp8-lm-head             quantize unscaled BF16 lm_head to OCP MXFP8 (opt-in speed)\n"
+           "  --fp8-gdp / --bf16-gdp    OCP MXFP8 (default) vs checkpoint-native BF16 GDP layers\n"
+           "  --fp8-lm-head / --bf16-lm-head  OCP MXFP8 (default) vs BF16 lm_head\n"
            "  --no-cuda-graph           eager decode steps\n"
            "  --no-vision               disable Pixtral 30-layer vision encoder\n"
            "  --tp-size N               tensor-parallel world size: 1 or 2 (default 1)\n"

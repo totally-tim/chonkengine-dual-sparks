@@ -22,14 +22,16 @@ Full V1 support for `mistralai/NemoChonk-Nano-95B-A7B-Preview` directly from the
 
 ## Precision Modes
 
-By default, chonkengine loads **checkpoint-exact** dtypes:
+By default, chonkengine uses the empirically validated best speed+quality configuration:
 - Routed experts: native OCP **MXFP4** (`E2M1` + `UE8M0`).
-- Scaled dense projections (DSA QKV/O, indexer `wq_b`, dense FFNs, shared experts, `mtp_linear`): OCP **MXFP8** using the checkpoint's `qscale_weight`.
-- Unscaled GDP projections (`3.95 GB`), latent projections, and `lm_head` (`1.61 GB`): **BF16**.
+- Scaled dense projections (DSA QKV/O, indexer `wq_b`, dense FFNs, shared experts, `mtp_linear`), 32 GDP projections (`wqkv_gate`, `wo`), and `lm_head`: OCP **MXFP8** (quantized on GPU at load time for unscaled GDP/`lm_head`, saving ~1.34 GB/rank and speeding up dual-Spark decode by +52–60% with 0.00% task drop and +0.0010 Mean KL).
+- KV cache: paged **`fp8_ds_mla`** (`--kv fp8`, default).
+- Speculation: adaptive **`--spec auto`** (`B <= 2, temp > 0` → 2 MTP drafts; `B <= 2, greedy` → 3 MTP drafts; `B >= 3` → 1 MTP draft).
 
-Two opt-in flags quantize the remaining unscaled BF16 projections to OCP MXFP8 on GPU at load time for faster decode and smaller VRAM:
-- `--fp8-gdp`: quantize the 32 GDP layers' `wqkv_gate` and `wo` projections to OCP MXFP8.
-- `--fp8-lm-head`: quantize `output.weight` (`lm_head`) to OCP MXFP8.
+Opt-out flags for checkpoint-exact debugging or validation:
+- `--bf16-gdp`: keep the 32 GDP layers' `wqkv_gate` and `wo` projections in checkpoint-native BF16.
+- `--bf16-lm-head`: keep `output.weight` (`lm_head`) in checkpoint-native BF16.
+- `--kv bf16`: store DSA KV cache in BF16.
 - `--dense bf16`: validation mode keeping all dense weights in BF16.
 
 ## Measured Performance & Quality (Dual NVIDIA DGX Spark GB10 + RTX PRO 6000 Blackwell)
