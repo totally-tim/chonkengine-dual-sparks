@@ -34,7 +34,7 @@ struct alignas(16) PrefillSampleDevLayout {
 
 }  // namespace
 
-ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
+ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) : options_(options) {
     if (options_.model_dir.empty()) {
         throw std::invalid_argument("ModelRuntime: model_dir is required");
     }
@@ -79,17 +79,6 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     }
     vision_embed_bufs_.resize(static_cast<std::size_t>(options_.max_running));
 
-    StateOptions sopt{};
-    sopt.max_context    = options_.max_context;
-    sopt.kv_format      = options_.kv;
-    sopt.has_mtp        = weights_.has_mtp();
-    sopt.tp_size        = options_.tp_size;
-    sopt.max_running    = options_.max_running;
-    sopt.kv_pages       = options_.kv_pages;
-    sopt.gdp_ckpt_slots = options_.gdp_ckpt_slots;
-    state_              = std::make_unique<ModelState>(sopt);
-    state_->reset(stream_);
-
     WorkspaceOptions wsopt{};
     wsopt.max_tokens        = std::max<int32_t>(options_.prefill_chunk, kMaxBatchTokens);
     wsopt.logit_rows        = std::max<int32_t>(options_.logit_rows, kMaxBatchTokens);
@@ -100,6 +89,22 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     workspace_              = std::make_unique<WorkspaceBuffer>(wsopt);
 
     cublas_ = std::make_unique<k::CublasLtContext>();
+
+    StateOptions sopt{};
+    sopt.max_context    = options_.max_context;
+    sopt.kv_format      = options_.kv;
+    sopt.has_mtp        = weights_.has_mtp();
+    sopt.tp_size        = options_.tp_size;
+    sopt.max_running    = options_.max_running;
+    sopt.kv_pages       = options_.kv_pages;
+    sopt.gdp_ckpt_slots = options_.gdp_ckpt_slots;
+    if (size_pools) {
+        size_pools(sopt, comm_.get());
+        options_.kv_pages = sopt.kv_pages;
+        options_.gdp_ckpt_slots = sopt.gdp_ckpt_slots;
+    }
+    state_ = std::make_unique<ModelState>(sopt);
+    state_->reset(stream_);
 
     ForwardContext fctx{};
     fctx.weights    = &weights_;

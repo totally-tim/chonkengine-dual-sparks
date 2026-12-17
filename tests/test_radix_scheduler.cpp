@@ -12,7 +12,9 @@
 #include "cache/kv_allocator.h"
 #include "cache/radix_tree.h"
 #include "cache/scheduler.h"
+#include "engine/pool_sizing.h"
 #include "engine/vision_sideband.h"
+#include "kernels/dsa/dsa_plan.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2881,10 +2883,116 @@ void test_host_terminal_batch() {
     }
 }
 
+void test_dsa_launch_plan() {
+    using kernels::select_mtp_keys_bucket;
+    int previous = 0;
+    for (int limit : {2048, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576}) {
+        require(select_mtp_keys_bucket(previous + 1, dims::kMaxPos) == limit &&
+                    select_mtp_keys_bucket(limit, dims::kMaxPos) == limit,
+                "DSA graph bucket boundaries");
+        previous = limit;
+    }
+    require(select_mtp_keys_bucket(49000, dims::kMaxPos) == 65536 &&
+                select_mtp_keys_bucket(49000, 50176) == 50176 &&
+                select_mtp_keys_bucket(1, 1024) == 1024,
+            "DSA graph bucket respects capacity");
+
+    using kernels::dsa_score_capacity;
+    require(dsa_score_capacity(2048, 2048, 0) == 2048, "dense rows need no score scratch");
+    for (int stride : {2112, 65536, 81024, 1048576}) {
+        const auto bytes = stride * sizeof(float);
+        require(dsa_score_capacity(4, stride, bytes - 1) == 0, "reject a partial score row");
+        require(dsa_score_capacity(7, stride, bytes * 7) == 7, "small batches stay together");
+        for (int total : {1, 2, 4, 9, 17, 256, 2048}) {
+            for (int rows : {1, 3, 4, 8, 11, 64, 67, 256, 4096}) {
+                const int cap = dsa_score_capacity(total, stride, bytes * rows);
+                require(cap > 0 && cap <= std::min(rows, total), "DSA chunk bounds and progress");
+                if (rows >= 8 && rows < total) {
+                    require(cap % 8 == 0 && cap + 8 > rows, "DSA workspace tile packing");
+                }
+            }
+        }
+    }
+}
+
+void test_pool_sizing() {
+    using engine::kGiB;
+    using engine::plan_pools;
+    // Per-rank TP=2 fixture with native FP8 trunk KV and BF16 MTP.
+    constexpr std::uint64_t page = (8 * (528 + 132) + 1024 + 132) * 64;
+    constexpr std::uint64_t slot = 32 * (12 * 64 * 128 + 8448 * 3) * 2;
+    const engine::PoolOffer spark{{16384, kGiB, page, slot, 0, 0}, 84 * kGiB, 121 * kGiB};
+    auto plan = plan_pools(spark, spark);
+    require(plan.pages == 65536 && plan.checkpoints == 4096, "large host cache caps");
+    require(engine::pool_headroom(96 * kGiB - 1) == 8 * kGiB &&
+                engine::pool_headroom(96 * kGiB) == 24 * kGiB,
+            "headroom threshold uses total memory");
+    auto peer = spark;
+    peer.total_bytes = 95 * kGiB;
+    plan = plan_pools(spark, peer);
+    require(plan.pages == 32768 && plan.checkpoints == 1024, "smaller rank limits both caps");
+    peer.total_bytes = 96 * kGiB;
+    plan = plan_pools(spark, peer);
+    require(plan.pages == 65536 && plan.checkpoints == 4096, "96 GiB is inclusive");
+
+    for (const int total : {48, 96, 121}) {
+        for (int free = 1; free < total; ++free) {
+            peer.total_bytes = total * kGiB;
+            peer.free_bytes = free * kGiB;
+            if (free <= (total < 96 ? 10 : 26)) {
+                require_throws([&] { plan_pools(spark, peer); }, "insufficient rank headroom");
+                continue;
+            }
+            const auto a = plan_pools(spark, peer);
+            const auto b = plan_pools(peer, spark);
+            const auto used = a.pages * page + a.checkpoints * slot;
+            require(a.pages > 0 && a.pages == b.pages && a.checkpoints == b.checkpoints,
+                    "both TP ranks agree on physical ranges");
+            require(used <= std::min(peer.budget(), spark.budget()) &&
+                        used + peer.layout.fixed_bytes + engine::pool_headroom(peer.total_bytes) <=
+                            peer.free_bytes,
+                    "auto pools leave headroom on both ranks");
+        }
+    }
+
+    auto manual = spark;
+    manual.layout.requested_pages = 70000;
+    manual.layout.requested_checkpoints = 4500;
+    plan = plan_pools(manual, manual);
+    require(plan.pages == 70000 && plan.checkpoints == 4500, "explicit overrides bypass caps");
+    require_throws([&] { plan_pools(spark, manual); }, "TP override mismatch");
+    manual.layout.requested_pages = 0;
+    plan = plan_pools(manual, manual);
+    require(plan.checkpoints == 4500 && plan.pages == (manual.budget() - 4500 * slot) / page,
+            "reserve explicit GDP slots before allocating KV");
+    manual.layout.requested_pages = 80000;
+    manual.layout.requested_checkpoints = 0;
+    plan = plan_pools(manual, manual);
+    require(plan.pages == 80000 && plan.checkpoints == (manual.budget() - 80000 * page) / slot,
+            "reserve explicit KV pages before allocating GDP");
+    manual.free_bytes = 32 * kGiB;
+    require_throws([&] { plan_pools(manual, manual); }, "unaffordable mixed override");
+    peer = spark;
+    peer.layout.page_bytes += 64;
+    require_throws([&] { plan_pools(spark, peer); }, "TP layout mismatch");
+    peer.layout.page_bytes = 0;
+    require_throws([&] { plan_pools(peer, peer); }, "missing page footprint");
+
+    KvBlockAllocator kv(65536);
+    GdnCheckpointPool gdp(4096);
+    for (int i = 0; i < 65536; ++i) require(kv.alloc_one() == i, "full KV page id range");
+    for (int i = 0; i < 4096; ++i) require(gdp.alloc() == i, "full GDP slot id range");
+    require(kv.alloc_one() == -1 && gdp.alloc() == -1, "expanded pool bounds");
+    kv.validate_invariants();
+    gdp.validate_invariants();
+}
+
 }  // namespace
 
 int main() {
     std::cout << "Running chonkengine::cache Radix + Continuous Batching Scheduler tests...\n";
+    test_dsa_launch_plan();
+    test_pool_sizing();
     test_allocators_and_vision_keys();
     test_host_terminal_batch();
     test_1_eight_alternating_agent_sessions();

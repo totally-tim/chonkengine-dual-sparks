@@ -25,13 +25,16 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -486,6 +489,347 @@ void test_gdp_parity(cudaStream_t stream) {
     std::cout << "[PASS] GDP (num_householder=3) prefill == decode == verify+fold (BIT-EXACT 0.0 diff!)\n";
 }
 
+template <class T>
+struct TestBuffer {
+    DeviceBuffer storage;
+    T* p;
+
+    explicit TestBuffer(std::size_t n) : storage(n * sizeof(T)), p(static_cast<T*>(storage.p)) {}
+    explicit TestBuffer(const std::vector<T>& src) : TestBuffer(src.size()) {
+        storage.copy_from_host(src.data(), storage.bytes);
+    }
+    std::vector<T> read() const {
+        std::vector<T> result(storage.bytes / sizeof(T));
+        storage.copy_to_host(result.data(), storage.bytes);
+        return result;
+    }
+};
+
+constexpr int top_k = dims::kIndexerTopK;
+
+// Logical pages are shuffled. Some pages have the same physical ID across
+// sequences, others deliberately do not.
+std::vector<int> page_tables(int batch, int pages, bool shared_prefix = true) {
+    std::vector<int> tables(batch * pages);
+    std::iota(tables.begin(), tables.end(), 0);
+    std::mt19937 rng(914);
+    std::shuffle(tables.begin(), tables.end(), rng);
+    if (!shared_prefix) return tables;
+    for (int b = 1; b < batch; ++b) {
+        for (int p = 0; p < pages / 2; ++p) tables[b * pages + p] = tables[p];
+    }
+    return tables;
+}
+
+float decode_e4m3(std::uint8_t code) {
+    const int exp = (code >> 3) & 15;
+    const int mantissa = code & 7;
+    const float value = exp ? std::ldexp(float(8 + mantissa), exp - 10) : std::ldexp(float(mantissa), -9);
+    return code & 128 ? -value : value;
+}
+
+// Match scalar lane grouping, FMA order, XOR butterfly and head accumulation.
+// Unlike the GPU reference this oracle does not use native FP8 conversion.
+float index_score(const std::uint8_t* q, const float* w, const std::uint8_t* k, float scale) {
+    float score = 0;
+    for (int h = 0; h < 4; ++h) {
+        float lanes[32];
+        for (int lane = 0; lane < 32; ++lane) {
+            float dot = 0;
+            for (int j = 3; j >= 0; --j) {
+                const int d = 4 * lane + j;
+                dot = std::fma(decode_e4m3(q[h * 128 + d]), decode_e4m3(k[d]), dot);
+            }
+            lanes[lane] = dot;
+        }
+        for (int d = 16; d; d >>= 1) {
+            for (int i = 0; i < d; ++i) lanes[i] += lanes[i + d];
+        }
+        if (lanes[0] > 0) score = std::fma(w[h], lanes[0], score);
+    }
+    return score * scale;
+}
+
+std::vector<int> expected_selection(const float* scores, int n) {
+    std::vector<float> copy(scores, scores + n);
+    std::nth_element(copy.begin(), copy.begin() + top_k - 1, copy.end(), std::greater<float>());
+    const float threshold = copy[top_k - 1];
+    std::vector<int> result;
+    for (int i = 0; i < n; ++i) {
+        if (scores[i] > threshold) result.push_back(i);
+    }
+    for (int i = 0; i < n && result.size() < top_k; ++i) {
+        if (scores[i] == threshold) result.push_back(i);
+    }
+    CHECK(result.size() == top_k, "invalid top-k oracle input");
+    return result;
+}
+
+void test_indexer_rows(cudaStream_t stream, int batch, const std::vector<int>& lengths,
+                       bool packed = false) {
+    const int rows = static_cast<int>(lengths.size());
+    const int width = rows / batch;
+    const int max_keys = *std::max_element(lengths.begin(), lengths.end());
+    const int pages = (max_keys + 63) / 64;
+    const int stride = pages * 64;
+    const int slots = batch * stride;
+    auto tables = page_tables(batch, pages);
+    std::vector<int> positions(lengths);
+    for (auto& p : positions) --p;
+    std::vector<std::uint8_t> k(slots * 128), q(rows * 512);
+    std::vector<float> scales(slots), weights(rows * 4);
+    std::mt19937 rng(8128);
+    auto code = [&] {
+        const auto bits = rng();
+        return static_cast<std::uint8_t>((bits & 0x80) | ((bits >> 8) % 124));
+    };
+    for (auto& x : k) x = code();
+    for (auto& x : q) x = code();
+    for (auto& x : weights) x = (int(rng() % 37) - 18) * 0.03125f;
+    for (int s = 0; s < slots; ++s) {
+        scales[s] = std::ldexp(1.0f, s % 5 - 2);
+        k[s * 128] = s % 67 == 0 ? 0x38 : 0;  // distant winners among zero ties
+        k[s * 128 + 1] = 0x38;                // strictly negative scores in row 2
+    }
+    CHECK(rows >= 4 && rows % batch == 0 && rows <= 64, "invalid score fixture shape");
+    std::fill_n(weights.data(), 3 * 4, 0.0f);  // all equal in row 0
+    std::fill_n(q.data(), 3 * 512, 0);
+    q[512] = q[1024 + 1] = 0x38;
+    weights[4] = 1.0f;
+    weights[8] = -1.0f;
+    // Force exactly one cutoff hit, at the very last position. The 2,047
+    // stronger keys remain strictly above it even with the varying K scales.
+    if (rows > 4 && lengths[3] > top_k) {
+        std::fill_n(q.data() + 3 * 512, 512, 0);
+        q[3 * 512 + 2] = 0x38;
+        weights[3 * 4] = 1.0f;
+        for (int i = 0; i < lengths[3]; ++i) {
+            const int s = tables[(3 / width) * pages + i / 64] * 64 + i % 64;
+            k[s * 128 + 2] = i < top_k - 1 ? 0x68 : (i == lengths[3] - 1 ? 0x38 : 0);
+        }
+    }
+    TestBuffer<std::uint8_t> dk(k), dq(q);
+    TestBuffer<float> ds(scales), dw(weights);
+    TestBuffer<int> dp(positions), dt(tables), ids(rows * top_k), counts(rows);
+    DsaIndexerCache cache{batch * pages, dk.p, ds.p};
+    TestBuffer<float> scores(rows * stride + 1), reference(rows * stride);
+    const auto row_bytes = stride * sizeof(float);
+    auto run = [&](int capacity, int shift) {
+        ids.storage.fill(0xff);
+        scores.storage.fill(0xff);
+        counts.storage.fill(0xff);
+        dsa_indexer_score_topk_batched(dq.p, dw.p, cache, dp.p, dt.p, pages, batch, width,
+                                       max_keys, scores.p + shift, capacity * row_bytes,
+                                       ids.p, counts.p, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    };
+    run(rows, 0);
+    const auto actual = scores.read();
+    const auto selected = ids.read();
+    const auto sizes = counts.read();
+
+    // Independent T=1 launches use the original scalar scorer on each table.
+    reference.storage.fill(0xff);
+    for (int t = 0; t < rows; ++t) {
+        dsa_indexer_score_topk(dq.p + t * 512, dw.p + t * 4, cache, dp.p + t, 1, max_keys,
+                               reference.p + t * stride, row_bytes, ids.p + t * top_k,
+                               counts.p + t, stream, dt.p + t / width * pages);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto scalar = reference.read();
+    CHECK(selected == ids.read() && sizes == counts.read(), "scalar/tiled selection mismatch");
+    for (int t = 0; t < rows; ++t) {
+        const int n = lengths[t];
+        CHECK(sizes[t] == std::min(n, top_k), "index count at dense/sparse boundary");
+        const auto* row = actual.data() + t * stride;
+        const int scored = n > top_k ? n : 0;
+        CHECK(std::memcmp(row, scalar.data() + t * stride, scored * sizeof(float)) == 0,
+              "FP32 tiled scores differ from T=1");
+        for (int i = scored; i < stride; ++i) CHECK(std::isnan(row[i]), "score tail clobbered");
+        if (!scored) continue;
+        for (int i = 0; i < n; ++i) {
+            CHECK(std::isfinite(row[i]), "unwritten or nonfinite score");
+            if (n > 4096 && i % 127 != 0 && i != n - 1) continue;
+            const int s = tables[(t / width) * pages + i / 64] * 64 + i % 64;
+            const float ref = index_score(q.data() + t * 512, weights.data() + t * 4,
+                                          k.data() + s * 128, scales[s]);
+            CHECK(row[i] == ref, "FP32 index score disagrees with host oracle");
+        }
+        const auto expected = expected_selection(row, n);
+        if (rows > 4 && t == 3) CHECK(expected.back() == n - 1, "late cutoff fixture");
+
+        CHECK(std::equal(expected.begin(), expected.end(), selected.begin() + t * top_k),
+              "strict winners or ascending position ties differ from oracle");
+    }
+
+    // Misalign the score buffer by one float and force a chunk boundary in a sequence.
+    run(std::min(rows, 5), 1);
+    CHECK(ids.read() == selected && counts.read() == sizes, "chunking or unaligned score failure");
+    if (packed) {
+        DsaPackedSeqTable table{};
+        table.num_seqs = batch;
+        for (int b = 0; b < batch; ++b) {
+            table.seqs[b] = {b * width, width, positions[b * width], dt.p + b * pages};
+        }
+        ids.storage.fill(0xff);
+        counts.storage.fill(0xff);
+        dsa_indexer_score_topk_packed(dq.p, dw.p, cache, dp.p, table, max_keys, scores.p,
+                                      scores.storage.bytes, ids.p, counts.p, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(ids.read() == selected && counts.read() == sizes, "packed offsets or table mismatch");
+    }
+    std::cout << "[PASS] DSA scores and stable top-k B=" << batch << " T=" << width
+              << " keys=" << max_keys << "\n";
+}
+
+// Inputs are dyadic and exactly representable in their cache format. Vary both
+// scale groups independently so a swapped 128-wide half cannot pass the oracle.
+float kv_scale(int slot, int group, int part) {
+    return std::ldexp(1.0f, (slot + group + 2 * part) % 3 - 1);
+}
+
+float kv_sample(int slot, int d, int part, bool bf16) {
+    unsigned x = unsigned(slot * 512 + d * 2 + part) * 0x9e3779b9u;
+    x = (x ^ (x >> 16)) * 0x7feb352du;
+    x ^= x >> 15;
+    if (bf16) return (int(x % 255) - 127) / 128.0f;
+    return (int(x % 31) - 15) / 16.0f;
+}
+
+void fill_attention_cache(const DsaKvCache& cache) {
+    const int slots = cache.capacity_tokens;
+    const bool bf16 = cache.format == DsaKvFormat::BF16;
+    std::vector<std::uint8_t> fp8(bf16 ? 0 : slots * 256);
+    std::vector<__nv_bfloat16> bf(bf16 ? slots * 256 : 0);
+    std::vector<float> scales(slots * 2);
+    for (int part = 0; part < 2; ++part) {
+        for (int s = 0; s < slots; ++s) {
+            for (int g = 0; g < 2; ++g) scales[s * 2 + g] = kv_scale(s, g, part);
+            for (int d = 0; d < 256; ++d) {
+                const float v = kv_sample(s, d, part, bf16);
+                if (bf16) bf[s * 256 + d] = f2bf(v);
+                else fp8[s * 256 + d] = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+            }
+        }
+        void* dst = part ? cache.v : cache.k;
+        if (bf16) {
+            CUDA_CHECK(cudaMemcpy(dst, bf.data(), bf.size() * sizeof(bf[0]), cudaMemcpyHostToDevice));
+        } else {
+            CUDA_CHECK(cudaMemcpy(dst, fp8.data(), fp8.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(part ? cache.v_scale : cache.k_scale, scales.data(),
+                                  scales.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    }
+}
+
+void test_attention_oracle(cudaStream_t stream, DsaKvFormat format, int heads, int batch,
+                           const std::vector<int>& lengths) {
+    const int rows = static_cast<int>(lengths.size());
+    const int width = rows / batch;
+    const int pages = (*std::max_element(lengths.begin(), lengths.end()) + 63) / 64;
+    const int ld = (heads + 2) * 256;
+    const auto tables = page_tables(batch, pages);
+    const bool bf16 = format == DsaKvFormat::BF16;
+    DeviceBuffer storage(dsa_kv_layer_bytes(format, pages * batch));
+    auto cache = dsa_kv_cache_bind(format, storage.p, storage.bytes, pages * batch);
+    fill_attention_cache(cache);
+
+    std::mt19937 rng(1942);
+    std::vector<__nv_bfloat16> qkv(rows * ld);
+    for (auto& x : qkv) x = f2bf((int(rng() % 33) - 16) / 16.0f);
+    std::vector<int> positions(rows), counts(rows, -1), selected(rows * top_k, -1);
+    std::vector<double> oracle(rows * heads * 256);
+    for (int t = 0; t < rows; ++t) {
+        const int n = lengths[t];
+        positions[t] = n - 1;
+        std::vector<int> keys(n);
+        std::iota(keys.begin(), keys.end(), 0);
+        if (n > top_k) {
+            std::shuffle(keys.begin(), keys.end(), rng);
+            keys.resize(top_k);
+            if (t == 1 && rows > 2) {
+                // Incomplete tile, invalid IDs and empty splits after partitioning.
+                keys.resize(7);
+                keys[1] = -1;
+                keys[5] = n;
+            }
+            counts[t] = static_cast<int>(keys.size());
+            std::copy(keys.begin(), keys.end(), selected.begin() + t * top_k);
+        }
+        for (int h = 0; h < heads; ++h) {
+            auto* out = oracle.data() + (t * heads + h) * 256;
+            double sum = 0;
+            for (int pos : keys) {
+                if (pos < 0 || pos >= n) continue;
+                const int slot = tables[t / width * pages + pos / 64] * 64 + pos % 64;
+                double dot = 0;
+                for (int d = 0; d < 256; ++d) {
+                    const double k = kv_sample(slot, d, 0, bf16) *
+                                     (bf16 ? 1 : kv_scale(slot, d / 128, 0));
+                    dot += bf2f(qkv[t * ld + h * 256 + d]) * k;
+                }
+                // |dot / 16| <= 32 for this fixture. Use a direct FP64 softmax,
+                // independent of online rescaling, tile boundaries and split order.
+                const double weight = std::exp(dot / 16.0);
+                sum += weight;
+                for (int d = 0; d < 256; ++d) {
+                    const double v = kv_sample(slot, d, 1, bf16) *
+                                     (bf16 ? 1 : kv_scale(slot, d / 128, 1));
+                    out[d] += weight * v;
+                }
+            }
+            if (sum) {
+                for (int d = 0; d < 256; ++d) out[d] /= sum;
+            }
+        }
+    }
+
+    TestBuffer<__nv_bfloat16> dq(qkv), output(oracle.size());
+    TestBuffer<int> dp(positions), dt(tables), ids(selected), dc(counts);
+    DeviceBuffer ws(dsa_attention_workspace_bytes(rows, 16 / heads));
+    for (bool split : {false, true}) {
+        output.storage.fill(0xff);
+        auto* scratch = split ? ws.p : nullptr;
+        if (batch == 1) {
+            dsa_attention(cache, dq.p, heads, dp.p, ids.p, dc.p, rows, scratch, ws.bytes,
+                          output.p, stream, dt.p);
+        } else {
+            dsa_attention_batched(cache, dq.p, heads, dp.p, ids.p, dc.p, dt.p, pages, batch,
+                                  width, scratch, ws.bytes, output.p, stream);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto actual = output.read();
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            const double value = bf2f(actual[i]);
+            // One BF16 rounding (<= 1/256 relative) plus FP32 accumulation error.
+            if (!(std::abs(value - oracle[i]) <= 0.004 * std::abs(oracle[i]) + 3e-6)) {
+                std::cerr << "attention i=" << i << " split=" << split << " bf16=" << bf16
+                          << " got=" << value << " expected=" << oracle[i] << "\n";
+                CHECK(false, "four-key attention vs FP64 oracle");
+            }
+        }
+    }
+    std::cout << "[PASS] DSA direct and split attention vs FP64 " << (bf16 ? "BF16" : "FP8")
+              << " H=" << heads << " B=" << batch << " T=" << width << " pages=" << pages << "\n";
+}
+
+void test_dsa_oracles(cudaStream_t stream, bool stress) {
+    test_indexer_rows(stream, 1, {2049, 2050, 2051, 2052, 2047, 2048, 2049, 0, 2053});
+    test_indexer_rows(stream, 2, {2055, 2056, 2057, 2058, 2059, 2112, 2113, 2114, 2115, 2116}, true);
+    test_indexer_rows(stream, 4, {2051, 2112, 2067, 2113});
+    test_indexer_rows(stream, 3, {2111, 2112, 0, 0, 2048, 2049, 2050, 0, 0, 0, 0, 0});
+    for (auto fmt : {DsaKvFormat::Fp8, DsaKvFormat::BF16}) {
+        test_attention_oracle(stream, fmt, 8, 2, {2048, 2049, 0, 1, 2, 3, 4, 5, 2047, 2051});
+        test_attention_oracle(stream, fmt, 16, 1, {2049, 5});
+    }
+    if (!stress) return;
+    test_indexer_rows(stream, 1, {65529, 65530, 65531, 65532, 65533, 65534, 65535, 65536});
+    test_indexer_rows(stream, 2, {81000, 81001, 81002, 81003, 80997, 80998, 80999, 81000}, true);
+    test_indexer_rows(stream, 1, {1048573, 1048574, 1048575, 1048576});
+    test_attention_oracle(stream, DsaKvFormat::Fp8, 8, 1, {81003});
+    test_attention_oracle(stream, DsaKvFormat::BF16, 8, 1, {65536});
+}
+
 void test_dsa_sparse_and_dense(cudaStream_t stream) {
     // Test both dense (pos < 2048) and sparse (n_keys = 2500 > 2048 -> top-2048 selection) on fp8_ds_mla!
     constexpr int T       = 2500;
@@ -544,7 +888,8 @@ void test_dsa_sparse_and_dense(cudaStream_t stream) {
     std::vector<__nv_bfloat16> out_h(T * q_dim);
     CUDA_CHECK(cudaMemcpy(cnts.data(), d_cnt.p, T * 4, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(out_h.data(), d_out.p, out_h.size() * 2, cudaMemcpyDeviceToHost));
-    CHECK(cnts[0] == 1 && cnts[2047] == 2048 && cnts[2499] == 2048, "DSA indexer counts mismatch");
+    CHECK(cnts[0] == 1 && cnts[2047] == 2048 && cnts[2048] == 2048 && cnts[2499] == 2048,
+          "DSA indexer counts mismatch");
     bool all_finite = true;
     for (int i = 0; i < T * q_dim; ++i) {
         if (!std::isfinite(bf2f(out_h[i]))) { all_finite = false; break; }
@@ -553,20 +898,133 @@ void test_dsa_sparse_and_dense(cudaStream_t stream) {
     std::cout << "[PASS] NoPE DSA Sparse MQA + Per-Token FP8 Indexer (T=2500 dense+sparse top-2048 clean!)\n";
 }
 
+// Device time for one DSA layer. Allocation, cache construction and checking
+// happen outside the events. Use the same test source for both revisions.
+template <class Launch>
+std::array<float, 3> dsa_times(cudaStream_t stream, Launch launch) {
+    cudaEvent_t start, finish;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&finish));
+    for (int i = 0; i < 2; ++i) launch();
+    std::array<float, 7> samples{};
+    for (auto& ms : samples) {
+        CUDA_CHECK(cudaEventRecord(start, stream));
+        launch();
+        CUDA_CHECK(cudaEventRecord(finish, stream));
+        CUDA_CHECK(cudaEventSynchronize(finish));
+        CUDA_CHECK(cudaEventElapsedTime(&ms, start, finish));
+        CHECK(std::isfinite(ms) && ms > 0, "missing DSA timing");
+    }
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(finish));
+    std::sort(samples.begin(), samples.end());
+    return {samples.front(), samples[samples.size() / 2], samples.back()};
+}
+
+void bench_dsa_shape(cudaStream_t stream, int n, int batch, int width, bool shared = false) {
+    constexpr int heads = 8;
+    const int pages = (n + 63) / 64;
+    const int rows = batch * width;
+    const int slots = batch * pages * 64;
+    std::vector<int> positions(rows);
+    for (int i = 0; i < rows; ++i) positions[i] = n - width + i % width;
+    TestBuffer<int> dp(positions), tables(page_tables(batch, pages, shared));
+    TestBuffer<int> ids(rows * top_k), counts(rows);
+    std::mt19937 rng(89);
+    std::vector<std::uint8_t> k(slots * 128), q(rows * 512);
+    auto code = [&] { return static_cast<std::uint8_t>((rng() & 0x9f) | 0x20); };
+    std::generate(k.begin(), k.end(), code);
+    std::generate(q.begin(), q.end(), code);
+    TestBuffer<std::uint8_t> dk(k), dq(q);
+    std::vector<float> weights(rows * 4);
+    for (auto& w : weights) w = (int(rng() % 53) - 26) / 32.0f;
+    TestBuffer<float> dw(weights), ds(std::vector<float>(slots, 1));
+    DsaIndexerCache index{batch * pages, dk.p, ds.p};
+    DeviceBuffer ws(std::min(dsa_indexer_workspace_bytes(rows, dims::kMaxPos),
+                             std::size_t(rows) * pages * 64 * sizeof(float)));
+    const auto score = dsa_times(stream, [&] {
+        dsa_indexer_score_topk_batched(dq.p, dw.p, index, dp.p, tables.p, pages, batch, width,
+                                       n, ws.p, ws.bytes, ids.p, counts.p, stream);
+    });
+    const auto sizes = counts.read();
+    // Hash sets in row order. The old atomic scatter can permute strict winners.
+    auto selected = ids.read();
+    std::uint64_t digest = 14695981039346656037ull;
+    for (int i = 0; i < rows; ++i) {
+        CHECK(sizes[i] == top_k, "benchmark missed sparse rows");
+        auto* row = selected.data() + i * top_k;
+        std::sort(row, row + top_k);
+        for (int j = 0; j < top_k; ++j) {
+            CHECK(row[j] >= 0 && row[j] <= positions[i] && (!j || row[j] > row[j - 1]),
+                  "invalid benchmark selection");
+            digest = (digest ^ static_cast<std::uint64_t>(row[j])) * 1099511628211ull;
+        }
+    }
+
+    DeviceBuffer kv(dsa_kv_layer_bytes(DsaKvFormat::Fp8, pages * batch));
+    auto cache = dsa_kv_cache_bind(DsaKvFormat::Fp8, kv.p, kv.bytes, pages * batch);
+    fill_attention_cache(cache);
+    std::vector<__nv_bfloat16> qkv(rows * (heads + 2) * 256);
+    for (auto& x : qkv) x = f2bf((int(rng() % 33) - 16) / 16.0f);
+    TestBuffer<__nv_bfloat16> query(qkv), output(rows * heads * 256);
+    DeviceBuffer attn_ws(dsa_attention_workspace_bytes(rows, 2));
+    output.storage.fill(0xff);
+    const auto attn = dsa_times(stream, [&] {
+        dsa_attention_batched(cache, query.p, heads, dp.p, ids.p, counts.p, tables.p, pages, batch,
+                              width, attn_ws.p, attn_ws.bytes, output.p, stream);
+    });
+    for (auto v : output.read()) CHECK(std::isfinite(bf2f(v)), "invalid benchmark attention");
+    std::cout << n << ',' << batch << ',' << width << ',' << (shared ? pages / 2 : 0)
+              << ',' << digest;
+    for (auto ms : score) std::cout << ',' << ms;
+    for (auto ms : attn) std::cout << ',' << ms;
+    std::cout << std::endl;
+}
+
+void bench_dsa(cudaStream_t stream) {
+    std::cout << "keys,batch,rows_per_seq,shared_pages,selection_hash,"
+                 "score_topk_min_ms,score_topk_median_ms,score_topk_max_ms,"
+                 "attn_min_ms,attn_median_ms,attn_max_ms\n";
+    for (int n : {35000, 49152, 65536, 81003}) {
+        bench_dsa_shape(stream, n, 1, 1);
+        bench_dsa_shape(stream, n, 1, 4);
+        bench_dsa_shape(stream, n, 2, 4);
+        bench_dsa_shape(stream, n, 4, 1);
+        bench_dsa_shape(stream, n, 4, 1, true);
+        bench_dsa_shape(stream, n, 4, 4);
+        bench_dsa_shape(stream, n, 4, 4, true);
+        bench_dsa_shape(stream, n, 1, 2048);
+    }
+    bench_dsa_shape(stream, dims::kMaxPos, 1, 4);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string_view mode = argc > 1 ? argv[1] : "";
+    if (argc > 2 || (!mode.empty() && mode != "--dsa-only" && mode != "--dsa-quick" &&
+                     mode != "--bench-dsa")) {
+        std::cerr << "usage: test_superkernels [--dsa-only | --dsa-quick | --bench-dsa]\n";
+        return 2;
+    }
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&stream));
-
-    test_native_mx_mma(stream);
-    test_wide_res(stream);
-    test_mxfp8_linear(stream);
-    test_mxfp4_moe(stream);
-    test_gdp_parity(stream);
-    test_dsa_sparse_and_dense(stream);
+    if (mode == "--bench-dsa") {
+        bench_dsa(stream);
+        CUDA_CHECK(cudaStreamDestroy(stream));
+        return 0;
+    }
+    if (mode.empty()) {
+        test_native_mx_mma(stream);
+        test_wide_res(stream);
+        test_mxfp8_linear(stream);
+        test_mxfp4_moe(stream);
+        test_gdp_parity(stream);
+    }
+    test_dsa_oracles(stream, mode != "--dsa-quick");
+    if (mode != "--dsa-quick") test_dsa_sparse_and_dense(stream);
 
     CUDA_CHECK(cudaStreamDestroy(stream));
-    std::cout << "\nALL SUPERKERNEL GPU TESTS PASSED!\n";
+    std::cout << (mode.empty() ? "ALL SUPERKERNEL GPU TESTS PASSED!\n" : "DSA TESTS PASSED!\n");
     return 0;
 }

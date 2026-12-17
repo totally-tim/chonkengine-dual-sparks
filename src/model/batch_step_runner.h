@@ -116,7 +116,6 @@ private:
     using MtpGraphKey = std::tuple<int32_t, int32_t, int32_t>;  // (commit_count, depth, max_keys_bucket)
 
     static int32_t select_batch_bucket(int32_t actual_b) noexcept;
-    static int32_t select_mtp_keys_bucket(int32_t end_pos, int32_t capacity) noexcept;
     DecodeGraphExecutable& get_or_capture_graph(int32_t B_bucket, int32_t T_bucket,
                                                 int32_t max_keys);
     void enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int32_t max_keys, cudaStream_t s);

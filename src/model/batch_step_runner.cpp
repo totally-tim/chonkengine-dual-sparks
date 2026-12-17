@@ -3,6 +3,7 @@
 #include "comm/allreduce_kernels.cuh"
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/dsa/dsa_plan.h"
 #include "kernels/gdp/gdp.h"
 #include "kernels/head/head.h"
 
@@ -185,15 +186,6 @@ void BatchStepRunner::clear_slot_drafts(int32_t active_slot) noexcept {
     }
 }
 
-int32_t BatchStepRunner::select_mtp_keys_bucket(int32_t end_pos, int32_t capacity) noexcept {
-    if (end_pos <= dims::kIndexerTopK) return std::min(dims::kIndexerTopK, capacity);
-    if (end_pos <= 8192) return std::min(8192, capacity);
-    if (end_pos <= 32768) return std::min(32768, capacity);
-    if (end_pos <= 131072) return std::min(131072, capacity);
-    if (end_pos <= 524288) return std::min(524288, capacity);
-    return capacity;
-}
-
 void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int32_t max_keys,
                                         cudaStream_t s) {
     auto& ws              = rt_.ws();
@@ -308,7 +300,7 @@ void BatchStepRunner::run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, in
     }
     while (depth > 1 && (d0 + depth - 1) >= max_pos) --depth;
 
-    const int32_t max_keys = select_mtp_keys_bucket(d0 + depth, cap);
+    const int32_t max_keys = k::select_mtp_keys_bucket(d0 + depth, cap);
     DecodeGraphExecutable* g =
         (use_graphs_ && commit_count <= kStepMaxTokens)
             ? &get_or_capture_mtp_graph(commit_count, depth, max_keys)
@@ -418,7 +410,7 @@ void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
                                static_cast<std::size_t>(K) * sizeof(uint32_t),
                                cudaMemcpyHostToDevice, s));
 
-    const int32_t max_keys = select_mtp_keys_bucket(max_pos_overall, cap);
+    const int32_t max_keys = k::select_mtp_keys_bucket(max_pos_overall, cap);
     const k::LocalTopKEntry* peer = (rt_.tp_size() == 2) ? mtp_peer_topk_dev_ : nullptr;
 
     // Depth 0: refresh each slot's committed MTP KV (variable commit_count 1..4), gather final
@@ -739,7 +731,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
                                entries[static_cast<std::size_t>(b)].pos0 +
                                    plans[static_cast<std::size_t>(b)].draft_count + 1);
     }
-    const int32_t max_keys = select_mtp_keys_bucket(max_end_pos, rt_.state().capacity());
+    const int32_t max_keys = k::select_mtp_keys_bucket(max_end_pos, rt_.state().capacity());
 
     // Ensure the CUDA graph for (B_bucket, T_bucket, max_keys) is captured BEFORE populating
     // `in_host_`, because first-time capture seeds `in_host_` with safe dummy slots!
