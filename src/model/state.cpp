@@ -20,6 +20,7 @@ struct StateLayout {
     std::size_t gdp_rec_off = 0, gdp_rec_sz = 0;
     std::size_t gdp_ctrl_off = 0;
     std::size_t gdp_ckpt_off = 0, gdp_ckpt_sz = 0;
+    std::size_t ckpt_hid_off = 0, ckpt_hid_sz = 0;
     std::size_t bt_off = 0, bt_sz = 0;
     std::vector<std::size_t> kv_off, kv_sz, idx_off, idx_sz;
     std::size_t total = 0;
@@ -46,6 +47,8 @@ struct StateLayout {
         L.gdp_ctrl_off = take(sizeof(k::GdpStepControl));
         L.gdp_ckpt_sz  = k::gdp_checkpoint_pool_bytes(opt.gdp_ckpt_slots, opt.tp_size);
         L.gdp_ckpt_off = take(L.gdp_ckpt_sz);
+        L.ckpt_hid_sz  = static_cast<std::size_t>(opt.gdp_ckpt_slots) * dims::kHidden * sizeof(__nv_bfloat16);
+        L.ckpt_hid_off = take(L.ckpt_hid_sz);
         L.bt_sz        = static_cast<std::size_t>(opt.max_running) * L.max_pages_per_seq * sizeof(std::int32_t);
         L.bt_off       = take(L.bt_sz);
 
@@ -96,6 +99,7 @@ ModelState::ModelState(const StateOptions& options, void* memory) : options_(opt
     if (options.gdp_ckpt_slots > 0) {
         gdp_ckpt_pool_ = k::gdp_checkpoint_pool_bind(base_ + L.gdp_ckpt_off, L.gdp_ckpt_sz,
                                                      options.gdp_ckpt_slots, options.tp_size);
+        ckpt_hidden_dev_ = reinterpret_cast<__nv_bfloat16*>(base_ + L.ckpt_hid_off);
     }
     block_tables_dev_ = reinterpret_cast<std::int32_t*>(base_ + L.bt_off);
     CUDA_CHECK(cudaMemset(block_tables_dev_, 0xFF, L.bt_sz));
@@ -176,6 +180,13 @@ __nv_bfloat16* ModelState::gdp_conv(std::int32_t gdp_layer, std::int32_t active_
 
 std::int32_t* ModelState::block_table_slot(std::int32_t active_slot) const {
     return block_tables_dev_ + static_cast<std::size_t>(active_slot) * max_pages_per_seq_;
+}
+
+__nv_bfloat16* ModelState::ckpt_last_hidden(std::int32_t ckpt_slot) const {
+    if (!ckpt_hidden_dev_ || ckpt_slot < 0 || ckpt_slot >= options_.gdp_ckpt_slots) {
+        throw std::out_of_range("ModelState::ckpt_last_hidden: ckpt_slot out of range");
+    }
+    return ckpt_hidden_dev_ + static_cast<std::size_t>(ckpt_slot) * dims::kHidden;
 }
 
 }  // namespace chonkengine::model

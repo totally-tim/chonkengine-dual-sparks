@@ -124,6 +124,9 @@ public:
     // Per-slot last committed trunk hidden state [max_running][3072] (used to bridge chunked prefill
     // into MTP KV warmup and initial 3-token MTP drafting).
     [[nodiscard]] __nv_bfloat16* slot_last_hidden(int32_t active_slot) const;
+    void save_checkpoint(int32_t active_slot, int32_t ckpt_slot);
+    void restore_checkpoint(int32_t ckpt_slot, int32_t active_slot);
+    void clear_active_slot(int32_t active_slot);
 
     void discard_vision(int32_t active_slot = -1);
     void encode_vision_slice(const VisionImageInput& image, VisionSlice slice, int32_t active_slot = 0);
@@ -180,6 +183,7 @@ private:
     std::size_t prefill_mask_words_ = 0;
     std::unique_ptr<Forward> forward_;
     std::vector<uint8_t> slot_has_last_hidden_;
+    std::vector<uint8_t> ckpt_has_last_hidden_;
     uint32_t seq_ = 0;
 };
 

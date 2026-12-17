@@ -252,7 +252,9 @@ void autosize_pools(model::StateOptions& state, comm::RdmaTransport* tp) {
     const auto one = model::ModelState::device_bytes(unit);
     unit.kv_pages = 2;
     const auto page_bytes = model::ModelState::device_bytes(unit) - one;
-    const auto slot_bytes = kernels::gdp_checkpoint_pool_bytes(1, state.tp_size);
+    unit.kv_pages = 1;
+    unit.gdp_ckpt_slots = 1;
+    const auto slot_bytes = model::ModelState::device_bytes(unit) - one;
     const auto ctx_pages = (static_cast<std::size_t>(state.max_context) + kernels::kDsaPageTokens - 1) /
                            kernels::kDsaPageTokens;
     std::size_t free = 0, total = 0;
@@ -782,7 +784,7 @@ private:
                     w.put(op.ckpt_slot);
                     send_frame(rt_->comm(), TpCmd::CheckpointSave, w);
                 }
-                rt_->state().save_checkpoint(op.active_slot, op.ckpt_slot, rt_->stream());
+                rt_->save_checkpoint(op.active_slot, op.ckpt_slot);
             } else if (op.type == cache::StepPlan::CheckpointOp::Restore) {
                 if (options_.tp_size == 2) {
                     BinWriter w;
@@ -790,7 +792,7 @@ private:
                     w.put(op.active_slot);
                     send_frame(rt_->comm(), TpCmd::CheckpointRestore, w);
                 }
-                rt_->state().restore_checkpoint(op.ckpt_slot, op.active_slot, rt_->stream());
+                rt_->restore_checkpoint(op.ckpt_slot, op.active_slot);
             }
         }
         if (!ops.empty()) CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
@@ -825,7 +827,7 @@ private:
             if (ng > 0) w.put_bytes(generated.data(), generated.size() * sizeof(int32_t));
             send_frame(rt_->comm(), TpCmd::ResetSlot, w);
         }
-        if (clear_state) rt_->state().clear_active_slot(slot, rt_->stream());
+        if (clear_state) rt_->clear_active_slot(slot);
         runner_->reset_slot(slot, prompt, generated);
     }
 
@@ -1636,20 +1638,20 @@ private:
             case TpCmd::CheckpointSave: {
                 const auto active = rd.get<int32_t>();
                 const auto ckpt   = rd.get<int32_t>();
-                rt_->state().save_checkpoint(active, ckpt, rt_->stream());
+                rt_->save_checkpoint(active, ckpt);
                 CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
                 break;
             }
             case TpCmd::CheckpointRestore: {
                 const auto ckpt   = rd.get<int32_t>();
                 const auto active = rd.get<int32_t>();
-                rt_->state().restore_checkpoint(ckpt, active, rt_->stream());
+                rt_->restore_checkpoint(ckpt, active);
                 CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
                 break;
             }
             case TpCmd::ClearSlot: {
                 const auto slot = rd.get<int32_t>();
-                rt_->state().clear_active_slot(slot, rt_->stream());
+                rt_->clear_active_slot(slot);
                 break;
             }
             case TpCmd::ResetSlot: {
@@ -1661,7 +1663,7 @@ private:
                 const auto ng = rd.get<std::uint32_t>();
                 std::vector<int32_t> generated(ng);
                 if (ng > 0) rd.get_bytes(generated.data(), generated.size() * sizeof(int32_t));
-                if (clear) rt_->state().clear_active_slot(slot, rt_->stream());
+                if (clear) rt_->clear_active_slot(slot);
                 runner_->reset_slot(slot, prompt, generated);
                 break;
             }

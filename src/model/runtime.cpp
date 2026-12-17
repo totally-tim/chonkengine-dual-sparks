@@ -127,6 +127,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
         static_cast<std::size_t>(options_.max_running) * kHidden * sizeof(__nv_bfloat16));
     CUDA_CHECK(cudaMemsetAsync(slot_last_hidden_.p, 0, slot_last_hidden_.bytes, stream_));
     slot_has_last_hidden_.assign(static_cast<std::size_t>(options_.max_running), 0u);
+    ckpt_has_last_hidden_.assign(static_cast<std::size_t>(std::max<int32_t>(0, state_->gdp_ckpt_slots())), 0u);
 
     if (weights_.has_mtp()) {
         mtp_prev_hidden_buf_ = DeviceBuffer(
@@ -165,6 +166,45 @@ __nv_bfloat16* ModelRuntime::slot_last_hidden(int32_t active_slot) const {
     }
     return static_cast<__nv_bfloat16*>(slot_last_hidden_.p) +
            static_cast<std::size_t>(active_slot) * kHidden;
+}
+
+void ModelRuntime::save_checkpoint(int32_t active_slot, int32_t ckpt_slot) {
+    state_->save_checkpoint(active_slot, ckpt_slot, stream_);
+    if (ckpt_slot >= 0 && ckpt_slot < static_cast<int32_t>(ckpt_has_last_hidden_.size()) &&
+        active_slot >= 0 && active_slot < static_cast<int32_t>(slot_has_last_hidden_.size())) {
+        if (slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] != 0u) {
+            CUDA_CHECK(cudaMemcpyAsync(state_->ckpt_last_hidden(ckpt_slot),
+                                       slot_last_hidden(active_slot),
+                                       kHidden * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice,
+                                       stream_));
+            ckpt_has_last_hidden_[static_cast<std::size_t>(ckpt_slot)] = 1u;
+        } else {
+            ckpt_has_last_hidden_[static_cast<std::size_t>(ckpt_slot)] = 0u;
+        }
+    }
+}
+
+void ModelRuntime::restore_checkpoint(int32_t ckpt_slot, int32_t active_slot) {
+    state_->restore_checkpoint(ckpt_slot, active_slot, stream_);
+    if (active_slot >= 0 && active_slot < static_cast<int32_t>(slot_has_last_hidden_.size())) {
+        if (ckpt_slot >= 0 && ckpt_slot < static_cast<int32_t>(ckpt_has_last_hidden_.size()) &&
+            ckpt_has_last_hidden_[static_cast<std::size_t>(ckpt_slot)] != 0u) {
+            CUDA_CHECK(cudaMemcpyAsync(slot_last_hidden(active_slot),
+                                       state_->ckpt_last_hidden(ckpt_slot),
+                                       kHidden * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice,
+                                       stream_));
+            slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] = 1u;
+        } else {
+            slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] = 0u;
+        }
+    }
+}
+
+void ModelRuntime::clear_active_slot(int32_t active_slot) {
+    state_->clear_active_slot(active_slot, stream_);
+    if (active_slot >= 0 && active_slot < static_cast<int32_t>(slot_has_last_hidden_.size())) {
+        slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] = 0u;
+    }
 }
 
 uint32_t ModelRuntime::next_seq() {

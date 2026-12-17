@@ -112,8 +112,9 @@ public:
     [[nodiscard]] bool has_mtp() const noexcept { return rt_.has_mtp(); }
 
 private:
-    using GraphKey    = std::tuple<int32_t, int32_t, int32_t>;  // (B_bucket, T_bucket, max_keys_bucket)
-    using MtpGraphKey = std::tuple<int32_t, int32_t, int32_t>;  // (commit_count, depth, max_keys_bucket)
+    using GraphKey         = std::tuple<int32_t, int32_t, int32_t>;           // (B_bucket, T_bucket, max_keys_bucket)
+    using MtpGraphKey      = std::tuple<int32_t, int32_t, int32_t>;           // (commit_count, depth, max_keys_bucket)
+    using MtpBatchGraphKey = std::tuple<int32_t, int32_t, int32_t, int32_t>;  // (B_bucket, nt_w, depth, max_keys_bucket)
 
     static int32_t select_batch_bucket(int32_t actual_b) noexcept;
     DecodeGraphExecutable& get_or_capture_graph(int32_t B_bucket, int32_t T_bucket,
@@ -122,6 +123,10 @@ private:
     DecodeGraphExecutable& get_or_capture_mtp_graph(int32_t commit_count, int32_t depth,
                                                     int32_t max_keys);
     void enqueue_mtp_graph(int32_t commit_count, int32_t depth, int32_t max_keys, cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_mtp_batch_graph(int32_t B_bucket, int32_t nt_w,
+                                                          int32_t depth, int32_t max_keys);
+    void enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, int32_t depth, int32_t max_keys,
+                                 cudaStream_t s);
 
     // Runs 1..3-token MTP drafting for a single active slot using its committed hidden states
     // (`commit_count` rows at `slot_mtp_hidden_dev_[slot]`) and committed tokens `commit_toks`.
@@ -168,13 +173,16 @@ private:
     const MtpStepInDev* mtp_in_mapped_      = nullptr;
     MtpStepOutDev* mtp_out_host_            = nullptr;
     MtpStepOutDev* mtp_out_mapped_          = nullptr;
+    MtpBatchInDev* mtp_batch_in_dev_        = nullptr;
+    MtpBatchInDev* mtp_batch_in_host_       = nullptr;
+    const MtpBatchInDev* mtp_batch_in_mapped_ = nullptr;
+    MtpBatchOutDev* mtp_batch_out_host_     = nullptr;
+    MtpBatchOutDev* mtp_batch_out_mapped_   = nullptr;
     int32_t* mtp_btable_dev_                = nullptr;  // [kMaxBatchSeqs * max_pages_per_seq]
     __nv_bfloat16* mtp_commit_h_dev_        = nullptr;  // [kStepMaxTokens][kHidden]
     __nv_bfloat16* mtp_prev_h_dev_          = nullptr;  // [kMaxBatchSeqs][kHidden]
     kernels::SamplingConfig* mtp_cfg_dev_   = nullptr;  // [kMaxBatchSeqs]
     int32_t* mtp_drafts_dev_                = nullptr;  // [kMtpDrafts * kMaxBatchSeqs]
-    int32_t* mtp_batch_pos_dev_             = nullptr;  // [kMaxBatchSeqs]
-    uint32_t* mtp_batch_draw_dev_           = nullptr;  // [kMaxBatchSeqs]
     kernels::DraftDistribution* mtp_tmp_dists_dev_ = nullptr;  // [kMtpDrafts * kMaxBatchSeqs]
     kernels::LocalTopKEntry* mtp_local_topk_dev_   = nullptr;  // [kMaxBatchSeqs * kDraftSupport]
     kernels::LocalTopKEntry* mtp_peer_topk_dev_    = nullptr;  // [kMaxBatchSeqs * kDraftSupport]
@@ -196,6 +204,7 @@ private:
 
     std::map<GraphKey, std::unique_ptr<DecodeGraphExecutable>> graphs_;
     std::map<MtpGraphKey, std::unique_ptr<DecodeGraphExecutable>> mtp_graphs_;
+    std::map<MtpBatchGraphKey, std::unique_ptr<DecodeGraphExecutable>> mtp_batch_graphs_;
 };
 
 }  // namespace chonkengine::model

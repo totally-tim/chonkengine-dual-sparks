@@ -549,6 +549,125 @@ __global__ void mtp_finish_kernel(const int32_t* __restrict__ drafts_dev,
     }
 }
 
+__global__ void mtp_batch_prep_kernel(const MtpBatchInDev* __restrict__ in_mapped,
+                                      MtpBatchInDev* __restrict__ in_dev, int32_t B_bucket,
+                                      int32_t nt_w, int32_t* __restrict__ slot_token_counts,
+                                      const int32_t* __restrict__ state_block_tables,
+                                      int32_t max_pages_per_seq,
+                                      const __nv_bfloat16* __restrict__ slot_hidden_pool,
+                                      int32_t* __restrict__ mtp_btable_out,
+                                      __nv_bfloat16* __restrict__ mtp_commit_h_out,
+                                      __nv_bfloat16* __restrict__ mtp_prev_h_out,
+                                      kernels::SamplingConfig* __restrict__ mtp_cfg_out) {
+    const int b   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (b >= B_bucket) return;
+
+    if (b == 0 && tid == 0) {
+        in_dev->B_active  = in_mapped->B_active;
+        in_dev->nt_w      = in_mapped->nt_w;
+        in_dev->max_depth = in_mapped->max_depth;
+    }
+    if (tid == 0) {
+        const int32_t slot         = in_mapped->slots[b];
+        in_dev->slots[b]           = slot;
+        in_dev->commit_count[b]    = in_mapped->commit_count[b];
+        in_dev->depth[b]           = in_mapped->depth[b];
+        in_dev->copy_pages[b]      = in_mapped->copy_pages[b];
+        in_dev->term_toks[b]       = in_mapped->term_toks[b];
+        in_dev->draw_ctr[b]        = in_mapped->draw_ctr[b];
+        kernels::SamplingConfig cf = in_mapped->cfgs[b];
+        cf.token_counts =
+            (slot >= 0 && cf.uses_token_counts() && slot_token_counts != nullptr)
+                ? (slot_token_counts + static_cast<std::size_t>(slot) * dims::kVocab)
+                : nullptr;
+        in_dev->cfgs[b] = cf;
+        mtp_cfg_out[b]  = cf;
+    }
+    if (tid < kMtpDrafts) {
+        in_dev->dpos[tid][b] = in_mapped->dpos[tid][b];
+    }
+    if (nt_w > 0 && tid < nt_w) {
+        const int idx        = b * nt_w + tid;
+        in_dev->nt_toks[idx] = in_mapped->nt_toks[idx];
+        in_dev->nt_pos[idx]  = in_mapped->nt_pos[idx];
+    }
+    __syncthreads();
+
+    const int32_t slot  = in_dev->slots[b];
+    const int32_t cnt   = in_dev->commit_count[b];
+    const int32_t pages = in_dev->copy_pages[b];
+
+    constexpr int kVecCols = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
+    uint4* dst_prev = reinterpret_cast<uint4*>(mtp_prev_h_out + static_cast<std::size_t>(b) * dims::kHidden);
+
+    if (slot >= 0) {
+        if (state_block_tables != nullptr && mtp_btable_out != nullptr && pages > 0) {
+            const int32_t clamped = (pages > max_pages_per_seq) ? max_pages_per_seq : pages;
+            const int32_t* src_bt =
+                state_block_tables + static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
+            int32_t* dst_bt =
+                mtp_btable_out + static_cast<std::size_t>(b) * static_cast<std::size_t>(max_pages_per_seq);
+            for (int i = tid; i < clamped; i += static_cast<int>(blockDim.x)) {
+                dst_bt[i] = src_bt[i];
+            }
+        }
+        const int32_t term_r = (cnt > 0) ? (cnt - 1) : 0;
+        const uint4* src_term = reinterpret_cast<const uint4*>(
+            slot_hidden_pool +
+            (static_cast<std::size_t>(slot) * kStepMaxTokens + static_cast<std::size_t>(term_r)) * dims::kHidden);
+        for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+            dst_prev[i] = src_term[i];
+        }
+        if (nt_w > 0) {
+            const int32_t n_nt = (cnt > 1) ? (cnt - 1) : 0;
+            for (int r = 0; r < nt_w; ++r) {
+                const int32_t sr = (r < n_nt) ? r : 0;
+                const uint4* sv  = reinterpret_cast<const uint4*>(
+                    slot_hidden_pool +
+                    (static_cast<std::size_t>(slot) * kStepMaxTokens + static_cast<std::size_t>(sr)) *
+                        dims::kHidden);
+                uint4* dv = reinterpret_cast<uint4*>(
+                    mtp_commit_h_out + static_cast<std::size_t>(b * nt_w + r) * dims::kHidden);
+                for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                    dv[i] = sv[i];
+                }
+            }
+        }
+    } else {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+            dst_prev[i] = z;
+        }
+        if (nt_w > 0) {
+            uint4* dv_base = reinterpret_cast<uint4*>(
+                mtp_commit_h_out + static_cast<std::size_t>(b * nt_w) * dims::kHidden);
+            const int total = nt_w * kVecCols;
+            for (int i = tid; i < total; i += static_cast<int>(blockDim.x)) {
+                dv_base[i] = z;
+            }
+        }
+    }
+}
+
+__global__ void mtp_batch_finish_kernel(const int32_t* __restrict__ drafts_dev,
+                                        const kernels::DraftDistribution* __restrict__ tmp_dists,
+                                        const MtpBatchInDev* __restrict__ in_dev, int32_t B_bucket,
+                                        int32_t max_depth,
+                                        kernels::DraftDistribution* __restrict__ slot_dists_pool,
+                                        MtpBatchOutDev* __restrict__ out_mapped) {
+    const int b   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (b >= B_bucket || tid >= max_depth) return;
+    const int32_t slot = in_dev->slots[b];
+    const int32_t dep  = in_dev->depth[b];
+    out_mapped->drafts[tid][b] = drafts_dev[static_cast<std::size_t>(tid) * B_bucket + b];
+    if (slot >= 0 && tid < dep && slot_dists_pool != nullptr && tmp_dists != nullptr) {
+        slot_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + tid] =
+            tmp_dists[static_cast<std::size_t>(tid) * B_bucket + b];
+    }
+}
+
 }  // namespace
 
 void step_mtp_prep(const MtpStepInDev* in_mapped, MtpStepInDev* in_dev, int32_t* slot_token_counts,
@@ -566,6 +685,31 @@ void step_mtp_finish(const int32_t* drafts_dev, const kernels::DraftDistribution
                      const MtpStepInDev* in_dev, kernels::DraftDistribution* slot_dists_pool,
                      MtpStepOutDev* out_mapped, cudaStream_t s) {
     mtp_finish_kernel<<<1, 32, 0, s>>>(drafts_dev, tmp_dists, in_dev, slot_dists_pool, out_mapped);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_mtp_batch_prep(const MtpBatchInDev* in_mapped, MtpBatchInDev* in_dev, int32_t B_bucket,
+                         int32_t nt_w, int32_t* slot_token_counts,
+                         const int32_t* state_block_tables, int32_t max_pages_per_seq,
+                         const __nv_bfloat16* slot_hidden_pool, int32_t* mtp_btable_out,
+                         __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* mtp_prev_h_out,
+                         kernels::SamplingConfig* mtp_cfg_out, cudaStream_t s) {
+    if (B_bucket <= 0) return;
+    mtp_batch_prep_kernel<<<B_bucket, 256, 0, s>>>(in_mapped, in_dev, B_bucket, nt_w,
+                                                   slot_token_counts, state_block_tables,
+                                                   max_pages_per_seq, slot_hidden_pool,
+                                                   mtp_btable_out, mtp_commit_h_out, mtp_prev_h_out,
+                                                   mtp_cfg_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_mtp_batch_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
+                           const MtpBatchInDev* in_dev, int32_t B_bucket, int32_t max_depth,
+                           kernels::DraftDistribution* slot_dists_pool, MtpBatchOutDev* out_mapped,
+                           cudaStream_t s) {
+    if (B_bucket <= 0 || max_depth <= 0) return;
+    mtp_batch_finish_kernel<<<B_bucket, 32, 0, s>>>(drafts_dev, tmp_dists, in_dev, B_bucket,
+                                                    max_depth, slot_dists_pool, out_mapped);
     CUDA_CHECK(cudaGetLastError());
 }
 

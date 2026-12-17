@@ -124,4 +124,43 @@ void step_mtp_finish(const int32_t* drafts_dev, const kernels::DraftDistribution
                      const MtpStepInDev* in_dev, kernels::DraftDistribution* slot_dists_pool,
                      MtpStepOutDev* out_mapped, cudaStream_t s);
 
+// -----------------------------------------------------------------------------
+// CUDA-graphed batched MTP drafting device I/O (captures B in {2,4,8,16,32}!).
+// -----------------------------------------------------------------------------
+struct alignas(16) MtpBatchInDev {
+    int32_t B_active;
+    int32_t nt_w;
+    int32_t max_depth;
+    int32_t pad;
+    int32_t slots[kMaxBatchSeqs];
+    int32_t commit_count[kMaxBatchSeqs];
+    int32_t depth[kMaxBatchSeqs];
+    int32_t copy_pages[kMaxBatchSeqs];
+    int32_t nt_toks[kMaxBatchSeqs * (kStepMaxTokens - 1)];
+    int32_t nt_pos[kMaxBatchSeqs * (kStepMaxTokens - 1)];
+    int32_t term_toks[kMaxBatchSeqs];
+    int32_t dpos[kMtpDrafts][kMaxBatchSeqs];
+    uint32_t draw_ctr[kMaxBatchSeqs];
+    kernels::SamplingConfig cfgs[kMaxBatchSeqs];
+};
+
+struct alignas(16) MtpBatchOutDev {
+    int32_t drafts[kMtpDrafts][kMaxBatchSeqs];
+};
+
+static_assert(sizeof(MtpBatchInDev) % 16 == 0, "MtpBatchInDev must be 16B-aligned");
+static_assert(sizeof(MtpBatchOutDev) % 16 == 0, "MtpBatchOutDev must be 16B-aligned");
+
+void step_mtp_batch_prep(const MtpBatchInDev* in_mapped, MtpBatchInDev* in_dev, int32_t B_bucket,
+                         int32_t nt_w, int32_t* slot_token_counts,
+                         const int32_t* state_block_tables, int32_t max_pages_per_seq,
+                         const __nv_bfloat16* slot_hidden_pool, int32_t* mtp_btable_out,
+                         __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* mtp_prev_h_out,
+                         kernels::SamplingConfig* mtp_cfg_out, cudaStream_t s);
+
+void step_mtp_batch_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
+                           const MtpBatchInDev* in_dev, int32_t B_bucket, int32_t max_depth,
+                           kernels::DraftDistribution* slot_dists_pool, MtpBatchOutDev* out_mapped,
+                           cudaStream_t s);
+
 }  // namespace chonkengine::model

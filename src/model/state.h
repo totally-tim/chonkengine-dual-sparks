@@ -79,6 +79,7 @@ public:
     [[nodiscard]] const kernels::GdpCheckpointPool& gdp_ckpt_pool() const noexcept {
         return gdp_ckpt_pool_;
     }
+    [[nodiscard]] __nv_bfloat16* ckpt_last_hidden(std::int32_t ckpt_slot) const;
 
 private:
     StateOptions options_;
@@ -96,6 +97,7 @@ private:
     kernels::GdpRecords gdp_records_{};
     kernels::GdpStepControl* gdp_control_ = nullptr;
     kernels::GdpCheckpointPool gdp_ckpt_pool_{};
+    __nv_bfloat16* ckpt_hidden_dev_ = nullptr;
     std::vector<DsaLayerState> dsa_;
     std::int32_t* block_tables_dev_ = nullptr;
     std::vector<std::int32_t> slot_valid_pages_;

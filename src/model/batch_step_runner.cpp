@@ -69,14 +69,14 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
 
     // Layout CUDA-graphed + batched MTP drafting scratch.
     auto layout_mtp = [&](Bump& b) {
+        const std::size_t max_mtp_rows = static_cast<std::size_t>(kMaxBatchSeqs) * kStepMaxTokens;
         mtp_in_dev_         = b.alloc<MtpStepInDev>(1);
+        mtp_batch_in_dev_   = b.alloc<MtpBatchInDev>(1);
         mtp_btable_dev_     = b.alloc<int32_t>(static_cast<std::size_t>(kMaxBatchSeqs) * max_pages);
-        mtp_commit_h_dev_   = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(kStepMaxTokens) * kHidden);
+        mtp_commit_h_dev_   = b.alloc<__nv_bfloat16>(max_mtp_rows * kHidden);
         mtp_prev_h_dev_     = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(kMaxBatchSeqs) * kHidden);
         mtp_cfg_dev_        = b.alloc<k::SamplingConfig>(kMaxBatchSeqs);
         mtp_drafts_dev_     = b.alloc<int32_t>(static_cast<std::size_t>(kMtpDrafts) * kMaxBatchSeqs);
-        mtp_batch_pos_dev_  = b.alloc<int32_t>(kMaxBatchSeqs);
-        mtp_batch_draw_dev_ = b.alloc<uint32_t>(kMaxBatchSeqs);
         mtp_tmp_dists_dev_  = b.alloc<k::DraftDistribution>(static_cast<std::size_t>(kMtpDrafts) * kMaxBatchSeqs);
         mtp_local_topk_dev_ = b.alloc<k::LocalTopKEntry>(static_cast<std::size_t>(kMaxBatchSeqs) * k::kDraftSupport);
         mtp_peer_topk_dev_  = b.alloc<k::LocalTopKEntry>(static_cast<std::size_t>(kMaxBatchSeqs) * k::kDraftSupport);
@@ -89,14 +89,21 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
     Bump mbd{static_cast<uint8_t*>(mtp_scratch_dev_.p), 0};
     layout_mtp(mbd);
 
-    const std::size_t mtp_host_bytes = align256(sizeof(MtpStepInDev)) + align256(sizeof(MtpStepOutDev));
-    mtp_host_io_                     = MappedHostBuffer(mtp_host_bytes);
-    auto* mhp                        = static_cast<uint8_t*>(mtp_host_io_.data());
-    auto* mdp                        = static_cast<uint8_t*>(mtp_host_io_.device_ptr());
-    mtp_in_host_                     = reinterpret_cast<MtpStepInDev*>(mhp);
-    mtp_out_host_                    = reinterpret_cast<MtpStepOutDev*>(mhp + align256(sizeof(MtpStepInDev)));
-    mtp_in_mapped_                   = reinterpret_cast<const MtpStepInDev*>(mdp);
-    mtp_out_mapped_                  = reinterpret_cast<MtpStepOutDev*>(mdp + align256(sizeof(MtpStepInDev)));
+    const std::size_t off_mtp_out      = align256(sizeof(MtpStepInDev));
+    const std::size_t off_mtp_batch_in = off_mtp_out + align256(sizeof(MtpStepOutDev));
+    const std::size_t off_mtp_batch_out = off_mtp_batch_in + align256(sizeof(MtpBatchInDev));
+    const std::size_t mtp_host_bytes   = off_mtp_batch_out + align256(sizeof(MtpBatchOutDev));
+    mtp_host_io_                       = MappedHostBuffer(mtp_host_bytes);
+    auto* mhp                          = static_cast<uint8_t*>(mtp_host_io_.data());
+    auto* mdp                          = static_cast<uint8_t*>(mtp_host_io_.device_ptr());
+    mtp_in_host_                       = reinterpret_cast<MtpStepInDev*>(mhp);
+    mtp_out_host_                      = reinterpret_cast<MtpStepOutDev*>(mhp + off_mtp_out);
+    mtp_in_mapped_                     = reinterpret_cast<const MtpStepInDev*>(mdp);
+    mtp_out_mapped_                    = reinterpret_cast<MtpStepOutDev*>(mdp + off_mtp_out);
+    mtp_batch_in_host_                 = reinterpret_cast<MtpBatchInDev*>(mhp + off_mtp_batch_in);
+    mtp_batch_out_host_                = reinterpret_cast<MtpBatchOutDev*>(mhp + off_mtp_batch_out);
+    mtp_batch_in_mapped_               = reinterpret_cast<const MtpBatchInDev*>(mdp + off_mtp_batch_in);
+    mtp_batch_out_mapped_              = reinterpret_cast<MtpBatchOutDev*>(mdp + off_mtp_batch_out);
     std::memset(mhp, 0, mtp_host_bytes);
 
     // Mapped host I/O buffer (zero-copy read/write inside CUDA graphs).
@@ -334,6 +341,115 @@ void BatchStepRunner::run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, in
     slot_mtp_count_[static_cast<std::size_t>(slot)] = depth;
 }
 
+void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, int32_t depth,
+                                              int32_t max_keys, cudaStream_t s) {
+    auto& ws                = rt_.ws();
+    auto& st                = rt_.state();
+    auto& fwd               = rt_.forward();
+    const int32_t max_pages = st.max_pages_per_seq();
+    const int32_t v_local   = kVocab / rt_.tp_size();
+    const int32_t v_off     = rt_.tp_rank() * v_local;
+    const k::LocalTopKEntry* peer = (rt_.tp_size() == 2) ? mtp_peer_topk_dev_ : nullptr;
+
+    step_mtp_batch_prep(mtp_batch_in_mapped_, mtp_batch_in_dev_, B_bucket, nt_w,
+                        slot_token_counts_dev_, st.block_tables_dev(), max_pages,
+                        slot_mtp_hidden_dev_, mtp_btable_dev_, mtp_commit_h_dev_, mtp_prev_h_dev_,
+                        mtp_cfg_dev_, s);
+
+    // Depth 0, Stage A (only when nt_w > 0): ONE batched cache_only pass appends all nonterminal
+    // MTP KV + indexer K rows across all B_bucket slots simultaneously!
+    if (nt_w > 0) {
+        const int32_t nt_M = B_bucket * nt_w;
+        fwd.run_mtp_step(mtp_batch_in_dev_->nt_toks, mtp_commit_h_dev_, mtp_batch_in_dev_->nt_pos,
+                         nt_M, nullptr, max_keys, /*batched=*/true, B_bucket, nt_w, mtp_btable_dev_,
+                         max_pages, s, /*cache_only=*/true);
+    }
+
+    // Depth 0, Stage B: ONE batched mtp_layers.0 + ONE batched lm_head across all B_bucket rows!
+    fwd.run_mtp_step(mtp_batch_in_dev_->term_toks, mtp_prev_h_dev_, mtp_batch_in_dev_->dpos[0],
+                     B_bucket, nullptr, max_keys, /*batched=*/true, B_bucket, 1, mtp_btable_dev_,
+                     max_pages, s);
+    fwd.lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
+    if (depth > 1) {
+        CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, ws.mtp_hid,
+                                   static_cast<std::size_t>(B_bucket) * kHidden * sizeof(__nv_bfloat16),
+                                   cudaMemcpyDeviceToDevice, s));
+    }
+    k::head_local_topk_batched(ws.logits, B_bucket, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                               nullptr, mtp_local_topk_dev_, s, nullptr, 1,
+                               static_cast<unsigned long long*>(ws.sample_ws));
+    if (rt_.tp_size() == 2) {
+        comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), /*slot=*/127u,
+                                       reinterpret_cast<const comm::TopKPair*>(mtp_local_topk_dev_),
+                                       reinterpret_cast<comm::TopKPair*>(mtp_peer_topk_dev_),
+                                       B_bucket, k::kDraftSupport);
+    }
+    step_mtp_sample_from_topk(mtp_local_topk_dev_, peer, B_bucket, k::kDraftSupport, mtp_cfg_dev_,
+                              mtp_batch_in_dev_->dpos[0], /*draft_idx=*/0,
+                              mtp_batch_in_dev_->draw_ctr, mtp_drafts_dev_, mtp_tmp_dists_dev_, s);
+
+    // Depths 1..depth-1: ONE batched mtp_layers.0 + ONE batched lm_head per depth inside the graph!
+    for (int32_t d = 1; d < depth; ++d) {
+        fwd.run_mtp_step(mtp_drafts_dev_ + static_cast<std::size_t>(d - 1) * B_bucket,
+                         mtp_prev_h_dev_, mtp_batch_in_dev_->dpos[d], B_bucket, nullptr, max_keys,
+                         /*batched=*/true, B_bucket, 1, mtp_btable_dev_, max_pages, s);
+        fwd.lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
+        if (d + 1 < depth) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                mtp_prev_h_dev_, ws.mtp_hid,
+                static_cast<std::size_t>(B_bucket) * kHidden * sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, s));
+        }
+        k::head_local_topk_batched(ws.logits, B_bucket, v_local, v_off, k::kDraftSupport,
+                                   mtp_cfg_dev_, nullptr, mtp_local_topk_dev_, s, nullptr, 1,
+                                   static_cast<unsigned long long*>(ws.sample_ws));
+        if (rt_.tp_size() == 2) {
+            comm::launch_tp2_exchange_topk(
+                s, rt_.comm()->device_handle(), /*slot=*/127u,
+                reinterpret_cast<const comm::TopKPair*>(mtp_local_topk_dev_),
+                reinterpret_cast<comm::TopKPair*>(mtp_peer_topk_dev_), B_bucket, k::kDraftSupport);
+        }
+        step_mtp_sample_from_topk(mtp_local_topk_dev_, peer, B_bucket, k::kDraftSupport,
+                                  mtp_cfg_dev_, mtp_batch_in_dev_->dpos[d], d,
+                                  mtp_batch_in_dev_->draw_ctr,
+                                  mtp_drafts_dev_ + static_cast<std::size_t>(d) * B_bucket,
+                                  mtp_tmp_dists_dev_ + static_cast<std::size_t>(d) * B_bucket, s);
+    }
+
+    step_mtp_batch_finish(mtp_drafts_dev_, mtp_tmp_dists_dev_, mtp_batch_in_dev_, B_bucket, depth,
+                          slot_mtp_dists_dev_, mtp_batch_out_mapped_, s);
+}
+
+DecodeGraphExecutable& BatchStepRunner::get_or_capture_mtp_batch_graph(int32_t B_bucket,
+                                                                       int32_t nt_w, int32_t depth,
+                                                                       int32_t max_keys) {
+    const MtpBatchGraphKey key{B_bucket, nt_w, depth, max_keys};
+    auto it = mtp_batch_graphs_.find(key);
+    if (it != mtp_batch_graphs_.end()) return *it->second;
+
+    std::memset(mtp_batch_in_host_, 0, sizeof(MtpBatchInDev));
+    mtp_batch_in_host_->nt_w      = nt_w;
+    mtp_batch_in_host_->max_depth = depth;
+    for (int32_t b = 0; b < kMaxBatchSeqs; ++b) {
+        mtp_batch_in_host_->slots[b] = -1;
+        for (int32_t d = 0; d < kMtpDrafts; ++d) mtp_batch_in_host_->dpos[d][b] = -1;
+    }
+    for (int32_t i = 0; i < kMaxBatchSeqs * (kStepMaxTokens - 1); ++i) {
+        mtp_batch_in_host_->nt_pos[i] = -1;
+    }
+
+    DecodeGraphDefinition def;
+    def.capture(rt_.stream(), [&] {
+        enqueue_mtp_batch_graph(B_bucket, nt_w, depth, max_keys, rt_.stream());
+    });
+    auto exec = std::make_unique<DecodeGraphExecutable>();
+    exec->instantiate(def);
+    exec->upload(rt_.stream());
+    auto& ref = *exec;
+    mtp_batch_graphs_.emplace(key, std::move(exec));
+    return ref;
+}
+
 void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
     const int32_t K = static_cast<int32_t>(jobs.size());
     if (!rt_.has_mtp() || K <= 0) return;
@@ -347,20 +463,21 @@ void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
     }
 
     cudaStream_t s          = rt_.stream();
-    auto& ws                = rt_.ws();
     auto& st                = rt_.state();
-    auto& fwd               = rt_.forward();
     const int32_t cap       = st.capacity();
     const int32_t max_pages = st.max_pages_per_seq();
-    const int32_t v_local   = kVocab / rt_.tp_size();
-    const int32_t v_off     = rt_.tp_rank() * v_local;
 
-    // Resolve safe per-job depths (respecting context cap and allocated physical KV pages).
-    std::vector<int32_t> eff_depth(static_cast<std::size_t>(K), 0);
-    std::vector<k::SamplingConfig> h_cfgs(static_cast<std::size_t>(K));
-    std::vector<int32_t> h_d0(static_cast<std::size_t>(K), 0);
-    std::vector<uint32_t> h_draws(static_cast<std::size_t>(K), 0);
-    int32_t max_depth = 0;
+    // Resolve safe per-job depths (respecting context cap and allocated physical KV pages),
+    // compacting active jobs so zero-depth jobs never occupy batched MTP rows.
+    struct ActiveJob {
+        int32_t orig_idx = 0;
+        int32_t depth    = 0;
+        int32_t d0       = 0;
+    };
+    std::vector<ActiveJob> active;
+    active.reserve(static_cast<std::size_t>(K));
+    int32_t max_depth       = 0;
+    int32_t max_commit      = 0;
     int32_t max_pos_overall = 0;
 
     for (int32_t i = 0; i < K; ++i) {
@@ -374,144 +491,103 @@ void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
         } else {
             while (dep > 1 && (d0 + dep - 1) >= mpos) --dep;
         }
-        eff_depth[static_cast<std::size_t>(i)] = dep;
-        max_depth       = std::max(max_depth, dep);
-        max_pos_overall = std::max(max_pos_overall, d0 + dep);
-
-        k::SamplingConfig cf = j.sampling;
-        cf.seed              = j.seed;
-        cf.token_counts      = cf.uses_token_counts()
-                                   ? (slot_token_counts_dev_ + static_cast<std::size_t>(j.slot) * kVocab)
-                                   : nullptr;
-        h_cfgs[static_cast<std::size_t>(i)]  = cf;
-        h_d0[static_cast<std::size_t>(i)]    = d0;
-        h_draws[static_cast<std::size_t>(i)] = rt_.next_seq();
-
-        // Copy slot's physical block table into contiguous mtp_btable_dev_[i] (bounded by valid pages).
-        const int32_t needed_pages = (d0 + dep + 63) / 64;
-        const int32_t copy_pages =
-            std::min(max_pages, (vp > 0) ? std::min(vp, needed_pages) : needed_pages);
-        if (copy_pages > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                mtp_btable_dev_ + static_cast<std::size_t>(i) * max_pages,
-                st.block_table_slot(j.slot), static_cast<std::size_t>(copy_pages) * sizeof(int32_t),
-                cudaMemcpyDeviceToDevice, s));
+        if (dep <= 0) {
+            slot_mtp_count_[static_cast<std::size_t>(j.slot)] = 0;
+            continue;
         }
+        active.push_back({i, dep, d0});
+        max_depth       = std::max(max_depth, dep);
+        max_commit      = std::max(max_commit, j.commit_count);
+        max_pos_overall = std::max(max_pos_overall, d0 + dep);
     }
-    if (max_depth <= 0) {
-        for (int32_t i = 0; i < K; ++i) slot_mtp_count_[static_cast<std::size_t>(jobs[i].slot)] = 0;
+
+    const int32_t Ka = static_cast<int32_t>(active.size());
+    if (Ka <= 0 || max_depth <= 0) return;
+    if (Ka == 1) {
+        const auto& j = jobs[static_cast<std::size_t>(active[0].orig_idx)];
+        run_mtp_draft_slot(j.slot, j.mtp_start_pos, j.commit_count,
+                           std::span<const int32_t>(j.commit_toks.data(),
+                                                    static_cast<std::size_t>(j.commit_count)),
+                           j.sampling, j.seed, active[0].depth);
         return;
     }
 
-    CUDA_CHECK(cudaMemcpyAsync(mtp_cfg_dev_, h_cfgs.data(),
-                               static_cast<std::size_t>(K) * sizeof(k::SamplingConfig),
-                               cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(mtp_batch_draw_dev_, h_draws.data(),
-                               static_cast<std::size_t>(K) * sizeof(uint32_t),
-                               cudaMemcpyHostToDevice, s));
-
+    const int32_t B_bucket = select_batch_bucket(Ka);
+    const int32_t nt_w     = std::max(0, max_commit - 1);
     const int32_t max_keys = k::select_mtp_keys_bucket(max_pos_overall, cap);
-    const k::LocalTopKEntry* peer = (rt_.tp_size() == 2) ? mtp_peer_topk_dev_ : nullptr;
 
-    // Depth 0: refresh each slot's committed MTP KV (variable commit_count 1..4), gather final
-    // hidden rows into mtp_prev_h_dev_[0..K), then run ONE batched lm_head across all K slots!
-    for (int32_t i = 0; i < K; ++i) {
-        const auto& j = jobs[static_cast<std::size_t>(i)];
-        if (eff_depth[static_cast<std::size_t>(i)] <= 0) continue;
-        std::array<int32_t, kStepMaxTokens> h_pos{};
-        for (int32_t c = 0; c < j.commit_count; ++c) h_pos[static_cast<std::size_t>(c)] = j.mtp_start_pos + c;
-        CUDA_CHECK(cudaMemcpyAsync(mtp_toks_dev_, j.commit_toks.data(),
-                                   static_cast<std::size_t>(j.commit_count) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(mtp_batch_pos_dev_, h_pos.data(),
-                                   static_cast<std::size_t>(j.commit_count) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, s));
-        const __nv_bfloat16* committed_h =
-            slot_mtp_hidden_dev_ + static_cast<std::size_t>(j.slot) * kStepMaxTokens * kHidden;
-        fwd.run_mtp_step(mtp_toks_dev_, committed_h, mtp_batch_pos_dev_, j.commit_count,
-                         st.block_table_slot(j.slot), max_keys, /*batched=*/false, 1,
-                         j.commit_count, nullptr, 0, s, /*cache_only=*/false,
-                         /*last_row_only=*/true);
-        CUDA_CHECK(cudaMemcpyAsync(
-            mtp_prev_h_dev_ + static_cast<std::size_t>(i) * kHidden, ws.mtp_hid,
-            kHidden * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s));
-    }
+    DecodeGraphExecutable* g =
+        use_graphs_ ? &get_or_capture_mtp_batch_graph(B_bucket, nt_w, max_depth, max_keys)
+                    : nullptr;
 
-    CUDA_CHECK(cudaMemcpyAsync(mtp_batch_pos_dev_, h_d0.data(),
-                               static_cast<std::size_t>(K) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, s));
-    fwd.lm_head(mtp_prev_h_dev_, K, ws.logits, s);
-    k::head_local_topk_batched(ws.logits, K, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
-                               nullptr, mtp_local_topk_dev_, s, nullptr, 1,
-                               static_cast<unsigned long long*>(ws.sample_ws));
-    if (rt_.tp_size() == 2) {
-        comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), /*slot=*/127u,
-                                       reinterpret_cast<const comm::TopKPair*>(mtp_local_topk_dev_),
-                                       reinterpret_cast<comm::TopKPair*>(mtp_peer_topk_dev_), K,
-                                       k::kDraftSupport);
-    }
-    step_mtp_sample_from_topk(mtp_local_topk_dev_, peer, K, k::kDraftSupport, mtp_cfg_dev_,
-                              mtp_batch_pos_dev_, /*draft_idx=*/0, mtp_batch_draw_dev_,
-                              mtp_drafts_dev_, mtp_tmp_dists_dev_, s);
-
-    // Depths 1..max_depth-1: ONE batched mtp_layers.0 + ONE batched lm_head across ALL K slots!
-    for (int32_t d = 1; d < max_depth; ++d) {
-        std::vector<int32_t> h_dpos(static_cast<std::size_t>(K));
-        for (int32_t i = 0; i < K; ++i) {
-            h_dpos[static_cast<std::size_t>(i)] =
-                (d < eff_depth[static_cast<std::size_t>(i)]) ? (h_d0[static_cast<std::size_t>(i)] + d) : -1;
-        }
-        CUDA_CHECK(cudaMemcpyAsync(mtp_batch_pos_dev_, h_dpos.data(),
-                                   static_cast<std::size_t>(K) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, s));
-        fwd.run_mtp_step(mtp_drafts_dev_ + static_cast<std::size_t>(d - 1) * K, mtp_prev_h_dev_,
-                         mtp_batch_pos_dev_, K, nullptr, max_keys, /*batched=*/true, K, 1,
-                         mtp_btable_dev_, max_pages, s);
-        fwd.lm_head(ws.mtp_hid, K, ws.logits, s);
-        if (d + 1 < max_depth) {
-            CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, ws.mtp_hid,
-                                       static_cast<std::size_t>(K) * kHidden * sizeof(__nv_bfloat16),
-                                       cudaMemcpyDeviceToDevice, s));
-        }
-        k::head_local_topk_batched(ws.logits, K, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
-                                   nullptr, mtp_local_topk_dev_, s, nullptr, 1,
-                                   static_cast<unsigned long long*>(ws.sample_ws));
-        if (rt_.tp_size() == 2) {
-            comm::launch_tp2_exchange_topk(
-                s, rt_.comm()->device_handle(), /*slot=*/127u,
-                reinterpret_cast<const comm::TopKPair*>(mtp_local_topk_dev_),
-                reinterpret_cast<comm::TopKPair*>(mtp_peer_topk_dev_), K, k::kDraftSupport);
-        }
-        step_mtp_sample_from_topk(mtp_local_topk_dev_, peer, K, k::kDraftSupport, mtp_cfg_dev_,
-                                  mtp_batch_pos_dev_, d, mtp_batch_draw_dev_,
-                                  mtp_drafts_dev_ + static_cast<std::size_t>(d) * K,
-                                  mtp_tmp_dists_dev_ + static_cast<std::size_t>(d) * K, s);
-    }
-
-    // Scatter per-slot DraftDistributions and copy drafted tokens back to host.
-    for (int32_t i = 0; i < K; ++i) {
-        const int32_t slot = jobs[static_cast<std::size_t>(i)].slot;
-        const int32_t dep  = eff_depth[static_cast<std::size_t>(i)];
-        for (int32_t d = 0; d < dep; ++d) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                slot_mtp_dists_dev_ + static_cast<std::size_t>(slot) * kMtpDrafts + d,
-                mtp_tmp_dists_dev_ + static_cast<std::size_t>(d) * K + i,
-                sizeof(k::DraftDistribution), cudaMemcpyDeviceToDevice, s));
+    auto& in       = *mtp_batch_in_host_;
+    in.B_active    = Ka;
+    in.nt_w        = nt_w;
+    in.max_depth   = max_depth;
+    for (int32_t b = 0; b < B_bucket; ++b) {
+        if (b < Ka) {
+            const auto& aj   = active[static_cast<std::size_t>(b)];
+            const auto& j    = jobs[static_cast<std::size_t>(aj.orig_idx)];
+            const int32_t vp = st.slot_valid_pages(j.slot);
+            const int32_t needed_pages = (aj.d0 + aj.depth + 63) / 64;
+            in.slots[b]        = j.slot;
+            in.commit_count[b] = j.commit_count;
+            in.depth[b]        = aj.depth;
+            in.copy_pages[b] =
+                std::min(max_pages, (vp > 0) ? std::min(vp, needed_pages) : needed_pages);
+            in.term_toks[b]    = j.commit_toks[static_cast<std::size_t>(j.commit_count - 1)];
+            in.draw_ctr[b]     = rt_.next_seq();
+            in.cfgs[b]         = j.sampling;
+            in.cfgs[b].seed    = j.seed;
+            for (int32_t d = 0; d < kMtpDrafts; ++d) {
+                in.dpos[d][b] = (d < aj.depth) ? (aj.d0 + d) : -1;
+            }
+            if (nt_w > 0) {
+                const int32_t n_nt = j.commit_count - 1;
+                for (int32_t r = 0; r < nt_w; ++r) {
+                    const int32_t idx = b * nt_w + r;
+                    if (r < n_nt) {
+                        in.nt_toks[idx] = j.commit_toks[static_cast<std::size_t>(r)];
+                        in.nt_pos[idx]  = j.mtp_start_pos + r;
+                    } else {
+                        in.nt_toks[idx] = 0;
+                        in.nt_pos[idx]  = -1;
+                    }
+                }
+            }
+        } else {
+            in.slots[b]        = -1;
+            in.commit_count[b] = 0;
+            in.depth[b]        = 0;
+            in.copy_pages[b]   = 0;
+            in.term_toks[b]    = 0;
+            in.draw_ctr[b]     = 0;
+            in.cfgs[b]         = k::SamplingConfig{};
+            for (int32_t d = 0; d < kMtpDrafts; ++d) in.dpos[d][b] = -1;
+            if (nt_w > 0) {
+                for (int32_t r = 0; r < nt_w; ++r) {
+                    in.nt_toks[b * nt_w + r] = 0;
+                    in.nt_pos[b * nt_w + r]  = -1;
+                }
+            }
         }
     }
-    std::vector<int32_t> h_drafts(static_cast<std::size_t>(max_depth) * K);
-    CUDA_CHECK(cudaMemcpyAsync(h_drafts.data(), mtp_drafts_dev_,
-                               h_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+
+    if (g != nullptr) {
+        g->launch(s);
+    } else {
+        enqueue_mtp_batch_graph(B_bucket, nt_w, max_depth, max_keys, s);
+    }
     CUDA_CHECK(cudaStreamSynchronize(s));
 
-    for (int32_t i = 0; i < K; ++i) {
-        const int32_t slot = jobs[static_cast<std::size_t>(i)].slot;
-        const int32_t dep  = eff_depth[static_cast<std::size_t>(i)];
-        for (int32_t d = 0; d < dep; ++d) {
+    for (int32_t a = 0; a < Ka; ++a) {
+        const auto& aj     = active[static_cast<std::size_t>(a)];
+        const int32_t slot = jobs[static_cast<std::size_t>(aj.orig_idx)].slot;
+        for (int32_t d = 0; d < aj.depth; ++d) {
             slot_mtp_drafts_[static_cast<std::size_t>(slot)][static_cast<std::size_t>(d)] =
-                h_drafts[static_cast<std::size_t>(d) * K + i];
+                mtp_batch_out_host_->drafts[d][a];
         }
-        slot_mtp_count_[static_cast<std::size_t>(slot)] = dep;
+        slot_mtp_count_[static_cast<std::size_t>(slot)] = aj.depth;
     }
 }
 
@@ -548,6 +624,7 @@ void BatchStepRunner::draft_after_prefill_batch(std::span<const PrefillDraftItem
 void BatchStepRunner::reset_graphs() {
     graphs_.clear();
     mtp_graphs_.clear();
+    mtp_batch_graphs_.clear();
 }
 
 void BatchStepRunner::enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int32_t max_keys,
