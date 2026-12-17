@@ -39,6 +39,8 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -215,6 +217,32 @@ TpCmd recv_frame(comm::RdmaTransport* comm, std::vector<std::uint8_t>& out) {
     return static_cast<TpCmd>(hdr.cmd);
 }
 
+// On unified-memory Linux GPUs (e.g. DGX Spark GB10), cudaMemGetInfo reports MemFree without
+// reclaimable Linux page cache, so reading 59 GB of safetensors transiently collapses cuda_free
+// even while MemAvailable still has 90+ GiB. Use max(cuda_free, MemAvailable) on integrated GPUs.
+void query_free_device_bytes(std::size_t& free_out, std::size_t& total_out) {
+    CUDA_CHECK(cudaMemGetInfo(&free_out, &total_out));
+    int dev        = 0;
+    int integrated = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+        integrated != 0) {
+        std::ifstream f("/proc/meminfo");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("MemAvailable:", 0) == 0) {
+                std::istringstream iss(line.substr(13));
+                std::uint64_t kib = 0;
+                if (iss >> kib) {
+                    const std::size_t avail = static_cast<std::size_t>(kib) * 1024u;
+                    free_out = std::min(total_out, std::max(free_out, avail));
+                }
+                break;
+            }
+        }
+    }
+}
+
 void autosize_pools(model::StateOptions& state, comm::RdmaTransport* tp) {
     // Derive marginal costs from the actual aligned state layout, including
     // the MTP cache only when it was loaded. Zero pages means a full context.
@@ -228,7 +256,7 @@ void autosize_pools(model::StateOptions& state, comm::RdmaTransport* tp) {
     const auto ctx_pages = (static_cast<std::size_t>(state.max_context) + kernels::kDsaPageTokens - 1) /
                            kernels::kDsaPageTokens;
     std::size_t free = 0, total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    query_free_device_bytes(free, total);
     const engine::PoolOffer local{
         {ctx_pages, one - page_bytes, page_bytes, slot_bytes,
          static_cast<std::uint64_t>(state.kv_pages), static_cast<std::uint64_t>(state.gdp_ckpt_slots)},
@@ -481,7 +509,7 @@ public:
         runner_ = std::make_unique<model::BatchStepRunner>(*rt_, options_.use_cuda_graph);
         runner_->warmup_graphs();
         std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        query_free_device_bytes(free, total);
         const auto reserve = engine::pool_headroom(total);
         spdlog::log(free < reserve ? spdlog::level::warn : spdlog::level::info,
                     "Rank {} after graph warmup: {:.2f} GiB free (target >= {:.0f} GiB)",
