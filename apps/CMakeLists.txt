@@ -1,0 +1,41 @@
+if(TARGET chonkengine_model AND TARGET chonkengine_text)
+  add_executable(chonkengine-smoke smoke/chonkengine_smoke.cpp)
+  chonkengine_internal_includes(chonkengine-smoke)
+  target_link_libraries(chonkengine-smoke PRIVATE chonkengine_model chonkengine_text chonkengine_comm CUDA::cudart)
+endif()
+
+if(NOT CHONKENGINE_SMOKE_ONLY)
+  add_library(chonkengine_cli_options STATIC cli/options.cpp)
+  chonkengine_internal_includes(chonkengine_cli_options)
+  target_include_directories(chonkengine_cli_options PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cli)
+  target_link_libraries(chonkengine_cli_options PUBLIC chonkengine_serve_protocol)
+
+  add_library(chonkengine_bench_support STATIC bench/chonkengine_bench_support.cpp)
+  chonkengine_internal_includes(chonkengine_bench_support)
+  target_include_directories(chonkengine_bench_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/bench)
+  target_link_libraries(chonkengine_bench_support PUBLIC chonkengine_serve_protocol)
+
+  if(TARGET chonkengine_engine)
+    add_executable(chonkengine cli/main.cpp)
+    chonkengine_internal_includes(chonkengine)
+    target_link_libraries(chonkengine PRIVATE chonkengine_cli_options chonkengine_engine)
+
+    add_executable(chonkengine-serve serve/main.cpp)
+    chonkengine_internal_includes(chonkengine-serve)
+    target_link_libraries(chonkengine-serve PRIVATE chonkengine_serve)
+
+    if(CHONKENGINE_BUILD_BENCH)
+      add_executable(chonkengine-bench bench/chonkengine_bench.cpp)
+      chonkengine_internal_includes(chonkengine-bench)
+      target_link_libraries(chonkengine-bench PRIVATE chonkengine_bench_support chonkengine_engine CUDA::cudart)
+    endif()
+
+    add_executable(chonkengine-profile profile/chonkengine_profile.cpp)
+    chonkengine_internal_includes(chonkengine-profile)
+    target_link_libraries(chonkengine-profile PRIVATE chonkengine_model spdlog::spdlog CUDA::cudart)
+  endif()
+endif()
+
+if(TARGET chonkengine_comm)
+  add_subdirectory(rdma_bench)
+endif()

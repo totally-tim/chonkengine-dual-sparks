@@ -1,0 +1,6 @@
+add_library(chonkengine_kernels_wide_res STATIC
+  wide_res.cu
+)
+chonkengine_internal_includes(chonkengine_kernels_wide_res)
+chonkengine_cuda_target(chonkengine_kernels_wide_res)
+target_link_libraries(chonkengine_kernels_wide_res PUBLIC chonkengine_core CUDA::cudart)

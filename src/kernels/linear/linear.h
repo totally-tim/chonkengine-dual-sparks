@@ -1,0 +1,121 @@
+#pragma once
+
+// Dense linear projections for Mistral 5 Nano:
+//   - OCP MXFP8 (E4M3FN codes [N][K] + block-32 UE8M0 scales [N][K/32])
+//   - BF16 weights [N][K]
+// Fused epilogues: StoreBf16, StoreF32, ClampedRelu2 (relu(16 * tanh(x / 16))^2).
+// All shapes with K % 32 == 0 are supported directly without a closed shape table.
+
+#include "kernels/head/head_tiles.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace chonkengine::kernels {
+
+struct Mxfp8Weight {
+    const std::uint8_t* codes  = nullptr;  // E4M3FN [n][k], 16-byte aligned
+    const std::uint8_t* scales = nullptr;  // UE8M0  [n][k/32], 4-byte aligned
+    std::int32_t n             = 0;
+    std::int32_t k             = 0;
+};
+
+struct Bf16Weight {
+    const __nv_bfloat16* data = nullptr;  // BF16 [n][k], 16-byte aligned
+    std::int32_t n            = 0;
+    std::int32_t k            = 0;
+};
+
+enum class LinearEpilogue : std::uint8_t {
+    StoreBf16,
+    StoreF32,
+    ClampedRelu2,
+};
+
+const char* linear_epilogue_name(LinearEpilogue epilogue);
+
+struct LinearEpilogueParams {
+    LinearEpilogue kind         = LinearEpilogue::StoreBf16;
+    void* out                   = nullptr;  // StoreBf16 / ClampedRelu2: __nv_bfloat16*; StoreF32: float*
+    float clamp_scale           = 16.0f;    // ClampedRelu2 tanh clamp scale
+    const HeadTiles* head_tiles = nullptr;  // Optional TP=2 sampler mask for StoreF32
+};
+
+inline LinearEpilogueParams linear_store_bf16(__nv_bfloat16* out) {
+    return {LinearEpilogue::StoreBf16, out};
+}
+inline LinearEpilogueParams linear_store_f32(float* out, const HeadTiles* tiles = nullptr) {
+    return {LinearEpilogue::StoreF32, out, 16.0f, tiles};
+}
+inline LinearEpilogueParams linear_clamped_relu2(__nv_bfloat16* out, float clamp_scale = 16.0f) {
+    return {LinearEpilogue::ClampedRelu2, out, clamp_scale};
+}
+
+// -----------------------------------------------------------------------------
+// OCP MXFP8 linear projections.
+// -----------------------------------------------------------------------------
+
+enum class Mxfp8LinearPath : std::uint8_t {
+    Auto,            // GEMV A16 for T <= 16, native MXFP8xMXFP8 MMA for T > 16
+    A16,             // force A16 dequant path
+    A8,              // force MXFP8 activation quantization + native MMA
+    A8Prequantized,  // use pre-quantized codes/scales already sitting at workspace base
+};
+
+std::size_t linear_mxfp8_workspace_bytes(std::int32_t k, std::int32_t max_tokens);
+
+void quantize_activations_mxfp8(const __nv_bfloat16* x, std::int32_t tokens, std::int32_t k,
+                                std::uint8_t* codes_out, std::uint8_t* scales_out,
+                                cudaStream_t stream);
+
+void linear_mxfp8(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp8Weight& weight,
+                  const LinearEpilogueParams& epilogue, void* workspace,
+                  std::size_t workspace_bytes, cudaStream_t stream,
+                  Mxfp8LinearPath path = Mxfp8LinearPath::Auto);
+
+// -----------------------------------------------------------------------------
+// BF16 linear projections (GEMV for T <= 16, cuBLASLt for T > 16).
+// -----------------------------------------------------------------------------
+
+class CublasLtContext {
+public:
+    CublasLtContext();
+    ~CublasLtContext();
+    CublasLtContext(const CublasLtContext&)            = delete;
+    CublasLtContext& operator=(const CublasLtContext&) = delete;
+
+    struct Impl;
+    Impl* impl() const { return impl_; }
+
+private:
+    Impl* impl_;
+};
+
+inline constexpr std::int32_t kLinearBf16GemvMaxTokens = 16;
+
+std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k, LinearEpilogue epilogue,
+                                        std::int32_t max_tokens);
+
+void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,
+                 const LinearEpilogueParams& epilogue, CublasLtContext* cublas, void* workspace,
+                 std::size_t workspace_bytes, cudaStream_t stream);
+
+// -----------------------------------------------------------------------------
+// Startup GPU weight quantizers (exact Mistral 5 OCP MXFP8).
+// -----------------------------------------------------------------------------
+
+// Quantize BF16 weight [n][k] using checkpoint FP32 power-of-two qscale_weight [n][k/32]
+// into OCP MXFP8 codes [n][k] (E4M3FN) + UE8M0 scales [n][k/32].
+void quantize_bf16_with_qscale_to_mxfp8(const __nv_bfloat16* src, const float* qscale_f32,
+                                        std::int32_t n, std::int32_t k, std::uint8_t* codes_out,
+                                        std::uint8_t* scales_out, cudaStream_t stream);
+
+// Quantize unscaled BF16 weight [n][k] into OCP MXFP8 (block-32 UE8M0) on GPU (for --fp8-gdp / --fp8-lm-head).
+void quantize_bf16_to_mxfp8_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                                 std::uint8_t* codes_out, std::uint8_t* scales_out,
+                                 cudaStream_t stream);
+
+}  // namespace chonkengine::kernels

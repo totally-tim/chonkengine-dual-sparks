@@ -1,0 +1,6 @@
+add_library(chonkengine_kernels_gdp STATIC
+  gdp.cu
+)
+chonkengine_internal_includes(chonkengine_kernels_gdp)
+chonkengine_cuda_target(chonkengine_kernels_gdp)
+target_link_libraries(chonkengine_kernels_gdp PUBLIC chonkengine_core CUDA::cudart)

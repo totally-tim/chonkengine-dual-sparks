@@ -1,0 +1,127 @@
+#pragma once
+
+// Device-side glue kernels for Mistral 5 Nano continuous-batching decode, verify, and 3-token MTP.
+#include "core/model_dims.h"
+#include "kernels/head/head.h"
+#include "kernels/head/head_tiles.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace chonkengine::model {
+
+inline constexpr int32_t kStepMaxTokens  = dims::kMaxStepTokens;  // 8
+inline constexpr int32_t kMtpDrafts      = dims::kMtpDepth;       // 3
+inline constexpr int32_t kMaxBatchSeqs   = 32;
+inline constexpr int32_t kMaxBatchTokens = kMaxBatchSeqs * kStepMaxTokens;  // 256
+
+struct alignas(16) BatchStepInDev {
+    int32_t tokens[kMaxBatchTokens];        // [B * T], 0 for padded seqs
+    int32_t positions[kMaxBatchTokens];     // [B * T], -1 for padded seqs
+    int32_t drafts[kMaxBatchTokens];        // [B * T], drafts[b*T + 0..draft_counts[b]-1]
+    kernels::HeadTiles head_tiles;          // compact 32-token tile skip mask for TP=2 lm_head
+    int32_t mask_row_idx[kMaxBatchTokens];  // [B * T], -1 unconstrained, >= 0 mask slot
+    int32_t active_slots[kMaxBatchSeqs];    // [B], -1 for padded seqs
+    int32_t pos0[kMaxBatchSeqs];            // [B], -1 for padded seqs
+    int32_t forced_tokens[kMaxBatchSeqs];   // [B], -1 for ordinary sampling
+    int32_t forced_count[kMaxBatchSeqs];    // [B], 0..T-1 deterministic fast-forward drafts
+    int32_t draft_counts[kMaxBatchSeqs];    // [B], 0..T-1
+    int32_t draft_kind[kMaxBatchSeqs];      // [B], 0 = one-hot (lookup/greedy), 1 = MTP DraftDistribution
+    int32_t enable_mtp[kMaxBatchSeqs];      // [B], 1 if slot drafts next 3 MTP tokens
+    uint32_t seq_steps[kMaxBatchSeqs];      // [B], RNG counter
+    kernels::SamplingConfig cfgs[kMaxBatchSeqs];  // [B]
+};
+
+struct alignas(16) BatchStepOutDev {
+    int32_t licensed[kMaxBatchTokens];         // [B * T]
+    int32_t licensed_count[kMaxBatchSeqs];     // [B], 0 for padded seqs, 1..T for active
+    int32_t accepted[kMaxBatchSeqs];           // [B], 0..T-1
+    int32_t anchor[kMaxBatchSeqs];             // [B], -1 for padded seqs
+};
+
+static_assert(sizeof(BatchStepInDev) % 16 == 0, "BatchStepInDev must be 16B-aligned");
+static_assert(sizeof(BatchStepOutDev) % 16 == 0, "BatchStepOutDev must be 16B-aligned");
+
+// Compact copies between device-mapped host memory and device memory.
+void step_copy_batch_in(BatchStepInDev* dst, const BatchStepInDev* src, int32_t B,
+                        int32_t T_per_seq, cudaStream_t s);
+void step_copy_batch_out(BatchStepOutDev* dst, const BatchStepOutDev* src, int32_t B,
+                         int32_t T_per_seq, cudaStream_t s);
+
+// Expands per-sequence SamplingConfigs into per-row configs (binding per-slot token_counts)
+// and gathers each active sequence's physical KV block table from state_block_tables[slot].
+void step_batch_prep(const BatchStepInDev* in, int32_t B, int32_t T_per_seq,
+                     int32_t* slot_token_counts, const int32_t* state_block_tables,
+                     int32_t max_pages_per_seq, kernels::SamplingConfig* seq_cfgs_out,
+                     kernels::SamplingConfig* row_cfgs_out, int32_t* batch_block_tables_out,
+                     cudaStream_t s);
+
+// Batched exact Top-K merge + greedy / lossless Leviathan speculative verify-accept across B seqs.
+// Works for both TP=1 (peer_topk == nullptr) and TP=2 (peer_topk != nullptr).
+// Updates per-slot token_counts and writes out->{licensed, licensed_count, accepted, anchor}.
+void step_batched_verify_accept(const kernels::LocalTopKEntry* local_topk,
+                                const kernels::LocalTopKEntry* peer_topk, int32_t B,
+                                int32_t T_per_seq, int32_t K, const BatchStepInDev* in,
+                                const kernels::SamplingConfig* seq_cfgs, BatchStepOutDev* out,
+                                const kernels::DraftDistribution* slot_draft_dists,
+                                int32_t eos_token, cudaStream_t s);
+
+// Samples one MTP draft per row (B rows) from local (+ optional TP=2 peer) Top-K entries,
+// writing `out_tokens[b]` and `out_dists[b]` (n=0 for greedy, truncated q for sampled),
+// using per-sequence SamplingConfig + draft slot index `draft_idx` (0..2) + step counter.
+void step_mtp_sample_from_topk(const kernels::LocalTopKEntry* local_topk,
+                               const kernels::LocalTopKEntry* peer_topk, int32_t B, int32_t K,
+                               const kernels::SamplingConfig* seq_cfgs,
+                               const int32_t* positions, int32_t draft_idx,
+                               const uint32_t* draw_counters, int32_t* out_tokens,
+                               kernels::DraftDistribution* out_dists, cudaStream_t s);
+
+// Gather `num_rows` arbitrary BF16 rows of width `cols` from `src` into contiguous `dst`.
+struct PackedRowGatherTable {
+    int32_t row_indices[kMaxBatchSeqs];
+    int32_t num_rows = 0;
+};
+
+void step_gather_rows_bf16(const __nv_bfloat16* src, const PackedRowGatherTable& table,
+                           int32_t cols, __nv_bfloat16* dst, cudaStream_t s);
+
+// Gather committed trunk hidden states `ws.hidden[b * T_per_seq .. +licensed_count[b])` into
+// per-slot contiguous buffer `slot_hidden_pool[slot * kStepMaxTokens * kHidden]` for MTP step 0.
+void step_save_committed_hidden(const __nv_bfloat16* trunk_hidden, int32_t B, int32_t T_per_seq,
+                                const int32_t* active_slots, const int32_t* licensed_count,
+                                __nv_bfloat16* slot_hidden_pool, cudaStream_t s);
+
+// -----------------------------------------------------------------------------
+// CUDA-graphed 3-token MTP drafting device I/O (captures all 3 depths in 1 graph!).
+// -----------------------------------------------------------------------------
+struct alignas(16) MtpStepInDev {
+    int32_t slot;
+    int32_t commit_count;
+    int32_t commit_toks[kStepMaxTokens];
+    int32_t pos0[kStepMaxTokens];
+    int32_t dpos[kMtpDrafts];
+    uint32_t draw_ctr;
+    kernels::SamplingConfig cfg;
+};
+
+struct alignas(16) MtpStepOutDev {
+    int32_t drafts[kMtpDrafts];
+    int32_t pad;
+};
+
+static_assert(sizeof(MtpStepInDev) % 16 == 0, "MtpStepInDev must be 16B-aligned");
+static_assert(sizeof(MtpStepOutDev) % 16 == 0, "MtpStepOutDev must be 16B-aligned");
+
+void step_mtp_prep(const MtpStepInDev* in_mapped, MtpStepInDev* in_dev,
+                   int32_t* slot_token_counts, const int32_t* state_block_tables,
+                   int32_t max_pages_per_seq, const __nv_bfloat16* slot_hidden_pool,
+                   int32_t* mtp_btable_out, __nv_bfloat16* mtp_commit_h_out,
+                   kernels::SamplingConfig* mtp_cfg_out, cudaStream_t s);
+
+void step_mtp_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
+                     const MtpStepInDev* in_dev, kernels::DraftDistribution* slot_dists_pool,
+                     MtpStepOutDev* out_mapped, cudaStream_t s);
+
+}  // namespace chonkengine::model

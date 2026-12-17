@@ -1,0 +1,82 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "spark",
+      "displayName": "DGX Spark (GB10 sm_121a) using system CUDA toolkit",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "121a",
+        "CMAKE_CUDA_COMPILER": "/usr/local/cuda/bin/nvcc",
+        "CHONKENGINE_BUILD_TESTS": "OFF",
+        "CHONKENGINE_BUILD_BENCH": "ON"
+      }
+    },
+    {
+      "name": "spark-dev",
+      "displayName": "DGX Spark (GB10 sm_121a) with tests and benchmarks",
+      "inherits": "spark",
+      "cacheVariables": {
+        "CHONKENGINE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "blackwell",
+      "displayName": "Blackwell sm_120a (RTX PRO 6000) release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "120a",
+        "CHONKENGINE_BUILD_TESTS": "OFF",
+        "CHONKENGINE_BUILD_BENCH": "ON"
+      }
+    },
+    {
+      "name": "blackwell-dev",
+      "displayName": "Blackwell sm_120a with tests and benchmarks",
+      "inherits": "blackwell",
+      "cacheVariables": {
+        "CHONKENGINE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "cpu-dev",
+      "displayName": "CPU-only frontend, cache and config tests (no CUDA)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-cpu",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CHONKENGINE_CPU_ONLY": "ON",
+        "CHONKENGINE_BUILD_TESTS": "ON",
+        "CHONKENGINE_BUILD_BENCH": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "spark", "configurePreset": "spark" },
+    { "name": "spark-dev", "configurePreset": "spark-dev" },
+    { "name": "blackwell", "configurePreset": "blackwell" },
+    { "name": "blackwell-dev", "configurePreset": "blackwell-dev" },
+    { "name": "cpu-dev", "configurePreset": "cpu-dev" }
+  ],
+  "testPresets": [
+    {
+      "name": "spark-dev",
+      "configurePreset": "spark-dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "blackwell-dev",
+      "configurePreset": "blackwell-dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "cpu-dev",
+      "configurePreset": "cpu-dev",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

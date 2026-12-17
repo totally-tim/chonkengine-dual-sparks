@@ -1,0 +1,93 @@
+#pragma once
+
+// GPU-resident OCP MXFP4 Shortcut Latent MoE kernels for Mistral 5 Nano:
+//   E = 512 routed experts, top_k = 10, latent_dim = 768, inter_dim = 4096 (TP=1) or 2048 (TP=2).
+//   Activation: non-gated Clamped Squared-ReLU: relu(bf16(16 * tanh(x / 16)))^2.
+//   Routing: normalized sigmoid with score-space load-balancing bias (routed_scale = 3.16).
+//   Weights (loaded verbatim from consolidated safetensors):
+//     w1       u8 [512][inter_dim][384]         packed E2M1x2 (low nibble = even col)
+//     w1_scale u8 [512][inter_dim][24]          UE8M0 block-32 scales
+//     w2       u8 [512][768][inter_dim/2]       packed E2M1x2
+//     w2_scale u8 [512][768][inter_dim/32]      UE8M0 block-32 scales
+
+#include "core/model_dims.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace chonkengine::kernels {
+
+struct Mxfp4Experts {
+    const std::uint8_t* w1       = nullptr;  // [512][inter_dim][384]
+    const std::uint8_t* w1_scale = nullptr;  // [512][inter_dim][24]
+    const std::uint8_t* w2       = nullptr;  // [512][768][inter_dim/2]
+    const std::uint8_t* w2_scale = nullptr;  // [512][768][inter_dim/32]
+    std::int32_t inter_dim       = dims::kExpertInter;  // 4096 (TP=1) or 2048 (TP=2)
+};
+
+inline constexpr std::int32_t kMoeDecodeMaxTokens = 24;
+
+struct MoeDecodeWorkspace {
+    std::int32_t* idx  = nullptr;  // [max_m][10]
+    float* wts         = nullptr;  // [max_m][10]
+    __nv_bfloat16* act = nullptr;  // [max_m][10][inter_dim]
+};
+
+std::size_t moe_decode_workspace_bytes(std::int32_t max_m = kMoeDecodeMaxTokens,
+                                       std::int32_t tp_size = 1);
+MoeDecodeWorkspace make_moe_decode_workspace(void* base, std::int32_t max_m = kMoeDecodeMaxTokens,
+                                             std::int32_t tp_size = 1);
+
+// Sigmoid + score-space bias top-10 + renormalized * 3.16f routing.
+// router_logits: FP32 [M][512], router_biases: FP32 [512] -> idx: I32 [M][10], wts: FP32 [M][10].
+void moe_route(const float* router_logits, const float* router_biases, std::int32_t M,
+               std::int32_t* idx, float* wts, cudaStream_t stream);
+
+// Decode/verify Up + ClampedRelu2: h_lat BF16 [M][768] -> act BF16 [M][10][inter_dim].
+void moe_up_decode(const __nv_bfloat16* h_lat, std::int32_t M, const std::int32_t* idx,
+                   const Mxfp4Experts& experts, __nv_bfloat16* act, cudaStream_t stream);
+
+// Decode/verify Down + weighted combine: act BF16 [M][10][inter_dim] -> y_lat BF16 [M][768].
+void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
+                             const float* wts, const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
+                             cudaStream_t stream);
+
+// RMSNorm(768, eps=1e-5) applied to latent MoE output after TP=2 AllReduce before up_proj.
+void moe_latent_rms_norm(const __nv_bfloat16* x, const float* norm_w, std::int32_t T,
+                         __nv_bfloat16* out, cudaStream_t stream);
+
+// -----------------------------------------------------------------------------
+// Prefill / batched MoE (any T >= 1): expert-grouped native W4A8 MXFP8 x MXFP4 MMA.
+// -----------------------------------------------------------------------------
+
+struct MoePrefillWorkspace {
+    std::int32_t* idx          = nullptr;  // [T * 10]
+    float* wts                 = nullptr;  // [T * 10]
+    std::int32_t* counts       = nullptr;  // [512]
+    std::int32_t* offsets      = nullptr;  // [513]
+    std::int32_t* cursors      = nullptr;  // [512]
+    std::int32_t* tiles_n      = nullptr;  // [1]
+    int4* tiles                = nullptr;  // [max_tiles]: {expert, pair_begin, count, 0}
+    std::int32_t* pair_token   = nullptr;  // [T * 10]  -> original token index
+    std::int32_t* token_to_pair = nullptr; // [T * 10]  -> slot (t*10 + k) -> grouped pair index
+    std::uint8_t* x_q          = nullptr;  // [T][768] E4M3FN
+    std::uint8_t* x_s          = nullptr;  // [T][24]  UE8M0
+    std::uint8_t* act_q        = nullptr;  // [T * 10][inter_dim] E4M3FN
+    std::uint8_t* act_s        = nullptr;  // [T * 10][inter_dim/32] UE8M0
+    __nv_bfloat16* down        = nullptr;  // [T * 10][768] BF16
+};
+
+std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens, std::int32_t tp_size = 1);
+MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_tokens,
+                                               std::int32_t tp_size = 1);
+
+// Full routed latent MoE prefill: h_lat BF16 [T][768] -> y_lat BF16 [T][768].
+// Zero host syncs; CUDA-graph capturable.
+void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const float* router_biases,
+                 std::int32_t T, const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
+                 const MoePrefillWorkspace& ws, cudaStream_t stream);
+
+}  // namespace chonkengine::kernels

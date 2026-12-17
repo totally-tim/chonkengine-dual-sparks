@@ -1,0 +1,181 @@
+#pragma once
+
+// GPU-resident weights of Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview)
+// loaded directly from consolidated safetensors shards:
+//   - Routed experts (28 trunk + 1 MTP x 512 experts): verbatim OCP MXFP4 (E2M1x2 + UE8M0 block-32)
+//   - Scaled trunk/MTP dense weights (qscale_weight): OCP MXFP8 (E4M3FN + UE8M0 block-32) on GPU
+//   - Unscaled BF16 weights (32 GDP layers, latent projections, router, lm_head): BF16 by default,
+//     with opt-in OCP MXFP8 quantization for GDP (`fp8_gdp`) and/or lm_head (`fp8_lm_head`).
+//   - Token embedding (262144 x 3072 BF16, 1.61 GB): host-mapped pinned memory (zero extra VRAM).
+
+#include "core/arena.h"
+#include "core/host_memory.h"
+#include "core/model_dims.h"
+#include "core/safetensors.h"
+#include "kernels/linear/linear.h"
+#include "kernels/moe/moe.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <array>
+#include <cstdint>
+
+namespace chonkengine::model {
+
+// A dense projection stored either in OCP MXFP8 (mxfp8.codes != nullptr) or BF16 (bf16.data != nullptr).
+struct DenseWeight {
+    kernels::Mxfp8Weight mxfp8{};
+    kernels::Bf16Weight bf16{};
+    std::int32_t n = 0;
+    std::int32_t k = 0;
+
+    [[nodiscard]] bool is_mxfp8() const noexcept { return mxfp8.codes != nullptr; }
+    [[nodiscard]] bool valid() const noexcept { return mxfp8.codes != nullptr || bf16.data != nullptr; }
+};
+
+struct F32Weight {
+    const float* data  = nullptr;
+    std::int32_t count = 0;
+};
+
+struct WideResConnWeights {
+    F32Weight read_logit;       // [3]
+    F32Weight write_logit;      // [3]
+    F32Weight retention_logit;  // [3]
+};
+
+struct GdpWeights {
+    DenseWeight wqkv_gate;         // [18432 / tp, 3072] = wq | wk | wv | wo_gate
+    kernels::Bf16Weight w_decay_beta; // [96 / tp, 3072] = w_decay | w_beta
+    F32Weight conv;                // [16896 / tp, 4] = q_conv | k_conv | v_conv
+    F32Weight A_log;               // [24 / tp]
+    F32Weight dt_bias;             // [24 / tp]
+    F32Weight o_norm;              // [1536 / tp]
+    DenseWeight wo;                // [3072, 1536 / tp]
+};
+
+struct DsaWeights {
+    DenseWeight qkv;               // [4096 / tp + 512, 3072] = wq_shard | wk | wv
+    DenseWeight wo;                // [3072, 4096 / tp]
+    F32Weight idx_q_norm_w;        // [3072] LayerNorm weight
+    F32Weight idx_q_norm_b;        // [3072] LayerNorm bias
+    DenseWeight idx_wq_b;          // [512, 3072]
+    kernels::Bf16Weight idx_kw;    // [132, 3072] = wk(128) | weights_proj(4)
+    F32Weight idx_k_norm_w;        // [128] LayerNorm weight
+    F32Weight idx_k_norm_b;        // [128] LayerNorm bias
+};
+
+struct DenseFfnWeights {
+    DenseWeight w1;                // [12288 / tp, 3072]
+    DenseWeight w2;                // [3072, 12288 / tp]
+};
+
+struct MoeWeights {
+    F32Weight shortcut_read_logit; // [3] (trunk only; null on MTP)
+    F32Weight shortcut_norm;       // [3072]
+    kernels::Bf16Weight gate;      // [512, 3072]
+    F32Weight router_biases;       // [512]
+    kernels::Bf16Weight down_proj; // [768, 3072]
+    F32Weight latent_norm;         // [768]
+    kernels::Bf16Weight up_proj;   // [3072, 768]
+    DenseWeight shared_w1;         // [4096 / tp, 3072]
+    DenseWeight shared_w2;         // [3072, 4096 / tp]
+    kernels::Mxfp4Experts experts; // 512 routed MXFP4 experts (inter = 4096 / tp)
+};
+
+struct BlockWeights {
+    dims::BlockSpec spec{};
+    WideResConnWeights attn_conn;
+    F32Weight attn_norm;           // [3072]
+    GdpWeights gdp;                // valid when !spec.is_dsa
+    DsaWeights dsa;                // valid when spec.is_dsa
+
+    WideResConnWeights ffn_conn;   // valid when spec.ffn_kind != None
+    F32Weight ffn_norm;            // [3072]
+    DenseFfnWeights dense_ffn;     // valid when spec.ffn_kind == Dense
+    MoeWeights moe;                // valid when spec.ffn_kind == Moe
+};
+
+struct MtpWeights {
+    bool loaded = false;
+    F32Weight norm_e;              // [3072]
+    F32Weight norm_h;              // [3072]
+    DenseWeight mtp_linear;        // [3072, 6144 / tp]
+    F32Weight attn_norm;           // [3072]
+    DsaWeights dsa;
+    F32Weight ffn_norm;            // [3072]
+    MoeWeights moe;
+    F32Weight final_norm;          // [3072] (mtp_norm)
+};
+
+struct EmbeddingTable {
+    const __nv_bfloat16* host   = nullptr;
+    const __nv_bfloat16* device = nullptr;
+    std::int32_t rows           = 0;
+    std::int32_t cols           = 0;
+};
+
+struct WeightsOptions {
+    bool fp8_gdp      = false;  // quantize unscaled BF16 GDP projections to OCP MXFP8
+    bool fp8_lm_head  = false;  // quantize unscaled BF16 lm_head to OCP MXFP8
+    bool dense_bf16   = false;  // validation mode: keep all dense weights (incl. qscale) in BF16
+    bool load_mtp     = true;
+    int read_threads  = 8;
+    int tp_size       = 1;
+    int tp_rank       = 0;
+};
+
+struct WeightsLoadStats {
+    double load_seconds          = 0.0;
+    std::uint64_t bytes_read     = 0;
+    std::uint64_t h2d_bytes      = 0;
+    std::uint64_t dense_vram     = 0;
+    std::uint64_t experts_vram   = 0;
+    std::uint64_t mtp_vram       = 0;
+};
+
+class ModelWeights {
+public:
+    static ModelWeights load(const SafetensorsModel& model, cudaStream_t stream,
+                             const WeightsOptions& options = {});
+
+    ModelWeights()                                 = default;
+    ModelWeights(ModelWeights&&) noexcept          = default;
+    ModelWeights& operator=(ModelWeights&&) noexcept = default;
+
+    [[nodiscard]] const BlockWeights& layer(int i) const { return layers_.at(static_cast<std::size_t>(i)); }
+    [[nodiscard]] const F32Weight& readout_logit() const noexcept { return readout_logit_; }
+    [[nodiscard]] const F32Weight& final_norm() const noexcept { return final_norm_; }
+    [[nodiscard]] const DenseWeight& lm_head() const noexcept { return lm_head_; }
+    [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
+    [[nodiscard]] const EmbeddingTable& embedding() const noexcept { return embedding_; }
+    [[nodiscard]] bool has_mtp() const noexcept { return mtp_.loaded; }
+    [[nodiscard]] int tp_size() const noexcept { return tp_size_; }
+    [[nodiscard]] int tp_rank() const noexcept { return tp_rank_; }
+
+    [[nodiscard]] std::uint64_t dense_vram_bytes() const noexcept { return dense_.bytes; }
+    [[nodiscard]] std::uint64_t experts_vram_bytes() const noexcept { return experts_.bytes; }
+    [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
+        return dense_.bytes + experts_.bytes + embed_dev_.bytes;
+    }
+    [[nodiscard]] std::uint64_t host_bytes() const noexcept { return embed_.size(); }
+    [[nodiscard]] const WeightsLoadStats& stats() const noexcept { return stats_; }
+
+private:
+    DeviceBuffer dense_;
+    DeviceBuffer experts_;
+    DeviceBuffer embed_dev_;
+    HostRegion embed_;
+    std::array<BlockWeights, dims::kLayers> layers_{};
+    F32Weight readout_logit_;
+    F32Weight final_norm_;
+    DenseWeight lm_head_;
+    MtpWeights mtp_;
+    EmbeddingTable embedding_;
+    int tp_size_ = 1;
+    int tp_rank_ = 0;
+    WeightsLoadStats stats_;
+};
+
+}  // namespace chonkengine::model

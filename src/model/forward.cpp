@@ -1,0 +1,456 @@
+#include "model/forward.h"
+
+#include "comm/allreduce_kernels.cuh"
+#include "core/device.h"
+#include "kernels/dsa/dsa.h"
+#include "kernels/gdp/gdp.h"
+#include "kernels/linear/linear.h"
+#include "kernels/moe/moe.h"
+#include "kernels/mtp/mtp.h"
+#include "kernels/wide_res/wide_res.h"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace chonkengine::model {
+namespace {
+
+using namespace chonkengine::dims;
+namespace k = chonkengine::kernels;
+
+// Choose dedicated non-conflicting RDMA slot for AllReduce.
+// Small slots 0..127 hold up to 1 MiB (T <= 170 at H=3072, T <= 682 at latent=768).
+// Large slots 128..129 hold up to 16 MiB (T <= 2730 at H=3072).
+std::uint32_t pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept {
+    const std::size_t bytes = elems * sizeof(__nv_bfloat16);
+    if (bytes <= comm::kSmallSlotBytes) {
+        return static_cast<std::uint32_t>(slot_id & 127);
+    }
+    return 128u + static_cast<std::uint32_t>(slot_id & 1);
+}
+
+}  // namespace
+
+Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
+    if (!ctx_.weights || !ctx_.state || !ctx_.ws || !ctx_.cublas) {
+        throw std::invalid_argument("Forward: weights, state, workspace, and cublas are required");
+    }
+    if (ctx_.tp_size > 1 && !ctx_.comm) {
+        throw std::invalid_argument("Forward: TP=2 requires RdmaTransport");
+    }
+}
+
+Forward::~Forward() = default;
+
+void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
+                    const k::LinearEpilogueParams& ep, cudaStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    if (w.is_mxfp8()) {
+        k::linear_mxfp8(x, T, w.mxfp8, ep, ws.linear_ws, ws.linear_ws_bytes, s, ctx_.mxfp8_path);
+    } else {
+        k::linear_bf16(x, T, w.bf16, ep, ctx_.cublas, ws.linear_ws, ws.linear_ws_bytes, s);
+    }
+}
+
+void Forward::dense_bf16(const __nv_bfloat16* x, std::int32_t T, const k::Bf16Weight& w,
+                         const k::LinearEpilogueParams& ep, cudaStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    k::linear_bf16(x, T, w, ep, ctx_.cublas, ws.linear_ws, ws.linear_ws_bytes, s);
+}
+
+void Forward::allreduce_bf16(std::uint32_t slot, const __nv_bfloat16* in, __nv_bfloat16* out,
+                             std::size_t elems, cudaStream_t s) {
+    if (ctx_.tp_size <= 1) {
+        if (in != out) {
+            CUDA_CHECK(cudaMemcpyAsync(out, in, elems * sizeof(__nv_bfloat16),
+                                       cudaMemcpyDeviceToDevice, s));
+        }
+        return;
+    }
+    comm::launch_tp2_allreduce_bf16(s, ctx_.comm->device_handle(), slot, in, out, elems);
+}
+
+void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
+                      __nv_bfloat16* defer_ar_dst) {
+    Workspace& ws      = *ctx_.ws;
+    ModelState& st     = *ctx_.state;
+    const auto& L      = ctx_.weights->layer(block_idx);
+    const auto& w      = L.gdp;
+    const std::int32_t gi = L.spec.gdp_idx;
+    const std::int32_t T  = io.T;
+    const std::int32_t tp = ctx_.tp_size;
+
+    dense(ws.norm_a, T, w.wqkv_gate, k::linear_store_bf16(ws.gdp_qkv_gate), s);
+    dense_bf16(ws.norm_a, T, w.w_decay_beta, k::linear_store_f32(ws.gdp_decay_beta), s);
+    k::gdp_gating(ws.gdp_decay_beta, w.A_log.data, w.dt_bias.data, ws.gdp_g, ws.gdp_beta, T, s, tp);
+
+    if (io.pass == Pass::Prefill) {
+        if (io.packed) {
+            k::gdp_conv_prefill_packed(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi,
+                                       io.gdp_packed, ws.gdp_conv_out, s);
+            k::gdp_recurrent_prefill_packed(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta, st.gdp_pool(),
+                                            gi, io.gdp_packed, ws.gdp_core, s);
+        } else {
+            __nv_bfloat16* conv_dst = st.gdp_conv(gi, io.active_slot);
+            float* rec_dst          = st.gdp_recurrent(gi, io.active_slot);
+            k::gdp_conv_prefill(ws.gdp_qkv_gate, w.conv.data, io.cold_start ? nullptr : conv_dst,
+                                conv_dst, ws.gdp_conv_out, T, s, tp);
+            k::gdp_recurrent_prefill(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta,
+                                     io.cold_start ? nullptr : rec_dst, rec_dst, ws.gdp_core, T, s,
+                                     tp);
+        }
+    } else if (io.pass == Pass::Decode) {
+        if (io.batched) {
+            k::gdp_conv_decode_batched(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi, io.B,
+                                       io.active_slots, ws.gdp_conv_out, s);
+            k::gdp_recurrent_decode_batched(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta, st.gdp_pool(),
+                                            gi, io.B, io.active_slots, ws.gdp_core, s);
+        } else {
+            k::gdp_conv_decode(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi, st.gdp_control(),
+                               ws.gdp_conv_out, s);
+            k::gdp_recurrent_decode(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta, st.gdp_pool(), gi,
+                                    st.gdp_control(), ws.gdp_core, s);
+        }
+    } else {
+        // Verify: non-mutating record for rollback.
+        if (io.batched) {
+            k::gdp_conv_record_batched(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi, io.B,
+                                       io.T_per_seq, io.active_slots, st.gdp_records(),
+                                       ws.gdp_conv_out, s);
+            k::gdp_recurrent_record_batched(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta, st.gdp_pool(),
+                                            gi, io.B, io.T_per_seq, io.active_slots,
+                                            st.gdp_records(), ws.gdp_core, s);
+        } else {
+            k::gdp_conv_record(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi, st.gdp_control(),
+                               st.gdp_records(), T, ws.gdp_conv_out, s);
+            k::gdp_recurrent_record(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta, st.gdp_pool(), gi,
+                                    st.gdp_control(), st.gdp_records(), T, ws.gdp_core, s);
+        }
+    }
+
+    k::gdp_out_norm(ws.gdp_core, ws.gdp_qkv_gate, T, w.o_norm.data, ws.gdp_normed, s, tp);
+
+    if (defer_ar_dst != nullptr) {
+        dense(ws.gdp_normed, T, w.wo, k::linear_store_bf16(defer_ar_dst), s);
+        return;
+    }
+    const std::uint32_t ar_slot = pick_ar_slot(block_idx * 3, static_cast<std::size_t>(T) * kHidden);
+    __nv_bfloat16* proj_dst =
+        (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ar_slot) : ws.out_a;
+    dense(ws.gdp_normed, T, w.wo, k::linear_store_bf16(proj_dst), s);
+    allreduce_bf16(ar_slot, proj_dst, ws.out_a, static_cast<std::size_t>(T) * kHidden, s);
+}
+
+void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t slot_id,
+                      const __nv_bfloat16* x_in, __nv_bfloat16* out_buf, const StepIo& io,
+                      cudaStream_t s, __nv_bfloat16* defer_ar_dst) {
+    Workspace& ws       = *ctx_.ws;
+    const auto& st      = ctx_.state->dsa(cache_idx);
+    const std::int32_t T       = io.T;
+    const std::int32_t tp      = ctx_.tp_size;
+    const std::int32_t q_heads = kDsaHeads / tp;
+    const std::int32_t q_dim   = q_heads * kDsaHeadDim;
+    const std::int32_t max_k   = (io.pass == Pass::Prefill && !io.packed)
+                                     ? std::max<std::int32_t>(1, io.last_position + 1)
+                                     : ctx_.state->capacity();
+
+    // 1. QKV projection + KV cache append.
+    dense(x_in, T, w.qkv, k::linear_store_bf16(ws.dsa_qkv), s);
+    if (io.packed) {
+        k::dsa_kv_append_packed(st.kv, ws.dsa_qkv, q_dim, io.positions, io.dsa_packed, s);
+    } else if (io.batched) {
+        k::dsa_kv_append_batched(st.kv, ws.dsa_qkv, q_dim, io.positions, io.block_tables,
+                                 io.max_pages_per_seq, io.B, io.T_per_seq, s);
+    } else {
+        k::dsa_kv_append(st.kv, ws.dsa_qkv, q_dim, io.positions, T, s, io.block_table);
+    }
+
+    // 2. Lightning indexer (q_input_norm -> wq_b, wk_weights -> prepare -> top-2048).
+    k::dsa_layernorm_3072(x_in, w.idx_q_norm_w.data, w.idx_q_norm_b.data, T, ws.idx_q_in, s);
+    dense(ws.idx_q_in, T, w.idx_wq_b, k::linear_store_bf16(ws.idx_q), s);
+    dense_bf16(x_in, T, w.idx_kw, k::linear_store_bf16(ws.idx_kw), s);
+
+    if (io.packed) {
+        k::dsa_indexer_prepare_packed(ws.idx_q, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
+                                      io.positions, io.dsa_packed, st.indexer, ws.idx_q_fp8,
+                                      ws.idx_w_eff, s);
+        k::dsa_indexer_score_topk_packed(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions,
+                                         io.dsa_packed, max_k, ws.score_ws, ws.score_ws_bytes,
+                                         ws.dsa_selected, ws.dsa_counts, s);
+    } else if (io.batched) {
+        k::dsa_indexer_prepare_batched(ws.idx_q, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
+                                       io.positions, io.block_tables, io.max_pages_per_seq, io.B,
+                                       io.T_per_seq, st.indexer, ws.idx_q_fp8, ws.idx_w_eff, s);
+        k::dsa_indexer_score_topk_batched(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions,
+                                          io.block_tables, io.max_pages_per_seq, io.B, io.T_per_seq,
+                                          max_k, ws.score_ws, ws.score_ws_bytes, ws.dsa_selected,
+                                          ws.dsa_counts, s);
+    } else {
+        k::dsa_indexer_prepare(ws.idx_q, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
+                               io.positions, T, st.indexer, ws.idx_q_fp8, ws.idx_w_eff, s,
+                               io.block_table);
+        k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions, T, max_k,
+                                  ws.score_ws, ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts, s,
+                                  io.block_table);
+    }
+
+    // 3. Sparse MQA Attention + output projection + TP=2 AllReduce.
+    if (io.packed) {
+        k::dsa_attention_packed(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
+                                ws.dsa_counts, io.dsa_packed, ws.attn_ws, ws.attn_ws_bytes,
+                                ws.dsa_attn_out, s);
+    } else if (io.batched) {
+        k::dsa_attention_batched(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
+                                 ws.dsa_counts, io.block_tables, io.max_pages_per_seq, io.B,
+                                 io.T_per_seq, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s);
+    } else {
+        k::dsa_attention(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected, ws.dsa_counts,
+                         T, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s, io.block_table);
+    }
+
+    if (defer_ar_dst != nullptr) {
+        dense(ws.dsa_attn_out, T, w.wo, k::linear_store_bf16(defer_ar_dst), s);
+        return;
+    }
+    const std::uint32_t ar_slot = pick_ar_slot(slot_id, static_cast<std::size_t>(T) * kHidden);
+    __nv_bfloat16* proj_dst =
+        (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ar_slot) : out_buf;
+    dense(ws.dsa_attn_out, T, w.wo, k::linear_store_bf16(proj_dst), s);
+    allreduce_bf16(ar_slot, proj_dst, out_buf, static_cast<std::size_t>(T) * kHidden, s);
+}
+
+void Forward::run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* shortcut_in,
+                                     __nv_bfloat16* lat_partial_dst, std::int32_t T, Pass pass,
+                                     cudaStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    dense_bf16(shortcut_in, T, w.gate, k::linear_store_f32(ws.router), s);
+    dense_bf16(shortcut_in, T, w.down_proj, k::linear_store_bf16(ws.h_lat), s);
+
+    const bool use_decode = (pass != Pass::Prefill) && (T <= k::kMoeDecodeMaxTokens);
+    if (use_decode) {
+        k::moe_route(ws.router, w.router_biases.data, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
+        k::moe_up_decode(ws.h_lat, T, ws.moe_decode.idx, w.experts, ws.moe_decode.act, s);
+        k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
+                                   w.experts, lat_partial_dst, s);
+    } else {
+        k::moe_prefill(ws.h_lat, ws.router, w.router_biases.data, T, w.experts, lat_partial_dst,
+                       ws.moe_prefill, s);
+    }
+}
+
+void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
+                             const __nv_bfloat16* ffn_in, const __nv_bfloat16* y_lat,
+                             __nv_bfloat16* shared_out, __nv_bfloat16* routed_out, std::int32_t T,
+                             cudaStream_t s) {
+    Workspace& ws         = *ctx_.ws;
+    const std::int32_t tp = ctx_.tp_size;
+
+    // Routed latent norm -> up_proj (replicated across ranks once y_lat is reduced).
+    k::moe_latent_rms_norm(y_lat, w.latent_norm.data, T, ws.y_lat_norm, s);
+    dense_bf16(ws.y_lat_norm, T, w.up_proj, k::linear_store_bf16(routed_out), s);
+
+    // Shared expert branch (reads post-attention ffn_in!).
+    dense(ffn_in, T, w.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
+    const std::uint32_t sh_slot = pick_ar_slot(slot_id + 1, static_cast<std::size_t>(T) * kHidden);
+    __nv_bfloat16* sh_partial =
+        (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(sh_slot) : shared_out;
+    dense(ws.ffn_h, T, w.shared_w2, k::linear_store_bf16(sh_partial), s);
+    allreduce_bf16(sh_slot, sh_partial, shared_out, static_cast<std::size_t>(T) * kHidden, s);
+}
+
+void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* tiles) {
+    Workspace& ws         = *ctx_.ws;
+    const std::int32_t T  = io.T;
+    const std::int32_t tp = ctx_.tp_size;
+    if (T <= 0) return;
+
+    // 1. Token embeddings -> 3-stream BF16 X[T][3][3072] (+ Pixtral vision scatter).
+    k::wide_res_embed_gather(ctx_.weights->embedding().device, io.tokens, T, ws.X, nullptr, s);
+    if (io.vision_count > 0 && io.vision_embeds && io.vision_chunk_pos) {
+        k::wide_res_vision_scatter(io.vision_embeds, io.vision_chunk_pos, io.vision_count, ws.X, s);
+    }
+
+    // Helper: build read params for entering block `b` (attention + optional shortcut MoE).
+    auto block_entry_reads = [&](std::int32_t b, k::WideResReadParams& r1,
+                                 k::WideResReadParams& r2) {
+        const auto& B = ctx_.weights->layer(b);
+        r1 = k::WideResReadParams{B.attn_conn.read_logit.data, B.attn_norm.data, ws.norm_a};
+        if (B.spec.ffn_kind == FfnKind::Moe) {
+            r2 = k::WideResReadParams{B.moe.shortcut_read_logit.data, B.moe.shortcut_norm.data,
+                                      ws.norm_b};
+        } else {
+            r2 = {};
+        }
+    };
+
+    // Initial read for block 0.
+    k::WideResReadParams r1{}, r2{};
+    block_entry_reads(0, r1, r2);
+    k::wide_res_read_norm(ws.X, T, r1, r2, s);
+
+    // 2. All 40 decoder blocks.
+    for (std::int32_t b = 0; b < kLayers; ++b) {
+        const auto& L = ctx_.weights->layer(b);
+
+        // For Shortcut MoE blocks on TP=2, pack mixer_out [T*3072] + routed y_lat [T*768] into ONE
+        // single RoCEv2 AllReduce (eliminating 28 RDMA barriers per token!).
+        const bool pack_ar = (L.spec.ffn_kind == FfnKind::Moe && tp > 1);
+        const std::size_t mixer_elems  = static_cast<std::size_t>(T) * kHidden;
+        const std::size_t packed_elems = static_cast<std::size_t>(T) * (kHidden + kExpertLatent);
+        const std::uint32_t packed_slot = pick_ar_slot(b * 3, packed_elems);
+        __nv_bfloat16* mixer_out_ptr    = ws.out_a;
+        const __nv_bfloat16* y_lat_ptr  = ws.y_lat;
+
+        if (pack_ar) {
+            __nv_bfloat16* tx = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(packed_slot);
+            if (L.spec.is_dsa) {
+                run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx);
+            } else {
+                run_gdp(b, io, s, tx);
+            }
+            run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
+            allreduce_bf16(packed_slot, tx, ws.ar_pack, packed_elems, s);
+            mixer_out_ptr = ws.ar_pack;
+            y_lat_ptr     = ws.ar_pack + mixer_elems;
+        } else {
+            if (L.spec.is_dsa) {
+                run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s);
+            } else {
+                run_gdp(b, io, s);
+            }
+            if (L.spec.ffn_kind == FfnKind::Moe) {
+                run_moe_routed_partial(L.moe, ws.norm_b, ws.y_lat, T, io.pass, s);
+            }
+        }
+
+        // Prepare next read parameters.
+        k::WideResWriteParams attn_w{mixer_out_ptr, nullptr, L.attn_conn.write_logit.data,
+                                     L.attn_conn.retention_logit.data, kWideResMaxForget};
+        if (L.spec.ffn_kind == FfnKind::None) {
+            // No FFN: write mixer output and fuse next block's entry reads!
+            if (b + 1 < kLayers) {
+                block_entry_reads(b + 1, r1, r2);
+            } else {
+                r1 = k::WideResReadParams{ctx_.weights->readout_logit().data,
+                                          ctx_.weights->final_norm().data, ws.hidden};
+                r2 = {};
+            }
+            k::wide_res_write_read_norm(ws.X, T, attn_w, r1, r2, s);
+            continue;
+        }
+
+        // Write mixer output + read post-attention FFN input -> ws.norm_a.
+        k::WideResReadParams ffn_r{L.ffn_conn.read_logit.data, L.ffn_norm.data, ws.norm_a};
+        k::wide_res_write_read_norm(ws.X, T, attn_w, ffn_r, {}, s);
+
+        // FFN (Dense or Shortcut Latent MoE).
+        k::WideResWriteParams ffn_w{};
+        ffn_w.write_logit     = L.ffn_conn.write_logit.data;
+        ffn_w.retention_logit = L.ffn_conn.retention_logit.data;
+        ffn_w.max_forget      = kWideResMaxForget;
+
+        if (L.spec.ffn_kind == FfnKind::Dense) {
+            dense(ws.norm_a, T, L.dense_ffn.w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
+            const std::uint32_t slot = pick_ar_slot(b * 3 + 1, static_cast<std::size_t>(T) * kHidden);
+            __nv_bfloat16* partial =
+                (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(slot) : ws.out_a;
+            dense(ws.ffn_h, T, L.dense_ffn.w2, k::linear_store_bf16(partial), s);
+            allreduce_bf16(slot, partial, ws.out_a, static_cast<std::size_t>(T) * kHidden, s);
+            ffn_w.update = ws.out_a;
+        } else {
+            run_moe_finish(L.moe, b * 3 + 1, ws.norm_a, y_lat_ptr, ws.out_a, ws.out_b, T, s);
+            ffn_w.update       = ws.out_a;
+            ffn_w.extra_update = ws.out_b;
+        }
+
+        // Write FFN output (+ routed extra_update) and fuse next block's reads (or final readout on b=39)!
+        if (b + 1 < kLayers) {
+            block_entry_reads(b + 1, r1, r2);
+        } else {
+            r1 = k::WideResReadParams{ctx_.weights->readout_logit().data,
+                                      ctx_.weights->final_norm().data, ws.hidden};
+            r2 = {};
+        }
+        k::wide_res_write_read_norm(ws.X, T, ffn_w, r1, r2, s);
+    }
+
+    // 3. Optional lm_head projection.
+    if (io.compute_logits) {
+        if (io.last_row_only) {
+            lm_head(ws.hidden + static_cast<std::int64_t>(T - 1) * kHidden, 1, ws.logits, s, tiles);
+        } else {
+            lm_head(ws.hidden, T, ws.logits, s, tiles);
+        }
+    }
+}
+
+void Forward::lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits,
+                      cudaStream_t s, const k::HeadTiles* tiles) {
+    if (rows <= 0) return;
+    dense(hidden, rows, ctx_.weights->lm_head(), k::linear_store_f32(logits, tiles), s);
+}
+
+void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev_hidden,
+                           const std::int32_t* positions, std::int32_t T,
+                           const std::int32_t* block_table, std::int32_t max_keys, bool batched,
+                           std::int32_t B, std::int32_t T_per_seq,
+                           const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
+                           cudaStream_t s) {
+    if (T <= 0 || !ctx_.weights->has_mtp()) return;
+    Workspace& ws         = *ctx_.ws;
+    const auto& mw        = ctx_.weights->mtp();
+    const std::int32_t tp = ctx_.tp_size;
+
+    // 1. Embed next tokens -> norm_e & norm_h -> mtp_linear -> TP=2 AllReduce -> ws.mtp_res.
+    k::wide_res_embed_gather(ctx_.weights->embedding().device, tokens, T, nullptr, ws.mtp_emb, s);
+    k::mtp_prepare_input(ws.mtp_emb, prev_hidden, mw.norm_e.data, mw.norm_h.data, T, tp,
+                         ctx_.tp_rank, ws.mtp_in, s);
+    const std::uint32_t lin_slot = pick_ar_slot(121, static_cast<std::size_t>(T) * kHidden);
+    __nv_bfloat16* lin_dst =
+        (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(lin_slot) : ws.mtp_res;
+    dense(ws.mtp_in, T, mw.mtp_linear, k::linear_store_bf16(lin_dst), s);
+    allreduce_bf16(lin_slot, lin_dst, ws.mtp_res, static_cast<std::size_t>(T) * kHidden, s);
+
+    // 2. Pre-attention norms (attention_norm + shortcut_moe_pre_norm on ws.mtp_res).
+    k::mtp_rms_norm(ws.mtp_res, mw.attn_norm.data, T, ws.norm_a, s);
+    k::mtp_rms_norm(ws.mtp_res, mw.moe.shortcut_norm.data, T, ws.norm_b, s);
+
+    // 3. MTP Sparse-MQA + Routed MoE partial packed into ONE RoCEv2 AllReduce on TP=2!
+    StepIo dsa_io{};
+    dsa_io.pass              = (T > k::kMoeDecodeMaxTokens) ? Pass::Prefill : Pass::Decode;
+    dsa_io.T                 = T;
+    dsa_io.positions         = positions;
+    dsa_io.last_position     = std::max(0, max_keys - 1);
+    dsa_io.block_table       = block_table;
+    dsa_io.batched           = batched;
+    dsa_io.B                 = B;
+    dsa_io.T_per_seq         = T_per_seq;
+    dsa_io.block_tables      = block_tables;
+    dsa_io.max_pages_per_seq = max_pages_per_seq;
+
+    const std::size_t mixer_elems  = static_cast<std::size_t>(T) * kHidden;
+    const std::size_t packed_elems = static_cast<std::size_t>(T) * (kHidden + kExpertLatent);
+    const __nv_bfloat16* attn_out  = ws.out_a;
+    const __nv_bfloat16* y_lat_ptr = ws.y_lat;
+    if (tp > 1) {
+        const std::uint32_t pslot = pick_ar_slot(122, packed_elems);
+        __nv_bfloat16* tx         = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(pslot);
+        run_dsa(mw.dsa, kMtpCache, 122, ws.norm_a, ws.out_a, dsa_io, s, tx);
+        run_moe_routed_partial(mw.moe, ws.norm_b, tx + mixer_elems, T, dsa_io.pass, s);
+        allreduce_bf16(pslot, tx, ws.ar_pack, packed_elems, s);
+        attn_out  = ws.ar_pack;
+        y_lat_ptr = ws.ar_pack + mixer_elems;
+    } else {
+        run_dsa(mw.dsa, kMtpCache, 122, ws.norm_a, ws.out_a, dsa_io, s);
+        run_moe_routed_partial(mw.moe, ws.norm_b, ws.y_lat, T, dsa_io.pass, s);
+    }
+
+    // 4. Residual add + post-attention ffn_norm -> ws.norm_a.
+    k::mtp_add_rms_norm(ws.mtp_res, attn_out, nullptr, mw.ffn_norm.data, T, ws.norm_a, s);
+
+    // 5. MTP Shortcut Latent MoE finish + final residual add + mtp_norm -> ws.mtp_hid!
+    run_moe_finish(mw.moe, 123, ws.norm_a, y_lat_ptr, ws.out_a, ws.out_b, T, s);
+    k::mtp_add_rms_norm(ws.mtp_res, ws.out_a, ws.out_b, mw.final_norm.data, T, ws.mtp_hid, s);
+}
+
+}  // namespace chonkengine::model

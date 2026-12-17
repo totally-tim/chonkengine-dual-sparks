@@ -1,0 +1,41 @@
+if(TARGET chonkengine_text)
+  add_executable(test_mistral_frontend test_mistral_frontend.cpp)
+  chonkengine_internal_includes(test_mistral_frontend)
+  target_link_libraries(test_mistral_frontend PRIVATE chonkengine_text chonkengine::json)
+  add_test(NAME mistral_frontend COMMAND test_mistral_frontend)
+endif()
+
+if(TARGET chonkengine_cache)
+  add_executable(test_radix_scheduler test_radix_scheduler.cpp)
+  chonkengine_internal_includes(test_radix_scheduler)
+  target_link_libraries(test_radix_scheduler PRIVATE chonkengine_cache)
+  add_test(NAME radix_scheduler COMMAND test_radix_scheduler)
+endif()
+
+if(NOT CHONKENGINE_CPU_ONLY)
+  if(TARGET chonkengine_comm)
+    add_executable(test_comm_cpu test_comm_cpu.cpp)
+    chonkengine_internal_includes(test_comm_cpu)
+    target_link_libraries(test_comm_cpu PRIVATE chonkengine_comm)
+    add_test(NAME comm_cpu COMMAND test_comm_cpu)
+  endif()
+
+  if(TARGET chonkengine_kernels_wide_res AND TARGET chonkengine_kernels_linear AND
+     TARGET chonkengine_kernels_moe AND TARGET chonkengine_kernels_gdp AND
+     TARGET chonkengine_kernels_dsa AND TARGET chonkengine_kernels_vision)
+    add_executable(test_superkernels test_superkernels.cu)
+    chonkengine_internal_includes(test_superkernels)
+    target_link_libraries(test_superkernels PRIVATE
+      chonkengine_kernels_wide_res
+      chonkengine_kernels_linear
+      chonkengine_kernels_moe
+      chonkengine_kernels_gdp
+      chonkengine_kernels_dsa
+      chonkengine_kernels_mtp
+      chonkengine_kernels_vision
+      chonkengine_kernels_head
+      chonkengine_core
+      CUDA::cudart)
+    add_test(NAME superkernels COMMAND test_superkernels)
+  endif()
+endif()

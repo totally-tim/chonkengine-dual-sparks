@@ -1,0 +1,1810 @@
+// chonkengine::Engine — unified continuous-batching inference engine for Mistral 5 Nano
+// (NemoChonk-Nano-95B-A7B-Preview) over ModelRuntime + BatchStepRunner + RadixTree + Scheduler +
+// Tekken v15 Frontend + Pixtral VisionEncoder + built-in 3-token MTP + PromptLookup.
+
+#include "chonkengine/engine.h"
+
+#include "cache/gdn_pool_allocator.h"
+#include "cache/kv_allocator.h"
+#include "cache/radix_tree.h"
+#include "cache/scheduler.h"
+#include "comm/rdma_transport.h"
+#include "core/device.h"
+#include "core/model_dims.h"
+#include "engine/speculation.h"
+#include "engine/vision_sideband.h"
+#include "model/batch_step_runner.h"
+#include "model/runtime.h"
+#include "text/frontend.h"
+#include "text/output_session.h"
+#include "text/prompt_lookup.h"
+#include "text/structured_output.h"
+#include "text/tokenizer.h"
+
+#include <cuda_runtime.h>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace chonkengine {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double seconds_between(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double>(b - a).count();
+}
+
+std::uint64_t ns_between(Clock::time_point a, Clock::time_point b) {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+}
+
+struct Event {
+    enum class Kind : std::uint8_t { Start, Progress, Timing, Delta } kind = Kind::Delta;
+    GenerationStart start;
+    PromptProgress progress;
+    GenerationTimingObservation timing;
+    OutputDelta delta;
+};
+
+// Apply optional TokenFilter (allowed/denied token IDs from OutputSession, e.g. forced tool_choice)
+// onto a full-vocab bitmask [mask_words].
+void apply_token_filter_to_mask(const TokenFilter& filter, std::uint32_t* mask,
+                                std::size_t mask_words, std::size_t vocab_size,
+                                bool mask_already_initialized) {
+    if (filter.ids.empty()) return;
+    if (!mask_already_initialized) {
+        std::fill_n(mask, mask_words, filter.exclude ? 0xFFFFFFFFu : 0u);
+        if (filter.exclude) {
+            const std::size_t tail = vocab_size & 31u;
+            if (tail != 0u) mask[mask_words - 1] &= (1u << tail) - 1u;
+        }
+    }
+    if (filter.exclude) {
+        for (TokenId id : filter.ids) {
+            if (id >= 0 && static_cast<std::size_t>(id) < vocab_size) {
+                mask[static_cast<std::size_t>(id) >> 5] &= ~(1u << (id & 31));
+            }
+        }
+    } else {
+        if (mask_already_initialized) {
+            std::vector<std::uint32_t> allow(mask_words, 0u);
+            for (TokenId id : filter.ids) {
+                if (id >= 0 && static_cast<std::size_t>(id) < vocab_size) {
+                    allow[static_cast<std::size_t>(id) >> 5] |= 1u << (id & 31);
+                }
+            }
+            for (std::size_t w = 0; w < mask_words; ++w) mask[w] &= allow[w];
+        } else {
+            for (TokenId id : filter.ids) {
+                if (id >= 0 && static_cast<std::size_t>(id) < vocab_size) {
+                    mask[static_cast<std::size_t>(id) >> 5] |= 1u << (id & 31);
+                }
+            }
+        }
+    }
+}
+
+kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& s,
+                                           const TokenFilter& filter = {}) {
+    kernels::SamplingConfig cfg{};
+    cfg.temperature        = s.temperature;
+    cfg.top_k              = s.top_k;
+    cfg.top_p              = s.top_p;
+    cfg.min_p              = s.min_p;
+    cfg.presence_penalty   = s.presence_penalty;
+    cfg.frequency_penalty  = s.frequency_penalty;
+    cfg.repetition_penalty = s.repetition_penalty;
+    cfg.seed               = s.seed;
+    cfg.replay_seed        = s.replay_seed;
+    if (!filter.ids.empty() && filter.ids.size() <= 4) {
+        cfg.target_filter.size    = static_cast<int>(filter.ids.size());
+        cfg.target_filter.exclude = filter.exclude;
+        for (std::size_t i = 0; i < filter.ids.size(); ++i) {
+            cfg.target_filter.ids_inline[i] = filter.ids[i];
+        }
+    }
+    return cfg;
+}
+
+// -----------------------------------------------------------------------------
+// Compact binary control channel framing for TP=2 Rank 0 -> Rank 1 lockstep!
+// -----------------------------------------------------------------------------
+enum class TpCmd : std::uint32_t {
+    Shutdown = 0,
+    CheckpointSave = 1,
+    CheckpointRestore = 2,
+    ClearSlot = 3,
+    ResetSlot = 4,
+    UploadBlockTable = 5,
+    EncodeVision = 6,
+    PrefillChunk = 7,
+    PrefillPacked = 8,
+    DraftAfterPrefill = 9,
+    DecodeStep = 10,
+};
+
+struct BinWriter {
+    std::vector<std::uint8_t> buf;
+    template <class T>
+    void put(const T& v) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + sizeof(T));
+    }
+    void put_bytes(const void* data, std::size_t n) {
+        if (n == 0) return;
+        const auto* p = static_cast<const std::uint8_t*>(data);
+        buf.insert(buf.end(), p, p + n);
+    }
+    void put_mask(const text::CompactBitmask& cm) {
+        const std::uint8_t m = static_cast<std::uint8_t>(cm.mode);
+        const std::uint32_t n = static_cast<std::uint32_t>(cm.data.size());
+        put(m);
+        put(n);
+        put_bytes(cm.data.data(), cm.data.size() * sizeof(std::uint32_t));
+    }
+};
+
+struct BinReader {
+    const std::uint8_t* p = nullptr;
+    std::size_t rem       = 0;
+    template <class T>
+    T get() {
+        if (rem < sizeof(T)) throw std::runtime_error("TP=2 control frame truncated");
+        T v{};
+        std::memcpy(&v, p, sizeof(T));
+        p += sizeof(T);
+        rem -= sizeof(T);
+        return v;
+    }
+    void get_bytes(void* dst, std::size_t n) {
+        if (rem < n) throw std::runtime_error("TP=2 control frame truncated");
+        if (n > 0) std::memcpy(dst, p, n);
+        p += n;
+        rem -= n;
+    }
+    text::CompactBitmask get_mask() {
+        text::CompactBitmask cm;
+        cm.mode = static_cast<text::CompactBitmask::Mode>(get<std::uint8_t>());
+        const auto n = get<std::uint32_t>();
+        cm.data.resize(n);
+        get_bytes(cm.data.data(), static_cast<std::size_t>(n) * sizeof(std::uint32_t));
+        return cm;
+    }
+};
+
+void send_frame(comm::RdmaTransport* comm, TpCmd cmd, const BinWriter& w) {
+    if (!comm) return;
+    struct Hdr {
+        std::uint32_t cmd;
+        std::uint32_t bytes;
+    } hdr{static_cast<std::uint32_t>(cmd), static_cast<std::uint32_t>(w.buf.size())};
+    comm->send_control(&hdr, sizeof(hdr));
+    if (!w.buf.empty()) comm->send_control(w.buf.data(), w.buf.size());
+}
+
+TpCmd recv_frame(comm::RdmaTransport* comm, std::vector<std::uint8_t>& out) {
+    struct Hdr {
+        std::uint32_t cmd;
+        std::uint32_t bytes;
+    } hdr{};
+    comm->recv_control(&hdr, sizeof(hdr));
+    out.resize(hdr.bytes);
+    if (hdr.bytes > 0) comm->recv_control(out.data(), hdr.bytes);
+    return static_cast<TpCmd>(hdr.cmd);
+}
+
+// Compute effective per-request KV/GDP auto-sizing from free device memory.
+void autosize_pools(const EngineOptions& opts, std::size_t weights_and_ws_bytes,
+                    std::size_t free_bytes, std::int32_t& out_kv_pages,
+                    std::int32_t& out_gdp_ckpts) {
+    const std::int32_t max_ctx_pages = static_cast<std::int32_t>((opts.max_context + 63u) / 64u);
+    if (opts.kv_cache_pages > 0 && opts.gdp_checkpoint_slots > 0) {
+        out_kv_pages  = static_cast<std::int32_t>(opts.kv_cache_pages);
+        out_gdp_ckpts = static_cast<std::int32_t>(opts.gdp_checkpoint_slots);
+        return;
+    }
+
+    const std::size_t headroom = std::size_t{8} << 30;  // keep 8 GiB system headroom
+    const std::size_t avail =
+        (free_bytes > weights_and_ws_bytes + headroom)
+            ? (free_bytes - weights_and_ws_bytes - headroom)
+            : (std::size_t{2} << 30);
+
+    // Bytes per 64-token KV page across 8 trunk DSA + 1 MTP DSA + 9 FP8 indexers.
+    const std::size_t bytes_per_page =
+        static_cast<std::size_t>(dims::kDsaLayers) *
+            ((opts.kv_cache == KvCacheStorage::Fp8 ? 528u : 1024u) + 132u) * 64u +
+        (1024u + 132u) * 64u;  // MTP layer always BF16 KV + FP8 indexer
+    // Bytes per BF16 GDP checkpoint slot (32 GDP layers).
+    const std::size_t bytes_per_ckpt =
+        static_cast<std::size_t>(dims::kGdpLayers) *
+        (static_cast<std::size_t>(kernels::gdp_dims::heads(opts.tp_size)) * 64u * 128u * 2u +
+         static_cast<std::size_t>(kernels::gdp_dims::conv_channels(opts.tp_size)) * 3u * 2u);
+
+    // Target KV pool = at least max_context pages (or up to 60% of available memory).
+    if (opts.kv_cache_pages > 0) {
+        out_kv_pages = static_cast<std::int32_t>(opts.kv_cache_pages);
+    } else {
+        const std::size_t max_fit = (avail * 60u / 100u) / std::max<std::size_t>(1u, bytes_per_page);
+        out_kv_pages = static_cast<std::int32_t>(
+            std::max<std::size_t>(std::min<std::size_t>(max_ctx_pages, max_fit),
+                                  std::min<std::size_t>(256u, max_fit)));
+        // If we have plenty of memory (DGX Spark 121 GiB!), allow extra pages for concurrent prefix cache!
+        if (max_fit > static_cast<std::size_t>(max_ctx_pages)) {
+            out_kv_pages = static_cast<std::int32_t>(
+                std::min<std::size_t>(max_fit, static_cast<std::size_t>(max_ctx_pages) * 2u));
+        }
+    }
+
+    const std::size_t kv_used = static_cast<std::size_t>(out_kv_pages) * bytes_per_page;
+    const std::size_t rem     = (avail > kv_used) ? (avail - kv_used) : 0u;
+    if (opts.gdp_checkpoint_slots > 0) {
+        out_gdp_ckpts = static_cast<std::int32_t>(opts.gdp_checkpoint_slots);
+    } else {
+        const std::size_t fit_ckpts = rem / std::max<std::size_t>(1u, bytes_per_ckpt);
+        out_gdp_ckpts = static_cast<std::int32_t>(std::min<std::size_t>(fit_ckpts, 1024u));
+    }
+}
+
+}  // namespace
+
+// -----------------------------------------------------------------------------
+// PreparedPrompt
+// -----------------------------------------------------------------------------
+class PreparedPrompt::Impl {
+public:
+    text::PreparedText text;
+    PromptSummary summary;
+};
+
+PreparedPrompt::PreparedPrompt() noexcept = default;
+PreparedPrompt::~PreparedPrompt()         = default;
+PreparedPrompt::PreparedPrompt(PreparedPrompt&&) noexcept = default;
+PreparedPrompt& PreparedPrompt::operator=(PreparedPrompt&&) noexcept = default;
+PreparedPrompt::PreparedPrompt(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+
+const PromptSummary& PreparedPrompt::summary() const noexcept {
+    static const PromptSummary kEmpty{};
+    return impl_ ? impl_->summary : kEmpty;
+}
+
+const PromptPreparationStats& PreparedPrompt::preparation_stats() const noexcept {
+    static const PromptPreparationStats kEmpty{};
+    return impl_ ? impl_->text.stats : kEmpty;
+}
+
+PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }
+
+// -----------------------------------------------------------------------------
+// GenerationHandle + shared RequestState
+// -----------------------------------------------------------------------------
+struct RequestState {
+    std::uint64_t request_id = 0;
+    text::PreparedText prompt;
+    PromptSummary prompt_summary;
+    RequestOptions options;
+    ResolvedSamplingParameters sampling;
+    OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;
+    GenerationObservationOptions observation;
+    Clock::time_point submit_time;
+    Clock::time_point pending_deadline;
+
+    // Output & constraint state (owned by worker thread during execution).
+    std::unique_ptr<text::OutputSession> output_session;
+    text::StructuredOutputMatcher structured;
+    std::unique_ptr<text::PromptLookup> lookup;
+    std::vector<TokenId> generated_tokens;
+    std::vector<TokenId> control_queue;  // pending thinking-budget forced tokens
+    std::size_t control_cursor = 0;
+    std::string content_accum;
+    std::string reasoning_accum;
+
+    model::EncodedVisionBatch encoded_vision;
+    bool vision_encoded = false;
+
+    std::uint32_t reused_prompt_tokens    = 0;
+    std::uint32_t processed_prompt_tokens = 0;
+    bool start_emitted                    = false;
+    Clock::time_point prefill_start;
+    Clock::time_point first_token_time;
+    double prefill_seconds = 0.0;
+    double decode_seconds  = 0.0;
+    SpeculativeStats spec_stats;
+
+    std::atomic<bool> cancelled{false};
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Event> events;
+    bool done = false;
+    GenerationResult result;
+    std::exception_ptr error;
+
+    void push_event(Event ev) {
+        std::lock_guard<std::mutex> lk(mu);
+        events.push_back(std::move(ev));
+        cv.notify_one();
+    }
+
+    void finish_ok(GenerationResult r) {
+        std::lock_guard<std::mutex> lk(mu);
+        result = std::move(r);
+        done   = true;
+        cv.notify_one();
+    }
+
+    void finish_err(std::exception_ptr ep) {
+        std::lock_guard<std::mutex> lk(mu);
+        error = std::move(ep);
+        done  = true;
+        cv.notify_one();
+    }
+};
+
+class GenerationHandle::Impl {
+public:
+    std::shared_ptr<RequestState> state;
+    bool consumed = false;
+    ~Impl() {
+        if (state && !consumed) state->cancelled.store(true, std::memory_order_release);
+    }
+};
+
+GenerationHandle::GenerationHandle() noexcept = default;
+GenerationHandle::~GenerationHandle()         = default;
+GenerationHandle::GenerationHandle(GenerationHandle&&) noexcept = default;
+GenerationHandle& GenerationHandle::operator=(GenerationHandle&&) noexcept = default;
+GenerationHandle::GenerationHandle(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+
+GenerationHandle::operator bool() const noexcept { return impl_ && impl_->state; }
+
+const ResolvedSamplingParameters& GenerationHandle::resolved_sampling() const noexcept {
+    static const ResolvedSamplingParameters kEmpty{};
+    return (impl_ && impl_->state) ? impl_->state->sampling : kEmpty;
+}
+
+GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView& cancellation) {
+    if (!impl_ || !impl_->state) {
+        throw std::logic_error("GenerationHandle::wait on empty handle");
+    }
+    impl_->consumed = true;
+    auto st         = impl_->state;
+
+    if (st->consumer_mode == OutputConsumerMode::Streaming && sink == nullptr) {
+        throw std::invalid_argument("GenerationHandle::wait: Streaming mode requires non-null sink");
+    }
+    if (st->consumer_mode == OutputConsumerMode::Aggregate && sink != nullptr) {
+        throw std::invalid_argument("GenerationHandle::wait: Aggregate mode requires null sink");
+    }
+
+    while (true) {
+        if (cancellation.requested()) {
+            st->cancelled.store(true, std::memory_order_release);
+        }
+        std::deque<Event> batch;
+        bool finished = false;
+        {
+            std::unique_lock<std::mutex> lk(st->mu);
+            st->cv.wait_for(lk, std::chrono::milliseconds(10),
+                            [&] { return !st->events.empty() || st->done; });
+            batch.swap(st->events);
+            finished = st->done;
+        }
+        if (sink != nullptr) {
+            try {
+                for (auto& ev : batch) {
+                    switch (ev.kind) {
+                    case Event::Kind::Start:
+                        sink->start(std::move(ev.start));
+                        break;
+                    case Event::Kind::Progress:
+                        sink->progress(ev.progress);
+                        break;
+                    case Event::Kind::Timing:
+                        sink->timing(ev.timing);
+                        break;
+                    case Event::Kind::Delta:
+                        sink->publish(std::move(ev.delta));
+                        break;
+                    }
+                }
+            } catch (...) {
+                st->cancelled.store(true, std::memory_order_release);
+                throw;
+            }
+        }
+        if (finished) {
+            std::lock_guard<std::mutex> lk(st->mu);
+            if (st->error) std::rethrow_exception(st->error);
+            return std::move(st->result);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Engine::Impl
+// -----------------------------------------------------------------------------
+class Engine::Impl {
+public:
+    explicit Impl(EngineOptions opts) : options_(std::move(opts)) {
+        CUDA_CHECK(cudaSetDevice(options_.device));
+        CUDA_CHECK(cudaMemGetInfo(&device_free_at_start_, &device_total_bytes_));
+
+        frontend_ = std::make_unique<text::Frontend>(
+            text::Frontend::load(options_.model_dir, text::FrontendOptions{options_.max_context}));
+
+        // Estimate weights + workspace footprint before auto-sizing KV + GDP checkpoint pools.
+        const std::size_t est_weights =
+            (options_.tp_size == 2) ? (std::size_t{31} << 30) : (std::size_t{60} << 30);
+        std::int32_t kv_pages   = 0;
+        std::int32_t gdp_ckpts  = 0;
+        autosize_pools(options_, est_weights, device_free_at_start_, kv_pages, gdp_ckpts);
+
+        model::RuntimeOptions ropt{};
+        ropt.model_dir      = options_.model_dir;
+        ropt.max_context    = static_cast<int32_t>(options_.max_context);
+        ropt.prefill_chunk  = static_cast<int32_t>(options_.prefill_chunk);
+        ropt.kv             = (options_.kv_cache == KvCacheStorage::BF16)
+                                  ? kernels::DsaKvFormat::BF16
+                                  : kernels::DsaKvFormat::Fp8;
+        ropt.fp8_gdp        = options_.fp8_gdp;
+        ropt.fp8_lm_head    = options_.fp8_lm_head;
+        ropt.dense_bf16     = options_.dense_bf16;
+        ropt.mtp            = (options_.speculative.backend != SpeculativeBackend::None &&
+                               options_.speculative.backend != SpeculativeBackend::Lookup);
+        ropt.read_threads   = options_.read_threads;
+        ropt.tp_size        = options_.tp_size;
+        ropt.tp_rank        = options_.tp_rank;
+        ropt.tp_master_addr = options_.tp_master_addr;
+        ropt.tp_master_port = options_.tp_master_port;
+        ropt.tp_rail_a      = options_.tp_rail_a;
+        ropt.tp_rail_b      = options_.tp_rail_b;
+        ropt.tp_gid_index   = options_.tp_gid_index;
+        ropt.max_running    = std::clamp<int32_t>(static_cast<int32_t>(options_.max_running_requests),
+                                                  1, model::kMaxBatchSeqs);
+        ropt.kv_pages       = kv_pages;
+        ropt.gdp_ckpt_slots = gdp_ckpts;
+        ropt.enable_vision  = options_.enable_vision;
+
+        rt_     = std::make_unique<model::ModelRuntime>(ropt);
+        runner_ = std::make_unique<model::BatchStepRunner>(*rt_, options_.use_cuda_graph);
+        runner_->warmup_graphs();
+
+        // Cache + scheduler live on rank 0 (and standalone TP=1).
+        if (options_.tp_rank == 0) {
+            kv_alloc_   = std::make_unique<cache::KvBlockAllocator>(rt_->state().kv_pages());
+            gdp_pool_   = std::make_unique<cache::GdnCheckpointPool>(rt_->state().gdp_ckpt_slots());
+            tip_cache_  = std::make_unique<cache::DFlashTipCache>(0);
+            slot_pool_  = std::make_unique<cache::ActiveSlotPool>(rt_->state().max_running());
+            radix_tree_ = std::make_unique<cache::RadixTree>(*kv_alloc_, *gdp_pool_, tip_cache_.get());
+
+            cache::SchedulerConfig scfg{};
+            scfg.max_running         = rt_->state().max_running();
+            scfg.max_pending         = static_cast<int>(options_.max_pending_requests);
+            scfg.prefill_chunk_size  = static_cast<int>(options_.prefill_chunk);
+            scfg.checkpoint_interval = static_cast<int>(options_.checkpoint_interval);
+            scfg.max_context         = static_cast<std::uint32_t>(rt_->state().capacity());
+            scfg.default_spec_width  = model::kStepMaxTokens;
+            scfg.high_batch_spec_width = model::kMtpDrafts + 1;
+            scheduler_ = std::make_unique<cache::Scheduler>(
+                scfg, *kv_alloc_, *slot_pool_, *gdp_pool_, *tip_cache_, *radix_tree_);
+        }
+
+        const auto& ws    = rt_->weights().stats();
+        load_summary_.architecture        = "MistralLarge5ForConditionalGeneration";
+        load_summary_.model_name          = options_.model_dir.filename().string();
+        load_summary_.model_dir           = options_.model_dir;
+        load_summary_.load_seconds        = ws.load_seconds;
+        load_summary_.bytes_read          = ws.bytes_read;
+        load_summary_.host_to_device_bytes = ws.h2d_bytes;
+
+        v_local_    = dims::kVocab / options_.tp_size;
+        mask_words_ = static_cast<std::size_t>((v_local_ + 31) / 32);
+
+        worker_ = std::thread([this] {
+            try {
+                if (options_.tp_size > 1 && options_.tp_rank > 0) {
+                    run_tp_worker_loop();
+                } else {
+                    run_scheduler_loop();
+                }
+            } catch (const std::exception& e) {
+                spdlog::error("Engine worker fatal error: {}", e.what());
+                failed_.store(true, std::memory_order_release);
+                fail_all_requests(std::current_exception());
+            }
+        });
+    }
+
+    ~Impl() { request_stop(); }
+
+    void request_stop() {
+        bool expected = false;
+        if (!stopping_.compare_exchange_strong(expected, true)) {
+            if (worker_.joinable()) worker_.join();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            queue_cv_.notify_all();
+        }
+        if (worker_.joinable()) worker_.join();
+    }
+
+    PreparedPrompt prepare(PromptInput input, const PreparationControl& control) const {
+        auto impl          = std::make_unique<PreparedPrompt::Impl>();
+        impl->text         = frontend_->prepare(std::move(input), control);
+        impl->summary.prompt_tokens = static_cast<std::uint32_t>(impl->text.token_ids.size());
+        impl->summary.image_tokens  = impl->text.image_tokens;
+        impl->summary.starts_in_reasoning = impl->text.starts_in_reasoning;
+        return PreparedPrompt(std::move(impl));
+    }
+
+    PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids, bool allow_prefix_reuse) const {
+        auto impl          = std::make_unique<PreparedPrompt::Impl>();
+        impl->text         = frontend_->prepare_tokens(std::move(token_ids), allow_prefix_reuse);
+        impl->summary.prompt_tokens = static_cast<std::uint32_t>(impl->text.token_ids.size());
+        return PreparedPrompt(std::move(impl));
+    }
+
+    std::vector<TokenId> tokenize_text(std::string_view text) const {
+        return frontend_->tokenize_text(text);
+    }
+
+    std::uint32_t count_tokens(PromptInput input, const PreparationControl& control) const {
+        return frontend_->count_tokens(std::move(input), control);
+    }
+
+    ModelSamplingDefaults sampling_defaults() const { return frontend_->sampling_defaults(); }
+
+    GenerationHandle submit(PreparedPrompt prompt, RequestOptions opts,
+                            OutputConsumerMode consumer_mode,
+                            GenerationObservationOptions observation,
+                            Clock::time_point pending_deadline) {
+        if (!prompt || !prompt.impl_) {
+            throw RequestError(RequestErrorKind::InvalidRequest, "empty PreparedPrompt");
+        }
+        if (stopping_.load(std::memory_order_acquire) || failed_.load(std::memory_order_acquire)) {
+            throw RequestError(RequestErrorKind::Unavailable, "engine is stopping or unavailable");
+        }
+        text::validate_output_constraints(opts.output.require_tool_call,
+                                          opts.execution.response_format);
+
+        const std::uint32_t prompt_len = prompt.impl_->summary.prompt_tokens;
+        const std::uint32_t cap        = static_cast<std::uint32_t>(rt_->state().capacity());
+        if (prompt_len == 0 || prompt_len >= cap) {
+            throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                               "prompt length " + std::to_string(prompt_len) +
+                                   " exceeds engine context capacity " + std::to_string(cap));
+        }
+
+        auto st = std::make_shared<RequestState>();
+        st->prompt         = std::move(prompt.impl_->text);
+        st->prompt_summary = prompt.impl_->summary;
+        st->options        = std::move(opts);
+        st->consumer_mode  = consumer_mode;
+        st->observation    = observation;
+        st->submit_time    = Clock::now();
+        st->pending_deadline = pending_deadline;
+
+        const std::uint64_t def_seed =
+            options_.seed.has_value() ? *options_.seed : next_random_seed();
+        st->sampling = frontend_->resolve_sampling(st->options.execution.sampling,
+                                                   st->prompt_summary.starts_in_reasoning, def_seed);
+
+        // Build OutputSession & validate thinking budget capacity up front.
+        st->output_session = std::make_unique<text::OutputSession>(frontend_->make_output_session(
+            st->prompt, st->options.stop, st->options.output, st->options.execution.thinking));
+        const std::uint32_t eff_out =
+            std::min<std::uint32_t>(st->options.execution.requested_output_tokens > 0
+                                        ? st->options.execution.requested_output_tokens
+                                        : cap - prompt_len,
+                                    cap - prompt_len);
+        st->output_session->validate_generation_capacity(eff_out);
+
+        if (st->options.execution.response_format.is_constrained()) {
+            st->structured = frontend_->make_structured_matcher(
+                st->options.execution.response_format, st->prompt_summary.starts_in_reasoning,
+                st->options.output);
+        }
+
+        if (options_.speculative.backend == SpeculativeBackend::Auto ||
+            options_.speculative.backend == SpeculativeBackend::Lookup) {
+            st->lookup = std::make_unique<text::PromptLookup>();
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            if (pending_.size() >= options_.max_pending_requests) {
+                throw RequestError(RequestErrorKind::Overloaded,
+                                   "engine pending queue is full");
+            }
+            st->request_id = next_req_id_++;
+            pending_.push_back(st);
+            queue_cv_.notify_one();
+        }
+
+        auto himpl   = std::make_unique<GenerationHandle::Impl>();
+        himpl->state = std::move(st);
+        return GenerationHandle(std::move(himpl));
+    }
+
+    const EngineOptions& options() const { return options_; }
+    LoadSummary load_summary() const { return load_summary_; }
+
+    MemorySummary memory_summary() const {
+        MemorySummary m{};
+        m.device               = options_.device;
+        m.max_context          = static_cast<std::uint32_t>(rt_->state().capacity());
+        m.kv_cache             = options_.kv_cache;
+        m.device_total_bytes   = device_total_bytes_;
+        m.device_free_at_start = device_free_at_start_;
+        m.dense_weight_bytes   = rt_->weights().dense_vram_bytes();
+        m.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
+        m.vision_weight_bytes  = rt_->vision_vram_bytes();
+        m.state_bytes          = rt_->state().bytes();
+        m.workspace_bytes      = rt_->workspace_buffer().bytes();
+        m.host_embed_bytes     = rt_->weights().host_bytes();
+        m.host_pinned_bytes    = rt_->host_pinned_bytes();
+        m.snapshot_slots       = static_cast<std::uint32_t>(rt_->state().gdp_ckpt_slots());
+        return m;
+    }
+
+    RuntimeStats runtime_stats() const {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        RuntimeStats s = stats_;
+        if (s.mtp_rounds > 0) {
+            s.accepted_tokens_per_round_mtp =
+                static_cast<double>(s.mtp_accepted_tokens + s.mtp_rounds) /
+                static_cast<double>(s.mtp_rounds);
+        }
+        if (s.lookup_rounds > 0) {
+            s.accepted_tokens_per_round_lookup =
+                static_cast<double>(s.lookup_accepted_tokens + s.lookup_rounds) /
+                static_cast<double>(s.lookup_rounds);
+        }
+        if (s.total_prompt_tokens > 0) {
+            s.cache_hit_rate = static_cast<double>(s.reused_prompt_tokens) /
+                               static_cast<double>(s.total_prompt_tokens);
+        }
+        return s;
+    }
+
+    bool is_available() const {
+        return !stopping_.load(std::memory_order_acquire) &&
+               !failed_.load(std::memory_order_acquire);
+    }
+    bool has_failed() const { return failed_.load(std::memory_order_acquire); }
+
+private:
+    std::uint64_t next_random_seed() {
+        std::lock_guard<std::mutex> lk(rng_mu_);
+        return rng_();
+    }
+
+    void fail_all_requests(std::exception_ptr ep) {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        while (!pending_.empty()) {
+            pending_.front()->finish_err(ep);
+            pending_.pop_front();
+        }
+        for (auto& [id, req] : active_) {
+            req->finish_err(ep);
+        }
+        active_.clear();
+    }
+
+    bool use_mtp_for(const RequestState& req) const noexcept {
+        if (!rt_->has_mtp()) return false;
+        const auto b = options_.speculative.backend;
+        if (b == SpeculativeBackend::None || b == SpeculativeBackend::Lookup) return false;
+        if (req.structured.valid() && req.structured.is_active()) return false;
+        return true;
+    }
+
+    // Build full-vocab bitmask for current token if constrained (structured output or tool filter).
+    // Returns pointer to local shard [mask_words_], and optionally encodes Rank 1's compact mask.
+    const std::uint32_t* build_constraint_mask(const RequestState& req,
+                                               std::vector<std::uint32_t>& full_mask,
+                                               text::CompactBitmask* rank1_mask = nullptr) const {
+        const TokenFilter tf = req.output_session->next_token_filter();
+        const bool has_struct = req.structured.valid() && req.structured.needs_token_mask();
+        const bool has_filter = !tf.ids.empty();
+        if (!has_struct && !has_filter) {
+            if (rank1_mask) rank1_mask->mode = text::CompactBitmask::Mode::Unconstrained;
+            return nullptr;
+        }
+        const std::size_t full_words = (dims::kVocab + 31u) / 32u;
+        full_mask.assign(full_words, 0u);
+        if (has_struct) {
+            req.structured.fill_token_mask(full_mask.data(), full_words);
+        }
+        if (has_filter) {
+            apply_token_filter_to_mask(tf, full_mask.data(), full_words, dims::kVocab, has_struct);
+        }
+        if (rank1_mask && options_.tp_size == 2) {
+            *rank1_mask = text::CompactBitmask::encode_shard(full_mask.data(), v_local_, v_local_);
+        }
+        return full_mask.data();  // Rank 0 always uses words [0 .. mask_words_)
+    }
+
+    void execute_checkpoint_ops(const std::vector<cache::StepPlan::CheckpointOp>& ops) {
+        for (const auto& op : ops) {
+            if (op.type == cache::StepPlan::CheckpointOp::Save) {
+                if (options_.tp_size == 2) {
+                    BinWriter w;
+                    w.put(op.active_slot);
+                    w.put(op.ckpt_slot);
+                    send_frame(rt_->comm(), TpCmd::CheckpointSave, w);
+                }
+                rt_->state().save_checkpoint(op.active_slot, op.ckpt_slot, rt_->stream());
+            } else if (op.type == cache::StepPlan::CheckpointOp::Restore) {
+                if (options_.tp_size == 2) {
+                    BinWriter w;
+                    w.put(op.ckpt_slot);
+                    w.put(op.active_slot);
+                    send_frame(rt_->comm(), TpCmd::CheckpointRestore, w);
+                }
+                rt_->state().restore_checkpoint(op.ckpt_slot, op.active_slot, rt_->stream());
+            }
+        }
+        if (!ops.empty()) CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
+    }
+
+    void broadcast_upload_block_table(int32_t slot, std::span<const int32_t> pages,
+                                      int32_t start_page) {
+        if (pages.empty()) return;
+        if (options_.tp_size == 2) {
+            BinWriter w;
+            w.put(slot);
+            w.put(start_page);
+            const std::uint32_t n = static_cast<std::uint32_t>(pages.size());
+            w.put(n);
+            w.put_bytes(pages.data(), pages.size() * sizeof(int32_t));
+            send_frame(rt_->comm(), TpCmd::UploadBlockTable, w);
+        }
+        rt_->state().upload_block_table(slot, pages, start_page, rt_->stream());
+    }
+
+    void broadcast_reset_slot(int32_t slot, std::span<const int32_t> prompt, bool clear_state) {
+        if (options_.tp_size == 2) {
+            BinWriter w;
+            w.put(slot);
+            w.put(static_cast<std::uint8_t>(clear_state ? 1 : 0));
+            const std::uint32_t n = static_cast<std::uint32_t>(prompt.size());
+            w.put(n);
+            w.put_bytes(prompt.data(), prompt.size() * sizeof(int32_t));
+            send_frame(rt_->comm(), TpCmd::ResetSlot, w);
+        }
+        if (clear_state) rt_->state().clear_active_slot(slot, rt_->stream());
+        runner_->reset_slot(slot, prompt);
+    }
+
+    void handle_emitted_tokens(RequestState& req, std::span<const TokenId> new_toks,
+                               bool is_control, std::uint32_t remaining_budget,
+                               FinishReason limit_reason, bool& out_finished,
+                               FinishReason& out_reason, bool& out_enter_control) {
+        out_finished      = false;
+        out_reason        = FinishReason::None;
+        out_enter_control = false;
+
+        text::OutputDecision dec =
+            is_control ? req.output_session->preview_control(new_toks, remaining_budget)
+                       : req.output_session->preview_model(new_toks, remaining_budget, limit_reason);
+
+        const std::uint32_t kept = dec.accepted_tokens;
+        auto published           = req.output_session->commit_preview();
+
+        for (std::uint32_t i = 0; i < kept; ++i) {
+            const TokenId tok = new_toks[i];
+            req.generated_tokens.push_back(tok);
+            if (req.structured.valid()) req.structured.advance_token(tok);
+        }
+        if (req.lookup && kept > 0) req.lookup->observe(new_toks.first(kept));
+
+        for (auto& d : published) {
+            if (d.channel == OutputChannel::Reasoning) req.reasoning_accum += d.text;
+            else req.content_accum += d.text;
+            if (req.consumer_mode == OutputConsumerMode::Streaming) {
+                Event ev{};
+                ev.kind  = Event::Kind::Delta;
+                ev.delta = std::move(d);
+                req.push_event(std::move(ev));
+            }
+        }
+
+        if (dec.finished()) {
+            out_finished = true;
+            out_reason   = dec.finish_reason;
+            return;
+        }
+        if (dec.continuation == text::ContinuationAction::ApplyTargetControl) {
+            const auto ctrl = req.output_session->pending_control_tokens();
+            req.control_queue.assign(ctrl.begin(), ctrl.end());
+            req.control_cursor = 0;
+            out_enter_control  = true;
+        }
+    }
+
+    void complete_request(RequestState& req, FinishReason reason) {
+        const auto now = Clock::now();
+        // Flush any buffered output on terminal reason.
+        if (reason == FinishReason::Cancelled || reason == FinishReason::ContextCapacity) {
+            (void)req.output_session->preview_terminal(reason);
+            auto pub = req.output_session->commit_preview();
+            for (auto& d : pub) {
+                if (d.channel == OutputChannel::Reasoning) req.reasoning_accum += d.text;
+                else req.content_accum += d.text;
+                if (req.consumer_mode == OutputConsumerMode::Streaming) {
+                    Event ev{};
+                    ev.kind  = Event::Kind::Delta;
+                    ev.delta = std::move(d);
+                    req.push_event(std::move(ev));
+                }
+            }
+        }
+
+        GenerationResult r{};
+        r.prompt               = req.prompt_summary;
+        r.generated_token_ids  = std::move(req.generated_tokens);
+        r.content              = std::move(req.content_accum);
+        r.reasoning            = std::move(req.reasoning_accum);
+        r.tool_calls           = req.output_session->take_tool_calls();
+        r.tool_call_parse      = req.output_session->tool_call_parse_diagnostics();
+        r.reasoning_tokens     = req.output_session->reasoning_tokens();
+        r.finish_reason        = reason;
+        r.matched_stop_string  = req.output_session->matched_stop_string();
+        r.reused_prompt_tokens = req.reused_prompt_tokens;
+        r.thinking             = req.output_session->thinking_stats();
+        r.speculative          = req.spec_stats;
+
+        r.timings.prepare_seconds         = req.prompt.stats.seconds;
+        r.timings.prefill_seconds         = req.prefill_seconds;
+        r.timings.decode_seconds          = req.decode_seconds;
+        r.timings.prompt_wall_seconds     = req.prefill_seconds;
+        r.timings.generation_wall_seconds = req.decode_seconds;
+        r.timings.first_token_seconds =
+            req.start_emitted ? seconds_between(req.submit_time, req.first_token_time)
+                              : seconds_between(req.submit_time, now);
+        r.timings.total_seconds = seconds_between(req.submit_time, now);
+
+        req.prompt.release_images();
+        req.finish_ok(std::move(r));
+
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        stats_.requests += 1;
+        if (reason == FinishReason::Cancelled) stats_.cancelled_requests += 1;
+    }
+
+    // Main continuous-batching scheduler loop (Rank 0 / TP=1).
+    void run_scheduler_loop() {
+        while (!stopping_.load(std::memory_order_acquire)) {
+            // 1. Drain newly submitted requests into Scheduler.
+            {
+                std::unique_lock<std::mutex> lk(queue_mu_);
+                if (pending_.empty() && active_.empty()) {
+                    queue_cv_.wait_for(lk, std::chrono::milliseconds(5), [&] {
+                        return !pending_.empty() || stopping_.load(std::memory_order_acquire);
+                    });
+                }
+                while (!pending_.empty()) {
+                    auto req = std::move(pending_.front());
+                    pending_.pop_front();
+                    if (req->cancelled.load(std::memory_order_acquire)) {
+                        complete_request(*req, FinishReason::Cancelled);
+                        continue;
+                    }
+                    const std::uint32_t prompt_len = req->prompt_summary.prompt_tokens;
+                    const std::uint32_t cap = static_cast<std::uint32_t>(rt_->state().capacity());
+                    const std::uint32_t max_out =
+                        req->options.execution.requested_output_tokens > 0
+                            ? std::min<std::uint32_t>(req->options.execution.requested_output_tokens,
+                                                      cap - prompt_len)
+                            : (cap - prompt_len);
+
+                    const std::size_t n_pages =
+                        (req->prompt.token_ids.size() + cache::kPageSize - 1u) / cache::kPageSize;
+                    std::vector<std::uint64_t> page_vhashes;
+                    if (req->prompt.has_vision()) {
+                        page_vhashes.assign(n_pages, 0ull);
+                        for (const auto& pi : req->prompt.image_sources()) {
+                            const std::int64_t lo = pi.token_offset;
+                            const std::int64_t hi =
+                                lo + engine::pixtral_placeholder_span(pi.image.grid_h, pi.image.grid_w);
+                            for (std::size_t pg = static_cast<std::size_t>(lo / cache::kPageSize);
+                                 pg < n_pages &&
+                                 static_cast<std::int64_t>(pg * cache::kPageSize) < hi;
+                                 ++pg) {
+                                page_vhashes[pg] ^= pi.image.content_hash + 0x9e3779b97f4a7c15ull +
+                                                    (page_vhashes[pg] << 6) + (page_vhashes[pg] >> 2);
+                            }
+                        }
+                    }
+
+                    cache::RequestSpec spec{};
+                    spec.request_id         = req->request_id;
+                    spec.prompt_tokens      = req->prompt.token_ids;
+                    spec.page_vision_hashes = std::move(page_vhashes);
+                    spec.max_new_tokens     = max_out;
+                    spec.sampling           = req->sampling;
+                    spec.allow_prefix_reuse = req->options.execution.allow_prefix_reuse;
+                    spec.enable_dflash      = use_mtp_for(*req);
+                    spec.has_vision         = req->prompt.has_vision();
+
+                    active_.emplace(req->request_id, req);
+                    (void)scheduler_->submit_request(std::move(spec));
+                }
+            }
+
+            if (active_.empty()) continue;
+
+            // 2. Check cancellations for active requests.
+            for (auto it = active_.begin(); it != active_.end();) {
+                if (it->second->cancelled.load(std::memory_order_acquire)) {
+                    const std::uint64_t rid = it->first;
+                    auto req                = std::move(it->second);
+                    it                      = active_.erase(it);
+                    (void)scheduler_->cancel_request(rid);
+                    complete_request(*req, FinishReason::Cancelled);
+                } else {
+                    ++it;
+                }
+            }
+            if (active_.empty()) continue;
+
+            // 3. Plan next step!
+            cache::StepPlan plan = scheduler_->next_step();
+            execute_checkpoint_ops(plan.pre_ops);
+
+            // 4. Execute prefill (single chunk or packed batch) or decode batch.
+            if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
+                execute_prefill_chunk(plan.prefill);
+            } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
+                execute_prefill_packed(plan.prefill_batch);
+            } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
+                execute_decode_step(plan.decode_entries);
+            }
+
+            execute_checkpoint_ops(plan.post_ops);
+            (void)scheduler_->take_completed();
+
+            // Update live stats snapshot.
+            {
+                std::lock_guard<std::mutex> lk(stats_mu_);
+                stats_.running_requests     = static_cast<std::uint32_t>(scheduler_->running_count());
+                stats_.waiting_requests     = static_cast<std::uint32_t>(scheduler_->waiting_count());
+                stats_.active_request       = !active_.empty();
+                stats_.max_running_requests = static_cast<std::uint32_t>(rt_->state().max_running());
+                stats_.used_kv_tokens       = kv_alloc_->used_pages() * cache::kPageSize;
+                stats_.max_kv_tokens        = kv_alloc_->capacity_pages() * cache::kPageSize;
+                stats_.used_gdp_slots       = gdp_pool_->used_slots();
+                stats_.max_gdp_slots        = gdp_pool_->capacity();
+                stats_.kv_cache_memory_gb   = static_cast<double>(rt_->state().bytes()) / 1e9;
+            }
+        }
+
+        // Cleanly notify TP=2 rank 1 to exit.
+        if (options_.tp_size == 2) {
+            BinWriter empty;
+            send_frame(rt_->comm(), TpCmd::Shutdown, empty);
+        }
+    }
+
+    void execute_prefill_chunk(const cache::StepPlan::PrefillChunkPlan& pf) {
+        auto it = active_.find(pf.request_id);
+        if (it == active_.end()) return;
+        auto& req = *it->second;
+
+        if (!req.start_emitted) {
+            req.reused_prompt_tokens    = pf.start_pos;
+            req.processed_prompt_tokens = pf.start_pos;
+            req.prefill_start           = Clock::now();
+            req.start_emitted           = true;
+            if (req.consumer_mode == OutputConsumerMode::Streaming) {
+                Event ev{};
+                ev.kind                       = Event::Kind::Start;
+                ev.start.prompt               = req.prompt_summary;
+                ev.start.reused_prompt_tokens = req.reused_prompt_tokens;
+                req.push_event(std::move(ev));
+            }
+            broadcast_reset_slot(pf.active_slot, req.prompt.token_ids, pf.start_pos == 0);
+            std::lock_guard<std::mutex> lk(stats_mu_);
+            stats_.total_prompt_tokens += req.prompt_summary.prompt_tokens;
+            stats_.reused_prompt_tokens += req.reused_prompt_tokens;
+        }
+
+        broadcast_upload_block_table(pf.active_slot, pf.block_table_delta,
+                                     static_cast<int32_t>(pf.block_table_offset));
+
+        // Encode Pixtral images once before the first uncached chunk containing images.
+        model::VisionChunkInput vchunk{};
+        std::vector<int32_t> chunk_vpos;
+        if (req.prompt.has_vision() && rt_->has_vision()) {
+            if (!req.vision_encoded) {
+                std::vector<model::VisionImageInput> imgs;
+                for (const auto& pi : req.prompt.image_sources()) {
+                    imgs.push_back(model::VisionImageInput{
+                        pi.image.grid_h, pi.image.grid_w, pi.image.patches_bf16.data(),
+                        pi.token_offset, pi.token_count});
+                }
+                if (options_.tp_size == 2) {
+                    BinWriter w;
+                    w.put(static_cast<std::int32_t>(pf.start_pos));
+                    const std::uint32_t ni = static_cast<std::uint32_t>(imgs.size());
+                    w.put(ni);
+                    for (const auto& im : imgs) {
+                        w.put(im.grid_h);
+                        w.put(im.grid_w);
+                        w.put(im.token_offset);
+                        w.put(im.token_count);
+                    }
+                    send_frame(rt_->comm(), TpCmd::EncodeVision, w);
+                }
+                rt_->encode_vision(imgs, static_cast<int32_t>(pf.start_pos), req.encoded_vision);
+                req.vision_encoded = true;
+            }
+            if (req.encoded_vision.embeds != nullptr) {
+                const int32_t lo = static_cast<int32_t>(pf.start_pos);
+                const int32_t hi = lo + static_cast<int32_t>(pf.tokens.size());
+                int32_t first_idx = -1;
+                for (std::size_t i = 0; i < req.encoded_vision.token_positions.size(); ++i) {
+                    const int32_t p = req.encoded_vision.token_positions[i];
+                    if (p >= lo && p < hi) {
+                        if (first_idx < 0) first_idx = static_cast<int32_t>(i);
+                        chunk_vpos.push_back(p - lo);
+                    }
+                }
+                if (!chunk_vpos.empty()) {
+                    vchunk.vision_embeds =
+                        req.encoded_vision.embeds + static_cast<std::size_t>(first_idx) * dims::kHidden;
+                    vchunk.vision_chunk_pos = chunk_vpos.data();
+                    vchunk.vision_count     = static_cast<int32_t>(chunk_vpos.size());
+                }
+            }
+        }
+
+        const auto t0 = Clock::now();
+        std::vector<std::uint32_t> full_mask;
+        text::CompactBitmask r1_mask;
+        const std::uint32_t* local_mask = nullptr;
+        int32_t forced_first            = -1;
+        if (pf.is_final_chunk) {
+            if (req.structured.valid() && req.structured.is_active()) {
+                auto forced = req.structured.compute_forced_tokens(1);
+                if (!forced.empty()) forced_first = forced[0];
+            }
+            if (forced_first < 0) {
+                local_mask = build_constraint_mask(req, full_mask, &r1_mask);
+            }
+        }
+
+        const kernels::SamplingConfig scfg = to_sampling_config(req.sampling);
+        int32_t first_tok                  = forced_first;
+
+        if (options_.tp_size == 2) {
+            BinWriter w;
+            w.put(pf.active_slot);
+            w.put(static_cast<int32_t>(pf.start_pos));
+            w.put(static_cast<std::uint8_t>(pf.is_final_chunk ? 1 : 0));
+            w.put(static_cast<std::uint8_t>(pf.start_pos == 0 ? 1 : 0));
+            w.put(forced_first);
+            w.put(scfg);
+            w.put(req.sampling.seed);
+            const std::uint32_t nt = static_cast<std::uint32_t>(pf.tokens.size());
+            w.put(nt);
+            w.put_bytes(pf.tokens.data(), pf.tokens.size() * sizeof(int32_t));
+            const std::uint32_t nv = static_cast<std::uint32_t>(chunk_vpos.size());
+            w.put(nv);
+            if (nv > 0) {
+                const std::ptrdiff_t emb_off = vchunk.vision_embeds - req.encoded_vision.embeds;
+                w.put(static_cast<std::int64_t>(emb_off));
+                w.put_bytes(chunk_vpos.data(), chunk_vpos.size() * sizeof(int32_t));
+            }
+            w.put_mask(r1_mask);
+            send_frame(rt_->comm(), TpCmd::PrefillChunk, w);
+        }
+
+        rt_->prefill_paged_chunk(pf.active_slot, pf.tokens, static_cast<int32_t>(pf.start_pos), {},
+                                 pf.is_final_chunk, &scfg, req.sampling.seed,
+                                 pf.is_final_chunk ? &first_tok : nullptr,
+                                 vchunk.vision_count > 0 ? &vchunk : nullptr, pf.start_pos == 0, {},
+                                 0, local_mask, forced_first);
+
+        const double dt = seconds_between(t0, Clock::now());
+        req.prefill_seconds += dt;
+        req.processed_prompt_tokens += static_cast<std::uint32_t>(pf.tokens.size());
+        {
+            std::lock_guard<std::mutex> lk(stats_mu_);
+            stats_.computed_prefill_tokens += pf.tokens.size();
+            stats_.prefill_seconds += dt;
+        }
+
+        if (req.observation.prompt_progress && req.consumer_mode == OutputConsumerMode::Streaming) {
+            Event ev{};
+            ev.kind                             = Event::Kind::Progress;
+            ev.progress.total_prompt_tokens     = req.prompt_summary.prompt_tokens;
+            ev.progress.reused_prompt_tokens    = req.reused_prompt_tokens;
+            ev.progress.processed_prompt_tokens = req.processed_prompt_tokens;
+            ev.progress.elapsed_ns              = ns_between(req.prefill_start, Clock::now());
+            req.push_event(std::move(ev));
+        }
+
+        if (!pf.is_final_chunk) {
+            cache::PrefillChunkResult res{};
+            res.request_id = pf.request_id;
+            scheduler_->finish_prefill_chunk(res);
+            return;
+        }
+
+        req.first_token_time = Clock::now();
+        const TokenId toks[1] = {first_tok};
+        bool finished         = false;
+        FinishReason reason   = FinishReason::None;
+        bool enter_ctrl       = false;
+        const std::uint32_t cap = static_cast<std::uint32_t>(rt_->state().capacity());
+        const std::uint32_t rem_budget =
+            req.options.execution.requested_output_tokens > 0
+                ? std::min<std::uint32_t>(req.options.execution.requested_output_tokens,
+                                          cap - req.prompt_summary.prompt_tokens)
+                : (cap - req.prompt_summary.prompt_tokens);
+        handle_emitted_tokens(req, toks, /*is_control=*/false, rem_budget, FinishReason::OutputLimit,
+                              finished, reason, enter_ctrl);
+
+        const bool want_mtp = !finished && !enter_ctrl && use_mtp_for(req);
+        if (options_.tp_size == 2) {
+            BinWriter w;
+            w.put(pf.active_slot);
+            w.put(first_tok);
+            w.put(static_cast<int32_t>(req.prompt_summary.prompt_tokens));
+            w.put(scfg);
+            w.put(req.sampling.seed);
+            w.put(static_cast<std::uint8_t>(want_mtp ? 1 : 0));
+            send_frame(rt_->comm(), TpCmd::DraftAfterPrefill, w);
+        }
+        runner_->draft_after_prefill(pf.active_slot, first_tok,
+                                     static_cast<int32_t>(req.prompt_summary.prompt_tokens), scfg,
+                                     req.sampling.seed, want_mtp);
+
+        cache::PrefillChunkResult res{};
+        res.request_id            = pf.request_id;
+        res.first_generated_token = first_tok;
+        res.finished              = finished;
+        res.finish_reason         = reason;
+        scheduler_->finish_prefill_chunk(res);
+
+        if (finished) {
+            auto req_ptr = std::move(active_[pf.request_id]);
+            active_.erase(pf.request_id);
+            complete_request(*req_ptr, reason);
+        }
+    }
+
+    void execute_prefill_packed(const std::vector<cache::StepPlan::PrefillChunkPlan>& items) {
+        const std::size_t K = items.size();
+        if (K == 0) return;
+
+        std::vector<model::PackedPrefillRequest> preqs;
+        preqs.reserve(K);
+        std::vector<std::vector<std::uint32_t>> full_masks(K);
+        std::vector<text::CompactBitmask> r1_masks(K);
+        std::vector<RequestState*> req_ptrs(K, nullptr);
+
+        for (std::size_t i = 0; i < K; ++i) {
+            const auto& item = items[i];
+            auto& req        = *active_.at(item.request_id);
+            req_ptrs[i]      = &req;
+
+            if (!req.start_emitted) {
+                req.reused_prompt_tokens    = item.start_pos;
+                req.processed_prompt_tokens = item.start_pos;
+                req.prefill_start           = Clock::now();
+                req.start_emitted           = true;
+                if (req.consumer_mode == OutputConsumerMode::Streaming) {
+                    Event ev{};
+                    ev.kind                       = Event::Kind::Start;
+                    ev.start.prompt               = req.prompt_summary;
+                    ev.start.reused_prompt_tokens = req.reused_prompt_tokens;
+                    req.push_event(std::move(ev));
+                }
+                broadcast_reset_slot(item.active_slot, req.prompt.token_ids, item.start_pos == 0);
+                std::lock_guard<std::mutex> lk(stats_mu_);
+                stats_.total_prompt_tokens += req.prompt_summary.prompt_tokens;
+                stats_.reused_prompt_tokens += req.reused_prompt_tokens;
+            }
+            broadcast_upload_block_table(item.active_slot, item.block_table_delta,
+                                         static_cast<int32_t>(item.block_table_offset));
+
+            model::PackedPrefillRequest pr{};
+            pr.active_slot    = item.active_slot;
+            pr.tokens         = item.tokens;
+            pr.start_pos      = static_cast<int32_t>(item.start_pos);
+            pr.sampling       = to_sampling_config(req.sampling);
+            pr.seed           = req.sampling.seed;
+            pr.enable_mtp     = use_mtp_for(req);
+            pr.is_final_chunk = item.is_final_chunk;
+            pr.cold_start     = (item.start_pos == 0);
+            if (item.is_final_chunk) {
+                if (req.structured.valid() && req.structured.is_active()) {
+                    auto forced = req.structured.compute_forced_tokens(1);
+                    if (!forced.empty()) pr.known_token = forced[0];
+                }
+                if (pr.known_token < 0) {
+                    pr.local_logit_mask = build_constraint_mask(req, full_masks[i], &r1_masks[i]);
+                }
+            }
+            preqs.push_back(pr);
+        }
+
+        if (options_.tp_size == 2) {
+            BinWriter w;
+            w.put(static_cast<std::uint32_t>(K));
+            for (std::size_t i = 0; i < K; ++i) {
+                const auto& pr = preqs[i];
+                w.put(pr.active_slot);
+                w.put(pr.start_pos);
+                w.put(pr.sampling);
+                w.put(pr.seed);
+                w.put(static_cast<std::uint8_t>(pr.is_final_chunk ? 1 : 0));
+                w.put(static_cast<std::uint8_t>(pr.cold_start ? 1 : 0));
+                w.put(pr.known_token);
+                const std::uint32_t nt = static_cast<std::uint32_t>(pr.tokens.size());
+                w.put(nt);
+                w.put_bytes(pr.tokens.data(), pr.tokens.size() * sizeof(int32_t));
+                w.put_mask(r1_masks[i]);
+            }
+            send_frame(rt_->comm(), TpCmd::PrefillPacked, w);
+        }
+
+        const auto t0 = Clock::now();
+        std::vector<int32_t> first_tokens(K, -1);
+        rt_->prefill_packed_batch(preqs, first_tokens);
+        const double dt = seconds_between(t0, Clock::now());
+
+        {
+            std::lock_guard<std::mutex> lk(stats_mu_);
+            stats_.prefill_seconds += dt;
+            for (const auto& item : items) stats_.computed_prefill_tokens += item.tokens.size();
+        }
+
+        std::vector<cache::PrefillChunkResult> results(K);
+        std::vector<std::pair<std::uint64_t, FinishReason>> to_finish;
+        for (std::size_t i = 0; i < K; ++i) {
+            const auto& item = items[i];
+            auto& req        = *req_ptrs[i];
+            req.prefill_seconds += dt;
+            req.processed_prompt_tokens += static_cast<std::uint32_t>(item.tokens.size());
+            results[i].request_id = item.request_id;
+            if (!item.is_final_chunk) continue;
+
+            req.first_token_time  = Clock::now();
+            const TokenId toks[1] = {first_tokens[i]};
+            bool finished         = false;
+            FinishReason reason   = FinishReason::None;
+            bool enter_ctrl       = false;
+            const std::uint32_t cap = static_cast<std::uint32_t>(rt_->state().capacity());
+            const std::uint32_t rem_budget =
+                req.options.execution.requested_output_tokens > 0
+                    ? std::min<std::uint32_t>(req.options.execution.requested_output_tokens,
+                                              cap - req.prompt_summary.prompt_tokens)
+                    : (cap - req.prompt_summary.prompt_tokens);
+            handle_emitted_tokens(req, toks, /*is_control=*/false, rem_budget,
+                                  FinishReason::OutputLimit, finished, reason, enter_ctrl);
+
+            const bool want_mtp = !finished && !enter_ctrl && use_mtp_for(req);
+            if (options_.tp_size == 2) {
+                BinWriter w;
+                w.put(item.active_slot);
+                w.put(first_tokens[i]);
+                w.put(static_cast<int32_t>(req.prompt_summary.prompt_tokens));
+                w.put(preqs[i].sampling);
+                w.put(req.sampling.seed);
+                w.put(static_cast<std::uint8_t>(want_mtp ? 1 : 0));
+                send_frame(rt_->comm(), TpCmd::DraftAfterPrefill, w);
+            }
+            runner_->draft_after_prefill(item.active_slot, first_tokens[i],
+                                         static_cast<int32_t>(req.prompt_summary.prompt_tokens),
+                                         preqs[i].sampling, req.sampling.seed, want_mtp);
+
+            results[i].first_generated_token = first_tokens[i];
+            results[i].finished              = finished;
+            results[i].finish_reason         = reason;
+            if (finished) to_finish.emplace_back(item.request_id, reason);
+        }
+
+        scheduler_->finish_prefill_batch(results);
+        for (const auto& [rid, reason] : to_finish) {
+            auto req_ptr = std::move(active_[rid]);
+            active_.erase(rid);
+            complete_request(*req_ptr, reason);
+        }
+    }
+
+    void execute_decode_step(const std::vector<cache::StepPlan::DecodeEntry>& decode_entries) {
+        const std::size_t B = decode_entries.size();
+        if (B == 0) return;
+
+        std::vector<model::BatchDecodeEntry> entries(B);
+        std::vector<std::vector<TokenId>> lookup_drafts(B);
+        std::vector<std::vector<std::uint32_t>> full_masks(B);
+        std::vector<text::CompactBitmask> r1_masks(B);
+        std::vector<bool> is_control_step(B, false);
+
+        for (std::size_t b = 0; b < B; ++b) {
+            const auto& de = decode_entries[b];
+            auto& req      = *active_.at(de.request_id);
+            broadcast_upload_block_table(de.active_slot, de.kv_pages_delta,
+                                         static_cast<int32_t>(de.block_table_offset));
+
+            auto& e       = entries[b];
+            e.active_slot = de.active_slot;
+            e.anchor      = de.last_token;
+            e.pos0        = static_cast<int32_t>(de.pos);
+            e.sampling    = to_sampling_config(req.sampling);
+            e.seed        = req.sampling.seed;
+            e.eos_token   = dims::kTokEos;
+
+            if (req.control_cursor < req.control_queue.size()) {
+                is_control_step[b] = true;
+                e.forced_token     = req.control_queue[req.control_cursor++];
+                e.enable_mtp       = false;
+                continue;
+            }
+
+            if (req.structured.valid() && req.structured.is_active()) {
+                auto forced = req.structured.compute_forced_tokens(1);
+                if (!forced.empty()) {
+                    e.forced_token = forced[0];
+                    e.enable_mtp   = false;
+                    continue;
+                }
+            }
+
+            e.local_logit_mask = build_constraint_mask(req, full_masks[b], &r1_masks[b]);
+            if (e.local_logit_mask != nullptr) {
+                e.enable_mtp = false;
+                continue;
+            }
+
+            const auto backend = options_.speculative.backend;
+            const int32_t cap  = rt_->state().capacity();
+            const std::uint32_t max_out =
+                req.options.execution.requested_output_tokens > 0
+                    ? std::min<std::uint32_t>(req.options.execution.requested_output_tokens,
+                                              static_cast<std::uint32_t>(cap) - req.prompt_summary.prompt_tokens)
+                    : (static_cast<std::uint32_t>(cap) - req.prompt_summary.prompt_tokens);
+            const std::uint32_t emitted = static_cast<std::uint32_t>(req.generated_tokens.size());
+            const int32_t rem_out =
+                (max_out > emitted) ? static_cast<int32_t>(max_out - emitted) : 1;
+            const int32_t rem = std::min(std::max<int32_t>(0, cap - 1 - e.pos0),
+                                         std::max<int32_t>(0, rem_out - 1));
+            const int32_t max_sched_drafts = std::min(std::max<int32_t>(0, de.spec_width - 1), rem);
+
+            bool picked_lookup = false;
+            if ((backend == SpeculativeBackend::Lookup || backend == SpeculativeBackend::Auto) &&
+                req.lookup && max_sched_drafts >= 1) {
+                const int max_l = static_cast<int>(std::min<int32_t>(
+                    options_.speculative.max_lookup_drafts > 0
+                        ? static_cast<int32_t>(options_.speculative.max_lookup_drafts)
+                        : (model::kStepMaxTokens - 1),
+                    max_sched_drafts));
+                const auto ctx = scheduler_->decode_context(de);
+                std::vector<TokenId> proposal(static_cast<std::size_t>(max_l));
+                const std::size_t n_found =
+                    ctx.empty() ? 0u : static_cast<std::size_t>(req.lookup->propose(ctx, proposal));
+                if (n_found > 0 && (backend == SpeculativeBackend::Lookup || !use_mtp_for(req) ||
+                                    (req.lookup->confident() && n_found >= 4))) {
+                    lookup_drafts[b].assign(proposal.begin(), proposal.begin() + n_found);
+                    e.override_drafts = lookup_drafts[b];
+                    picked_lookup     = true;
+                }
+            }
+
+            e.enable_mtp = use_mtp_for(req);
+            if (!picked_lookup && e.enable_mtp) {
+                int32_t cap_mtp = std::min<int32_t>(max_sched_drafts, model::kMtpDrafts);
+                if (options_.speculative.max_mtp_drafts > 0) {
+                    cap_mtp = std::min<int32_t>(cap_mtp,
+                                                static_cast<int32_t>(options_.speculative.max_mtp_drafts));
+                }
+                e.max_valid_drafts = cap_mtp;
+            }
+        }
+
+        if (options_.tp_size == 2) {
+            BinWriter w;
+            w.put(static_cast<std::uint32_t>(B));
+            for (std::size_t b = 0; b < B; ++b) {
+                const auto& e = entries[b];
+                w.put(e.active_slot);
+                w.put(e.anchor);
+                w.put(e.pos0);
+                w.put(e.forced_token);
+                w.put(e.forced_count);
+                w.put(e.max_valid_drafts);
+                w.put(e.sampling);
+                w.put(e.seed);
+                w.put(static_cast<std::uint8_t>(e.enable_mtp ? 1 : 0));
+                w.put(e.eos_token);
+                const std::uint32_t no = static_cast<std::uint32_t>(e.override_drafts.size());
+                w.put(no);
+                w.put_bytes(e.override_drafts.data(), e.override_drafts.size() * sizeof(int32_t));
+                w.put_mask(r1_masks[b]);
+            }
+            send_frame(rt_->comm(), TpCmd::DecodeStep, w);
+        }
+
+        auto outs = runner_->step(entries);
+
+        std::vector<cache::DecodeStepResult> commits(B);
+        std::vector<std::pair<std::uint64_t, FinishReason>> to_finish;
+
+        std::uint64_t total_committed = 0;
+        double step_secs              = outs.empty() ? 0.0 : outs[0].seconds;
+
+        for (std::size_t b = 0; b < B; ++b) {
+            const auto& de = decode_entries[b];
+            auto& req      = *active_.at(de.request_id);
+            const auto& o  = outs[b];
+            req.decode_seconds += o.seconds;
+
+            if (o.used_mtp) {
+                req.spec_stats.backend = SpeculativeBackend::Mtp;
+                req.spec_stats.rounds += 1;
+                req.spec_stats.mtp_rounds += 1;
+                req.spec_stats.drafted_tokens += static_cast<std::uint64_t>(o.offered);
+                req.spec_stats.accepted_tokens += static_cast<std::uint64_t>(o.accepted);
+                req.spec_stats.mtp_drafted += static_cast<std::uint64_t>(o.offered);
+                req.spec_stats.mtp_accepted += static_cast<std::uint64_t>(o.accepted);
+            } else if (o.used_override) {
+                req.spec_stats.backend = SpeculativeBackend::Lookup;
+                req.spec_stats.rounds += 1;
+                req.spec_stats.lookup_rounds += 1;
+                req.spec_stats.drafted_tokens += static_cast<std::uint64_t>(o.offered);
+                req.spec_stats.accepted_tokens += static_cast<std::uint64_t>(o.accepted);
+                req.spec_stats.lookup_drafted += static_cast<std::uint64_t>(o.offered);
+                req.spec_stats.lookup_accepted += static_cast<std::uint64_t>(o.accepted);
+            } else {
+                req.spec_stats.plain_steps += 1;
+            }
+
+            const std::uint32_t cap = static_cast<std::uint32_t>(rt_->state().capacity());
+            const std::uint32_t max_out =
+                req.options.execution.requested_output_tokens > 0
+                    ? std::min<std::uint32_t>(req.options.execution.requested_output_tokens,
+                                              cap - req.prompt_summary.prompt_tokens)
+                    : (cap - req.prompt_summary.prompt_tokens);
+            const std::uint32_t emitted_so_far =
+                static_cast<std::uint32_t>(req.generated_tokens.size());
+            const std::uint32_t rem_budget =
+                (max_out > emitted_so_far) ? (max_out - emitted_so_far) : 0u;
+            const FinishReason lim_reason =
+                (req.prompt_summary.prompt_tokens + max_out >= cap) ? FinishReason::ContextCapacity
+                                                                    : FinishReason::OutputLimit;
+
+            bool finished       = false;
+            FinishReason reason = FinishReason::None;
+            bool enter_ctrl     = false;
+            auto round_toks     = o.tokens();
+            if (rem_budget > 0 && round_toks.size() > rem_budget) {
+                round_toks = round_toks.first(rem_budget);
+            }
+            handle_emitted_tokens(req, round_toks, is_control_step[b], rem_budget, lim_reason,
+                                  finished, reason, enter_ctrl);
+
+            total_committed += static_cast<std::uint64_t>(round_toks.size());
+            commits[b].request_id      = de.request_id;
+            commits[b].accepted_tokens.assign(round_toks.begin(), round_toks.end());
+            commits[b].finished        = finished;
+            commits[b].finish_reason   = reason;
+            if (finished) to_finish.emplace_back(de.request_id, reason);
+        }
+
+        auto post_ops = scheduler_->finish_decode_step(commits);
+        execute_checkpoint_ops(post_ops);
+
+        for (const auto& [rid, reason] : to_finish) {
+            auto req_ptr = std::move(active_[rid]);
+            active_.erase(rid);
+            complete_request(*req_ptr, reason);
+        }
+
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        stats_.decode_steps += 1;
+        stats_.committed_decode_tokens += total_committed;
+        stats_.decode_seconds += step_secs;
+        for (const auto& o : outs) {
+            if (o.used_mtp) {
+                stats_.mtp_rounds += 1;
+                stats_.mtp_drafted_tokens += static_cast<std::uint64_t>(o.offered);
+                stats_.mtp_accepted_tokens += static_cast<std::uint64_t>(o.accepted);
+            } else if (o.used_override) {
+                stats_.lookup_rounds += 1;
+                stats_.lookup_drafted_tokens += static_cast<std::uint64_t>(o.offered);
+                stats_.lookup_accepted_tokens += static_cast<std::uint64_t>(o.accepted);
+            }
+        }
+    }
+
+    // TP=2 Rank 1 lockstep command loop!
+    void run_tp_worker_loop() {
+        std::vector<std::uint8_t> buf;
+        model::EncodedVisionBatch r1_vision;
+
+        while (true) {
+            const TpCmd cmd = recv_frame(rt_->comm(), buf);
+            BinReader rd{buf.data(), buf.size()};
+
+            switch (cmd) {
+            case TpCmd::Shutdown:
+                return;
+
+            case TpCmd::CheckpointSave: {
+                const auto active = rd.get<int32_t>();
+                const auto ckpt   = rd.get<int32_t>();
+                rt_->state().save_checkpoint(active, ckpt, rt_->stream());
+                CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
+                break;
+            }
+            case TpCmd::CheckpointRestore: {
+                const auto ckpt   = rd.get<int32_t>();
+                const auto active = rd.get<int32_t>();
+                rt_->state().restore_checkpoint(ckpt, active, rt_->stream());
+                CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
+                break;
+            }
+            case TpCmd::ClearSlot: {
+                const auto slot = rd.get<int32_t>();
+                rt_->state().clear_active_slot(slot, rt_->stream());
+                break;
+            }
+            case TpCmd::ResetSlot: {
+                const auto slot  = rd.get<int32_t>();
+                const auto clear = rd.get<std::uint8_t>() != 0;
+                const auto n     = rd.get<std::uint32_t>();
+                std::vector<int32_t> prompt(n);
+                rd.get_bytes(prompt.data(), prompt.size() * sizeof(int32_t));
+                if (clear) rt_->state().clear_active_slot(slot, rt_->stream());
+                runner_->reset_slot(slot, prompt);
+                break;
+            }
+            case TpCmd::UploadBlockTable: {
+                const auto slot       = rd.get<int32_t>();
+                const auto start_page = rd.get<int32_t>();
+                const auto n          = rd.get<std::uint32_t>();
+                std::vector<int32_t> pages(n);
+                rd.get_bytes(pages.data(), pages.size() * sizeof(int32_t));
+                rt_->state().upload_block_table(slot, pages, start_page, rt_->stream());
+                break;
+            }
+            case TpCmd::EncodeVision: {
+                const auto min_pos = rd.get<int32_t>();
+                const auto ni      = rd.get<std::uint32_t>();
+                std::vector<model::VisionImageInput> imgs(ni);
+                for (std::uint32_t i = 0; i < ni; ++i) {
+                    imgs[i].grid_h       = rd.get<int32_t>();
+                    imgs[i].grid_w       = rd.get<int32_t>();
+                    imgs[i].token_offset = rd.get<int32_t>();
+                    imgs[i].token_count  = rd.get<int32_t>();
+                }
+                rt_->encode_vision(imgs, min_pos, r1_vision);
+                break;
+            }
+            case TpCmd::PrefillChunk: {
+                const auto slot       = rd.get<int32_t>();
+                const auto start_pos  = rd.get<int32_t>();
+                const bool is_final   = rd.get<std::uint8_t>() != 0;
+                const bool cold_start = rd.get<std::uint8_t>() != 0;
+                const auto forced     = rd.get<int32_t>();
+                const auto scfg       = rd.get<kernels::SamplingConfig>();
+                const auto seed       = rd.get<std::uint64_t>();
+                const auto nt         = rd.get<std::uint32_t>();
+                std::vector<int32_t> toks(nt);
+                rd.get_bytes(toks.data(), toks.size() * sizeof(int32_t));
+                const auto nv = rd.get<std::uint32_t>();
+                model::VisionChunkInput vc{};
+                std::vector<int32_t> vpos(nv);
+                if (nv > 0) {
+                    const auto emb_off = rd.get<std::int64_t>();
+                    rd.get_bytes(vpos.data(), vpos.size() * sizeof(int32_t));
+                    vc.vision_embeds    = r1_vision.embeds + emb_off;
+                    vc.vision_chunk_pos = vpos.data();
+                    vc.vision_count     = static_cast<int32_t>(nv);
+                }
+                const auto cm = rd.get_mask();
+                std::vector<std::uint32_t> local_mask;
+                const std::uint32_t* mask_ptr = nullptr;
+                if (cm.mode != text::CompactBitmask::Mode::Unconstrained) {
+                    local_mask.assign(mask_words_, 0u);
+                    cm.decode_into(local_mask.data(), v_local_);
+                    mask_ptr = local_mask.data();
+                }
+                int32_t dummy_tok = forced;
+                rt_->prefill_paged_chunk(slot, toks, start_pos, {}, is_final, &scfg, seed,
+                                         is_final ? &dummy_tok : nullptr,
+                                         vc.vision_count > 0 ? &vc : nullptr, cold_start, {}, 0,
+                                         mask_ptr, forced);
+                break;
+            }
+            case TpCmd::PrefillPacked: {
+                const auto K = rd.get<std::uint32_t>();
+                std::vector<model::PackedPrefillRequest> preqs(K);
+                std::vector<std::vector<int32_t>> tok_vecs(K);
+                std::vector<std::vector<std::uint32_t>> masks(K);
+                for (std::uint32_t i = 0; i < K; ++i) {
+                    auto& pr          = preqs[i];
+                    pr.active_slot    = rd.get<int32_t>();
+                    pr.start_pos      = rd.get<int32_t>();
+                    pr.sampling       = rd.get<kernels::SamplingConfig>();
+                    pr.seed           = rd.get<std::uint64_t>();
+                    pr.is_final_chunk = rd.get<std::uint8_t>() != 0;
+                    pr.cold_start     = rd.get<std::uint8_t>() != 0;
+                    pr.known_token    = rd.get<int32_t>();
+                    const auto nt     = rd.get<std::uint32_t>();
+                    tok_vecs[i].resize(nt);
+                    rd.get_bytes(tok_vecs[i].data(), tok_vecs[i].size() * sizeof(int32_t));
+                    pr.tokens     = tok_vecs[i];
+                    const auto cm = rd.get_mask();
+                    if (cm.mode != text::CompactBitmask::Mode::Unconstrained) {
+                        masks[i].assign(mask_words_, 0u);
+                        cm.decode_into(masks[i].data(), v_local_);
+                        pr.local_logit_mask = masks[i].data();
+                    }
+                }
+                std::vector<int32_t> out_toks(K, -1);
+                rt_->prefill_packed_batch(preqs, out_toks);
+                break;
+            }
+            case TpCmd::DraftAfterPrefill: {
+                const auto slot       = rd.get<int32_t>();
+                const auto first_tok  = rd.get<int32_t>();
+                const auto prompt_len = rd.get<int32_t>();
+                const auto scfg       = rd.get<kernels::SamplingConfig>();
+                const auto seed       = rd.get<std::uint64_t>();
+                const bool want_mtp   = rd.get<std::uint8_t>() != 0;
+                runner_->draft_after_prefill(slot, first_tok, prompt_len, scfg, seed, want_mtp);
+                break;
+            }
+            case TpCmd::DecodeStep: {
+                const auto B = rd.get<std::uint32_t>();
+                std::vector<model::BatchDecodeEntry> entries(B);
+                std::vector<std::vector<int32_t>> overrides(B);
+                std::vector<std::vector<std::uint32_t>> masks(B);
+                for (std::uint32_t b = 0; b < B; ++b) {
+                    auto& e            = entries[b];
+                    e.active_slot      = rd.get<int32_t>();
+                    e.anchor           = rd.get<int32_t>();
+                    e.pos0             = rd.get<int32_t>();
+                    e.forced_token     = rd.get<int32_t>();
+                    e.forced_count     = rd.get<int32_t>();
+                    e.max_valid_drafts = rd.get<int32_t>();
+                    e.sampling         = rd.get<kernels::SamplingConfig>();
+                    e.seed             = rd.get<std::uint64_t>();
+                    e.enable_mtp       = rd.get<std::uint8_t>() != 0;
+                    e.eos_token        = rd.get<int32_t>();
+                    const auto no      = rd.get<std::uint32_t>();
+                    overrides[b].resize(no);
+                    rd.get_bytes(overrides[b].data(), overrides[b].size() * sizeof(int32_t));
+                    e.override_drafts = overrides[b];
+                    const auto cm     = rd.get_mask();
+                    if (cm.mode != text::CompactBitmask::Mode::Unconstrained) {
+                        masks[b].assign(mask_words_, 0u);
+                        cm.decode_into(masks[b].data(), v_local_);
+                        e.local_logit_mask = masks[b].data();
+                    }
+                }
+                (void)runner_->step(entries);
+                break;
+            }
+            }
+        }
+    }
+
+    EngineOptions options_;
+    std::size_t device_total_bytes_   = 0;
+    std::size_t device_free_at_start_ = 0;
+    std::size_t v_local_              = 0;
+    std::size_t mask_words_           = 0;
+    LoadSummary load_summary_;
+
+    std::unique_ptr<text::Frontend> frontend_;
+    std::unique_ptr<model::ModelRuntime> rt_;
+    std::unique_ptr<model::BatchStepRunner> runner_;
+
+    std::unique_ptr<cache::KvBlockAllocator> kv_alloc_;
+    std::unique_ptr<cache::GdnCheckpointPool> gdp_pool_;
+    std::unique_ptr<cache::DFlashTipCache> tip_cache_;
+    std::unique_ptr<cache::ActiveSlotPool> slot_pool_;
+    std::unique_ptr<cache::RadixTree> radix_tree_;
+    std::unique_ptr<cache::Scheduler> scheduler_;
+
+    std::mutex queue_mu_;
+    std::condition_variable queue_cv_;
+    std::deque<std::shared_ptr<RequestState>> pending_;
+    std::unordered_map<std::uint64_t, std::shared_ptr<RequestState>> active_;
+    std::uint64_t next_req_id_ = 1;
+
+    mutable std::mutex stats_mu_;
+    RuntimeStats stats_;
+
+    std::mutex rng_mu_;
+    std::mt19937_64 rng_{std::random_device{}()};
+
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> failed_{false};
+    std::thread worker_;
+};
+
+// -----------------------------------------------------------------------------
+// Engine public facade
+// -----------------------------------------------------------------------------
+Engine::Engine(EngineOptions options) : impl_(std::make_shared<Impl>(std::move(options))) {}
+Engine::~Engine()                             = default;
+Engine::Engine(Engine&&) noexcept             = default;
+Engine& Engine::operator=(Engine&&) noexcept  = default;
+
+PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
+    return impl_->prepare(std::move(input), control);
+}
+PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
+                                      bool allow_prefix_reuse) const {
+    return impl_->prepare_tokens(std::move(token_ids), allow_prefix_reuse);
+}
+std::vector<TokenId> Engine::tokenize_text(std::string_view text) const {
+    return impl_->tokenize_text(text);
+}
+std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control) const {
+    return impl_->count_tokens(std::move(input), control);
+}
+ModelSamplingDefaults Engine::sampling_defaults() const { return impl_->sampling_defaults(); }
+
+GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
+                                OutputConsumerMode consumer_mode,
+                                GenerationObservationOptions observation,
+                                std::chrono::steady_clock::time_point pending_deadline) {
+    return impl_->submit(std::move(prompt), std::move(options), consumer_mode, observation,
+                         pending_deadline);
+}
+
+GenerationResult Engine::generate(PreparedPrompt prompt, RequestOptions options, OutputSink* sink,
+                                  const CancellationView& cancellation) {
+    const OutputConsumerMode mode =
+        sink ? OutputConsumerMode::Streaming : OutputConsumerMode::Aggregate;
+    auto h = submit(std::move(prompt), std::move(options), mode);
+    return h.wait(sink, cancellation);
+}
+
+const EngineOptions& Engine::options() const { return impl_->options(); }
+LoadSummary Engine::load_summary() const { return impl_->load_summary(); }
+MemorySummary Engine::memory_summary() const { return impl_->memory_summary(); }
+RuntimeStats Engine::runtime_stats() const { return impl_->runtime_stats(); }
+bool Engine::is_available() const { return impl_->is_available(); }
+bool Engine::has_failed() const { return impl_->has_failed(); }
+void Engine::request_stop() {
+    if (impl_) impl_->request_stop();
+}
+void Engine::reset_memory_peaks() noexcept {}
+void Engine::note_prepare_begin() const noexcept {}
+void Engine::note_prepare_end() const noexcept {}
+
+}  // namespace chonkengine

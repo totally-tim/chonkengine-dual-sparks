@@ -1,0 +1,168 @@
+#pragma once
+
+// NoPE DSA Sparse MQA + Per-Token FP8 Lightning Indexer kernels for Mistral 5 Nano:
+//   - 8 trunk DSA layers (fp8_ds_mla KV cache: 528 B/tok/layer) + 1 MTP DSA layer (BF16 KV: 1024 B/tok)
+//   - 16 Q heads (8/rank at TP=2), 1 MQA KV head (replicated), head_dim = 256, scale = 1/16, NoPE
+//   - Per-token FP8 indexer: 4 heads x 128, LayerNorm on q_input (3072) and k (128), topk = 2048
+//   - 64-token paged KV and indexer caches (matching RadixTree page size = 64).
+
+#include "core/model_dims.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace chonkengine::comm { struct TopKPair; }
+
+namespace chonkengine::kernels {
+
+inline constexpr std::int32_t kDsaPageTokens = 64;
+
+enum class DsaKvFormat : std::int32_t {
+    Fp8  = 0,  // native fp8_ds_mla: 528 B/tok ([K_e4m3(256) | V_e4m3(256) | 4x FP32 UE8M0 scales])
+    BF16 = 1,  // full precision: 1024 B/tok ([K_bf16(512) | V_bf16(512)])
+};
+
+struct DsaKvCache {
+    DsaKvFormat format          = DsaKvFormat::Fp8;
+    std::int32_t num_pages      = 0;
+    std::int32_t capacity_tokens = 0;  // num_pages * 64
+    void* k                     = nullptr;  // [pages][64][256] E4M3 or BF16
+    void* v                     = nullptr;  // [pages][64][256] E4M3 or BF16
+    float* k_scale              = nullptr;  // [pages][64][2] FP32 (Fp8 only)
+    float* v_scale              = nullptr;  // [pages][64][2] FP32 (Fp8 only)
+};
+
+// Paged per-token FP8 indexer key cache (132 B/tok/layer):
+//   k_fp8   [pages][64][128] E4M3FN
+//   k_scale [pages][64]      FP32 UE8M0 power-of-two scale
+struct DsaIndexerCache {
+    std::int32_t num_pages = 0;
+    std::uint8_t* k_fp8    = nullptr;
+    float* k_scale         = nullptr;
+};
+
+std::size_t dsa_kv_bytes_per_token(DsaKvFormat format);
+std::size_t dsa_kv_layer_bytes(DsaKvFormat format, std::int32_t num_pages);
+DsaKvCache dsa_kv_cache_bind(DsaKvFormat format, void* base, std::size_t bytes,
+                             std::int32_t num_pages);
+
+std::size_t dsa_indexer_cache_bytes(std::int32_t num_pages);
+DsaIndexerCache dsa_indexer_cache_bind(void* base, std::size_t bytes, std::int32_t num_pages);
+
+// -----------------------------------------------------------------------------
+// Packed multi-sequence descriptor for prefill.
+// -----------------------------------------------------------------------------
+inline constexpr std::int32_t kDsaMaxPackedSeqs = 32;
+
+struct DsaPackedSeqDesc {
+    std::int32_t offset             = 0;
+    std::int32_t length             = 0;
+    std::int32_t start_pos          = 0;
+    const std::int32_t* block_table = nullptr;
+};
+
+struct DsaPackedSeqTable {
+    DsaPackedSeqDesc seqs[kDsaMaxPackedSeqs];
+    std::int32_t num_seqs = 0;
+};
+
+// -----------------------------------------------------------------------------
+// 1. LayerNorm(3072, eps=1e-6) for indexer q_input_norm.
+// -----------------------------------------------------------------------------
+void dsa_layernorm_3072(const __nv_bfloat16* x, const float* weight, const float* bias,
+                        std::int32_t T, __nv_bfloat16* out, cudaStream_t stream);
+
+// -----------------------------------------------------------------------------
+// 2. KV append (from qkv [T][q_dim + 256 + 256]).
+// -----------------------------------------------------------------------------
+void dsa_kv_append(const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_dim,
+                   const std::int32_t* positions, std::int32_t T, cudaStream_t stream,
+                   const std::int32_t* block_table = nullptr);
+
+void dsa_kv_append_batched(const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_dim,
+                           const std::int32_t* positions, const std::int32_t* block_tables,
+                           std::int32_t max_pages_per_seq, std::int32_t B, std::int32_t T_per_seq,
+                           cudaStream_t stream);
+
+void dsa_kv_append_packed(const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_dim,
+                          const std::int32_t* positions, const DsaPackedSeqTable& table,
+                          cudaStream_t stream);
+
+// -----------------------------------------------------------------------------
+// 3. Indexer prepare (quantize Q + scale weights + LayerNorm K + FP8 quant + paged write).
+// -----------------------------------------------------------------------------
+void dsa_indexer_prepare(const __nv_bfloat16* q_bf16, const __nv_bfloat16* kw_bf16,
+                         const float* k_norm_w, const float* k_norm_b,
+                         const std::int32_t* positions, std::int32_t T,
+                         const DsaIndexerCache& cache, std::uint8_t* q_fp8_out,
+                         float* w_eff_out, cudaStream_t stream,
+                         const std::int32_t* block_table = nullptr);
+
+void dsa_indexer_prepare_batched(const __nv_bfloat16* q_bf16, const __nv_bfloat16* kw_bf16,
+                                 const float* k_norm_w, const float* k_norm_b,
+                                 const std::int32_t* positions, const std::int32_t* block_tables,
+                                 std::int32_t max_pages_per_seq, std::int32_t B,
+                                 std::int32_t T_per_seq, const DsaIndexerCache& cache,
+                                 std::uint8_t* q_fp8_out, float* w_eff_out, cudaStream_t stream);
+
+void dsa_indexer_prepare_packed(const __nv_bfloat16* q_bf16, const __nv_bfloat16* kw_bf16,
+                                const float* k_norm_w, const float* k_norm_b,
+                                const std::int32_t* positions, const DsaPackedSeqTable& table,
+                                const DsaIndexerCache& cache, std::uint8_t* q_fp8_out,
+                                float* w_eff_out, cudaStream_t stream);
+
+// -----------------------------------------------------------------------------
+// 4. Indexer scoring + exact top-2048 selection (single, batched, packed, & TP=2 split).
+// -----------------------------------------------------------------------------
+std::size_t dsa_indexer_workspace_bytes(std::int32_t max_tokens, std::int32_t max_context);
+
+void dsa_indexer_score_topk(const std::uint8_t* q_fp8, const float* w_eff,
+                            const DsaIndexerCache& cache, const std::int32_t* positions,
+                            std::int32_t T, std::int32_t max_keys, void* workspace,
+                            std::size_t workspace_bytes, std::int32_t* selected_out,
+                            std::int32_t* counts_out, cudaStream_t stream,
+                            const std::int32_t* block_table = nullptr);
+
+void dsa_indexer_score_topk_batched(const std::uint8_t* q_fp8, const float* w_eff,
+                                    const DsaIndexerCache& cache, const std::int32_t* positions,
+                                    const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
+                                    std::int32_t B, std::int32_t T_per_seq, std::int32_t max_keys,
+                                    void* workspace, std::size_t workspace_bytes,
+                                    std::int32_t* selected_out, std::int32_t* counts_out,
+                                    cudaStream_t stream);
+
+void dsa_indexer_score_topk_packed(const std::uint8_t* q_fp8, const float* w_eff,
+                                   const DsaIndexerCache& cache, const std::int32_t* positions,
+                                   const DsaPackedSeqTable& table, std::int32_t max_keys,
+                                   void* workspace, std::size_t workspace_bytes,
+                                   std::int32_t* selected_out, std::int32_t* counts_out,
+                                   cudaStream_t stream);
+
+// -----------------------------------------------------------------------------
+// 5. Sparse MQA Attention (H = 16 / tp, KV = 1, D = 256, scale = 1/16, NoPE).
+// -----------------------------------------------------------------------------
+std::size_t dsa_attention_workspace_bytes(std::int32_t max_tokens, std::int32_t tp = 1);
+
+void dsa_attention(const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_heads,
+                   const std::int32_t* positions, const std::int32_t* selected,
+                   const std::int32_t* counts, std::int32_t T, void* workspace,
+                   std::size_t workspace_bytes, __nv_bfloat16* out, cudaStream_t stream,
+                   const std::int32_t* block_table = nullptr);
+
+void dsa_attention_batched(const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_heads,
+                           const std::int32_t* positions, const std::int32_t* selected,
+                           const std::int32_t* counts, const std::int32_t* block_tables,
+                           std::int32_t max_pages_per_seq, std::int32_t B, std::int32_t T_per_seq,
+                           void* workspace, std::size_t workspace_bytes, __nv_bfloat16* out,
+                           cudaStream_t stream);
+
+void dsa_attention_packed(const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_heads,
+                          const std::int32_t* positions, const std::int32_t* selected,
+                          const std::int32_t* counts, const DsaPackedSeqTable& table,
+                          void* workspace, std::size_t workspace_bytes, __nv_bfloat16* out,
+                          cudaStream_t stream);
+
+}  // namespace chonkengine::kernels

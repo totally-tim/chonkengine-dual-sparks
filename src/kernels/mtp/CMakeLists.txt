@@ -1,0 +1,6 @@
+add_library(chonkengine_kernels_mtp STATIC
+  mtp.cu
+)
+chonkengine_internal_includes(chonkengine_kernels_mtp)
+chonkengine_cuda_target(chonkengine_kernels_mtp)
+target_link_libraries(chonkengine_kernels_mtp PUBLIC chonkengine_core CUDA::cudart)

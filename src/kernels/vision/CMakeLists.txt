@@ -1,0 +1,6 @@
+add_library(chonkengine_kernels_vision STATIC
+  vision.cu
+)
+chonkengine_cuda_target(chonkengine_kernels_vision)
+chonkengine_internal_includes(chonkengine_kernels_vision)
+target_link_libraries(chonkengine_kernels_vision PUBLIC chonkengine_core CUDA::cudart CUDA::cublasLt)

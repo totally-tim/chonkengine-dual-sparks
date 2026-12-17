@@ -1,0 +1,7 @@
+add_library(chonkengine_kernels_moe STATIC
+  moe_decode.cu
+  moe_prefill.cu
+)
+chonkengine_internal_includes(chonkengine_kernels_moe)
+chonkengine_cuda_target(chonkengine_kernels_moe)
+target_link_libraries(chonkengine_kernels_moe PUBLIC chonkengine_core chonkengine_kernels_linear CUDA::cudart)

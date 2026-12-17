@@ -1,0 +1,63 @@
+chonkengine-dual-sparks
+A C++20/CUDA superkernel inference engine for Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)
+running TP=2 across two NVIDIA DGX Spark systems (GB10, sm_121a) over RoCEv2, plus single-GPU
+Blackwell (sm_121a / sm_120a).
+
+chonkengine-dual-sparks is derived from totally-tim/qwengine-dual-sparks and satellitedown/qwengine,
+which are in turn derived in part from fngine, ingine, Cinference, and NInfer. Files copied or
+adapted from those projects carry a header noting their origin. The Apache License, Version 2.0
+text is retained unchanged in LICENSE.
+
+qwengine-dual-sparks
+https://github.com/totally-tim/qwengine-dual-sparks
+Distributed under the Apache License, Version 2.0.
+
+qwengine
+https://github.com/satellitedown/qwengine
+Distributed under the Apache License, Version 2.0.
+
+fngine
+https://github.com/satellitedown/fngine
+Distributed under the Apache License, Version 2.0.
+
+ingine
+https://github.com/satellitedown/ingine-batch
+https://github.com/satellitedown/inkling-2-mini-abliterated-ingine
+Distributed under the Apache License, Version 2.0.
+
+Cinference
+https://github.com/satellitedown/cinference
+Distributed under the Apache License, Version 2.0.
+
+NInfer (by Neroued and its contributors)
+https://github.com/Neroued/ninfer
+Distributed under the Apache License, Version 2.0.
+
+Modifications by chonkengine-dual-sparks: retargeted to Mistral 5 Nano
+(mistralai/NemoChonk-Nano-95B-A7B-Preview): 40 decoder blocks (72 sublayers), hidden size 3072,
+3-stream wide residual connections, 32 Gated DeltaProduct (GDP, num_householder=3) layers and
+8 NoPE DSA sparse MQA layers with per-token FP8 lightning indexers and native fp8_ds_mla KV cache,
+28 shortcut latent MoE layers (512 MXFP4 routed experts, top-10 normalized sigmoid routing with
+score-space load-balancing bias, clamped squared-ReLU activation, 768-dim latent bottleneck),
+4 dense clamped squared-ReLU FFNs, OCP MXFP8 block-32 UE8M0 + native Blackwell W4A8/W8A8 MMA
+kernels, built-in 3-token MTP speculative decoding + prompt lookup, Tekken v15 tokenizer and
+Mistral v15 wire protocol (reasoning effort low/high/max, tool calls, json_schema/json_object),
+and 30-layer Pixtral vision encoder with TP=2 sharding and chunked text/image overlap.
+
+Vendored dependencies retain their original copyright and license notices:
+- cpp-httplib: third_party/cpp-httplib/LICENSE
+  Copyright (c) 2017 yhirose; MIT License.
+- nlohmann/json: third_party/nlohmann/LICENSE.MIT
+  Copyright (c) 2013-2025 Niels Lohmann; MIT License.
+- spdlog: third_party/spdlog/LICENSE
+  Copyright (c) 2016 - present, Gabi Melman and spdlog contributors; MIT License.
+  Its bundled fmt code also retains its own copyright and license notices.
+- stb_image: third_party/stb/LICENSE
+  Copyright (c) 2017 Sean Barrett; MIT License or public domain (Unlicense).
+- utf8proc: third_party/utf8proc/LICENSE.md
+  Includes the original Public Software Group and subsequent contributor
+  notices, along with the Unicode data notices reproduced in that file.
+
+No model weights are included in this source distribution. The Mistral 5 Nano
+(mistralai/NemoChonk-Nano-95B-A7B-Preview) weights carry their own Mistral 5 Ecosystem
+Open-Weight License and notices.

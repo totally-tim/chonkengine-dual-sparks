@@ -1,0 +1,11 @@
+/build/
+/build-*/
+/.tools
+/.venv
+/.cuda-toolkit
+/models
+/.run
+/tools/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
