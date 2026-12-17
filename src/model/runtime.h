@@ -89,7 +89,10 @@ struct PackedPrefillRequest {
 
 class ModelRuntime {
 public:
-    explicit ModelRuntime(const RuntimeOptions& options);
+    // The serving engine sizes its pools after weights and workspace are resident.
+    // Standalone profiling uses StateOptions defaults or caller-supplied counts.
+    using PoolSizer = void (*)(StateOptions&, comm::RdmaTransport*);
+    explicit ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools = nullptr);
     ~ModelRuntime();
     ModelRuntime(const ModelRuntime&)            = delete;
     ModelRuntime& operator=(const ModelRuntime&) = delete;

@@ -5,6 +5,7 @@
 #include "kernels/common/math.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
+#include "kernels/dsa/dsa_load.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -93,7 +94,7 @@ __global__ __launch_bounds__(384) void dsa_layernorm_3072_kernel(
     __nv_bfloat16 ob[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) ob[i] = __float2bfloat16_rn(v[i] * inv_std * wf[i] + bf[i]);
-    *reinterpret_cast<uint4*>(out + t * dims::kHidden + col) = *reinterpret_cast<const uint4*>(ob);
+    *reinterpret_cast<uint4*>(out + t * dims::kHidden + col) = pack_dsa_vector<uint4>(ob);
 }
 
 // -----------------------------------------------------------------------------
@@ -148,7 +149,7 @@ __device__ __forceinline__ void write_kv_row(
     std::uint8_t* dst_codes = static_cast<std::uint8_t*>(part == 0 ? cache.k : cache.v);
     float* dst_scales       = (part == 0) ? cache.k_scale : cache.v_scale;
     *reinterpret_cast<std::uint32_t*>(dst_codes + slot * kD + grp * 128 + lane * 4) =
-        *reinterpret_cast<const std::uint32_t*>(q4);
+        pack_dsa_vector<std::uint32_t>(q4);
     if (lane == 0) {
         dst_scales[slot * 2 + grp] = sc;
     }
@@ -166,7 +167,7 @@ __global__ __launch_bounds__(128) void dsa_kv_append_kernel(
 
     const std::int32_t logical_page = p / kDsaPageTokens;
     const std::int32_t page_off     = p % kDsaPageTokens;
-    const std::int32_t phys_page    = block_table ? block_table[logical_page] : logical_page;
+    const std::int32_t phys_page    = block_table ? pdl_coherent(block_table)[logical_page] : logical_page;
     if (phys_page < 0) return;
     const std::int32_t qkv_ld       = q_dim + 2 * kD;
     const __nv_bfloat16* row        = pdl_coherent(qkv) + static_cast<std::int64_t>(t) * qkv_ld;
@@ -188,7 +189,7 @@ __global__ __launch_bounds__(128) void dsa_kv_append_batched_kernel(
     const std::int32_t logical_page = p / kDsaPageTokens;
     const std::int32_t page_off     = p % kDsaPageTokens;
     const std::int32_t phys_page    =
-        block_tables[static_cast<std::int64_t>(b) * max_pages_per_seq + logical_page];
+        pdl_coherent(block_tables)[static_cast<std::int64_t>(b) * max_pages_per_seq + logical_page];
     if (phys_page < 0) return;
     const std::int32_t qkv_ld = q_dim + 2 * kD;
     const __nv_bfloat16* row  = pdl_coherent(qkv) + static_cast<std::int64_t>(t) * qkv_ld;

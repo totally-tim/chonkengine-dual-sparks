@@ -1,16 +1,16 @@
 // NoPE DSA Sparse MQA Attention superkernel for Mistral 5 Nano:
 //   H = 16 (TP=1) or 8 (TP=2) Q heads, KV = 1 MQA head, D = 256, scale = 1/16, NoPE.
 //   Supports native fp8_ds_mla KV cache (528 B/tok) AND BF16 KV cache (1024 B/tok).
-//   1 CTA = 8 warps = 8 Q heads sharing ONE loaded MQA K[256] + V[256] row in SMEM (8x KV reuse!),
+//   1 CTA = 8 warps = 8 Q heads sharing double-buffered groups of four MQA KV rows,
 //   with Split-K + exact FP32 online-softmax LSE merge for high SM occupancy at small T!
 
 #include "kernels/dsa/dsa.h"
 
 #include "core/device.h"
 #include "kernels/common/math.h"
-#include "kernels/common/mx_mma.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
+#include "kernels/dsa/dsa_load.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -44,29 +44,75 @@ int choose_splits(std::int32_t T, std::int32_t q_heads) noexcept {
     return 1;
 }
 
-// Load one K[256] and V[256] row from paged DsaKvCache into SMEM s_k[256] and s_v[256] (FP32)
-// cooperatively across 256 threads (1 thread = 1 K element + 1 V element!).
-__device__ __forceinline__ void load_kv_to_smem(
-    const DsaKvCache& cache, std::int32_t phys_page, std::int32_t page_off,
-    float* s_k, float* s_v, int tid) {
-    const std::int64_t slot = static_cast<std::int64_t>(phys_page) * kDsaPageTokens + page_off;
-    if (cache.format == DsaKvFormat::BF16) {
-        const __nv_bfloat16* kp = static_cast<const __nv_bfloat16*>(cache.k) + slot * kD;
-        const __nv_bfloat16* vp = static_cast<const __nv_bfloat16*>(cache.v) + slot * kD;
-        s_k[tid] = __bfloat162float(kp[tid]);
-        s_v[tid] = __bfloat162float(vp[tid]);
-    } else {
-        const int grp           = tid >> 7;  // 0 for [0..127], 1 for [128..255]
-        const std::uint8_t* kp  = static_cast<const std::uint8_t*>(cache.k) + slot * kD;
-        const std::uint8_t* vp  = static_cast<const std::uint8_t*>(cache.v) + slot * kD;
-        const float ks          = cache.k_scale[slot * 2 + grp];
-        const float vs          = cache.v_scale[slot * 2 + grp];
-        // Decode single E4M3 byte via native cvt.rn.f16x2.e4m3x2 (low byte).
-        const std::uint32_t kf2 = mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(kp[tid]));
-        const std::uint32_t vf2 = mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(vp[tid]));
-        s_k[tid] = __half2float(*reinterpret_cast<const __half*>(&kf2)) * ks;
-        s_v[tid] = __half2float(*reinterpret_cast<const __half*>(&vf2)) * vs;
+constexpr int kKeysPerTile = 4;
+constexpr int kVectors = kD / 4;
+static_assert(kVectors * kKeysPerTile == 256);
+
+struct AttentionTile {
+    float4 k[kKeysPerTile][kVectors];
+    float4 v[kKeysPerTile][kVectors];
+    int valid[kKeysPerTile];
+};
+
+// A loader warp writes consecutive float4s, while a head reads every other
+// float4. Swap adjacent vectors in odd 128-byte segments to spread both accesses
+// across all banks in each eight-lane transaction.
+__device__ __forceinline__ int smem_col(int col) { return col ^ ((col >> 3) & 1); }
+
+// Keep the next tile's raw loads in flight while consuming the current tile.
+struct PendingKv {
+    uint2 k, v;
+    float ks, vs;
+    bool valid;
+};
+
+__device__ __forceinline__ float4 decode_kv(uint2 raw, float scale, bool bf16) {
+    if (bf16) {
+        const auto a = __bfloat1622float2(load_vec<__nv_bfloat162>(&raw.x));
+        const auto b = __bfloat1622float2(load_vec<__nv_bfloat162>(&raw.y));
+        return make_float4(a.x, a.y, b.x, b.y);
     }
+    const auto v = decode_e4m3x4(raw.x);
+    return make_float4(v.x * scale, v.y * scale, v.z * scale, v.w * scale);
+}
+
+// Two warps per key, one per 128-element FP8 scale group.
+__device__ __forceinline__ PendingKv fetch_kv(const DsaKvCache& cache, const int* sel,
+                                              const int* bt, int n_keys, int first,
+                                              int end, int tid) {
+    const int ki = first + tid / kVectors;
+    if (ki >= end) return {};
+    const int pos = sel ? sel[ki] : ki;
+    if (pos < 0 || pos >= n_keys) return {};
+    const int lp = pos / kDsaPageTokens;
+    const int pp = bt ? bt[lp] : lp;
+    if (pp < 0 || pp >= cache.num_pages) return {};
+
+    const int col = tid % kVectors;
+    const auto slot = static_cast<std::int64_t>(pp) * kDsaPageTokens + pos % kDsaPageTokens;
+    const auto offset = slot * kD + col * 4;
+    PendingKv raw{};
+    raw.valid = true;
+    if (cache.format == DsaKvFormat::BF16) {
+        raw.k = load_vec<uint2>(static_cast<const __nv_bfloat16*>(cache.k) + offset);
+        raw.v = load_vec<uint2>(static_cast<const __nv_bfloat16*>(cache.v) + offset);
+    } else {
+        const auto group = slot * 2 + col / 32;
+        raw.ks  = cache.k_scale[group];
+        raw.vs  = cache.v_scale[group];
+        raw.k.x = load_vec<unsigned>(static_cast<const std::uint8_t*>(cache.k) + offset);
+        raw.v.x = load_vec<unsigned>(static_cast<const std::uint8_t*>(cache.v) + offset);
+    }
+    return raw;
+}
+
+__device__ __forceinline__ void stage_kv(AttentionTile& tile, PendingKv raw, bool bf16, int tid) {
+    const int row = tid / kVectors;
+    const int col = tid % kVectors;
+    if (col == 0) tile.valid[row] = raw.valid;
+    if (!raw.valid) return;
+    tile.k[row][smem_col(col)] = decode_kv(raw.k, raw.ks, bf16);
+    tile.v[row][smem_col(col)] = decode_kv(raw.v, raw.vs, bf16);
 }
 
 // -----------------------------------------------------------------------------
@@ -123,41 +169,59 @@ __global__ __launch_bounds__(256) void dsa_attention_kernel(
     float l_sum    = 0.0f;
 
     const int seq_id = Batched ? (t / T_per_seq) : 0;
-    const std::int32_t* bt =
-        block_tables ? (Batched ? block_tables + static_cast<std::int64_t>(seq_id) * max_pages_per_seq
-                                : block_tables)
-                     : nullptr;
-    const std::int32_t* sel_row = is_sparse ? (pdl_coherent(selected) + static_cast<std::int64_t>(t) * kTopK) : nullptr;
+    const auto* bt = block_tables ? pdl_coherent(block_tables) +
+                                       static_cast<std::int64_t>(seq_id) * max_pages_per_seq
+                                  : nullptr;
+    const auto* sel = is_sparse ? pdl_coherent(selected) + static_cast<std::int64_t>(t) * kTopK
+                                : nullptr;
+    cache.k = pdl_coherent(cache.k);
+    cache.v = pdl_coherent(cache.v);
+    cache.k_scale = pdl_coherent(cache.k_scale);
+    cache.v_scale = pdl_coherent(cache.v_scale);
 
-    __shared__ float s_k[kD];
-    __shared__ float s_v[kD];
-
-    for (std::int32_t ki = k_begin; ki < k_end; ++ki) {
-        const std::int32_t key_pos = is_sparse ? sel_row[ki] : ki;
-        if (key_pos < 0 || key_pos >= n_keys) continue;
-        const std::int32_t lp = key_pos / kDsaPageTokens;
-        const std::int32_t po = key_pos % kDsaPageTokens;
-        const std::int32_t pp = bt ? bt[lp] : lp;
-
-        load_kv_to_smem(cache, pp, po, s_k, s_v, tid);
+    __shared__ AttentionTile tiles[2];
+    int bank = 0;
+    const bool bf16 = cache.format == DsaKvFormat::BF16;
+    if (k_begin < k_end) {
+        stage_kv(tiles[0], fetch_kv(cache, sel, bt, n_keys, k_begin, k_end, tid), bf16, tid);
+    }
+    for (int first = k_begin; first < k_end; first += kKeysPerTile) {
+        // All warps have finished reading the opposite bank before it can be
+        // reused. This same barrier publishes the current bank to every head.
         __syncthreads();
+        const int next = first + kKeysPerTile;
+        const auto pending = fetch_kv(cache, sel, bt, n_keys, next, k_end, tid);
 
-        float qk = 0.0f;
-        const float* kp = s_k + lane * 8;
+        const AttentionTile& tile = tiles[bank];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) qk = fmaf(q_reg[i], kp[i], qk);
-        qk = warp_sum(qk) * kScaleLog2;
-
-        const float new_m  = fmaxf(m_max, qk);
-        const float alpha  = (m_max == -CUDART_INF_F) ? 0.0f : exp2f(m_max - new_m);
-        const float p_wt   = exp2f(qk - new_m);
-        l_sum              = l_sum * alpha + p_wt;
-        m_max              = new_m;
-
-        const float* vp = s_v + lane * 8;
+        for (int j = 0; j < kKeysPerTile; ++j) {
+            if (!tile.valid[j]) continue;
+            float qk = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) o_acc[i] = fmaf(p_wt, vp[i], o_acc[i] * alpha);
-        __syncthreads();
+            for (int i = 0; i < 2; ++i) {
+                const float4 k = tile.k[j][smem_col(lane * 2 + i)];
+                qk = fmaf(q_reg[4 * i],     k.x, qk);
+                qk = fmaf(q_reg[4 * i + 1], k.y, qk);
+                qk = fmaf(q_reg[4 * i + 2], k.z, qk);
+                qk = fmaf(q_reg[4 * i + 3], k.w, qk);
+            }
+            qk = warp_sum(qk) * kScaleLog2;
+            const float new_m = fmaxf(m_max, qk);
+            const float alpha = (m_max == -CUDART_INF_F) ? 0.0f : exp2f(m_max - new_m);
+            const float p_wt  = exp2f(qk - new_m);
+            l_sum             = l_sum * alpha + p_wt;
+            m_max             = new_m;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float4 v = tile.v[j][smem_col(lane * 2 + i)];
+                o_acc[4 * i]     = fmaf(p_wt, v.x, o_acc[4 * i] * alpha);
+                o_acc[4 * i + 1] = fmaf(p_wt, v.y, o_acc[4 * i + 1] * alpha);
+                o_acc[4 * i + 2] = fmaf(p_wt, v.z, o_acc[4 * i + 2] * alpha);
+                o_acc[4 * i + 3] = fmaf(p_wt, v.w, o_acc[4 * i + 3] * alpha);
+            }
+        }
+        bank ^= 1;
+        if (next < k_end) stage_kv(tiles[bank], pending, bf16, tid);
     }
 
     if constexpr (DirectOut) {
@@ -166,7 +230,7 @@ __global__ __launch_bounds__(256) void dsa_attention_kernel(
 #pragma unroll
         for (int i = 0; i < 8; ++i) ob[i] = __float2bfloat16_rn(o_acc[i] * inv_l);
         *reinterpret_cast<uint4*>(out + (static_cast<std::int64_t>(t) * q_heads + h) * kD + lane * 8) =
-            *reinterpret_cast<const uint4*>(ob);
+            pack_dsa_vector<uint4>(ob);
     } else {
         const std::int64_t th     = static_cast<std::int64_t>(t) * q_heads + h;
         const std::int64_t sp_idx = th * splits + split_id;

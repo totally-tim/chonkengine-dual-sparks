@@ -11,6 +11,7 @@
 #include "comm/rdma_transport.h"
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "engine/pool_sizing.h"
 #include "engine/speculation.h"
 #include "engine/vision_sideband.h"
 #include "model/batch_step_runner.h"
@@ -214,57 +215,45 @@ TpCmd recv_frame(comm::RdmaTransport* comm, std::vector<std::uint8_t>& out) {
     return static_cast<TpCmd>(hdr.cmd);
 }
 
-// Compute effective per-request KV/GDP auto-sizing from free device memory.
-void autosize_pools(const EngineOptions& opts, std::size_t weights_and_ws_bytes,
-                    std::size_t free_bytes, std::int32_t& out_kv_pages,
-                    std::int32_t& out_gdp_ckpts) {
-    const std::int32_t max_ctx_pages = static_cast<std::int32_t>((opts.max_context + 63u) / 64u);
-    if (opts.kv_cache_pages > 0 && opts.gdp_checkpoint_slots > 0) {
-        out_kv_pages  = static_cast<std::int32_t>(opts.kv_cache_pages);
-        out_gdp_ckpts = static_cast<std::int32_t>(opts.gdp_checkpoint_slots);
-        return;
+void autosize_pools(model::StateOptions& state, comm::RdmaTransport* tp) {
+    // Derive marginal costs from the actual aligned state layout, including
+    // the MTP cache only when it was loaded. Zero pages means a full context.
+    auto unit = state;
+    unit.kv_pages = 1;
+    unit.gdp_ckpt_slots = 0;
+    const auto one = model::ModelState::device_bytes(unit);
+    unit.kv_pages = 2;
+    const auto page_bytes = model::ModelState::device_bytes(unit) - one;
+    const auto slot_bytes = kernels::gdp_checkpoint_pool_bytes(1, state.tp_size);
+    const auto ctx_pages = (static_cast<std::size_t>(state.max_context) + kernels::kDsaPageTokens - 1) /
+                           kernels::kDsaPageTokens;
+    std::size_t free = 0, total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    const engine::PoolOffer local{
+        {ctx_pages, one - page_bytes, page_bytes, slot_bytes,
+         static_cast<std::uint64_t>(state.kv_pages), static_cast<std::uint64_t>(state.gdp_ckpt_slots)},
+        free, total};
+    auto peer = local;
+    if (tp) {
+        // Both ranks must use the same physical page and checkpoint ranges.
+        // Complete the exchange before validating, so either side can fail cleanly.
+        if (tp->rank() == 0) tp->send_control(&local, sizeof(local));
+        tp->recv_control(&peer, sizeof(peer));
+        if (tp->rank() != 0) tp->send_control(&local, sizeof(local));
     }
-
-    const std::size_t headroom = std::size_t{8} << 30;  // keep 8 GiB system headroom
-    const std::size_t avail =
-        (free_bytes > weights_and_ws_bytes + headroom)
-            ? (free_bytes - weights_and_ws_bytes - headroom)
-            : (std::size_t{2} << 30);
-
-    // Bytes per 64-token KV page across 8 trunk DSA + 1 MTP DSA + 9 FP8 indexers.
-    const std::size_t bytes_per_page =
-        static_cast<std::size_t>(dims::kDsaLayers) *
-            ((opts.kv_cache == KvCacheStorage::Fp8 ? 528u : 1024u) + 132u) * 64u +
-        (1024u + 132u) * 64u;  // MTP layer always BF16 KV + FP8 indexer
-    // Bytes per BF16 GDP checkpoint slot (32 GDP layers).
-    const std::size_t bytes_per_ckpt =
-        static_cast<std::size_t>(dims::kGdpLayers) *
-        (static_cast<std::size_t>(kernels::gdp_dims::heads(opts.tp_size)) * 64u * 128u * 2u +
-         static_cast<std::size_t>(kernels::gdp_dims::conv_channels(opts.tp_size)) * 3u * 2u);
-
-    // Target KV pool = at least max_context pages (or up to 60% of available memory).
-    if (opts.kv_cache_pages > 0) {
-        out_kv_pages = static_cast<std::int32_t>(opts.kv_cache_pages);
-    } else {
-        const std::size_t max_fit = (avail * 60u / 100u) / std::max<std::size_t>(1u, bytes_per_page);
-        out_kv_pages = static_cast<std::int32_t>(
-            std::max<std::size_t>(std::min<std::size_t>(max_ctx_pages, max_fit),
-                                  std::min<std::size_t>(256u, max_fit)));
-        // If we have plenty of memory (DGX Spark 121 GiB!), allow extra pages for concurrent prefix cache!
-        if (max_fit > static_cast<std::size_t>(max_ctx_pages)) {
-            out_kv_pages = static_cast<std::int32_t>(
-                std::min<std::size_t>(max_fit, static_cast<std::size_t>(max_ctx_pages) * 2u));
-        }
+    const auto plan = engine::plan_pools(local, peer);
+    state.kv_pages = plan.pages;
+    state.gdp_ckpt_slots = plan.checkpoints;
+    const auto state_bytes = model::ModelState::device_bytes(state);
+    if (state_bytes != local.layout.fixed_bytes + page_bytes * plan.pages + slot_bytes * plan.checkpoints) {
+        throw std::logic_error("Cache layout differs from the computed pool plan");
     }
-
-    const std::size_t kv_used = static_cast<std::size_t>(out_kv_pages) * bytes_per_page;
-    const std::size_t rem     = (avail > kv_used) ? (avail - kv_used) : 0u;
-    if (opts.gdp_checkpoint_slots > 0) {
-        out_gdp_ckpts = static_cast<std::int32_t>(opts.gdp_checkpoint_slots);
-    } else {
-        const std::size_t fit_ckpts = rem / std::max<std::size_t>(1u, bytes_per_ckpt);
-        out_gdp_ckpts = static_cast<std::int32_t>(std::min<std::size_t>(fit_ckpts, 1024u));
-    }
+    constexpr double gib = engine::kGiB;
+    spdlog::info("Rank {} pools: free {:.2f}/{:.2f} GiB after weights and workspace, "
+                 "headroom {:.0f} GiB, shared budget {:.2f} GiB, {} KV pages, {} GDP slots, "
+                 "state {:.2f} GiB", tp ? tp->rank() : 0, free / gib, total / gib,
+                 engine::pool_headroom(total) / gib, std::min(local.budget(), peer.budget()) / gib,
+                 plan.pages, plan.checkpoints, state_bytes / gib);
 }
 
 }  // namespace
@@ -455,12 +444,12 @@ public:
         frontend_ = std::make_unique<text::Frontend>(
             text::Frontend::load(options_.model_dir, text::FrontendOptions{options_.max_context}));
 
-        // Estimate weights + workspace footprint before auto-sizing KV + GDP checkpoint pools.
-        const std::size_t est_weights =
-            (options_.tp_size == 2) ? (std::size_t{31} << 30) : (std::size_t{60} << 30);
-        std::int32_t kv_pages   = 0;
-        std::int32_t gdp_ckpts  = 0;
-        autosize_pools(options_, est_weights, device_free_at_start_, kv_pages, gdp_ckpts);
+        constexpr auto max_i32 = std::numeric_limits<std::int32_t>::max();
+        if (options_.max_context > max_i32 - kernels::kDsaPageTokens + 1 ||
+            options_.kv_cache_pages > max_i32 / kernels::kDsaPageTokens ||
+            options_.gdp_checkpoint_slots > max_i32) {
+            throw std::invalid_argument("Context or cache capacity exceeds the supported index range");
+        }
 
         model::RuntimeOptions ropt{};
         ropt.model_dir      = options_.model_dir;
@@ -484,13 +473,19 @@ public:
         ropt.tp_gid_index   = options_.tp_gid_index;
         ropt.max_running    = std::clamp<int32_t>(static_cast<int32_t>(options_.max_running_requests),
                                                   1, model::kMaxBatchSeqs);
-        ropt.kv_pages       = kv_pages;
-        ropt.gdp_ckpt_slots = gdp_ckpts;
+        ropt.kv_pages       = static_cast<int32_t>(options_.kv_cache_pages);
+        ropt.gdp_ckpt_slots = static_cast<int32_t>(options_.gdp_checkpoint_slots);
         ropt.enable_vision  = options_.enable_vision;
 
-        rt_     = std::make_unique<model::ModelRuntime>(ropt);
+        rt_     = std::make_unique<model::ModelRuntime>(ropt, autosize_pools);
         runner_ = std::make_unique<model::BatchStepRunner>(*rt_, options_.use_cuda_graph);
         runner_->warmup_graphs();
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const auto reserve = engine::pool_headroom(total);
+        spdlog::log(free < reserve ? spdlog::level::warn : spdlog::level::info,
+                    "Rank {} after graph warmup: {:.2f} GiB free (target >= {:.0f} GiB)",
+                    ropt.tp_rank, double(free) / engine::kGiB, double(reserve) / engine::kGiB);
 
         // Cache + scheduler live on rank 0 (and standalone TP=1).
         if (options_.tp_rank == 0) {
