@@ -32,22 +32,47 @@ Two opt-in flags quantize the remaining unscaled BF16 projections to OCP MXFP8 o
 - `--fp8-lm-head`: quantize `output.weight` (`lm_head`) to OCP MXFP8.
 - `--dense bf16`: validation mode keeping all dense weights in BF16.
 
-## Measured Performance (Dual NVIDIA DGX Spark GB10, CUDA 13.0.88)
+## Measured Performance & Quality (Dual NVIDIA DGX Spark GB10 + RTX PRO 6000 Blackwell)
 
-Measured directly on two NVIDIA DGX Sparks (`sm_121a`, 121 GiB unified memory each, connected via dual-rail ConnectX-7 RoCEv2, `chonkengine-profile` with 1,024-token prompt and `chonkengine-serve` live HTTP):
+### Live Dual-Spark TP=2 Serving Speed (`--ctx 1048576` + Pixtral-30L Vision, CUDA 13.0.88)
 
-| Configuration | TP | Batch | Step Latency | Throughput | Notes |
-|---|---:|---:|---:|---:|---|
-| Checkpoint-exact BF16 GDP/head, no MTP | 1 | 1 | 38.38 ms | **26.05 tok/s** | 55.1 GB VRAM, 8.6 s load |
-| Checkpoint-exact BF16 GDP/head, 3-tok MTP | 1 | 1 | 74.58 ms | **48.61 tok/s** | 3.62 tok/step |
-| `--fp8-gdp --fp8-lm-head`, no MTP | 1 | 1 | 26.26 ms | **38.08 tok/s** | 52.4 GB VRAM, 6.4 s load |
-| Checkpoint-exact BF16 GDP/head, no MTP | 2 | 1 | 21.18 ms | **47.21 tok/s** | **1.81x TP=2 scaling**, 3.5 s load |
-| Checkpoint-exact BF16 GDP/head, 3-tok MTP | 2 | 1 | 40.11 ms | **90.38 tok/s** | **1.86x TP=2 scaling**, 3.62 tok/step |
-| `--fp8-gdp --fp8-lm-head`, no MTP | 2 | 1 | 15.58 ms | **64.19 tok/s** | 26.4 GB weights/rank, 3.4 s load |
-| `--fp8-gdp --fp8-lm-head`, 3-tok MTP | 2 | 1 | 29.91 ms | **90–104 tok/s** | 23.0 ms T=4 trunk + 6.9 ms graphed 3-tok MTP |
-| `--fp8-gdp --fp8-lm-head`, no MTP | 2 | 4 | 21.77 ms | **183.75 tok/s** | 45.94 tok/s/user, prefill 1,889 tok/s |
-| `--fp8-gdp --fp8-lm-head`, no MTP | 2 | 8 | 31.48 ms | **254.12 tok/s** | 31.76 tok/s/user, prefill 1,979 tok/s |
-| Live HTTP `chonkengine-serve` (`--ctx 1048576`) | 2 | 1 | — | **91.2 tok/s** | 2.1M KV pool + 1,024 GDP ckpts + Pixtral-30L (47.3 GiB/rank, 6.1 s boot) |
+Measured live over HTTP (`chonkengine-serve`) on two NVIDIA DGX Sparks (`sm_121a`, 121 GiB unified memory each, dual-rail ConnectX-7 RoCEv2, 47 GiB/rank total VRAM including 2.1M KV pool + 1,024 GDP checkpoints + 30-layer Pixtral vision, ~4–6 s boot) on real multi-domain prompts (Python coding, technical prose, step-by-step math):
+
+| Serving Config (`--ctx 1048576`, `kv=fp8_ds_mla`) | `B=1` `t=0.0` | `B=1` `t=1.0, min_p=0.005` | `B=4` `t=1.0` | `B=8` `t=1.0` |
+|---|---:|---:|---:|---:|
+| Checkpoint-exact BF16 GDP/head, MTP-3 | 60.3 tok/s | 61.0 tok/s | 133.0 (33.3/user) | 163.0 (20.4/user) |
+| `--fp8-gdp` only, MTP-3 | 71.4 tok/s | 72.8 tok/s | 148.6 (37.2/user) | 169.4 (21.2/user) |
+| `--fp8-lm-head` only, MTP-3 | 76.4 tok/s | 77.1 tok/s | 154.9 (38.7/user) | 170.2 (21.3/user) |
+| `--fp8-gdp --fp8-lm-head`, no MTP (`--spec none`) | 65.1 tok/s | 67.0 tok/s | 166.3 (41.6/user) | **249.8 (31.2/user)** |
+| `--fp8-gdp --fp8-lm-head`, MTP-1 | 86.8 tok/s | 89.1 tok/s | **184.6 (46.2/user)** | 243.5 (30.4/user) |
+| `--fp8-gdp --fp8-lm-head`, MTP-2 | 83.4 tok/s | 95.8 tok/s | 165.9 (41.5/user) | 222.2 (27.8/user) |
+| `--fp8-gdp --fp8-lm-head`, MTP-3 | 88.0 tok/s | 91.8 tok/s | 159.3 (39.8/user) | 176.6 (22.1/user) |
+| **`--fp8-gdp --fp8-lm-head --spec auto` (Recommended)** | **88.1 tok/s** | **97.5 tok/s** | **183.2 (45.8/user)** | **247.6 (31.0/user)** |
+
+`--spec auto` adapts MTP depth by concurrency and temperature (`B <= 2, temp > 0` → 2 drafts; `B <= 2, greedy` → 3 drafts; `B >= 3` → 1 draft, keeping the MTP KV cache contiguous).
+
+Peak microbenchmark throughput (`chonkengine-profile`, 1,024-token prompt, `--fp8-gdp --fp8-lm-head`, TP=2):
+- **Plain `B=1` `T=1` (`--no-mtp`)**: **69.70 tok/s** (`14.35 ms/step`, prefill `1,452 tok/s`).
+- **`B=1` MTP-3**: **155.65 tok/s** (`24.25 ms/step`: `18.09 ms` T=4 verify trunk + `6.17 ms` CUDA-graphed 3-tok MTP).
+- **`B=4` MTP-3**: **276.71 tok/s** (`69.18 tok/s/user`, `41.92 ms/step`, prefill `1,902 tok/s`).
+- **`B=8` MTP-3**: **456.99 tok/s** (`57.12 tok/s/user`, `50.77 ms/step`, prefill `1,978 tok/s`).
+
+### Quality & Logit Fidelity Evaluation (`scripts/quality_eval.py`, 4× RTX PRO 6000 Blackwell, `--ctx 131072`)
+
+Evaluated across **174 multi-domain tasks** (50 CoT math including competition problems, 30 unit-tested Python pass@1, 30 STEM/logic, 20 forced/auto tool calling, 20 strict `json_schema`, 12 long-context 4K–48K Sparse DSA needles, 12 Pixtral vision) plus **80 `reasoning_effort=high` math+Python tasks**, alongside exact 299-row teacher-forced logit KL/Perplexity vs `--dense bf16 --kv bf16`:
+
+| Precision / Spec Mode | `effort=low` (174 tasks) | `effort=high` (80 math+code) | Perplexity (ref `4.587`) | Mean KL vs BF16 Ref | Top-1 Match |
+|---|---:|---:|---:|---:|---:|
+| `--dense bf16 --kv bf16 --spec none` (Reference) | 173/174 (**99.43%**) | 80/80 (**100.0%**) | 4.5873 | 0.0000 | 100.00% |
+| Default BF16 GDP/head + `--kv bf16 --spec mtp` | 173/174 (**99.43%**) | — | 4.5216 | 0.0163 | 95.65% |
+| Default BF16 GDP/head + `--kv fp8 --spec mtp` | 173/174 (**99.43%**) | — | 4.4663 | 0.0236 | 94.98% |
+| `--fp8-gdp` only + `--kv fp8 --spec mtp` | 173/174 (**99.43%**) | 80/80 (**100.0%**) | 4.5322 | 0.0234 | 94.98% |
+| `--fp8-lm-head` only + `--kv fp8 --spec mtp` | 174/174 (**100.0%**) | — | 4.4654 | 0.0245 | 93.65% |
+| **`--fp8-gdp --fp8-lm-head` + `--kv fp8 --spec mtp` (greedy)** | **173/174 (99.43%)** | **80/80 (100.0%)** | **4.5535** | **0.0245** | **93.65%** |
+| **`--fp8-gdp --fp8-lm-head` + MTP (`temp=1.0, min_p=0.005`, unseeded)** | **174/174 (100.0%)** | — | — | — | — |
+| `--fp8-gdp --fp8-lm-head` + no MTP (`temp=1.0, min_p=0.005`, unseeded) | 174/174 (**100.0%**) | — | — | — | — |
+
+Every configuration scored **12/12 (100%)** on 4K–48K Sparse DSA needle retrieval, **12/12 (100%)** on Pixtral vision, **20/20 (100%)** on tool calling, and **20/20 (100%)** on strict `json_schema`. Quantizing both GDP and `lm_head` to OCP MXFP8 adds only `+0.0010` Mean KL over checkpoint-native BF16 GDP/head while increasing live dual-Spark throughput by **+60% at `B=1`** (`61.0 → 97.5 tok/s`) and **+52% at `B=8`** (`163.0 → 247.6 tok/s`).
 
 ## Quick Start
 

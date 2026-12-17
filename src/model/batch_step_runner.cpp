@@ -660,10 +660,14 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_graph(int32_t B_bucket, i
 void BatchStepRunner::warmup_graphs() {
     if (!use_graphs_) return;
     const int32_t dense_k = std::min(dims::kIndexerTopK, rt_.state().capacity());
-    // Capture hot single-user decode (1, 1) and 3-token MTP verify (1, 4) + MTP draft graphs up front.
+    // Capture hot single-user decode (1,1), MTP-2 (1,3), MTP-3 (1,4), and MTP draft graphs up front.
     (void)get_or_capture_graph(1, 1, dense_k);
     if (rt_.has_mtp()) {
+        (void)get_or_capture_graph(1, 3, dense_k);
         (void)get_or_capture_graph(1, kMtpDrafts + 1, dense_k);
+        for (int32_t c = 1; c <= 3; ++c) {
+            (void)get_or_capture_mtp_graph(c, 2, dense_k);
+        }
         for (int32_t c = 1; c <= kMtpDrafts + 1; ++c) {
             (void)get_or_capture_mtp_graph(c, kMtpDrafts, dense_k);
         }

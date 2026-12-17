@@ -1192,7 +1192,11 @@ private:
 
         const bool want_mtp   = !finished && !enter_ctrl && use_mtp_for(req);
         const int32_t end_len = static_cast<int32_t>(pf.start_pos + pf.tokens.size());
-        const int32_t m_dep   = static_cast<int32_t>(options_.speculative.max_mtp_drafts);
+        int32_t m_dep         = static_cast<int32_t>(options_.speculative.max_mtp_drafts);
+        if (options_.speculative.backend == SpeculativeBackend::Auto) {
+            const int32_t auto_cap = (scfg.temperature > 0.0f) ? 2 : 3;
+            m_dep = (m_dep > 0) ? std::min(m_dep, auto_cap) : auto_cap;
+        }
         if (options_.tp_size == 2) {
             BinWriter w;
             w.put(pf.active_slot);
@@ -1345,7 +1349,11 @@ private:
 
             const bool want_mtp   = !finished && !enter_ctrl && use_mtp_for(req);
             const int32_t end_len = static_cast<int32_t>(item.start_pos + item.tokens.size());
-            const int32_t m_dep   = static_cast<int32_t>(options_.speculative.max_mtp_drafts);
+            int32_t m_dep         = static_cast<int32_t>(options_.speculative.max_mtp_drafts);
+            if (options_.speculative.backend == SpeculativeBackend::Auto) {
+                const int32_t auto_cap = (K >= 3) ? 1 : ((preqs[i].sampling.temperature > 0.0f) ? 2 : 3);
+                m_dep = (m_dep > 0) ? std::min(m_dep, auto_cap) : auto_cap;
+            }
             if (options_.tp_size == 2) {
                 BinWriter w;
                 w.put(item.active_slot);
@@ -1460,6 +1468,15 @@ private:
                 if (options_.speculative.max_mtp_drafts > 0) {
                     cap_mtp = std::min<int32_t>(cap_mtp,
                                                 static_cast<int32_t>(options_.speculative.max_mtp_drafts));
+                }
+                // Adaptive batch- & temperature-aware MTP depth under `--spec auto`:
+                //   - B >= 3: 1 draft maximizes throughput (~185 tok/s @ B=4, ~244 tok/s @ B=8)
+                //     while keeping the MTP KV cache contiguous.
+                //   - B <= 2, temp > 0: 2 drafts maximizes single-user speed (~96 tok/s @ temp=1.0).
+                //   - B <= 2, greedy: 3 drafts (~88-92 tok/s).
+                if (backend == SpeculativeBackend::Auto) {
+                    const int32_t auto_cap = (B >= 3) ? 1 : ((e.sampling.temperature > 0.0f) ? 2 : 3);
+                    cap_mtp = std::min<int32_t>(cap_mtp, auto_cap);
                 }
                 e.max_valid_drafts = cap_mtp;
             }
