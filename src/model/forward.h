@@ -33,7 +33,7 @@ struct StepIo {
     const std::int32_t* positions     = nullptr;  // device [T]
     std::int32_t active_slot          = 0;
     bool cold_start                   = false;
-    std::int32_t last_position        = 0;        // host bound for prefill indexer max_keys
+    std::int32_t last_position        = -1;       // host upper-bound pos for DSA indexer max_keys (<0 => capacity)
     const std::int32_t* block_table   = nullptr;  // device [max_pages_per_seq] (null => identity)
 
     // Batched decode / verify fields (B > 1 when batched == true):
@@ -89,16 +89,19 @@ public:
                  const kernels::HeadTiles* tiles = nullptr);
 
     // Run one built-in MTP step (mtp_layers.0):
-    //   tokens [T] + prev_hidden [T][3072] at `positions` -> post-mtp_norm hidden in ws.mtp_hid [T][3072].
-    //   Caller projects ws.mtp_hid via lm_head() to get draft logits and feeds ws.mtp_hid to next MTP depth!
+    //   tokens [T] + prev_hidden [T][3072] at `positions` -> post-mtp_norm hidden in ws.mtp_hid.
+    //   - cache_only: only populate MTP KV + indexer K cache (prompt warmup; skips attn+MoE!).
+    //   - last_row_only: populate KV + indexer K for all T rows, then run attn+MoE+final_norm ONLY
+    //     on row T-1 into ws.mtp_hid[0] (Depth 0 multi-token commit!).
     void run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev_hidden,
                       const std::int32_t* positions, std::int32_t T,
                       const std::int32_t* block_table, std::int32_t max_keys,
                       bool batched, std::int32_t B, std::int32_t T_per_seq,
                       const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
-                      cudaStream_t s);
+                      cudaStream_t s, bool cache_only = false, bool last_row_only = false);
 
 private:
+    std::uint32_t pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept;
     void dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
     void dense_bf16(const __nv_bfloat16* x, std::int32_t T, const kernels::Bf16Weight& w,
@@ -119,8 +122,9 @@ private:
                         bool overlap, cudaStream_t s);
 
     ForwardContext ctx_{};
-    cudaEvent_t fork_ev_ = nullptr;
-    cudaEvent_t join_ev_ = nullptr;
+    cudaEvent_t fork_ev_           = nullptr;
+    cudaEvent_t join_ev_           = nullptr;
+    std::uint32_t large_ar_toggle_ = 0;
 };
 
 }  // namespace chonkengine::model

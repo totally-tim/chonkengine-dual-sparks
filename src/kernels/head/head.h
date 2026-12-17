@@ -64,7 +64,7 @@ struct SamplingTokenFilter {
 // sampling and acceptance kernels increment it for every token they emit.
 struct SamplingConfig {
     float temperature          = 0.0f; // <= 0 => greedy argmax
-    std::int32_t top_k         = 20;   // contract [1,20]; <=0 or >=20 keeps 20 candidates
+    std::int32_t top_k         = 32;   // contract [1,32]; <=0 or >=32 keeps 32 candidates
     float top_p                = 1.0f; // >= 1 => disabled
     float min_p                = 0.0f; // <= 0 => disabled
     float presence_penalty     = 0.0f;
@@ -110,7 +110,7 @@ void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
 
 // The truncated distribution a draft token was drawn from (token ids, descending probability).
 // n == 0: the draft is a fixed choice (an argmax or a looked-up token), a one-hot proposal.
-inline constexpr std::int32_t kDraftSupport = 20;
+inline constexpr std::int32_t kDraftSupport = 32;
 struct alignas(16) DraftDistribution {
     std::int32_t n = 0;
     std::int32_t ids[kDraftSupport] = {};

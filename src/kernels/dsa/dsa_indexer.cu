@@ -137,18 +137,19 @@ __global__ __launch_bounds__(160) void dsa_indexer_prepare_kernel(
     pdl_wait();
     pdl_trigger();
     const int t          = static_cast<int>(blockIdx.x);
-    const int warp       = static_cast<int>(threadIdx.x) >> 5;
+    const int warp       = (q_bf16 == nullptr) ? kIdxH : (static_cast<int>(threadIdx.x) >> 5);
     const int lane       = static_cast<int>(threadIdx.x) & 31;
     const std::int32_t p = pdl_coherent(positions)[t];
     const std::int32_t lp = p >= 0 ? (p / kDsaPageTokens) : -1;
     const std::int32_t po = p >= 0 ? (p % kDsaPageTokens) : 0;
     const std::int32_t pp = (lp >= 0) ? (block_table ? block_table[lp] : lp) : -1;
 
-    indexer_prepare_one(pdl_coherent(q_bf16) + static_cast<std::int64_t>(t) * (kIdxH * kIdxD),
+    indexer_prepare_one(q_bf16 ? (pdl_coherent(q_bf16) + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
                         pdl_coherent(kw_bf16) + static_cast<std::int64_t>(t) * kKwLd,
                         k_norm_w, k_norm_b, pp, po, cache,
-                        q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD),
-                        w_eff_out + static_cast<std::int64_t>(t) * kIdxH, warp, lane);
+                        q_fp8_out ? (q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
+                        w_eff_out ? (w_eff_out + static_cast<std::int64_t>(t) * kIdxH) : nullptr,
+                        warp, lane);
 }
 
 __global__ __launch_bounds__(160) void dsa_indexer_prepare_batched_kernel(
@@ -161,7 +162,7 @@ __global__ __launch_bounds__(160) void dsa_indexer_prepare_batched_kernel(
     pdl_trigger();
     const int t          = static_cast<int>(blockIdx.x);
     const int b          = t / T_per_seq;
-    const int warp       = static_cast<int>(threadIdx.x) >> 5;
+    const int warp       = (q_bf16 == nullptr) ? kIdxH : (static_cast<int>(threadIdx.x) >> 5);
     const int lane       = static_cast<int>(threadIdx.x) & 31;
     const std::int32_t p = pdl_coherent(positions)[t];
     const std::int32_t lp = p >= 0 ? (p / kDsaPageTokens) : -1;
@@ -169,11 +170,12 @@ __global__ __launch_bounds__(160) void dsa_indexer_prepare_batched_kernel(
     const std::int32_t pp =
         (lp >= 0) ? block_tables[static_cast<std::int64_t>(b) * max_pages_per_seq + lp] : -1;
 
-    indexer_prepare_one(pdl_coherent(q_bf16) + static_cast<std::int64_t>(t) * (kIdxH * kIdxD),
+    indexer_prepare_one(q_bf16 ? (pdl_coherent(q_bf16) + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
                         pdl_coherent(kw_bf16) + static_cast<std::int64_t>(t) * kKwLd,
                         k_norm_w, k_norm_b, pp, po, cache,
-                        q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD),
-                        w_eff_out + static_cast<std::int64_t>(t) * kIdxH, warp, lane);
+                        q_fp8_out ? (q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
+                        w_eff_out ? (w_eff_out + static_cast<std::int64_t>(t) * kIdxH) : nullptr,
+                        warp, lane);
 }
 
 __global__ __launch_bounds__(160) void dsa_indexer_prepare_packed_kernel(
@@ -190,13 +192,14 @@ __global__ __launch_bounds__(160) void dsa_indexer_prepare_packed_kernel(
     const std::int32_t lp    = p >= 0 ? (p / kDsaPageTokens) : -1;
     const std::int32_t po    = p >= 0 ? (p % kDsaPageTokens) : 0;
     const std::int32_t pp    = (lp >= 0) ? (d.block_table ? d.block_table[lp] : lp) : -1;
+    const int warp           = (q_bf16 == nullptr) ? kIdxH : (static_cast<int>(threadIdx.x) >> 5);
 
-    indexer_prepare_one(q_bf16 + static_cast<std::int64_t>(t) * (kIdxH * kIdxD),
+    indexer_prepare_one(q_bf16 ? (q_bf16 + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
                         kw_bf16 + static_cast<std::int64_t>(t) * kKwLd,
                         k_norm_w, k_norm_b, pp, po, cache,
-                        q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD),
-                        w_eff_out + static_cast<std::int64_t>(t) * kIdxH,
-                        static_cast<int>(threadIdx.x) >> 5, static_cast<int>(threadIdx.x) & 31);
+                        q_fp8_out ? (q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
+                        w_eff_out ? (w_eff_out + static_cast<std::int64_t>(t) * kIdxH) : nullptr,
+                        warp, static_cast<int>(threadIdx.x) & 31);
 }
 
 // -----------------------------------------------------------------------------
@@ -395,9 +398,10 @@ void dsa_indexer_prepare(const __nv_bfloat16* q_bf16, const __nv_bfloat16* kw_bf
                          float* w_eff_out, cudaStream_t stream,
                          const std::int32_t* block_table) {
     if (T <= 0) return;
-    CUDA_CHECK(pdl_launch(dsa_indexer_prepare_kernel, dim3(static_cast<unsigned int>(T)), dim3(160),
-                          0, stream, q_bf16, kw_bf16, k_norm_w, k_norm_b, positions, block_table,
-                          cache, q_fp8_out, w_eff_out));
+    const unsigned int threads = (q_bf16 == nullptr) ? 32u : 160u;
+    CUDA_CHECK(pdl_launch(dsa_indexer_prepare_kernel, dim3(static_cast<unsigned int>(T)),
+                          dim3(threads), 0, stream, q_bf16, kw_bf16, k_norm_w, k_norm_b, positions,
+                          block_table, cache, q_fp8_out, w_eff_out));
 }
 
 void dsa_indexer_prepare_batched(const __nv_bfloat16* q_bf16, const __nv_bfloat16* kw_bf16,
@@ -407,8 +411,9 @@ void dsa_indexer_prepare_batched(const __nv_bfloat16* q_bf16, const __nv_bfloat1
                                  std::int32_t T_per_seq, const DsaIndexerCache& cache,
                                  std::uint8_t* q_fp8_out, float* w_eff_out, cudaStream_t stream) {
     if (B <= 0 || T_per_seq <= 0) return;
+    const unsigned int threads = (q_bf16 == nullptr) ? 32u : 160u;
     CUDA_CHECK(pdl_launch(dsa_indexer_prepare_batched_kernel,
-                          dim3(static_cast<unsigned int>(B * T_per_seq)), dim3(160), 0, stream,
+                          dim3(static_cast<unsigned int>(B * T_per_seq)), dim3(threads), 0, stream,
                           q_bf16, kw_bf16, k_norm_w, k_norm_b, positions, block_tables,
                           max_pages_per_seq, T_per_seq, cache, q_fp8_out, w_eff_out));
 }
@@ -423,7 +428,8 @@ void dsa_indexer_prepare_packed(const __nv_bfloat16* q_bf16, const __nv_bfloat16
     for (int i = 0; i < table.num_seqs; ++i) max_len = std::max(max_len, table.seqs[i].length);
     if (max_len <= 0) return;
     const dim3 grid(static_cast<unsigned int>(max_len), static_cast<unsigned int>(table.num_seqs));
-    dsa_indexer_prepare_packed_kernel<<<grid, 160, 0, stream>>>(
+    const unsigned int threads = (q_bf16 == nullptr) ? 32u : 160u;
+    dsa_indexer_prepare_packed_kernel<<<grid, threads, 0, stream>>>(
         q_bf16, kw_bf16, k_norm_w, k_norm_b, positions, table, cache, q_fp8_out, w_eff_out);
     CUDA_CHECK(cudaGetLastError());
 }

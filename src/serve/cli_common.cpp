@@ -169,8 +169,8 @@ bool parse_sampling_flag(std::string_view arg, const RequireValue& value,
 void validate_engine_options(const EngineOptions& options) {
     if (options.model_dir.empty()) throw std::invalid_argument("--model-dir is required");
     if (options.max_context == 0) throw std::invalid_argument("--ctx must be positive");
-    if (options.prefill_chunk == 0 || options.prefill_chunk % 8 != 0) {
-        throw std::invalid_argument("--prefill-chunk must be a positive multiple of 8");
+    if (options.prefill_chunk == 0 || options.prefill_chunk % 8 != 0 || options.prefill_chunk > 2048) {
+        throw std::invalid_argument("--prefill-chunk must be a positive multiple of 8 and <= 2048");
     }
     if (options.read_threads < 1 || options.read_threads > 64) {
         throw std::invalid_argument("--read-threads must be in [1,64]");

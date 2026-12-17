@@ -60,8 +60,16 @@ public:
     BatchStepRunner(const BatchStepRunner&)            = delete;
     BatchStepRunner& operator=(const BatchStepRunner&) = delete;
 
-    // Resets per-slot penalty counts and cached MTP drafts/state.
-    void reset_slot(int32_t active_slot, std::span<const int32_t> prompt = {});
+    // Resets per-slot penalty counts (marking prompt membership and optional resumed generated
+    // history) and clears cached MTP drafts/state.
+    void reset_slot(int32_t active_slot, std::span<const int32_t> prompt = {},
+                    std::span<const int32_t> generated = {});
+
+    // Device pointer to per-slot [kVocab] token counts (for prefill first-token penalties).
+    [[nodiscard]] int32_t* slot_token_counts_dev(int32_t active_slot) noexcept {
+        if (active_slot < 0 || active_slot >= max_running_) return nullptr;
+        return slot_token_counts_dev_ + static_cast<std::size_t>(active_slot) * dims::kVocab;
+    }
 
     // Notes newly emitted tokens into a slot's penalty table (after prefill or restore).
     void note_slot_tokens(int32_t active_slot, std::span<const int32_t> tokens);
@@ -72,11 +80,11 @@ public:
     // Invalidate cached MTP drafts for `active_slot` (e.g. when constrained output changes state).
     void clear_slot_drafts(int32_t active_slot) noexcept;
 
-    // Notes `first_token` in penalty table and immediately runs initial 3-token MTP draft from
-    // `rt_.slot_last_hidden(active_slot)` so decode step 1 verifies at width 4.
+    // Notes `first_token` in penalty table and immediately runs initial 1..3-token MTP draft from
+    // `rt_.slot_last_hidden(active_slot)` so decode step 1 verifies at width 2..4.
     void draft_after_prefill(int32_t active_slot, int32_t first_token, int32_t prompt_len,
                              const kernels::SamplingConfig& sampling, uint64_t seed,
-                             bool enable_mtp);
+                             bool enable_mtp, int32_t max_drafts = kMtpDrafts);
 
     struct PrefillDraftItem {
         int32_t active_slot = -1;
@@ -85,6 +93,7 @@ public:
         kernels::SamplingConfig sampling{};
         uint64_t seed = 0;
         bool enable_mtp = false;
+        int32_t max_drafts = kMtpDrafts;
     };
 
     void draft_after_prefill_batch(std::span<const PrefillDraftItem> items);
@@ -103,13 +112,14 @@ public:
     [[nodiscard]] bool has_mtp() const noexcept { return rt_.has_mtp(); }
 
 private:
-    using GraphKey    = std::tuple<int32_t, int32_t>;           // (B_bucket, T_bucket)
+    using GraphKey    = std::tuple<int32_t, int32_t, int32_t>;  // (B_bucket, T_bucket, max_keys_bucket)
     using MtpGraphKey = std::tuple<int32_t, int32_t, int32_t>;  // (commit_count, depth, max_keys_bucket)
 
     static int32_t select_batch_bucket(int32_t actual_b) noexcept;
     static int32_t select_mtp_keys_bucket(int32_t end_pos, int32_t capacity) noexcept;
-    DecodeGraphExecutable& get_or_capture_graph(int32_t B_bucket, int32_t T_bucket);
-    void enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_graph(int32_t B_bucket, int32_t T_bucket,
+                                                int32_t max_keys);
+    void enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int32_t max_keys, cudaStream_t s);
     DecodeGraphExecutable& get_or_capture_mtp_graph(int32_t commit_count, int32_t depth,
                                                     int32_t max_keys);
     void enqueue_mtp_graph(int32_t commit_count, int32_t depth, int32_t max_keys, cudaStream_t s);
@@ -120,6 +130,20 @@ private:
                             std::span<const int32_t> commit_toks,
                             const kernels::SamplingConfig& sampling, uint64_t seed,
                             int32_t requested_depth = kMtpDrafts);
+
+    struct MtpBatchJob {
+        int32_t slot = -1;
+        int32_t mtp_start_pos = 0;
+        int32_t commit_count = 0;
+        std::array<int32_t, kStepMaxTokens> commit_toks{};
+        kernels::SamplingConfig sampling{};
+        uint64_t seed = 0;
+        int32_t depth = kMtpDrafts;
+    };
+
+    // Batched 1..3-token MTP drafting for K >= 2 concurrent slots: reads lm_head & mtp_layers.0
+    // ONCE per depth across all K slots (3x-8x faster than serial drafting at B=2..16!).
+    void run_mtp_draft_batch(std::span<const MtpBatchJob> jobs);
 
     ModelRuntime& rt_;
     bool use_graphs_     = true;
@@ -145,14 +169,16 @@ private:
     const MtpStepInDev* mtp_in_mapped_      = nullptr;
     MtpStepOutDev* mtp_out_host_            = nullptr;
     MtpStepOutDev* mtp_out_mapped_          = nullptr;
-    int32_t* mtp_btable_dev_                = nullptr;  // [max_pages_per_seq]
+    int32_t* mtp_btable_dev_                = nullptr;  // [kMaxBatchSeqs * max_pages_per_seq]
     __nv_bfloat16* mtp_commit_h_dev_        = nullptr;  // [kStepMaxTokens][kHidden]
-    __nv_bfloat16* mtp_prev_h_dev_          = nullptr;  // [kHidden]
-    kernels::SamplingConfig* mtp_cfg_dev_   = nullptr;  // [1]
-    int32_t* mtp_drafts_dev_                = nullptr;  // [kMtpDrafts]
-    kernels::DraftDistribution* mtp_tmp_dists_dev_ = nullptr;  // [kMtpDrafts]
-    kernels::LocalTopKEntry* mtp_local_topk_dev_   = nullptr;  // [kDraftSupport]
-    kernels::LocalTopKEntry* mtp_peer_topk_dev_    = nullptr;  // [kDraftSupport]
+    __nv_bfloat16* mtp_prev_h_dev_          = nullptr;  // [kMaxBatchSeqs][kHidden]
+    kernels::SamplingConfig* mtp_cfg_dev_   = nullptr;  // [kMaxBatchSeqs]
+    int32_t* mtp_drafts_dev_                = nullptr;  // [kMtpDrafts * kMaxBatchSeqs]
+    int32_t* mtp_batch_pos_dev_             = nullptr;  // [kMaxBatchSeqs]
+    uint32_t* mtp_batch_draw_dev_           = nullptr;  // [kMaxBatchSeqs]
+    kernels::DraftDistribution* mtp_tmp_dists_dev_ = nullptr;  // [kMtpDrafts * kMaxBatchSeqs]
+    kernels::LocalTopKEntry* mtp_local_topk_dev_   = nullptr;  // [kMaxBatchSeqs * kDraftSupport]
+    kernels::LocalTopKEntry* mtp_peer_topk_dev_    = nullptr;  // [kMaxBatchSeqs * kDraftSupport]
     int32_t* mtp_toks_dev_                  = nullptr;  // [kStepMaxTokens] (for note_slot_tokens)
 
     // Logit mask buffers (optional structured output / forced tool_choice).

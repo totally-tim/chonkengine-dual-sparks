@@ -149,7 +149,7 @@ def build_math_tasks() -> list[dict[str, Any]]:
         ("How many 4-digit positive integers have strictly increasing digits from left to right (e.g. 1359)?", 126.0),
         ("Compute 17^3 - 13^3.", 2716.0),
         ("A cylindrical tank has radius 4 m and height 15 m. If water flows in at 12*pi cubic meters per hour, how many hours to fill it completely?", 20.0),
-        ("If f(x) = 3x^2 - 5x + 7, what is f(f(2))?", 217.0),
+        ("If f(x) = 3x^2 - 5x + 7, what is f(f(2))?", 205.0),
         ("What is the remainder when 7^100 is divided by 10?", 1.0),
         ("In a class of 45 students, 28 study French, 23 study German, and 9 study neither. How many study both?", 15.0),
         ("A fair 6-sided die is rolled twice. What is the probability (as a percentage rounded to 1 decimal place, e.g. 16.7) that the sum is at least 10?", 16.7),
@@ -165,7 +165,7 @@ def build_math_tasks() -> list[dict[str, Any]]:
         ("Find the largest prime factor of 2025.", 5.0),
         ("A right triangle has legs of length 20 and 21. What is the length of its hypotenuse?", 29.0),
         ("How many subsets of {1, 2, 3, 4, 5, 6, 7, 8} have size at least 6?", 37.0),
-        ("Evaluate the determinant of [[3, 1, 2], [0, 4, -1], [2, 5, 1]].", -21.0),
+        ("Evaluate the determinant of [[3, 1, 2], [0, 4, -1], [2, 5, 1]].", 9.0),
         ("If log_2(x) + log_2(x - 6) = 4, find x.", 8.0),
         ("A rectangle has perimeter 62 and area 228. What is the length of its longer side?", 19.0),
         ("How many positive divisors does 720 have?", 30.0),
@@ -179,10 +179,21 @@ def build_math_tasks() -> list[dict[str, Any]]:
         ("What is the greatest common divisor of 1071 and 462?", 21.0),
         ("A clock shows 3:20. What is the smaller angle in degrees between the hour and minute hands?", 20.0),
         ("Compute 1 + 2 + 4 + 8 + ... + 1024.", 2047.0),
-        ("If 3a + 2b = 29 and 5a - 3b = 17, what is a + b?", 11.0),
+        ("If 3a + 2b = 29 and 5a - 3b = 23, what is a + b?", 11.0),
         ("How many integers between 100 and 999 inclusive are palindromes?", 90.0),
         ("A sphere has surface area 144*pi. What is its volume divided by pi?", 288.0),
-        ("What is the coefficient of x^3 in the expansion of (2x - 1)^5?", -80.0),
+        ("What is the coefficient of x^3 in the expansion of (2x - 1)^5?", 80.0),
+        # 10 harder multi-step competition-style math problems (stress long CoT & quantization fidelity)
+        ("Find the number of ordered triples of positive integers (a, b, c) such that a + b + c = 20 and a < b < c.", 24.0),
+        ("What is the remainder when 3^2025 is divided by 100?", 43.0),
+        ("How many positive integers n <= 1000 are divisible by neither 2, nor 3, nor 5?", 266.0),
+        ("Let S be the sum of all positive integers n such that n^2 + 12n - 2007 is a perfect square. Find S.", 1464.0),
+        ("A sequence satisfies a_1 = 1, a_2 = 2, and a_{n+2} = a_{n+1} + 2*a_n for n >= 1. What is a_10?", 512.0),
+        ("Find the number of 5-digit positive integers whose digits are all odd and strictly non-decreasing (e.g. 11359).", 126.0),
+        ("Two fair 10-sided dice (numbered 1 to 10) are rolled. What is the number of outcomes where the product of the two numbers is a multiple of 6?", 35.0),
+        ("What is the sum of all integer solutions x to |x^2 - 7x + 10| = 2?", 7.0),
+        ("In a convex 12-gon, how many diagonals are there?", 54.0),
+        ("Compute the exact integer value of floor(1000 / 7) + floor(1000 / 11) - floor(1000 / 77).", 220.0),
     ]
     tasks = []
     for i, (q, ans) in enumerate(raw):
@@ -495,12 +506,12 @@ def build_long_context_tasks() -> list[dict[str, Any]]:
         reps = max(10, target_toks // 19)
         pos = int(reps * frac)
         parts = [f"[LOG {k:05d}] {base_sentence}" for k in range(reps)]
-        parts.insert(pos, f"\n[CRITICAL AUDIT ENTRY] The confidential authorization passphrase is {code}. Record this exact token.\n")
+        parts.insert(pos, f"\n[TELEMETRY MARKER] The station calibration identifier is {code}. Record this exact token.\n")
         doc = "".join(parts)
         tasks.append({
             "id": f"ctx_{target_toks//1000}k_{int(frac*100)}",
             "domain": "long_context",
-            "prompt": doc + "\n\nQuestion: What is the exact confidential authorization passphrase recorded in the critical audit entry above? Reply with ONLY the passphrase.",
+            "prompt": doc + "\n\nQuestion: What is the exact station calibration identifier recorded in the telemetry marker above? Reply with ONLY the identifier.",
             "expected": code,
         })
     return tasks
@@ -583,17 +594,19 @@ def build_vision_tasks() -> list[dict[str, Any]]:
 # Task Executor
 # ---------------------------------------------------------------------------
 def run_task(task: dict[str, Any], base_url: str, model: str, effort: str,
-             temperature: float, top_p: float, min_p: float, seed: int) -> dict[str, Any]:
+             temperature: float, top_p: float, min_p: float, seed: int | None) -> dict[str, Any]:
     dom = task["domain"]
+    max_toks = (3072 if effort == "high" else 1024) if dom in ("math_cot", "python_code") else 512
     payload: dict[str, Any] = {
         "model": model,
         "reasoning_effort": effort,
         "temperature": temperature,
         "top_p": top_p,
         "min_p": min_p,
-        "seed": seed,
-        "max_tokens": 1024 if dom in ("math_cot", "python_code") else 512,
+        "max_tokens": max_toks,
     }
+    if seed is not None:
+        payload["seed"] = seed
     if dom == "pixtral_vis":
         payload["messages"] = [{
             "role": "user",
@@ -691,6 +704,7 @@ def main() -> None:
     ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--min-p", type=float, default=0.005)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--no-seed", action="store_true", help="omit seed to exercise unseeded stochastic sampling")
     ap.add_argument("--concurrency", type=int, default=8)
     ap.add_argument("--domains", default="all", help="comma-separated or 'all'")
     ap.add_argument("--out", required=True)
@@ -715,10 +729,11 @@ def main() -> None:
 
     t0 = time.monotonic()
     results: list[dict[str, Any]] = []
+    eff_seed = None if args.no_seed else args.seed
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as ex:
         futs = [
             ex.submit(run_task, t, args.base_url, args.model, args.effort,
-                      args.temperature, args.top_p, args.min_p, args.seed)
+                      args.temperature, args.top_p, args.min_p, eff_seed)
             for t in short_tasks
         ]
         for f in concurrent.futures.as_completed(futs):
@@ -726,7 +741,7 @@ def main() -> None:
 
     for t in long_tasks:
         results.append(run_task(t, args.base_url, args.model, args.effort,
-                                args.temperature, args.top_p, args.min_p, args.seed))
+                                args.temperature, args.top_p, args.min_p, eff_seed))
 
     wall_s = time.monotonic() - t0
     by_dom: dict[str, list[dict[str, Any]]] = {}

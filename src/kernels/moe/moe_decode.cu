@@ -251,9 +251,10 @@ __global__ __launch_bounds__(256) void moe_up_decode_grouped_kernel(
     const int row    = static_cast<int>(blockIdx.x) * 32 + row_in;
     if (row >= inter_dim) return;
 
-    const int e              = unique_e[u];
-    const int off            = group_off[u];
-    const int cnt            = group_cnt[u];
+    const int e              = pdl_coherent(unique_e)[u];
+    const int off            = pdl_coherent(group_off)[u];
+    const int cnt            = pdl_coherent(group_cnt)[u];
+    const std::int32_t* gp   = pdl_coherent(group_pairs);
     const std::uint64_t pol  = l2::policy<l2::Evict::first>();
     const __nv_bfloat16* h_p = pdl_coherent(h_lat);
 
@@ -267,7 +268,7 @@ __global__ __launch_bounds__(256) void moe_up_decode_grouped_kernel(
         const __nv_bfloat16* h_rows[4];
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            pairs[c]  = (c < chunk) ? group_pairs[off + t0 + c] : 0;
+            pairs[c]  = (c < chunk) ? gp[off + t0 + c] : 0;
             h_rows[c] = h_p + static_cast<std::int64_t>(pairs[c] / kTopK) * kLatent;
         }
 
@@ -393,7 +394,7 @@ __global__ __launch_bounds__(256) void moe_down_decode_grouped_kernel(
     const std::int32_t* __restrict__ group_off, const std::int32_t* __restrict__ group_cnt,
     const std::int32_t* __restrict__ group_pairs, const std::int32_t* __restrict__ num_unique,
     const std::uint8_t* __restrict__ w2, const std::uint8_t* __restrict__ w2_scale,
-    std::int32_t inter_dim, __nv_bfloat16* __restrict__ down_tmp) {
+    std::int32_t inter_dim, float* __restrict__ down_tmp) {
     pdl_wait();
     pdl_trigger();
 
@@ -405,9 +406,10 @@ __global__ __launch_bounds__(256) void moe_down_decode_grouped_kernel(
     const int d    = static_cast<int>(blockIdx.x) * 8 + warp;
     if (d >= kLatent) return;
 
-    const int e                  = unique_e[u];
-    const int off                = group_off[u];
-    const int cnt                = group_cnt[u];
+    const int e                  = pdl_coherent(unique_e)[u];
+    const int off                = pdl_coherent(group_off)[u];
+    const int cnt                = pdl_coherent(group_cnt)[u];
+    const std::int32_t* gp       = pdl_coherent(group_pairs);
     const std::int32_t k_blocks  = inter_dim >> 5;
     const std::int32_t row_bytes = inter_dim >> 1;
     const std::uint64_t pol      = l2::policy<l2::Evict::first>();
@@ -420,7 +422,7 @@ __global__ __launch_bounds__(256) void moe_down_decode_grouped_kernel(
         const __nv_bfloat16* a_rows[4];
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            pairs[c]  = (c < chunk) ? group_pairs[off + t0 + c] : 0;
+            pairs[c]  = (c < chunk) ? gp[off + t0 + c] : 0;
             a_rows[c] = act_p + static_cast<std::int64_t>(pairs[c]) * inter_dim;
         }
 
@@ -462,8 +464,7 @@ __global__ __launch_bounds__(256) void moe_down_decode_grouped_kernel(
             if (c < chunk) {
                 const float total = warp_sum(acc[c]);
                 if (lane == 0) {
-                    down_tmp[static_cast<std::int64_t>(pairs[c]) * kLatent + d] =
-                        __float2bfloat16_rn(total);
+                    down_tmp[static_cast<std::int64_t>(pairs[c]) * kLatent + d] = total;
                 }
             }
         }
@@ -471,28 +472,31 @@ __global__ __launch_bounds__(256) void moe_down_decode_grouped_kernel(
 }
 
 __global__ __launch_bounds__(96) void moe_combine_decode_kernel(
-    const __nv_bfloat16* __restrict__ down_tmp, const float* __restrict__ wts,
+    const float* __restrict__ down_tmp, const float* __restrict__ wts,
     __nv_bfloat16* __restrict__ y_lat_out) {
     pdl_wait();
     pdl_trigger();
     const std::int64_t m = static_cast<std::int64_t>(blockIdx.x);
     const int col        = static_cast<int>(threadIdx.x) * 8;
 
-    const __nv_bfloat16* dt = pdl_coherent(down_tmp);
-    const float* wp         = pdl_coherent(wts) + m * kTopK;
+    const float* dt = pdl_coherent(down_tmp);
+    const float* wp = pdl_coherent(wts) + m * kTopK;
 
     float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
-        const float wt          = wp[k];
-        const uint4 raw         = *reinterpret_cast<const uint4*>(dt + (m * kTopK + k) * kLatent + col);
-        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 f = __bfloat1622float2(p[i]);
-            sum[2 * i]     = fmaf(f.x, wt, sum[2 * i]);
-            sum[2 * i + 1] = fmaf(f.y, wt, sum[2 * i + 1]);
-        }
+        const float wt      = wp[k];
+        const float* base   = dt + (m * kTopK + k) * kLatent + col;
+        const float4 f0     = *reinterpret_cast<const float4*>(base);
+        const float4 f1     = *reinterpret_cast<const float4*>(base + 4);
+        sum[0]              = fmaf(f0.x, wt, sum[0]);
+        sum[1]              = fmaf(f0.y, wt, sum[1]);
+        sum[2]              = fmaf(f0.z, wt, sum[2]);
+        sum[3]              = fmaf(f0.w, wt, sum[3]);
+        sum[4]              = fmaf(f1.x, wt, sum[4]);
+        sum[5]              = fmaf(f1.y, wt, sum[5]);
+        sum[6]              = fmaf(f1.z, wt, sum[6]);
+        sum[7]              = fmaf(f1.w, wt, sum[7]);
     }
 
     __nv_bfloat16 ob[8];
@@ -557,7 +561,7 @@ std::size_t moe_decode_workspace_bytes(std::int32_t max_m, std::int32_t tp_size)
     return align256(pairs * sizeof(std::int32_t)) +
            align256(pairs * sizeof(float)) +
            align256(pairs * inter * sizeof(__nv_bfloat16)) +
-           align256(pairs * kLatent * sizeof(__nv_bfloat16)) +
+           align256(pairs * kLatent * sizeof(float)) +
            align256(pairs * sizeof(std::int32_t)) * 4u +
            align256(sizeof(std::int32_t));
 }
@@ -574,8 +578,8 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base, std::int32_t max_m,
     p += align256(pairs * sizeof(float));
     ws.act = reinterpret_cast<__nv_bfloat16*>(p);
     p += align256(pairs * inter * sizeof(__nv_bfloat16));
-    ws.down_tmp = reinterpret_cast<__nv_bfloat16*>(p);
-    p += align256(pairs * kLatent * sizeof(__nv_bfloat16));
+    ws.down_tmp = reinterpret_cast<float*>(p);
+    p += align256(pairs * kLatent * sizeof(float));
     ws.unique_e = reinterpret_cast<std::int32_t*>(p);
     p += align256(pairs * sizeof(std::int32_t));
     ws.group_off = reinterpret_cast<std::int32_t*>(p);

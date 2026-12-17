@@ -243,11 +243,12 @@ void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid
             }
             return;
         }
-        // Chunk into <= 16 MiB large RDMA slot 128 if needed.
+        // Chunk into <= 16 MiB large RDMA slots, strictly alternating 128 <-> 129!
         constexpr std::size_t kMaxChunkElems = (16u << 20) / sizeof(__nv_bfloat16);
         for (std::size_t off = 0; off < elems; off += kMaxChunkElems) {
             const std::size_t cnt = std::min(kMaxChunkElems, elems - off);
-            comm::launch_tp2_allreduce_bf16(stream, handle, 128u, in + off, out + off, cnt);
+            const std::uint32_t slot = 128u + (large_ar_toggle_++ & 1u);
+            comm::launch_tp2_allreduce_bf16(stream, handle, slot, in + off, out + off, cnt);
         }
     };
 
@@ -259,16 +260,17 @@ void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid
                                        cudaMemcpyHostToDevice, stream));
         }
         if (handle.world_size > 1) {
-            // Broadcast rank 0 patches -> rank 1 over RDMA slot 128 in <= 16 MiB chunks.
+            // Broadcast rank 0 patches -> rank 1 over alternating RDMA slots 128/129 in <= 16 MiB chunks.
             constexpr std::size_t kMaxB = 16u << 20;
             for (std::size_t off = 0; off < p_bytes; off += kMaxB) {
-                const std::size_t cnt = std::min(kMaxB, p_bytes - off);
-                auto* dst             = reinterpret_cast<std::uint8_t*>(patches_dev) + off;
+                const std::size_t cnt    = std::min(kMaxB, p_bytes - off);
+                const std::uint32_t slot = 128u + (large_ar_toggle_++ & 1u);
+                auto* dst                = reinterpret_cast<std::uint8_t*>(patches_dev) + off;
                 if (handle.rank == 0) {
-                    comm::launch_tp2_exchange_bytes(stream, handle, 128u, dst,
-                                                    handle.rx_buf(128u), cnt);
+                    comm::launch_tp2_exchange_bytes(stream, handle, slot, dst,
+                                                    handle.rx_buf(slot), cnt);
                 } else {
-                    comm::launch_tp2_exchange_bytes(stream, handle, 128u, handle.tx_buf(128u),
+                    comm::launch_tp2_exchange_bytes(stream, handle, slot, handle.tx_buf(slot),
                                                     dst, cnt);
                 }
             }

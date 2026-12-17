@@ -110,7 +110,7 @@ __global__ __launch_bounds__(256) void gdp_out_norm_kernel(
 // -----------------------------------------------------------------------------
 __global__ __launch_bounds__(256) void gdp_conv_prefill_kernel(
     const __nv_bfloat16* __restrict__ qkv_gate, const float* __restrict__ conv_w,
-    const __nv_bfloat16* __restrict__ state_in, __nv_bfloat16* __restrict__ state_out,
+    const __nv_bfloat16* state_in, __nv_bfloat16* state_out,
     __nv_bfloat16* __restrict__ conv_out, std::int32_t T, std::int32_t C, std::int32_t ld) {
     const std::int32_t c = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     if (c >= C) return;
@@ -302,8 +302,8 @@ __device__ __forceinline__ void gdp_step_token(
 
 __global__ __launch_bounds__(256) void gdp_recurrent_prefill_kernel(
     const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
-    const float* __restrict__ beta, const float* __restrict__ state_in,
-    float* __restrict__ state_out, __nv_bfloat16* __restrict__ core_out,
+    const float* __restrict__ beta, const float* state_in,
+    float* state_out, __nv_bfloat16* __restrict__ core_out,
     std::int32_t T, std::int32_t H) {
     const int h      = static_cast<int>(blockIdx.x);
     const int tid    = static_cast<int>(threadIdx.x);

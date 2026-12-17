@@ -194,44 +194,54 @@ __global__ __launch_bounds__(RowWarps * KSplit * 32) void mxfp8_gemv_kernel(
         }
     }
 
-    // Warp reduction + deterministic K-split reduction in shared memory.
-    __shared__ float smem[RowWarps][KSplit][RowsPerWarp][Tokens];
+    // Warp reduction + deterministic K-split reduction in shared memory (zero SMEM/sync for KSplit==1!).
+    if constexpr (KSplit == 1) {
 #pragma unroll
-    for (int r = 0; r < RowsPerWarp; ++r) {
-#pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
-            if (FullTokens || t < live_tokens) {
-                const float s = warp_sum(acc[r][t]);
-                if (lane == 0) smem[row_warp][k_slice][r][t] = s;
-            }
-        }
-    }
-    __syncthreads();
-
-    if (k_slice == 0 && lane < RowsPerWarp) {
-        const std::int32_t row = row_base + lane;
-        if (row < n) {
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const std::int32_t row = row_base + r;
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
                 if (FullTokens || t < live_tokens) {
-                    float total = smem[row_warp][0][lane][t];
+                    const float s = warp_sum(acc[r][t]);
+                    if (lane == 0 && row < n) output.store(row, t, s);
+                }
+            }
+        }
+    } else {
+        __shared__ float smem[RowWarps][KSplit][RowsPerWarp][Tokens];
 #pragma unroll
-                    for (int ks = 1; ks < KSplit; ++ks) total += smem[row_warp][ks][lane][t];
-                    output.store(row, t, total);
+        for (int r = 0; r < RowsPerWarp; ++r) {
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                if (FullTokens || t < live_tokens) {
+                    const float s = warp_sum(acc[r][t]);
+                    if (lane == 0) smem[row_warp][k_slice][r][t] = s;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (k_slice == 0 && lane < RowsPerWarp) {
+            const std::int32_t row = row_base + lane;
+            if (row < n) {
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    if (FullTokens || t < live_tokens) {
+                        float total = smem[row_warp][0][lane][t];
+#pragma unroll
+                        for (int ks = 1; ks < KSplit; ++ks) total += smem[row_warp][ks][lane][t];
+                        output.store(row, t, total);
+                    }
                 }
             }
         }
     }
 }
 
-template <int Tokens, class Output>
-void launch_mxfp8_gemv_t(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp8Weight& w,
-                         Output output, cudaStream_t stream) {
-    // 2 rows/warp, 2 row-warps, 4 K-splits = 8 warps = 256 threads/CTA, 4 rows/CTA.
-    constexpr int kR  = 2;
-    constexpr int kRW = 2;
-    constexpr int kKS = 4;
-    const int blocks  = div_up(w.n, kR * kRW);
+template <int Tokens, int kR, int kRW, int kKS, class Output>
+void launch_mxfp8_gemv_cfg(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp8Weight& w,
+                           Output output, cudaStream_t stream) {
+    const int blocks = div_up(w.n, kR * kRW);
     if (tokens == Tokens) {
         CUDA_CHECK(pdl_launch(mxfp8_gemv_kernel<Tokens, kR, kRW, kKS, Output, true>,
                               dim3(blocks), dim3(kRW * kKS * 32), 0, stream, x, w.codes, w.scales,
@@ -240,6 +250,22 @@ void launch_mxfp8_gemv_t(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp
         CUDA_CHECK(pdl_launch(mxfp8_gemv_kernel<Tokens, kR, kRW, kKS, Output, false>,
                               dim3(blocks), dim3(kRW * kKS * 32), 0, stream, x, w.codes, w.scales,
                               w.n, w.k, tokens, output));
+    }
+}
+
+template <int Tokens, class Output>
+void launch_mxfp8_gemv_t(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp8Weight& w,
+                         Output output, cudaStream_t stream) {
+    // Choose KSplit so (K/32) is evenly divisible by KSplit*16 (zero idle K-tail warps!):
+    //   K <= 1024 (e.g. gdp.wo TP=2 K=768):   KSplit=1, RowWarps=8, RowsPerWarp=2 (16 rows/CTA, 0 sync!)
+    //   K == 2048/3072/6144 (exact mult 1024): KSplit=2, RowWarps=4, RowsPerWarp=2 (8 rows/CTA, 0 tail!)
+    //   Large K with small N (e.g. N <= 512):  KSplit=4, RowWarps=2, RowsPerWarp=2 (4 rows/CTA)
+    if (w.k <= 1024) {
+        launch_mxfp8_gemv_cfg<Tokens, 2, 8, 1>(x, tokens, w, output, stream);
+    } else if (w.n <= 512) {
+        launch_mxfp8_gemv_cfg<Tokens, 2, 2, 4>(x, tokens, w, output, stream);
+    } else {
+        launch_mxfp8_gemv_cfg<Tokens, 2, 4, 2>(x, tokens, w, output, stream);
     }
 }
 

@@ -251,10 +251,11 @@ void ModelRuntime::warmup_mtp_for_chunk(int32_t active_slot, const int32_t* d_to
 
     if (start_pos == 0 || !had_prev_hidden) {
         // Warm up T-1 positions [start_pos .. start_pos + T - 2] using (tok[1..T-1], hidden[0..T-2]).
+        // cache_only=true skips attention, wo, and ShortcutMoE (only 1 MTP layer -> ~80% faster!).
         if (T > 1) {
             forward_->run_mtp_step(d_tokens + 1, d_hidden, d_positions, T - 1, d_block_table,
                                    start_pos + T - 1, /*batched=*/false, 1, T - 1, nullptr, 0,
-                                   stream_);
+                                   stream_, /*cache_only=*/true);
         }
     } else {
         // Bridge previous chunk's last hidden state with tokens[0] at position start_pos - 1,
@@ -276,7 +277,7 @@ void ModelRuntime::warmup_mtp_for_chunk(int32_t active_slot, const int32_t* d_to
                                    cudaMemcpyHostToDevice, stream_));
         forward_->run_mtp_step(d_tokens, prev_h, static_cast<const int32_t*>(mtp_pos_buf_.p), T,
                                d_block_table, start_pos + T - 1, /*batched=*/false, 1, T, nullptr,
-                               0, stream_);
+                               0, stream_, /*cache_only=*/true);
     }
 
     // Save last trunk hidden row for next chunk or initial MTP draft.

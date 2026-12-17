@@ -32,40 +32,28 @@ __device__ __forceinline__ unsigned long long sampling_warp_sort32_desc(unsigned
     return v;
 }
 
-__device__ __forceinline__ unsigned long long
-sampling_warp_merge_top20_from32(unsigned long long top20, unsigned long long in_key, int cap,
-                                 int lane) {
-    const unsigned long long thresh = __shfl_sync(0xffffffffu, top20, cap - 1);
-    const unsigned int mask         = __ballot_sync(0xffffffffu, in_key > thresh);
-    if (mask == 0u) return top20;
-    if (mask & 0x00000FFFu) {
-        const unsigned long long s =
-            __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 20) : 0);
-        top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : s, lane);
+__device__ __forceinline__ unsigned long long sampling_warp_merge_top20(unsigned long long top32,
+                                                                        unsigned long long cand32,
+                                                                        int lane) {
+    // Exact 32-lane bitonic merge of two descending sorted warp lists -> top 32 descending!
+    cand32 = __shfl_xor_sync(0xffffffffu, cand32, 31);
+    top32  = (top32 > cand32) ? top32 : cand32;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const unsigned long long o = __shfl_xor_sync(0xffffffffu, top32, d);
+        if ((top32 < o) != ((lane & d) != 0)) top32 = o;
     }
-    if (mask & 0x00FFF000u) {
-        const unsigned long long s =
-            __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 8) : 0);
-        top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : s, lane);
-    }
-    if (mask & 0xFF000000u) {
-        const unsigned long long s =
-            __shfl_sync(0xffffffffu, in_key, (lane >= 20 && lane < 28) ? (lane + 4) : 0);
-        top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? s : 0ull), lane);
-    }
-    return top20;
+    return top32;
 }
 
-__device__ __forceinline__ unsigned long long sampling_warp_merge_top20(unsigned long long top20,
-                                                                        unsigned long long cand20,
-                                                                        int lane) {
-    const unsigned long long lo12 =
-        __shfl_sync(0xffffffffu, cand20, (lane >= 20) ? (lane - 20) : 0);
-    top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : lo12, lane);
-    const unsigned long long hi8 =
-        __shfl_sync(0xffffffffu, cand20, (lane >= 20 && lane < 28) ? (lane - 8) : 0);
-    top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? hi8 : 0ull), lane);
-    return top20;
+__device__ __forceinline__ unsigned long long
+sampling_warp_merge_top20_from32(unsigned long long top32, unsigned long long in_key, int cap,
+                                 int lane) {
+    const unsigned long long thresh = __shfl_sync(0xffffffffu, top32, cap - 1);
+    const unsigned int mask         = __ballot_sync(0xffffffffu, in_key > thresh);
+    if (mask == 0u) return top32;
+    const unsigned long long sorted_in = sampling_warp_sort32_desc(in_key, lane);
+    return sampling_warp_merge_top20(top32, sorted_in, lane);
 }
 
 __device__ inline unsigned long long sampling_block_max_key(unsigned long long key,
@@ -246,25 +234,35 @@ __device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const
 __device__ inline int sampling_support(const SamplingConfig& cfg, const float* cand_val,
                                        int n, float* prob) {
     const float m = cand_val[0];
-    float sum = 0.0f;
     for (int j = 0; j < n; ++j) {
-        const float e = __expf((cand_val[j] - m) / cfg.temperature);
-        prob[j]       = e;
-        sum += e;
+        prob[j] = __expf((cand_val[j] - m) / cfg.temperature);
     }
+    // Match Mistral reference sampler.py: apply min_p FIRST, then compute top_p over surviving mass.
     const float e0           = prob[0];
     const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * e0 : -1.0f;
-    const bool top_p_active  = (cfg.top_p < 1.0f);
-    const float top_p_target = cfg.top_p * sum;
-    float cum                = 0.0f;
-    int support              = 0;
+    int n_minp               = 0;
+    float surv_sum           = 0.0f;
     for (int j = 0; j < n; ++j) {
         if (min_p_thresh >= 0.0f && prob[j] < min_p_thresh) { break; }
-        cum += prob[j];
-        support = j + 1;
-        if (top_p_active && cum >= top_p_target) { break; }
+        surv_sum += prob[j];
+        n_minp = j + 1;
     }
-    if (support < 1) { support = 1; }
+    if (n_minp < 1) {
+        n_minp   = 1;
+        surv_sum = prob[0];
+    }
+    int support = n_minp;
+    if (cfg.top_p < 1.0f) {
+        const float top_p_target = cfg.top_p * surv_sum;
+        float cum                = 0.0f;
+        support                  = 0;
+        for (int j = 0; j < n_minp; ++j) {
+            cum += prob[j];
+            support = j + 1;
+            if (cum >= top_p_target) { break; }
+        }
+        if (support < 1) { support = 1; }
+    }
     float ssum = 0.0f;
     for (int j = 0; j < support; ++j) { ssum += prob[j]; }
     const float inv = 1.0f / ssum;

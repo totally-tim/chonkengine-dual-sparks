@@ -34,7 +34,7 @@ struct MoeDecodeWorkspace {
     std::int32_t* idx          = nullptr;  // [max_m][10]
     float* wts                 = nullptr;  // [max_m][10]
     __nv_bfloat16* act         = nullptr;  // [max_m][10][inter_dim]
-    __nv_bfloat16* down_tmp    = nullptr;  // [max_m][10][768] (grouped down output in L2)
+    float* down_tmp            = nullptr;  // [max_m][10][768] (FP32 in L2 -> exact M==1 parity!)
     std::int32_t* unique_e     = nullptr;  // [max_m * 10]
     std::int32_t* group_off    = nullptr;  // [max_m * 10]
     std::int32_t* group_cnt    = nullptr;  // [max_m * 10]

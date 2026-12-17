@@ -52,17 +52,18 @@ __global__ __launch_bounds__(384) void dsa_layernorm_3072_kernel(
         sum += f.x + f.y;
     }
 
-    __shared__ float smem[12];
+    __shared__ float smem_m[12];
+    __shared__ float smem_v[12];
     sum = warp_sum(sum);
-    if (lane == 0) smem[warp] = sum;
+    if (lane == 0) smem_m[warp] = sum;
     __syncthreads();
     if (warp == 0) {
-        float s = (lane < 12) ? smem[lane] : 0.0f;
+        float s = (lane < 12) ? smem_m[lane] : 0.0f;
         s       = warp_sum(s);
-        if (lane == 0) smem[0] = s * (1.0f / static_cast<float>(dims::kHidden));
+        if (lane == 0) smem_m[0] = s * (1.0f / static_cast<float>(dims::kHidden));
     }
     __syncthreads();
-    const float mean = smem[0];
+    const float mean = smem_m[0];
 
     float var = 0.0f;
 #pragma unroll
@@ -72,15 +73,15 @@ __global__ __launch_bounds__(384) void dsa_layernorm_3072_kernel(
         var += d * d;
     }
     var = warp_sum(var);
-    if (lane == 0) smem[warp] = var;
+    if (lane == 0) smem_v[warp] = var;
     __syncthreads();
     if (warp == 0) {
-        float s = (lane < 12) ? smem[lane] : 0.0f;
+        float s = (lane < 12) ? smem_v[lane] : 0.0f;
         s       = warp_sum(s);
-        if (lane == 0) smem[0] = rsqrtf(s * (1.0f / static_cast<float>(dims::kHidden)) + dims::kIndexerNormEps);
+        if (lane == 0) smem_v[0] = rsqrtf(s * (1.0f / static_cast<float>(dims::kHidden)) + dims::kIndexerNormEps);
     }
     __syncthreads();
-    const float inv_std = smem[0];
+    const float inv_std = smem_v[0];
 
     const float4 w0 = *reinterpret_cast<const float4*>(w + col);
     const float4 w1 = *reinterpret_cast<const float4*>(w + col + 4);

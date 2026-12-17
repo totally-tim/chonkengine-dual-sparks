@@ -18,18 +18,18 @@ namespace {
 using namespace chonkengine::dims;
 namespace k = chonkengine::kernels;
 
+}  // namespace
+
 // Choose dedicated non-conflicting RDMA slot for AllReduce.
-// Small slots 0..127 hold up to 1 MiB (T <= 170 at H=3072, T <= 682 at latent=768).
-// Large slots 128..129 hold up to 16 MiB (T <= 2730 at H=3072).
-std::uint32_t pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept {
+// Small slots 0..127 hold up to 1 MiB. Large slots 128..129 hold up to 16 MiB and strictly
+// alternate on EVERY large collective so consecutive large ops never reuse a live slot!
+std::uint32_t Forward::pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept {
     const std::size_t bytes = elems * sizeof(__nv_bfloat16);
     if (bytes <= comm::kSmallSlotBytes) {
         return static_cast<std::uint32_t>(slot_id & 127);
     }
-    return 128u + static_cast<std::uint32_t>(slot_id & 1);
+    return 128u + (large_ar_toggle_++ & 1u);
 }
-
-}  // namespace
 
 Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
     if (!ctx_.weights || !ctx_.state || !ctx_.ws || !ctx_.cublas) {
@@ -157,9 +157,11 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
     const std::int32_t tp      = ctx_.tp_size;
     const std::int32_t q_heads = kDsaHeads / tp;
     const std::int32_t q_dim   = q_heads * kDsaHeadDim;
-    const std::int32_t max_k   = (io.pass == Pass::Prefill && !io.packed)
-                                     ? std::max<std::int32_t>(1, io.last_position + 1)
+    const std::int32_t max_k   = (io.last_position >= 0)
+                                     ? std::min<std::int32_t>(ctx_.state->capacity(),
+                                                              std::max<std::int32_t>(1, io.last_position + 1))
                                      : ctx_.state->capacity();
+    const bool need_sparse     = (max_k > kIndexerTopK);
 
     // 1. QKV projection + KV cache append.
     dense(x_in, T, w.qkv, k::linear_store_bf16(ws.dsa_qkv), s);
@@ -172,33 +174,47 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
         k::dsa_kv_append(st.kv, ws.dsa_qkv, q_dim, io.positions, T, s, io.block_table);
     }
 
-    // 2. Lightning indexer (q_input_norm -> wq_b, wk_weights -> prepare -> top-2048).
-    k::dsa_layernorm_3072(x_in, w.idx_q_norm_w.data, w.idx_q_norm_b.data, T, ws.idx_q_in, s);
-    dense(ws.idx_q_in, T, w.idx_wq_b, k::linear_store_bf16(ws.idx_q), s);
+    // 2. Lightning indexer: always project & append K to paged indexer cache so future >2048
+    //    sparse queries have every earlier key. When max_k <= 2048 (dense history), completely
+    //    skip q_input_norm, wq_b, scoring, and radix top-K (eliminates 524K empty CTAs at 1M ctx!).
     dense_bf16(x_in, T, w.idx_kw, k::linear_store_bf16(ws.idx_kw), s);
+    if (need_sparse) {
+        k::dsa_layernorm_3072(x_in, w.idx_q_norm_w.data, w.idx_q_norm_b.data, T, ws.idx_q_in, s);
+        dense(ws.idx_q_in, T, w.idx_wq_b, k::linear_store_bf16(ws.idx_q), s);
+    }
+
+    const __nv_bfloat16* idx_q_ptr = need_sparse ? ws.idx_q : nullptr;
+    std::uint8_t* idx_qfp8_ptr     = need_sparse ? ws.idx_q_fp8 : nullptr;
+    float* idx_weff_ptr            = need_sparse ? ws.idx_w_eff : nullptr;
 
     if (io.packed) {
-        k::dsa_indexer_prepare_packed(ws.idx_q, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
-                                      io.positions, io.dsa_packed, st.indexer, ws.idx_q_fp8,
-                                      ws.idx_w_eff, s);
-        k::dsa_indexer_score_topk_packed(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions,
-                                         io.dsa_packed, max_k, ws.score_ws, ws.score_ws_bytes,
-                                         ws.dsa_selected, ws.dsa_counts, s);
+        k::dsa_indexer_prepare_packed(idx_q_ptr, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
+                                      io.positions, io.dsa_packed, st.indexer, idx_qfp8_ptr,
+                                      idx_weff_ptr, s);
+        if (need_sparse) {
+            k::dsa_indexer_score_topk_packed(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions,
+                                             io.dsa_packed, max_k, ws.score_ws, ws.score_ws_bytes,
+                                             ws.dsa_selected, ws.dsa_counts, s);
+        }
     } else if (io.batched) {
-        k::dsa_indexer_prepare_batched(ws.idx_q, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
+        k::dsa_indexer_prepare_batched(idx_q_ptr, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
                                        io.positions, io.block_tables, io.max_pages_per_seq, io.B,
-                                       io.T_per_seq, st.indexer, ws.idx_q_fp8, ws.idx_w_eff, s);
-        k::dsa_indexer_score_topk_batched(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions,
-                                          io.block_tables, io.max_pages_per_seq, io.B, io.T_per_seq,
-                                          max_k, ws.score_ws, ws.score_ws_bytes, ws.dsa_selected,
-                                          ws.dsa_counts, s);
+                                       io.T_per_seq, st.indexer, idx_qfp8_ptr, idx_weff_ptr, s);
+        if (need_sparse) {
+            k::dsa_indexer_score_topk_batched(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions,
+                                              io.block_tables, io.max_pages_per_seq, io.B, io.T_per_seq,
+                                              max_k, ws.score_ws, ws.score_ws_bytes, ws.dsa_selected,
+                                              ws.dsa_counts, s);
+        }
     } else {
-        k::dsa_indexer_prepare(ws.idx_q, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
-                               io.positions, T, st.indexer, ws.idx_q_fp8, ws.idx_w_eff, s,
+        k::dsa_indexer_prepare(idx_q_ptr, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
+                               io.positions, T, st.indexer, idx_qfp8_ptr, idx_weff_ptr, s,
                                io.block_table);
-        k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions, T, max_k,
-                                  ws.score_ws, ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts, s,
-                                  io.block_table);
+        if (need_sparse) {
+            k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions, T, max_k,
+                                      ws.score_ws, ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts, s,
+                                      io.block_table);
+        }
     }
 
     // 3. Sparse MQA Attention + output projection + TP=2 AllReduce.
@@ -451,7 +467,7 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
                            const std::int32_t* block_table, std::int32_t max_keys, bool batched,
                            std::int32_t B, std::int32_t T_per_seq,
                            const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
-                           cudaStream_t s) {
+                           cudaStream_t s, bool cache_only, bool last_row_only) {
     if (T <= 0 || !ctx_.weights->has_mtp()) return;
     Workspace& ws         = *ctx_.ws;
     const auto& mw        = ctx_.weights->mtp();
@@ -467,8 +483,91 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
     dense(ws.mtp_in, T, mw.mtp_linear, k::linear_store_bf16(lin_dst), s);
     allreduce_bf16(lin_slot, lin_dst, ws.mtp_res, static_cast<std::size_t>(T) * kHidden, s);
 
-    // 2. Pre-attention norms (attention_norm + shortcut_moe_pre_norm on ws.mtp_res).
+    // 2. Pre-attention norm on ws.mtp_res -> ws.norm_a.
     k::mtp_rms_norm(ws.mtp_res, mw.attn_norm.data, T, ws.norm_a, s);
+
+    // Fast cache-only or last-row-only path (valid because Mistral 5 Nano has ONE MTP layer:
+    // nonterminal rows only need their KV + indexer K appended to cache!).
+    const bool do_last_only = (!cache_only && last_row_only && T > 1 && !batched);
+    if (cache_only || do_last_only) {
+        const auto& st             = ctx_.state->dsa(kMtpCache);
+        const std::int32_t q_heads = kDsaHeads / tp;
+        const std::int32_t q_dim   = q_heads * kDsaHeadDim;
+        const std::int32_t qkv_ld  = q_dim + 2 * kDsaHeadDim;
+
+        // Populate MTP KV cache + indexer K cache for ALL T tokens.
+        dense(ws.norm_a, T, mw.dsa.qkv, k::linear_store_bf16(ws.dsa_qkv), s);
+        if (batched) {
+            k::dsa_kv_append_batched(st.kv, ws.dsa_qkv, q_dim, positions, block_tables,
+                                     max_pages_per_seq, B, T_per_seq, s);
+        } else {
+            k::dsa_kv_append(st.kv, ws.dsa_qkv, q_dim, positions, T, s, block_table);
+        }
+        dense_bf16(ws.norm_a, T, mw.dsa.idx_kw, k::linear_store_bf16(ws.idx_kw), s);
+        if (batched) {
+            k::dsa_indexer_prepare_batched(nullptr, ws.idx_kw, mw.dsa.idx_k_norm_w.data,
+                                           mw.dsa.idx_k_norm_b.data, positions, block_tables,
+                                           max_pages_per_seq, B, T_per_seq, st.indexer, nullptr,
+                                           nullptr, s);
+        } else {
+            k::dsa_indexer_prepare(nullptr, ws.idx_kw, mw.dsa.idx_k_norm_w.data,
+                                   mw.dsa.idx_k_norm_b.data, positions, T, st.indexer, nullptr,
+                                   nullptr, s, block_table);
+        }
+        if (cache_only) return;
+
+        // Finish ONLY the terminal row (last = T - 1) into ws.mtp_hid[0]!
+        const std::int32_t last        = T - 1;
+        __nv_bfloat16* res_last        = ws.mtp_res + static_cast<std::size_t>(last) * kHidden;
+        const __nv_bfloat16* x_last    = ws.norm_a + static_cast<std::size_t>(last) * kHidden;
+        const __nv_bfloat16* qkv_last  = ws.dsa_qkv + static_cast<std::size_t>(last) * qkv_ld;
+        const __nv_bfloat16* kw_last   = ws.idx_kw + static_cast<std::size_t>(last) * kIndexerKwRows;
+        const std::int32_t* pos_last   = positions + last;
+
+        k::mtp_rms_norm(res_last, mw.moe.shortcut_norm.data, 1, ws.norm_b, s);
+
+        const std::int32_t max_k = std::min<std::int32_t>(
+            ctx_.state->capacity(), std::max<std::int32_t>(1, max_keys));
+        if (max_k > kIndexerTopK) {
+            k::dsa_layernorm_3072(x_last, mw.dsa.idx_q_norm_w.data, mw.dsa.idx_q_norm_b.data, 1,
+                                  ws.idx_q_in, s);
+            dense(ws.idx_q_in, 1, mw.dsa.idx_wq_b, k::linear_store_bf16(ws.idx_q), s);
+            k::dsa_indexer_prepare(ws.idx_q, kw_last, mw.dsa.idx_k_norm_w.data,
+                                   mw.dsa.idx_k_norm_b.data, pos_last, 1, st.indexer, ws.idx_q_fp8,
+                                   ws.idx_w_eff, s, block_table);
+            k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, pos_last, 1, max_k,
+                                      ws.score_ws, ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts,
+                                      s, block_table);
+        }
+
+        k::dsa_attention(st.kv, qkv_last, q_heads, pos_last, ws.dsa_selected, ws.dsa_counts, 1,
+                         ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s, block_table);
+
+        const std::size_t mixer_elems  = kHidden;
+        const std::size_t packed_elems = kHidden + kExpertLatent;
+        const __nv_bfloat16* attn_out  = ws.out_a;
+        const __nv_bfloat16* y_lat_ptr = ws.y_lat;
+        if (tp > 1) {
+            const std::uint32_t pslot = pick_ar_slot(122, packed_elems);
+            __nv_bfloat16* tx         = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(pslot);
+            dense(ws.dsa_attn_out, 1, mw.dsa.wo, k::linear_store_bf16(tx), s);
+            run_moe_routed_partial(mw.moe, ws.norm_b, tx + mixer_elems, 1, Pass::Decode, s);
+            allreduce_bf16(pslot, tx, ws.ar_pack, packed_elems, s);
+            attn_out  = ws.ar_pack;
+            y_lat_ptr = ws.ar_pack + mixer_elems;
+        } else {
+            dense(ws.dsa_attn_out, 1, mw.dsa.wo, k::linear_store_bf16(ws.out_a), s);
+            run_moe_routed_partial(mw.moe, ws.norm_b, ws.y_lat, 1, Pass::Decode, s);
+        }
+
+        k::mtp_add_rms_norm(res_last, attn_out, nullptr, mw.ffn_norm.data, 1, ws.norm_a, s);
+        const bool mtp_overlap =
+            (ctx_.aux_stream != nullptr && fork_ev_ != nullptr && join_ev_ != nullptr);
+        run_moe_finish(mw.moe, 123, ws.norm_a, y_lat_ptr, ws.out_a, 1, mtp_overlap, s);
+        k::mtp_add_rms_norm(res_last, ws.out_a, nullptr, mw.final_norm.data, 1, ws.mtp_hid, s);
+        return;
+    }
+
     k::mtp_rms_norm(ws.mtp_res, mw.moe.shortcut_norm.data, T, ws.norm_b, s);
 
     // 3. MTP Sparse-MQA + Routed MoE partial packed into ONE RoCEv2 AllReduce on TP=2!

@@ -70,6 +70,7 @@ private:
     kernels::VisionCublas cublas_;
     DeviceBuffer cublas_ws_;
     DeviceBuffer scratch_buf_;
+    std::uint32_t large_ar_toggle_ = 0;
 };
 
 }  // namespace chonkengine::model

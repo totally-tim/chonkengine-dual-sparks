@@ -110,21 +110,27 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
     if (tokens <= 0) return;
 
     if (tokens <= kLinearBf16GemvMaxTokens) {
-        // Choose K-split based on output width: narrow projections (e.g. w_decay_beta N=48..96,
-        // router N=512, latent N=768) benefit from higher K-split (KS=8); wide matrices use KS=4.
-        const bool narrow = (weight.n <= 768);
+        // Choose K-split to maximize warp lane utilization (256 cols/warp step):
+        //   K <= 512 (sharded up_proj K=384): KS=2, RW=4 -> 24/32 active lanes, 8 rows/CTA
+        //   narrow (N <= 768, K=3072):        KS=6, RW=1 -> 6*512=3072 (100% lane util!)
+        //   wide   (N > 768, K >= 768):       KS=4, RW=2 -> 4 rows/CTA
+        const bool small_k = (weight.k <= 512);
+        const bool narrow  = (weight.n <= 768);
         switch (epilogue.kind) {
         case LinearEpilogue::StoreBf16:
-            if (narrow) launch_gemv<2, 1, 8, LinearEpilogue::StoreBf16>(x, tokens, weight, epilogue, stream);
-            else        launch_gemv<2, 2, 4, LinearEpilogue::StoreBf16>(x, tokens, weight, epilogue, stream);
+            if (small_k)     launch_gemv<2, 4, 2, LinearEpilogue::StoreBf16>(x, tokens, weight, epilogue, stream);
+            else if (narrow) launch_gemv<2, 1, 6, LinearEpilogue::StoreBf16>(x, tokens, weight, epilogue, stream);
+            else             launch_gemv<2, 2, 4, LinearEpilogue::StoreBf16>(x, tokens, weight, epilogue, stream);
             return;
         case LinearEpilogue::AddBf16:
-            if (narrow) launch_gemv<2, 1, 8, LinearEpilogue::AddBf16>(x, tokens, weight, epilogue, stream);
-            else        launch_gemv<2, 2, 4, LinearEpilogue::AddBf16>(x, tokens, weight, epilogue, stream);
+            if (small_k)     launch_gemv<2, 4, 2, LinearEpilogue::AddBf16>(x, tokens, weight, epilogue, stream);
+            else if (narrow) launch_gemv<2, 1, 6, LinearEpilogue::AddBf16>(x, tokens, weight, epilogue, stream);
+            else             launch_gemv<2, 2, 4, LinearEpilogue::AddBf16>(x, tokens, weight, epilogue, stream);
             return;
         case LinearEpilogue::StoreF32:
-            if (narrow) launch_gemv<2, 1, 8, LinearEpilogue::StoreF32>(x, tokens, weight, epilogue, stream);
-            else        launch_gemv<2, 2, 4, LinearEpilogue::StoreF32>(x, tokens, weight, epilogue, stream);
+            if (small_k)     launch_gemv<2, 4, 2, LinearEpilogue::StoreF32>(x, tokens, weight, epilogue, stream);
+            else if (narrow) launch_gemv<2, 1, 6, LinearEpilogue::StoreF32>(x, tokens, weight, epilogue, stream);
+            else             launch_gemv<2, 2, 4, LinearEpilogue::StoreF32>(x, tokens, weight, epilogue, stream);
             return;
         case LinearEpilogue::ClampedRelu2:
             launch_gemv<2, 2, 4, LinearEpilogue::ClampedRelu2>(x, tokens, weight, epilogue, stream);

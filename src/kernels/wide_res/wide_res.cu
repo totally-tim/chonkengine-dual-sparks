@@ -129,7 +129,8 @@ __global__ __launch_bounds__(kThreads) void wide_res_fused_kernel(
     const int lane       = tid & 31;
     const int col_base   = tid * 8;
 
-    __shared__ float smem[kWarps];
+    __shared__ float smem1[kWarps];
+    __shared__ float smem2[kWarps];
 
     float upd[8];
     if constexpr (DoWrite) {
@@ -202,7 +203,7 @@ __global__ __launch_bounds__(kThreads) void wide_res_fused_kernel(
             r1.out_bf16 ? r1.out_bf16 + t * kH : nullptr,
             r1.out_mx_codes ? r1.out_mx_codes + t * kH : nullptr,
             r1.out_mx_scales ? r1.out_mx_scales + t * (kH / 32) : nullptr,
-            col_base, lane, smem);
+            col_base, lane, smem1);
     }
     if constexpr (DoRead2) {
         finish_read_norm(
@@ -210,7 +211,7 @@ __global__ __launch_bounds__(kThreads) void wide_res_fused_kernel(
             r2.out_bf16 ? r2.out_bf16 + t * kH : nullptr,
             r2.out_mx_codes ? r2.out_mx_codes + t * kH : nullptr,
             r2.out_mx_scales ? r2.out_mx_scales + t * (kH / 32) : nullptr,
-            col_base, lane, smem);
+            col_base, lane, smem2);
     }
 }
 

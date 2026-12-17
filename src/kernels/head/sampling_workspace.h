@@ -21,8 +21,8 @@ inline constexpr int kSamplerPartialTileItems    = kSamplerBlock * kSamplerItems
 inline constexpr int kSamplerGroupBlock          = 256;
 inline constexpr int kSamplerGroupItemsPerThread = 2;
 inline constexpr int kSamplerGroupTileItems      = kSamplerGroupBlock * kSamplerGroupItemsPerThread;
-inline constexpr int kSamplerPartialsPerGroup    = 25;
-inline constexpr int kSamplerCandidateCap        = 20;
+inline constexpr int kSamplerPartialsPerGroup    = 16;
+inline constexpr int kSamplerCandidateCap        = 32;
 inline constexpr int kSamplerMaxColumns          = 16;
 
 static_assert(kSamplerPartialsPerGroup * kSamplerCandidateCap <= kSamplerGroupTileItems,

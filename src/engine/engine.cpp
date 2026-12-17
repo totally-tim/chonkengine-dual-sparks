@@ -321,7 +321,8 @@ struct RequestState {
     std::string reasoning_accum;
 
     model::EncodedVisionBatch encoded_vision;
-    bool vision_encoded = false;
+    bool vision_encoded      = false;
+    int32_t last_active_slot = -1;
 
     std::uint32_t reused_prompt_tokens    = 0;
     std::uint32_t processed_prompt_tokens = 0;
@@ -787,7 +788,8 @@ private:
         rt_->state().upload_block_table(slot, pages, start_page, rt_->stream());
     }
 
-    void broadcast_reset_slot(int32_t slot, std::span<const int32_t> prompt, bool clear_state) {
+    void broadcast_reset_slot(int32_t slot, std::span<const int32_t> prompt, bool clear_state,
+                              std::span<const int32_t> generated = {}) {
         if (options_.tp_size == 2) {
             BinWriter w;
             w.put(slot);
@@ -795,10 +797,13 @@ private:
             const std::uint32_t n = static_cast<std::uint32_t>(prompt.size());
             w.put(n);
             w.put_bytes(prompt.data(), prompt.size() * sizeof(int32_t));
+            const std::uint32_t ng = static_cast<std::uint32_t>(generated.size());
+            w.put(ng);
+            if (ng > 0) w.put_bytes(generated.data(), generated.size() * sizeof(int32_t));
             send_frame(rt_->comm(), TpCmd::ResetSlot, w);
         }
         if (clear_state) rt_->state().clear_active_slot(slot, rt_->stream());
-        runner_->reset_slot(slot, prompt);
+        runner_->reset_slot(slot, prompt, generated);
     }
 
     void handle_emitted_tokens(RequestState& req, std::span<const TokenId> new_toks,
@@ -1028,10 +1033,18 @@ private:
                 ev.start.reused_prompt_tokens = req.reused_prompt_tokens;
                 req.push_event(std::move(ev));
             }
-            broadcast_reset_slot(pf.active_slot, req.prompt.token_ids, pf.start_pos == 0);
+            broadcast_reset_slot(pf.active_slot, req.prompt.token_ids, pf.start_pos == 0,
+                                 req.generated_tokens);
+            req.last_active_slot = pf.active_slot;
             std::lock_guard<std::mutex> lk(stats_mu_);
             stats_.total_prompt_tokens += req.prompt_summary.prompt_tokens;
             stats_.reused_prompt_tokens += req.reused_prompt_tokens;
+        } else if (req.last_active_slot != pf.active_slot) {
+            // Resumed from KV-pressure preemption onto a different active slot: rebuild counts!
+            broadcast_reset_slot(pf.active_slot, req.prompt.token_ids, pf.start_pos == 0,
+                                 req.generated_tokens);
+            req.last_active_slot = pf.active_slot;
+            req.vision_encoded   = false;
         }
 
         broadcast_upload_block_table(pf.active_slot, pf.block_table_delta,
@@ -1101,8 +1114,12 @@ private:
             }
         }
 
-        const kernels::SamplingConfig scfg = to_sampling_config(req.sampling);
-        int32_t first_tok                  = forced_first;
+        kernels::SamplingConfig scfg = to_sampling_config(req.sampling);
+        scfg.resumes_decode          = pf.resumes_decode;
+        scfg.token_counts            = scfg.uses_token_counts()
+                                           ? runner_->slot_token_counts_dev(pf.active_slot)
+                                           : nullptr;
+        int32_t first_tok            = forced_first;
 
         if (options_.tp_size == 2) {
             BinWriter w;
@@ -1173,20 +1190,22 @@ private:
         handle_emitted_tokens(req, toks, /*is_control=*/false, rem_budget, FinishReason::OutputLimit,
                               finished, reason, enter_ctrl);
 
-        const bool want_mtp = !finished && !enter_ctrl && use_mtp_for(req);
+        const bool want_mtp   = !finished && !enter_ctrl && use_mtp_for(req);
+        const int32_t end_len = static_cast<int32_t>(pf.start_pos + pf.tokens.size());
+        const int32_t m_dep   = static_cast<int32_t>(options_.speculative.max_mtp_drafts);
         if (options_.tp_size == 2) {
             BinWriter w;
             w.put(pf.active_slot);
             w.put(first_tok);
-            w.put(static_cast<int32_t>(req.prompt_summary.prompt_tokens));
+            w.put(end_len);
             w.put(scfg);
             w.put(req.sampling.seed);
             w.put(static_cast<std::uint8_t>(want_mtp ? 1 : 0));
+            w.put(m_dep);
             send_frame(rt_->comm(), TpCmd::DraftAfterPrefill, w);
         }
-        runner_->draft_after_prefill(pf.active_slot, first_tok,
-                                     static_cast<int32_t>(req.prompt_summary.prompt_tokens), scfg,
-                                     req.sampling.seed, want_mtp);
+        runner_->draft_after_prefill(pf.active_slot, first_tok, end_len, scfg, req.sampling.seed,
+                                     want_mtp, m_dep);
 
         cache::PrefillChunkResult res{};
         res.request_id            = pf.request_id;
@@ -1229,19 +1248,30 @@ private:
                     ev.start.reused_prompt_tokens = req.reused_prompt_tokens;
                     req.push_event(std::move(ev));
                 }
-                broadcast_reset_slot(item.active_slot, req.prompt.token_ids, item.start_pos == 0);
+                broadcast_reset_slot(item.active_slot, req.prompt.token_ids, item.start_pos == 0,
+                                     req.generated_tokens);
+                req.last_active_slot = item.active_slot;
                 std::lock_guard<std::mutex> lk(stats_mu_);
                 stats_.total_prompt_tokens += req.prompt_summary.prompt_tokens;
                 stats_.reused_prompt_tokens += req.reused_prompt_tokens;
+            } else if (req.last_active_slot != item.active_slot) {
+                broadcast_reset_slot(item.active_slot, req.prompt.token_ids, item.start_pos == 0,
+                                     req.generated_tokens);
+                req.last_active_slot = item.active_slot;
+                req.vision_encoded   = false;
             }
             broadcast_upload_block_table(item.active_slot, item.block_table_delta,
                                          static_cast<int32_t>(item.block_table_offset));
 
             model::PackedPrefillRequest pr{};
-            pr.active_slot    = item.active_slot;
-            pr.tokens         = item.tokens;
-            pr.start_pos      = static_cast<int32_t>(item.start_pos);
-            pr.sampling       = to_sampling_config(req.sampling);
+            pr.active_slot             = item.active_slot;
+            pr.tokens                  = item.tokens;
+            pr.start_pos               = static_cast<int32_t>(item.start_pos);
+            pr.sampling                = to_sampling_config(req.sampling);
+            pr.sampling.resumes_decode = item.resumes_decode;
+            pr.sampling.token_counts   = pr.sampling.uses_token_counts()
+                                             ? runner_->slot_token_counts_dev(item.active_slot)
+                                             : nullptr;
             pr.seed           = req.sampling.seed;
             pr.enable_mtp     = use_mtp_for(req);
             pr.is_final_chunk = item.is_final_chunk;
@@ -1313,20 +1343,22 @@ private:
             handle_emitted_tokens(req, toks, /*is_control=*/false, rem_budget,
                                   FinishReason::OutputLimit, finished, reason, enter_ctrl);
 
-            const bool want_mtp = !finished && !enter_ctrl && use_mtp_for(req);
+            const bool want_mtp   = !finished && !enter_ctrl && use_mtp_for(req);
+            const int32_t end_len = static_cast<int32_t>(item.start_pos + item.tokens.size());
+            const int32_t m_dep   = static_cast<int32_t>(options_.speculative.max_mtp_drafts);
             if (options_.tp_size == 2) {
                 BinWriter w;
                 w.put(item.active_slot);
                 w.put(first_tokens[i]);
-                w.put(static_cast<int32_t>(req.prompt_summary.prompt_tokens));
+                w.put(end_len);
                 w.put(preqs[i].sampling);
                 w.put(req.sampling.seed);
                 w.put(static_cast<std::uint8_t>(want_mtp ? 1 : 0));
+                w.put(m_dep);
                 send_frame(rt_->comm(), TpCmd::DraftAfterPrefill, w);
             }
-            runner_->draft_after_prefill(item.active_slot, first_tokens[i],
-                                         static_cast<int32_t>(req.prompt_summary.prompt_tokens),
-                                         preqs[i].sampling, req.sampling.seed, want_mtp);
+            runner_->draft_after_prefill(item.active_slot, first_tokens[i], end_len,
+                                         preqs[i].sampling, req.sampling.seed, want_mtp, m_dep);
 
             results[i].first_generated_token = first_tokens[i];
             results[i].finished              = finished;
@@ -1586,8 +1618,11 @@ private:
                 const auto n     = rd.get<std::uint32_t>();
                 std::vector<int32_t> prompt(n);
                 rd.get_bytes(prompt.data(), prompt.size() * sizeof(int32_t));
+                const auto ng = rd.get<std::uint32_t>();
+                std::vector<int32_t> generated(ng);
+                if (ng > 0) rd.get_bytes(generated.data(), generated.size() * sizeof(int32_t));
                 if (clear) rt_->state().clear_active_slot(slot, rt_->stream());
-                runner_->reset_slot(slot, prompt);
+                runner_->reset_slot(slot, prompt, generated);
                 break;
             }
             case TpCmd::UploadBlockTable: {
@@ -1620,7 +1655,9 @@ private:
                 const bool is_final   = rd.get<std::uint8_t>() != 0;
                 const bool cold_start = rd.get<std::uint8_t>() != 0;
                 const auto forced     = rd.get<int32_t>();
-                const auto scfg       = rd.get<kernels::SamplingConfig>();
+                auto scfg             = rd.get<kernels::SamplingConfig>();
+                scfg.token_counts =
+                    scfg.uses_token_counts() ? runner_->slot_token_counts_dev(slot) : nullptr;
                 const auto seed       = rd.get<std::uint64_t>();
                 const auto nt         = rd.get<std::uint32_t>();
                 std::vector<int32_t> toks(nt);
@@ -1659,7 +1696,10 @@ private:
                     auto& pr          = preqs[i];
                     pr.active_slot    = rd.get<int32_t>();
                     pr.start_pos      = rd.get<int32_t>();
-                    pr.sampling       = rd.get<kernels::SamplingConfig>();
+                    pr.sampling              = rd.get<kernels::SamplingConfig>();
+                    pr.sampling.token_counts = pr.sampling.uses_token_counts()
+                                                   ? runner_->slot_token_counts_dev(pr.active_slot)
+                                                   : nullptr;
                     pr.seed           = rd.get<std::uint64_t>();
                     pr.is_final_chunk = rd.get<std::uint8_t>() != 0;
                     pr.cold_start     = rd.get<std::uint8_t>() != 0;
@@ -1686,7 +1726,9 @@ private:
                 const auto scfg       = rd.get<kernels::SamplingConfig>();
                 const auto seed       = rd.get<std::uint64_t>();
                 const bool want_mtp   = rd.get<std::uint8_t>() != 0;
-                runner_->draft_after_prefill(slot, first_tok, prompt_len, scfg, seed, want_mtp);
+                const auto m_dep      = rd.get<int32_t>();
+                runner_->draft_after_prefill(slot, first_tok, prompt_len, scfg, seed, want_mtp,
+                                             m_dep);
                 break;
             }
             case TpCmd::DecodeStep: {

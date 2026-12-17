@@ -257,12 +257,12 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 us["05d_moe_latnorm_up_x28"] += tm.measure_us(s, [&] {
                     k::moe_latent_rms_norm(y_lat, L.moe.latent_norm.data, T, ws.y_lat_norm, s, tp,
                                            rt.tp_rank());
-                    dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_store_bf16(ws.out_b));
                 });
                 us["05e_moe_shared_x28"] += tm.measure_us(s, [&] {
                     dense(ws.norm_a, T, L.moe.shared_w1,
                           k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
                     dense(ws.ffn_h, T, L.moe.shared_w2, k::linear_store_bf16(ftx));
+                    dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_add_bf16(ftx));
                 });
                 if (tp > 1) {
                     us["06_allreduce_all"] += tm.measure_us(
@@ -271,8 +271,7 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
             }
 
             us["01_embed_wideres"] += tm.measure_us(s, [&] {
-                k::WideResWriteParams fw{ws.out_a,
-                                         L.spec.ffn_kind == FfnKind::Moe ? ws.out_b : nullptr,
+                k::WideResWriteParams fw{ws.out_a, nullptr,
                                          L.ffn_conn.write_logit.data,
                                          L.ffn_conn.retention_logit.data, kWideResMaxForget};
                 k::WideResReadParams r1{}, r2{};
@@ -399,31 +398,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    double pure_t4_ms = 0.0;
-    if (opts.mtp && batch_size == 1) {
-        std::vector<int32_t> d3 = {1001, 1002, 1003};
-        model::BatchDecodeEntry e{};
-        e.active_slot     = 0;
-        e.anchor          = anchors[0];
-        e.pos0            = positions[0];
-        e.override_drafts = d3;
-        e.sampling        = greedy;
-        e.seed            = 42;
-        e.enable_mtp      = false;
-        (void)runner.step(std::span<const model::BatchDecodeEntry>(&e, 1));
-        CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
-        const auto m0       = std::chrono::steady_clock::now();
-        constexpr int kReps = 10;
-        for (int r = 0; r < kReps; ++r) {
-            e.pos0 = prefill_len;
-            (void)runner.step(std::span<const model::BatchDecodeEntry>(&e, 1));
-        }
-        pure_t4_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count() /
-            kReps;
-        runner.draft_after_prefill(0, anchors[0], prefill_len, greedy, 42, true);
-    }
-
     const auto td_real0 = std::chrono::steady_clock::now();
     int total_toks      = 0;
     int total_acc       = 0;
@@ -449,6 +423,30 @@ int main(int argc, char** argv) {
         }
     }
     const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td_real0).count();
+
+    // Measure pure trunk T=4 AFTER acceptance loop so slot 0 GDP state is never perturbed beforehand!
+    double pure_t4_ms = 0.0;
+    if (opts.mtp && batch_size == 1 && mtp_drafts == 3) {
+        std::vector<int32_t> d3 = {1001, 1002, 1003};
+        model::BatchDecodeEntry e{};
+        e.active_slot     = 0;
+        e.anchor          = anchors[0];
+        e.pos0            = prefill_len;
+        e.override_drafts = d3;
+        e.sampling        = greedy;
+        e.seed            = 42;
+        e.enable_mtp      = false;
+        (void)runner.step(std::span<const model::BatchDecodeEntry>(&e, 1));
+        CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
+        const auto m0       = std::chrono::steady_clock::now();
+        constexpr int kReps = 10;
+        for (int r = 0; r < kReps; ++r) {
+            (void)runner.step(std::span<const model::BatchDecodeEntry>(&e, 1));
+        }
+        pure_t4_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count() /
+            kReps;
+    }
 
     if (opts.tp_rank == 0) {
         std::cout << std::fixed << std::setprecision(2)
