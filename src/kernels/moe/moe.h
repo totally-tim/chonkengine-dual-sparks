@@ -31,9 +31,15 @@ struct Mxfp4Experts {
 inline constexpr std::int32_t kMoeDecodeMaxTokens = 24;
 
 struct MoeDecodeWorkspace {
-    std::int32_t* idx  = nullptr;  // [max_m][10]
-    float* wts         = nullptr;  // [max_m][10]
-    __nv_bfloat16* act = nullptr;  // [max_m][10][inter_dim]
+    std::int32_t* idx          = nullptr;  // [max_m][10]
+    float* wts                 = nullptr;  // [max_m][10]
+    __nv_bfloat16* act         = nullptr;  // [max_m][10][inter_dim]
+    __nv_bfloat16* down_tmp    = nullptr;  // [max_m][10][768] (grouped down output in L2)
+    std::int32_t* unique_e     = nullptr;  // [max_m * 10]
+    std::int32_t* group_off    = nullptr;  // [max_m * 10]
+    std::int32_t* group_cnt    = nullptr;  // [max_m * 10]
+    std::int32_t* group_pairs  = nullptr;  // [max_m * 10]
+    std::int32_t* num_unique   = nullptr;  // [1]
 };
 
 std::size_t moe_decode_workspace_bytes(std::int32_t max_m = kMoeDecodeMaxTokens,
@@ -46,18 +52,28 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base, std::int32_t max_m = kM
 void moe_route(const float* router_logits, const float* router_biases, std::int32_t M,
                std::int32_t* idx, float* wts, cudaStream_t stream);
 
+// Groups [M * 10] routed pairs by unique expert ID on GPU (1 CTA, CUDA-graph capturable).
+void moe_group_decode(const std::int32_t* idx, std::int32_t M, const MoeDecodeWorkspace& ws,
+                      cudaStream_t stream);
+
 // Decode/verify Up + ClampedRelu2: h_lat BF16 [M][768] -> act BF16 [M][10][inter_dim].
+// When `ws != nullptr && M >= 2`, uses expert-deduplicated multi-token kernel (call moe_group_decode first).
 void moe_up_decode(const __nv_bfloat16* h_lat, std::int32_t M, const std::int32_t* idx,
-                   const Mxfp4Experts& experts, __nv_bfloat16* act, cudaStream_t stream);
+                   const Mxfp4Experts& experts, __nv_bfloat16* act, cudaStream_t stream,
+                   const MoeDecodeWorkspace* ws = nullptr);
 
 // Decode/verify Down + weighted combine: act BF16 [M][10][inter_dim] -> y_lat BF16 [M][768].
+// When `ws != nullptr && M >= 2`, uses expert-deduplicated multi-token kernel (call moe_group_decode first).
 void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                              const float* wts, const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
-                             cudaStream_t stream);
+                             cudaStream_t stream, const MoeDecodeWorkspace* ws = nullptr);
 
 // RMSNorm(768, eps=1e-5) applied to latent MoE output after TP=2 AllReduce before up_proj.
+// When tp_size == 2, computes full 768-dim RMSNorm and stores only this rank's contiguous
+// [T][384] slice directly for column-sharded up_proj!
 void moe_latent_rms_norm(const __nv_bfloat16* x, const float* norm_w, std::int32_t T,
-                         __nv_bfloat16* out, cudaStream_t stream);
+                         __nv_bfloat16* out, cudaStream_t stream, std::int32_t tp_size = 1,
+                         std::int32_t tp_rank = 0);
 
 // -----------------------------------------------------------------------------
 // Prefill / batched MoE (any T >= 1): expert-grouped native W4A8 MXFP8 x MXFP4 MMA.

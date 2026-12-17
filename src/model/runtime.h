@@ -122,10 +122,10 @@ public:
     // into MTP KV warmup and initial 3-token MTP drafting).
     [[nodiscard]] __nv_bfloat16* slot_last_hidden(int32_t active_slot) const;
 
-    void discard_vision();
-    void encode_vision_slice(const VisionImageInput& image, VisionSlice slice);
+    void discard_vision(int32_t active_slot = -1);
+    void encode_vision_slice(const VisionImageInput& image, VisionSlice slice, int32_t active_slot = 0);
     void encode_vision(std::span<const VisionImageInput> images, int32_t min_token_pos,
-                       EncodedVisionBatch& batch, VisionSlice slice = {});
+                       EncodedVisionBatch& batch, VisionSlice slice = {}, int32_t active_slot = 0);
 
     // Multi-slot paged chunked prefill for continuous batching.
     // Uploads block_table (when non-empty), runs trunk Pass::Prefill, warms up MTP KV cache
@@ -162,7 +162,7 @@ private:
     std::unique_ptr<comm::RdmaTransport> comm_;
     ModelWeights weights_;
     std::unique_ptr<VisionEncoder> vision_encoder_;
-    DeviceBuffer vision_embed_buf_;
+    std::vector<DeviceBuffer> vision_embed_bufs_;
     std::unique_ptr<ModelState> state_;
     std::unique_ptr<WorkspaceBuffer> workspace_;
     std::unique_ptr<kernels::CublasLtContext> cublas_;

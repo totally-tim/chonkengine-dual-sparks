@@ -48,6 +48,32 @@ struct OutBf16 {
     }
 };
 
+struct OutAddBf16 {
+    __nv_bfloat16* data;
+    std::int32_t ld;
+
+    __device__ __forceinline__ void store(std::int32_t row, std::int32_t token, float v) const {
+        __nv_bfloat16* p = data + static_cast<std::int64_t>(token) * ld + row;
+        *p               = __float2bfloat16_rn(__bfloat162float(*p) + v);
+    }
+    __device__ __forceinline__ void store8(std::int32_t row, std::int32_t token,
+                                           const float (&v)[8]) const {
+        __nv_bfloat16* p           = data + static_cast<std::int64_t>(token) * ld + row;
+        const uint4 prev            = load_vec<uint4>(p);
+        const __nv_bfloat162* prev2 = reinterpret_cast<const __nv_bfloat162*>(&prev);
+        float s[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __bfloat1622float2(prev2[i]);
+            s[2 * i]       = f.x + v[2 * i];
+            s[2 * i + 1]   = f.y + v[2 * i + 1];
+        }
+        const uint4 packed = make_uint4(pack_bf16x2(s[0], s[1]), pack_bf16x2(s[2], s[3]),
+                                        pack_bf16x2(s[4], s[5]), pack_bf16x2(s[6], s[7]));
+        store_vec(p, packed);
+    }
+};
+
 struct OutF32 {
     float* data;
     std::int32_t ld;
@@ -178,6 +204,15 @@ struct EpilogueTraits<LinearEpilogue::ClampedRelu2> {
     static constexpr bool kPair = false;
     static Output make(const LinearEpilogueParams& p, std::int32_t n) {
         return {static_cast<__nv_bfloat16*>(p.out), n, p.clamp_scale};
+    }
+};
+
+template <>
+struct EpilogueTraits<LinearEpilogue::AddBf16> {
+    using Output = OutAddBf16;
+    static constexpr bool kPair = false;
+    static Output make(const LinearEpilogueParams& p, std::int32_t n) {
+        return {static_cast<__nv_bfloat16*>(p.out), n};
     }
 };
 

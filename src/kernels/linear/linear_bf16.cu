@@ -118,6 +118,10 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
             if (narrow) launch_gemv<2, 1, 8, LinearEpilogue::StoreBf16>(x, tokens, weight, epilogue, stream);
             else        launch_gemv<2, 2, 4, LinearEpilogue::StoreBf16>(x, tokens, weight, epilogue, stream);
             return;
+        case LinearEpilogue::AddBf16:
+            if (narrow) launch_gemv<2, 1, 8, LinearEpilogue::AddBf16>(x, tokens, weight, epilogue, stream);
+            else        launch_gemv<2, 2, 4, LinearEpilogue::AddBf16>(x, tokens, weight, epilogue, stream);
+            return;
         case LinearEpilogue::StoreF32:
             if (narrow) launch_gemv<2, 1, 8, LinearEpilogue::StoreF32>(x, tokens, weight, epilogue, stream);
             else        launch_gemv<2, 2, 4, LinearEpilogue::StoreF32>(x, tokens, weight, epilogue, stream);
@@ -137,7 +141,8 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
         throw std::invalid_argument("linear_bf16: insufficient workspace");
     }
 
-    const bool out_f32     = (epilogue.kind != LinearEpilogue::StoreBf16);
+    const bool out_f32     = (epilogue.kind != LinearEpilogue::StoreBf16 &&
+                              epilogue.kind != LinearEpilogue::AddBf16);
     const cudaDataType_t d_type = out_f32 ? CUDA_R_32F : CUDA_R_16BF;
     void* cublas_ws        = workspace;
     void* d_out            = (epilogue.kind == LinearEpilogue::ClampedRelu2)
@@ -189,7 +194,7 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
         }
 
         const float alpha = 1.0f;
-        const float beta  = 0.0f;
+        const float beta  = (epilogue.kind == LinearEpilogue::AddBf16) ? 1.0f : 0.0f;
         cublas_check(cublasLtMatmul(cublas->impl()->handle, desc, &alpha, weight.data, lay_a, x,
                                     lay_b, &beta, d_out, lay_c, d_out, lay_c, algo_ptr, cublas_ws,
                                     kCublasWorkspaceBytes, stream),

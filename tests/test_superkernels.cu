@@ -356,9 +356,10 @@ void test_mxfp4_moe(cudaStream_t stream) {
     auto wsd = make_moe_decode_workspace(dws_dec.p, M, 2);
     moe_route(static_cast<const float*>(dlog.p), static_cast<const float*>(dbias.p), M, wsd.idx,
               wsd.wts, stream);
-    moe_up_decode(static_cast<const __nv_bfloat16*>(dh.p), M, wsd.idx, exp, wsd.act, stream);
+    moe_group_decode(wsd.idx, M, wsd, stream);
+    moe_up_decode(static_cast<const __nv_bfloat16*>(dh.p), M, wsd.idx, exp, wsd.act, stream, &wsd);
     moe_down_combine_decode(wsd.act, M, wsd.idx, wsd.wts, exp, static_cast<__nv_bfloat16*>(dy_dec.p),
-                            stream);
+                            stream, &wsd);
 
     auto wsp = make_moe_prefill_workspace(dws_pre.p, M, 2);
     moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),

@@ -1050,6 +1050,7 @@ private:
                 }
                 if (options_.tp_size == 2) {
                     BinWriter w;
+                    w.put(pf.active_slot);
                     w.put(static_cast<std::int32_t>(pf.start_pos));
                     const std::uint32_t ni = static_cast<std::uint32_t>(imgs.size());
                     w.put(ni);
@@ -1061,7 +1062,8 @@ private:
                     }
                     send_frame(rt_->comm(), TpCmd::EncodeVision, w);
                 }
-                rt_->encode_vision(imgs, static_cast<int32_t>(pf.start_pos), req.encoded_vision);
+                rt_->encode_vision(imgs, static_cast<int32_t>(pf.start_pos), req.encoded_vision, {},
+                                   pf.active_slot);
                 req.vision_encoded = true;
             }
             if (req.encoded_vision.embeds != nullptr) {
@@ -1549,7 +1551,7 @@ private:
     // TP=2 Rank 1 lockstep command loop!
     void run_tp_worker_loop() {
         std::vector<std::uint8_t> buf;
-        model::EncodedVisionBatch r1_vision;
+        std::vector<model::EncodedVisionBatch> r1_visions(static_cast<std::size_t>(rt_->state().max_running()));
 
         while (true) {
             const TpCmd cmd = recv_frame(rt_->comm(), buf);
@@ -1598,6 +1600,7 @@ private:
                 break;
             }
             case TpCmd::EncodeVision: {
+                const auto slot    = rd.get<int32_t>();
                 const auto min_pos = rd.get<int32_t>();
                 const auto ni      = rd.get<std::uint32_t>();
                 std::vector<model::VisionImageInput> imgs(ni);
@@ -1607,7 +1610,8 @@ private:
                     imgs[i].token_offset = rd.get<int32_t>();
                     imgs[i].token_count  = rd.get<int32_t>();
                 }
-                rt_->encode_vision(imgs, min_pos, r1_vision);
+                rt_->encode_vision(imgs, min_pos, r1_visions[static_cast<std::size_t>(slot)], {},
+                                   slot);
                 break;
             }
             case TpCmd::PrefillChunk: {
@@ -1627,7 +1631,7 @@ private:
                 if (nv > 0) {
                     const auto emb_off = rd.get<std::int64_t>();
                     rd.get_bytes(vpos.data(), vpos.size() * sizeof(int32_t));
-                    vc.vision_embeds    = r1_vision.embeds + emb_off;
+                    vc.vision_embeds    = r1_visions[static_cast<std::size_t>(slot)].embeds + emb_off;
                     vc.vision_chunk_pos = vpos.data();
                     vc.vision_count     = static_cast<int32_t>(nv);
                 }

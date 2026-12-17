@@ -506,6 +506,10 @@ void linear_mxfp8(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp8Weight
         dispatch_mxfp8_kind<LinearEpilogue::ClampedRelu2>(x, tokens, weight, epilogue, workspace,
                                                           workspace_bytes, stream, path);
         return;
+    case LinearEpilogue::AddBf16:
+        dispatch_mxfp8_kind<LinearEpilogue::AddBf16>(x, tokens, weight, epilogue, workspace,
+                                                     workspace_bytes, stream, path);
+        return;
     }
     throw std::invalid_argument("linear_mxfp8: unknown epilogue");
 }

@@ -103,21 +103,23 @@ public:
     [[nodiscard]] bool has_mtp() const noexcept { return rt_.has_mtp(); }
 
 private:
-    using GraphKey    = std::tuple<int32_t, int32_t>;  // (B_bucket, T_bucket)
-    using MtpGraphKey = std::tuple<int32_t, int32_t>;  // (commit_count, max_keys_bucket)
+    using GraphKey    = std::tuple<int32_t, int32_t>;           // (B_bucket, T_bucket)
+    using MtpGraphKey = std::tuple<int32_t, int32_t, int32_t>;  // (commit_count, depth, max_keys_bucket)
 
     static int32_t select_batch_bucket(int32_t actual_b) noexcept;
     static int32_t select_mtp_keys_bucket(int32_t end_pos, int32_t capacity) noexcept;
     DecodeGraphExecutable& get_or_capture_graph(int32_t B_bucket, int32_t T_bucket);
     void enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, cudaStream_t s);
-    DecodeGraphExecutable& get_or_capture_mtp_graph(int32_t commit_count, int32_t max_keys);
-    void enqueue_mtp_graph(int32_t commit_count, int32_t max_keys, cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_mtp_graph(int32_t commit_count, int32_t depth,
+                                                    int32_t max_keys);
+    void enqueue_mtp_graph(int32_t commit_count, int32_t depth, int32_t max_keys, cudaStream_t s);
 
-    // Runs 3-token MTP drafting for a single active slot using its committed hidden states
+    // Runs 1..3-token MTP drafting for a single active slot using its committed hidden states
     // (`commit_count` rows at `slot_mtp_hidden_dev_[slot]`) and committed tokens `commit_toks`.
     void run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, int32_t commit_count,
                             std::span<const int32_t> commit_toks,
-                            const kernels::SamplingConfig& sampling, uint64_t seed);
+                            const kernels::SamplingConfig& sampling, uint64_t seed,
+                            int32_t requested_depth = kMtpDrafts);
 
     ModelRuntime& rt_;
     bool use_graphs_     = true;

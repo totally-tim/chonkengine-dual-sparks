@@ -33,19 +33,23 @@ enum class LinearEpilogue : std::uint8_t {
     StoreBf16,
     StoreF32,
     ClampedRelu2,
+    AddBf16,
 };
 
 const char* linear_epilogue_name(LinearEpilogue epilogue);
 
 struct LinearEpilogueParams {
     LinearEpilogue kind         = LinearEpilogue::StoreBf16;
-    void* out                   = nullptr;  // StoreBf16 / ClampedRelu2: __nv_bfloat16*; StoreF32: float*
+    void* out                   = nullptr;  // StoreBf16 / AddBf16 / ClampedRelu2: __nv_bfloat16*; StoreF32: float*
     float clamp_scale           = 16.0f;    // ClampedRelu2 tanh clamp scale
     const HeadTiles* head_tiles = nullptr;  // Optional TP=2 sampler mask for StoreF32
 };
 
 inline LinearEpilogueParams linear_store_bf16(__nv_bfloat16* out) {
     return {LinearEpilogue::StoreBf16, out};
+}
+inline LinearEpilogueParams linear_add_bf16(__nv_bfloat16* out) {
+    return {LinearEpilogue::AddBf16, out};
 }
 inline LinearEpilogueParams linear_store_f32(float* out, const HeadTiles* tiles = nullptr) {
     return {LinearEpilogue::StoreF32, out, 16.0f, tiles};

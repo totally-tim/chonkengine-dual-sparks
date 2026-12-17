@@ -166,6 +166,7 @@ __global__ __launch_bounds__(128) void dsa_kv_append_kernel(
     const std::int32_t logical_page = p / kDsaPageTokens;
     const std::int32_t page_off     = p % kDsaPageTokens;
     const std::int32_t phys_page    = block_table ? block_table[logical_page] : logical_page;
+    if (phys_page < 0) return;
     const std::int32_t qkv_ld       = q_dim + 2 * kD;
     const __nv_bfloat16* row        = pdl_coherent(qkv) + static_cast<std::int64_t>(t) * qkv_ld;
     write_kv_row(cache, row + q_dim, row + q_dim + kD, phys_page, page_off, tid);
@@ -187,6 +188,7 @@ __global__ __launch_bounds__(128) void dsa_kv_append_batched_kernel(
     const std::int32_t page_off     = p % kDsaPageTokens;
     const std::int32_t phys_page    =
         block_tables[static_cast<std::int64_t>(b) * max_pages_per_seq + logical_page];
+    if (phys_page < 0) return;
     const std::int32_t qkv_ld = q_dim + 2 * kD;
     const __nv_bfloat16* row  = pdl_coherent(qkv) + static_cast<std::int64_t>(t) * qkv_ld;
     write_kv_row(cache, row + q_dim, row + q_dim + kD, phys_page, page_off, tid);
@@ -206,6 +208,7 @@ __global__ __launch_bounds__(128) void dsa_kv_append_packed_kernel(
     const std::int32_t logical_page = p / kDsaPageTokens;
     const std::int32_t page_off     = p % kDsaPageTokens;
     const std::int32_t phys_page    = d.block_table ? d.block_table[logical_page] : logical_page;
+    if (phys_page < 0) return;
     const std::int32_t qkv_ld       = q_dim + 2 * kD;
     const __nv_bfloat16* row        = qkv + static_cast<std::int64_t>(t) * qkv_ld;
     write_kv_row(cache, row + q_dim, row + q_dim + kD, phys_page, page_off,

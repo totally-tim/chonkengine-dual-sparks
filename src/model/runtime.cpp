@@ -77,6 +77,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     if (options_.enable_vision) {
         vision_encoder_ = VisionEncoder::try_load(sf, stream_, options_.tp_size, options_.tp_rank);
     }
+    vision_embed_bufs_.resize(static_cast<std::size_t>(options_.max_running));
 
     StateOptions sopt{};
     sopt.max_context    = options_.max_context;
@@ -109,6 +110,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     fctx.tp_size    = options_.tp_size;
     fctx.tp_rank    = options_.tp_rank;
     fctx.mxfp8_path = options_.mxfp8_path;
+    fctx.aux_stream = aux_stream_;
     forward_        = std::make_unique<Forward>(fctx);
 
     const std::size_t stage_bytes =
@@ -166,26 +168,33 @@ uint32_t ModelRuntime::next_seq() {
     return seq_;
 }
 
-void ModelRuntime::discard_vision() {
+void ModelRuntime::discard_vision(int32_t active_slot) {
     if (vision_encoder_) vision_encoder_->discard_image();
-    vision_embed_buf_ = DeviceBuffer{};
+    if (active_slot >= 0 && active_slot < static_cast<int32_t>(vision_embed_bufs_.size())) {
+        vision_embed_bufs_[static_cast<std::size_t>(active_slot)] = DeviceBuffer{};
+    } else {
+        for (auto& buf : vision_embed_bufs_) buf = DeviceBuffer{};
+    }
 }
 
-void ModelRuntime::encode_vision_slice(const VisionImageInput& image, VisionSlice slice) {
+void ModelRuntime::encode_vision_slice(const VisionImageInput& image, VisionSlice slice,
+                                       int32_t active_slot) {
     if (!vision_encoder_) {
         throw std::runtime_error("ModelRuntime::encode_vision_slice: vision encoder not loaded");
     }
+    const std::size_t slot  = static_cast<std::size_t>(std::clamp(active_slot, 0, options_.max_running - 1));
+    auto& buf               = vision_embed_bufs_[slot];
     const std::size_t bytes =
         static_cast<std::size_t>(image.token_count) * kHidden * sizeof(__nv_bfloat16);
-    if (vision_embed_buf_.bytes < bytes) vision_embed_buf_ = DeviceBuffer(bytes);
+    if (buf.bytes < bytes) buf = DeviceBuffer(bytes);
     const comm::DeviceCommHandle h = comm_ ? comm_->device_handle() : comm::DeviceCommHandle{};
     vision_encoder_->encode_image(image.patches, image.grid_h, image.grid_w,
-                                  static_cast<__nv_bfloat16*>(vision_embed_buf_.p), stream_, h,
-                                  slice);
+                                  static_cast<__nv_bfloat16*>(buf.p), stream_, h, slice);
 }
 
 void ModelRuntime::encode_vision(std::span<const VisionImageInput> images, int32_t min_token_pos,
-                                 EncodedVisionBatch& batch, VisionSlice slice) {
+                                 EncodedVisionBatch& batch, VisionSlice slice,
+                                 int32_t active_slot) {
     if (!vision_encoder_) {
         throw std::runtime_error("ModelRuntime::encode_vision: vision encoder not loaded");
     }
@@ -204,8 +213,10 @@ void ModelRuntime::encode_vision(std::span<const VisionImageInput> images, int32
         return;
     }
 
+    const std::size_t slot   = static_cast<std::size_t>(std::clamp(active_slot, 0, options_.max_running - 1));
+    auto& buf                = vision_embed_bufs_[slot];
     const std::size_t needed = total_toks * kHidden * sizeof(__nv_bfloat16);
-    if (vision_embed_buf_.bytes < needed) vision_embed_buf_ = DeviceBuffer(needed);
+    if (buf.bytes < needed) buf = DeviceBuffer(needed);
 
     const comm::DeviceCommHandle h = comm_ ? comm_->device_handle() : comm::DeviceCommHandle{};
     std::size_t offset_tok         = 0;
@@ -218,7 +229,7 @@ void ModelRuntime::encode_vision(std::span<const VisionImageInput> images, int32
         const int32_t span  = (w_tok + 1) * h_tok;
         if (img.token_offset + span <= min_token_pos) continue;
         __nv_bfloat16* dst =
-            static_cast<__nv_bfloat16*>(vision_embed_buf_.p) + offset_tok * kHidden;
+            static_cast<__nv_bfloat16*>(buf.p) + offset_tok * kHidden;
         vision_encoder_->encode_image(img.patches, img.grid_h, img.grid_w, dst, stream_, h, slice);
         // Pixtral layout: each row has w_tok [IMG] tokens followed by [IMG_BREAK] / [IMG_END].
         for (int32_t r = 0; r < h_tok; ++r) {
@@ -229,7 +240,7 @@ void ModelRuntime::encode_vision(std::span<const VisionImageInput> images, int32
         offset_tok += static_cast<std::size_t>(img.token_count);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    batch.embeds = static_cast<const __nv_bfloat16*>(vision_embed_buf_.p);
+    batch.embeds = static_cast<const __nv_bfloat16*>(buf.p);
 }
 
 void ModelRuntime::warmup_mtp_for_chunk(int32_t active_slot, const int32_t* d_tokens,

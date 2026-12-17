@@ -98,6 +98,8 @@ ModelState::ModelState(const StateOptions& options, void* memory) : options_(opt
                                                      options.gdp_ckpt_slots, options.tp_size);
     }
     block_tables_dev_ = reinterpret_cast<std::int32_t*>(base_ + L.bt_off);
+    CUDA_CHECK(cudaMemset(block_tables_dev_, 0xFF, L.bt_sz));
+    slot_valid_pages_.assign(static_cast<std::size_t>(max_running_), 0);
 
     dsa_.resize(static_cast<std::size_t>(num_dsa_caches_));
     for (int i = 0; i < num_dsa_caches_; ++i) {
@@ -139,6 +141,12 @@ void ModelState::clear_active_slot(std::int32_t active_slot, cudaStream_t stream
     CUDA_CHECK(cudaMemsetAsync(
         reinterpret_cast<std::uint8_t*>(gdp_pool_.conv) + static_cast<std::size_t>(active_slot) * c_bytes,
         0, c_bytes, stream));
+    CUDA_CHECK(cudaMemsetAsync(block_table_slot(active_slot), 0xFF,
+                               static_cast<std::size_t>(max_pages_per_seq_) * sizeof(std::int32_t),
+                               stream));
+    if (active_slot >= 0 && active_slot < max_running_) {
+        slot_valid_pages_[static_cast<std::size_t>(active_slot)] = 0;
+    }
 }
 
 void ModelState::upload_block_table(std::int32_t active_slot, std::span<const std::int32_t> pages,
@@ -146,6 +154,16 @@ void ModelState::upload_block_table(std::int32_t active_slot, std::span<const st
     if (pages.empty()) return;
     CUDA_CHECK(cudaMemcpyAsync(block_table_slot(active_slot) + start_logical_page, pages.data(),
                                pages.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+    if (active_slot >= 0 && active_slot < max_running_) {
+        const std::int32_t end_p = start_logical_page + static_cast<std::int32_t>(pages.size());
+        auto& vp                 = slot_valid_pages_[static_cast<std::size_t>(active_slot)];
+        vp                       = (start_logical_page == 0) ? end_p : std::max(vp, end_p);
+    }
+}
+
+std::int32_t ModelState::slot_valid_pages(std::int32_t active_slot) const noexcept {
+    if (active_slot < 0 || active_slot >= max_running_) return 0;
+    return slot_valid_pages_[static_cast<std::size_t>(active_slot)];
 }
 
 float* ModelState::gdp_recurrent(std::int32_t gdp_layer, std::int32_t active_slot) const {

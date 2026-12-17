@@ -38,9 +38,16 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
     if (ctx_.tp_size > 1 && !ctx_.comm) {
         throw std::invalid_argument("Forward: TP=2 requires RdmaTransport");
     }
+    if (ctx_.aux_stream != nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming));
+    }
 }
 
-Forward::~Forward() = default;
+Forward::~Forward() {
+    if (fork_ev_) cudaEventDestroy(fork_ev_);
+    if (join_ev_) cudaEventDestroy(join_ev_);
+}
 
 void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
                     const k::LinearEpilogueParams& ep, cudaStream_t s) {
@@ -229,9 +236,11 @@ void Forward::run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* s
     const bool use_decode = (pass != Pass::Prefill) && (T <= k::kMoeDecodeMaxTokens);
     if (use_decode) {
         k::moe_route(ws.router, w.router_biases.data, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
-        k::moe_up_decode(ws.h_lat, T, ws.moe_decode.idx, w.experts, ws.moe_decode.act, s);
+        if (T >= 2) k::moe_group_decode(ws.moe_decode.idx, T, ws.moe_decode, s);
+        k::moe_up_decode(ws.h_lat, T, ws.moe_decode.idx, w.experts, ws.moe_decode.act, s,
+                         &ws.moe_decode);
         k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
-                                   w.experts, lat_partial_dst, s);
+                                   w.experts, lat_partial_dst, s, &ws.moe_decode);
     } else {
         k::moe_prefill(ws.h_lat, ws.router, w.router_biases.data, T, w.experts, lat_partial_dst,
                        ws.moe_prefill, s);
@@ -240,22 +249,37 @@ void Forward::run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* s
 
 void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
                              const __nv_bfloat16* ffn_in, const __nv_bfloat16* y_lat,
-                             __nv_bfloat16* shared_out, __nv_bfloat16* routed_out, std::int32_t T,
+                             __nv_bfloat16* combined_out, std::int32_t T, bool overlap,
                              cudaStream_t s) {
     Workspace& ws         = *ctx_.ws;
     const std::int32_t tp = ctx_.tp_size;
 
-    // Routed latent norm -> up_proj (replicated across ranks once y_lat is reduced).
-    k::moe_latent_rms_norm(y_lat, w.latent_norm.data, T, ws.y_lat_norm, s);
-    dense_bf16(ws.y_lat_norm, T, w.up_proj, k::linear_store_bf16(routed_out), s);
-
-    // Shared expert branch (reads post-attention ffn_in!).
-    dense(ffn_in, T, w.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
     const std::uint32_t sh_slot = pick_ar_slot(slot_id + 1, static_cast<std::size_t>(T) * kHidden);
     __nv_bfloat16* sh_partial =
-        (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(sh_slot) : shared_out;
+        (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(sh_slot) : combined_out;
+
+    if (overlap && ctx_.aux_stream != nullptr && fork_ev_ != nullptr && join_ev_ != nullptr) {
+        // Overlap latent RMSNorm (writes this rank's contiguous 768/tp slice) with shared_w1!
+        CUDA_CHECK(cudaEventRecord(fork_ev_, s));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
+        k::moe_latent_rms_norm(y_lat, w.latent_norm.data, T, ws.y_lat_norm, ctx_.aux_stream, tp,
+                               ctx_.tp_rank);
+        CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
+
+        dense(ffn_in, T, w.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
+        dense(ws.ffn_h, T, w.shared_w2, k::linear_store_bf16(sh_partial), s);
+        CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
+        // Column-sharded up_proj [3072, 768/tp] adds directly into sh_partial before AllReduce!
+        dense_bf16(ws.y_lat_norm, T, w.up_proj, k::linear_add_bf16(sh_partial), s);
+        allreduce_bf16(sh_slot, sh_partial, combined_out, static_cast<std::size_t>(T) * kHidden, s);
+        return;
+    }
+
+    k::moe_latent_rms_norm(y_lat, w.latent_norm.data, T, ws.y_lat_norm, s, tp, ctx_.tp_rank);
+    dense(ffn_in, T, w.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
     dense(ws.ffn_h, T, w.shared_w2, k::linear_store_bf16(sh_partial), s);
-    allreduce_bf16(sh_slot, sh_partial, shared_out, static_cast<std::size_t>(T) * kHidden, s);
+    dense_bf16(ws.y_lat_norm, T, w.up_proj, k::linear_add_bf16(sh_partial), s);
+    allreduce_bf16(sh_slot, sh_partial, combined_out, static_cast<std::size_t>(T) * kHidden, s);
 }
 
 void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* tiles) {
@@ -294,7 +318,12 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
 
         // For Shortcut MoE blocks on TP=2, pack mixer_out [T*3072] + routed y_lat [T*768] into ONE
         // single RoCEv2 AllReduce (eliminating 28 RDMA barriers per token!).
-        const bool pack_ar = (L.spec.ffn_kind == FfnKind::Moe && tp > 1);
+        // On decode/verify (T <= 8), linear_ws is untouched by GEMV kernels, so fork Shortcut MoE
+        // onto aux_stream concurrently with GDP/DSA mixer (hiding low-occupancy conv/rec/attn!).
+        const bool pack_ar     = (L.spec.ffn_kind == FfnKind::Moe && tp > 1);
+        const bool can_overlap = (L.spec.ffn_kind == FfnKind::Moe && ctx_.aux_stream != nullptr &&
+                                  fork_ev_ != nullptr && join_ev_ != nullptr &&
+                                  io.pass != Pass::Prefill && T <= 8);
         const std::size_t mixer_elems  = static_cast<std::size_t>(T) * kHidden;
         const std::size_t packed_elems = static_cast<std::size_t>(T) * (kHidden + kExpertLatent);
         const std::uint32_t packed_slot = pick_ar_slot(b * 3, packed_elems);
@@ -303,23 +332,50 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
 
         if (pack_ar) {
             __nv_bfloat16* tx = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(packed_slot);
-            if (L.spec.is_dsa) {
-                run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx);
+            if (can_overlap) {
+                CUDA_CHECK(cudaEventRecord(fork_ev_, s));
+                CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
+                run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass,
+                                       ctx_.aux_stream);
+                CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
+                if (L.spec.is_dsa) {
+                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx);
+                } else {
+                    run_gdp(b, io, s, tx);
+                }
+                CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
             } else {
-                run_gdp(b, io, s, tx);
+                if (L.spec.is_dsa) {
+                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx);
+                } else {
+                    run_gdp(b, io, s, tx);
+                }
+                run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
             }
-            run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
             allreduce_bf16(packed_slot, tx, ws.ar_pack, packed_elems, s);
             mixer_out_ptr = ws.ar_pack;
             y_lat_ptr     = ws.ar_pack + mixer_elems;
         } else {
-            if (L.spec.is_dsa) {
-                run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s);
+            if (can_overlap) {
+                CUDA_CHECK(cudaEventRecord(fork_ev_, s));
+                CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
+                run_moe_routed_partial(L.moe, ws.norm_b, ws.y_lat, T, io.pass, ctx_.aux_stream);
+                CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
+                if (L.spec.is_dsa) {
+                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s);
+                } else {
+                    run_gdp(b, io, s);
+                }
+                CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
             } else {
-                run_gdp(b, io, s);
-            }
-            if (L.spec.ffn_kind == FfnKind::Moe) {
-                run_moe_routed_partial(L.moe, ws.norm_b, ws.y_lat, T, io.pass, s);
+                if (L.spec.is_dsa) {
+                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s);
+                } else {
+                    run_gdp(b, io, s);
+                }
+                if (L.spec.ffn_kind == FfnKind::Moe) {
+                    run_moe_routed_partial(L.moe, ws.norm_b, ws.y_lat, T, io.pass, s);
+                }
             }
         }
 
@@ -358,9 +414,9 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
             allreduce_bf16(slot, partial, ws.out_a, static_cast<std::size_t>(T) * kHidden, s);
             ffn_w.update = ws.out_a;
         } else {
-            run_moe_finish(L.moe, b * 3 + 1, ws.norm_a, y_lat_ptr, ws.out_a, ws.out_b, T, s);
+            run_moe_finish(L.moe, b * 3 + 1, ws.norm_a, y_lat_ptr, ws.out_a, T, can_overlap, s);
             ffn_w.update       = ws.out_a;
-            ffn_w.extra_update = ws.out_b;
+            ffn_w.extra_update = nullptr;
         }
 
         // Write FFN output (+ routed extra_update) and fuse next block's reads (or final readout on b=39)!
@@ -449,8 +505,10 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
     k::mtp_add_rms_norm(ws.mtp_res, attn_out, nullptr, mw.ffn_norm.data, T, ws.norm_a, s);
 
     // 5. MTP Shortcut Latent MoE finish + final residual add + mtp_norm -> ws.mtp_hid!
-    run_moe_finish(mw.moe, 123, ws.norm_a, y_lat_ptr, ws.out_a, ws.out_b, T, s);
-    k::mtp_add_rms_norm(ws.mtp_res, ws.out_a, ws.out_b, mw.final_norm.data, T, ws.mtp_hid, s);
+    const bool mtp_overlap = (ctx_.aux_stream != nullptr && fork_ev_ != nullptr &&
+                              join_ev_ != nullptr && dsa_io.pass != Pass::Prefill && T <= 8);
+    run_moe_finish(mw.moe, 123, ws.norm_a, y_lat_ptr, ws.out_a, T, mtp_overlap, s);
+    k::mtp_add_rms_norm(ws.mtp_res, ws.out_a, nullptr, mw.final_norm.data, T, ws.mtp_hid, s);
 }
 
 }  // namespace chonkengine::model

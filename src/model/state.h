@@ -74,6 +74,7 @@ public:
     }
     [[nodiscard]] std::int32_t* block_tables_dev() const noexcept { return block_tables_dev_; }
     [[nodiscard]] std::int32_t* block_table_slot(std::int32_t active_slot) const;
+    [[nodiscard]] std::int32_t slot_valid_pages(std::int32_t active_slot) const noexcept;
 
     [[nodiscard]] const kernels::GdpCheckpointPool& gdp_ckpt_pool() const noexcept {
         return gdp_ckpt_pool_;
@@ -97,6 +98,7 @@ private:
     kernels::GdpCheckpointPool gdp_ckpt_pool_{};
     std::vector<DsaLayerState> dsa_;
     std::int32_t* block_tables_dev_ = nullptr;
+    std::vector<std::int32_t> slot_valid_pages_;
 };
 
 }  // namespace chonkengine::model

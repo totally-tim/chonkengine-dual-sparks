@@ -407,8 +407,12 @@ void load_moe_weights(const SafetensorsModel& sf, const std::string& prefix, boo
                     stg.host_bf16.data());
     upload_bf16_mat(stg.host_bf16.data(), dst.down_proj, stream, stats);
 
-    read_bf16_slice(sf, prefix + ".routed_expert_up_proj.weight", 0, kHidden, 0, kExpertLatent,
-                    stg.host_bf16.data());
+    // Column-shard routed_expert_up_proj [3072, 768] -> [3072, 768 / tp] across TP ranks;
+    // partials add directly into shared_w2 before its existing TP=2 AllReduce (zero extra AR!).
+    const std::int32_t lat_local = kExpertLatent / tp;
+    stg.ensure(static_cast<std::size_t>(kHidden) * lat_local);
+    read_bf16_slice(sf, prefix + ".routed_expert_up_proj.weight", 0, kHidden, rank * lat_local,
+                    lat_local, stg.host_bf16.data());
     upload_bf16_mat(stg.host_bf16.data(), dst.up_proj, stream, stats);
 
     // Shared experts (sharded inter = 4096 / tp):
@@ -503,7 +507,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                     L.moe.router_biases       = bd.alloc_f32(kExperts);
                     L.moe.down_proj           = bd.alloc_bf16(kExpertLatent, kHidden);
                     L.moe.latent_norm         = bd.alloc_f32(kExpertLatent);
-                    L.moe.up_proj             = bd.alloc_bf16(kHidden, kExpertLatent);
+                    L.moe.up_proj             = bd.alloc_bf16(kHidden, kExpertLatent / tp);
                     L.moe.shared_w1           = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled);
                     L.moe.shared_w2           = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled);
                     L.moe.experts             = be.alloc_experts(kExpertInter / tp);
@@ -531,7 +535,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_.moe.router_biases = bd.alloc_f32(kExperts);
             w.mtp_.moe.down_proj  = bd.alloc_bf16(kExpertLatent, kHidden);
             w.mtp_.moe.latent_norm = bd.alloc_f32(kExpertLatent);
-            w.mtp_.moe.up_proj    = bd.alloc_bf16(kHidden, kExpertLatent);
+            w.mtp_.moe.up_proj    = bd.alloc_bf16(kHidden, kExpertLatent / tp);
             w.mtp_.moe.shared_w1  = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled);
             w.mtp_.moe.shared_w2  = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled);
             w.mtp_.moe.experts    = be.alloc_experts(kExpertInter / tp);

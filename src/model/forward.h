@@ -115,10 +115,12 @@ private:
                                 __nv_bfloat16* lat_partial_dst, std::int32_t T, Pass pass,
                                 cudaStream_t s);
     void run_moe_finish(const MoeWeights& w, std::int32_t slot_id, const __nv_bfloat16* ffn_in,
-                        const __nv_bfloat16* y_lat, __nv_bfloat16* shared_out,
-                        __nv_bfloat16* routed_out, std::int32_t T, cudaStream_t s);
+                        const __nv_bfloat16* y_lat, __nv_bfloat16* combined_out, std::int32_t T,
+                        bool overlap, cudaStream_t s);
 
     ForwardContext ctx_{};
+    cudaEvent_t fork_ev_ = nullptr;
+    cudaEvent_t join_ev_ = nullptr;
 };
 
 }  // namespace chonkengine::model
