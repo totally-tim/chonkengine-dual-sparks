@@ -24,6 +24,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -44,6 +46,8 @@ int main(int argc, char** argv) {
     bool use_mtp            = false;
     bool bf16_kv            = false;
     int max_ctx             = 8192;
+    std::string eval_logits_path;
+    std::string ref_logits_path;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -68,6 +72,8 @@ int main(int argc, char** argv) {
         else if (a == "--dense-bf16") dense_bf16 = true;
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--kv-bf16") bf16_kv = true;
+        else if (a == "--eval-logits") eval_logits_path = next();
+        else if (a == "--ref-logits") ref_logits_path = next();
     }
 
     if (model_dir.empty()) {
@@ -133,7 +139,7 @@ int main(int argc, char** argv) {
 
     model::WorkspaceOptions wsopt{};
     wsopt.max_tokens        = 2048;
-    wsopt.logit_rows        = 8;
+    wsopt.logit_rows        = (!eval_logits_path.empty() || !ref_logits_path.empty()) ? 512 : 8;
     wsopt.max_context       = max_ctx;
     wsopt.tp_size           = tp_size;
     wsopt.max_running       = 1;
@@ -150,6 +156,203 @@ int main(int argc, char** argv) {
     fctx.tp_size = tp_size;
     fctx.tp_rank = tp_rank;
     model::Forward fwd(fctx);
+
+    if (!eval_logits_path.empty() || !ref_logits_path.empty()) {
+        // Teacher-forced exact logit fidelity, perplexity, KL divergence, and K=20 vs min_p=0.005 tail audit!
+        if (tp_size != 1) {
+            throw std::runtime_error("--eval-logits / --ref-logits is single-GPU (tp_size=1) only");
+        }
+        const std::string eval_text =
+            "In computer science, dynamic programming solves complex optimization problems by breaking them "
+            "down into overlapping subproblems and memoizing intermediate states. Consider the classic "
+            "shortest-path recurrence in a weighted directed acyclic graph:\n"
+            "```python\n"
+            "def shortest_dag(n: int, adj: list[list[tuple[int, int]]], src: int) -> list[float]:\n"
+            "    dist = [float('inf')] * n\n"
+            "    dist[src] = 0.0\n"
+            "    for u in range(n):\n"
+            "        if dist[u] == float('inf'):\n"
+            "            continue\n"
+            "        for v, w in adj[u]:\n"
+            "            if dist[u] + w < dist[v]:\n"
+            "                dist[v] = dist[u] + w\n"
+            "    return dist\n"
+            "```\n"
+            "Now solve step by step: A reservoir holds 1,440 cubic meters of water. Pipe A fills at "
+            "36 m^3/hr, Pipe B fills at 24 m^3/hr, and Drain C removes 12 m^3/hr. The net inflow is "
+            "36 + 24 - 12 = 48 m^3/hr, so filling takes 1440 / 48 = 30 hours. In contrast, under OCP "
+            "microscaling formats like MXFP8 (E4M3 with shared UE8M0 power-of-two exponents over blocks "
+            "of 32 elements) and MXFP4 (E2M1), tensor cores fuse scale multiplication directly into "
+            "FP32 accumulation, eliminating dequantization bandwidth bottlenecks while preserving "
+            "dynamic range across outlier channels in transformer and gated linear-attention blocks.";
+        std::vector<std::int32_t> toks = {dims::kTokBos};
+        auto enc = frontend.tokenize_text(eval_text);
+        toks.insert(toks.end(), enc.begin(), enc.end());
+        const int N = static_cast<int>(std::min<std::size_t>(toks.size(), 300));
+        toks.resize(static_cast<std::size_t>(N));
+        std::vector<std::int32_t> pos_v(static_cast<std::size_t>(N));
+        for (int i = 0; i < N; ++i) pos_v[static_cast<std::size_t>(i)] = i;
+
+        auto& ws = ws_buf.get();
+        CUDA_CHECK(cudaMemcpyAsync(ws.tokens, toks.data(), N * 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(ws.positions, pos_v.data(), N * 4, cudaMemcpyHostToDevice, stream));
+        model::StepIo eio{};
+        eio.pass           = model::Pass::Prefill;
+        eio.T              = N;
+        eio.tokens         = ws.tokens;
+        eio.positions      = ws.positions;
+        eio.cold_start     = true;
+        eio.last_position  = N - 1;
+        eio.compute_logits = true;
+        eio.last_row_only  = false;
+        fwd.run_trunk(eio, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        const int rows = N - 1;
+        const int V    = dims::kVocab;
+        std::vector<float> logits(static_cast<std::size_t>(rows) * V);
+        CUDA_CHECK(cudaMemcpy(logits.data(), ws.logits, logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        if (!eval_logits_path.empty()) {
+            std::ofstream out(eval_logits_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
+            out.write(reinterpret_cast<const char*>(&V), sizeof(V));
+            out.write(reinterpret_cast<const char*>(logits.data()),
+                      static_cast<std::streamsize>(logits.size() * sizeof(float)));
+        }
+
+        // Compute exact Perplexity + K=20 vs min_p=0.005 (temp=1.0) tail mass!
+        double nll_sum = 0.0;
+        double minp_tail_mass_outside_k20 = 0.0;
+        double minp_tail_mass_outside_k64 = 0.0;
+        int minp_exceeds_k20 = 0, minp_exceeds_k64 = 0;
+        int max_minp_support = 0;
+
+        std::vector<float> ref_logits;
+        bool has_ref = false;
+        if (!ref_logits_path.empty()) {
+            std::ifstream in(ref_logits_path, std::ios::binary);
+            int r_rows = 0, r_V = 0;
+            in.read(reinterpret_cast<char*>(&r_rows), sizeof(r_rows));
+            in.read(reinterpret_cast<char*>(&r_V), sizeof(r_V));
+            if (r_rows == rows && r_V == V) {
+                ref_logits.resize(static_cast<std::size_t>(rows) * V);
+                in.read(reinterpret_cast<char*>(ref_logits.data()),
+                        static_cast<std::streamsize>(ref_logits.size() * sizeof(float)));
+                has_ref = true;
+            }
+        }
+
+        double kl_sum = 0.0, kl_max = 0.0, l2_sum = 0.0;
+        int top1_match = 0, top5_overlap_sum = 0;
+
+        for (int r = 0; r < rows; ++r) {
+            const float* row = logits.data() + static_cast<std::size_t>(r) * V;
+            float mx = -1e30f;
+            int argmax = 0;
+            for (int v = 0; v < V; ++v) {
+                if (row[v] > mx) { mx = row[v]; argmax = v; }
+            }
+            double sum_exp = 0.0;
+            // Also find all tokens with exp(l - mx) >= 0.005 (min_p=0.005 at temp=1.0)
+            const float minp_thresh = mx + std::log(0.005f);
+            std::vector<std::pair<float, int>> above_minp;
+            for (int v = 0; v < V; ++v) {
+                const float lv = row[v];
+                sum_exp += std::exp(static_cast<double>(lv - mx));
+                if (lv >= minp_thresh) above_minp.emplace_back(lv, v);
+            }
+            const double lse = static_cast<double>(mx) + std::log(sum_exp);
+            const int target = toks[static_cast<std::size_t>(r + 1)];
+            nll_sum += lse - static_cast<double>(row[target]);
+
+            std::sort(above_minp.begin(), above_minp.end(),
+                      [](auto& a, auto& b) { return a.first > b.first; });
+            const int supp = static_cast<int>(above_minp.size());
+            if (supp > max_minp_support) max_minp_support = supp;
+            if (supp > 20) {
+                ++minp_exceeds_k20;
+                double tot_m = 0.0, tail_m = 0.0;
+                for (int i = 0; i < supp; ++i) {
+                    const double p = std::exp(static_cast<double>(above_minp[i].first) - lse);
+                    tot_m += p;
+                    if (i >= 20) tail_m += p;
+                }
+                minp_tail_mass_outside_k20 += (tot_m > 0.0 ? tail_m / tot_m : 0.0);
+            }
+            if (supp > 64) {
+                ++minp_exceeds_k64;
+                double tot_m = 0.0, tail_m = 0.0;
+                for (int i = 0; i < supp; ++i) {
+                    const double p = std::exp(static_cast<double>(above_minp[i].first) - lse);
+                    tot_m += p;
+                    if (i >= 64) tail_m += p;
+                }
+                minp_tail_mass_outside_k64 += (tot_m > 0.0 ? tail_m / tot_m : 0.0);
+            }
+
+            if (has_ref) {
+                const float* rrow = ref_logits.data() + static_cast<std::size_t>(r) * V;
+                float rmx = -1e30f;
+                int rargmax = 0;
+                for (int v = 0; v < V; ++v) {
+                    if (rrow[v] > rmx) { rmx = rrow[v]; rargmax = v; }
+                }
+                if (argmax == rargmax) ++top1_match;
+                double rsum = 0.0;
+                for (int v = 0; v < V; ++v) rsum += std::exp(static_cast<double>(rrow[v] - rmx));
+                const double rlse = static_cast<double>(rmx) + std::log(rsum);
+                double kl = 0.0, diff_sq = 0.0, ref_sq = 0.0;
+                for (int v = 0; v < V; ++v) {
+                    const double lp_r = static_cast<double>(rrow[v]) - rlse;
+                    const double lp_q = static_cast<double>(row[v]) - lse;
+                    const double pr   = std::exp(lp_r);
+                    kl += pr * (lp_r - lp_q);
+                    const double d = static_cast<double>(row[v]) - static_cast<double>(rrow[v]);
+                    diff_sq += d * d;
+                    ref_sq += static_cast<double>(rrow[v]) * static_cast<double>(rrow[v]);
+                }
+                kl_sum += kl;
+                kl_max = std::max(kl_max, kl);
+                l2_sum += std::sqrt(diff_sq / std::max(1e-12, ref_sq));
+                // Top-5 overlap
+                std::vector<std::pair<float, int>> top_q(5, {-1e30f, -1}), top_r(5, {-1e30f, -1});
+                auto ins5 = [](std::vector<std::pair<float, int>>& top, float val, int id) {
+                    if (val <= top[4].first) return;
+                    top[4] = {val, id};
+                    for (int k = 4; k > 0 && top[k].first > top[k - 1].first; --k) std::swap(top[k], top[k - 1]);
+                };
+                for (int v = 0; v < V; ++v) {
+                    ins5(top_q, row[v], v);
+                    ins5(top_r, rrow[v], v);
+                }
+                for (auto& a : top_q)
+                    for (auto& b : top_r)
+                        if (a.second == b.second) ++top5_overlap_sum;
+            }
+        }
+
+        const double ppl = std::exp(nll_sum / rows);
+        std::cout << std::fixed << std::setprecision(5)
+                  << "=== LOGIT FIDELITY (rows=" << rows << ", dense_bf16=" << dense_bf16
+                  << ", fp8_gdp=" << fp8_gdp << ", fp8_head=" << fp8_head
+                  << ", kv_bf16=" << bf16_kv << ") ===\n"
+                  << "Perplexity: " << ppl << " (mean NLL=" << (nll_sum / rows) << ")\n"
+                  << "min_p=0.005 support: max=" << max_minp_support
+                  << " | rows>20: " << minp_exceeds_k20 << "/" << rows
+                  << " (mean trunc mass=" << (100.0 * minp_tail_mass_outside_k20 / rows) << "%)"
+                  << " | rows>64: " << minp_exceeds_k64 << "/" << rows
+                  << " (mean trunc mass=" << (100.0 * minp_tail_mass_outside_k64 / rows) << "%)\n";
+        if (has_ref) {
+            std::cout << "vs Reference: Top1_match=" << top1_match << "/" << rows
+                      << " (" << (100.0 * top1_match / rows) << "%)"
+                      << " | Top5_overlap=" << (100.0 * top5_overlap_sum / (rows * 5.0)) << "%"
+                      << " | Mean_KL=" << (kl_sum / rows) << " | Max_KL=" << kl_max
+                      << " | Mean_RelL2=" << (l2_sum / rows) << "\n";
+        }
+        CUDA_CHECK(cudaStreamDestroy(stream));
+        return 0;
+    }
 
     // Prepare prompt via Tekken v15 frontend.
     PromptInput pi;
