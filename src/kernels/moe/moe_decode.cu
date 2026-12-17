@@ -139,22 +139,72 @@ __global__ __launch_bounds__(256) void moe_group_decode_kernel(
     }
     __syncthreads();
 
-    // Thread 0 builds compact unique expert table (512 iterations in SMEM ~0.5 us!).
-    if (tid == 0) {
-        std::uint32_t run_pair = 0u;
-        std::uint32_t u        = 0u;
-        for (int e = 0; e < kE; ++e) {
-            const std::uint32_t c = s_cnt[e];
-            if (c > 0u) {
-                s_cur[e]      = run_pair;
-                unique_e[u]   = e;
-                group_off[u]  = static_cast<std::int32_t>(run_pair);
-                group_cnt[u]  = static_cast<std::int32_t>(c);
-                run_pair += c;
-                ++u;
-            }
+    // Parallel 256-thread block scan over 512 experts (2 experts/thread -> zero serial loop!).
+    const int warp        = tid >> 5;
+    const int lane        = tid & 31;
+    const std::uint32_t c0 = s_cnt[tid];
+    const std::uint32_t c1 = s_cnt[tid + 256];
+    const std::uint32_t u0 = (c0 > 0u) ? 1u : 0u;
+    const std::uint32_t u1 = (c1 > 0u) ? 1u : 0u;
+
+    // Warp-level inclusive scan on (c0+c1, u0+u1) for lo-half (0..255) and hi-half (256..511) separately
+    // so expert order remains strictly ascending 0..511!
+    auto warp_scan_excl = [](std::uint32_t v, int ln, std::uint32_t& warp_tot) {
+        std::uint32_t x = v;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const std::uint32_t n = __shfl_up_sync(0xffffffffu, x, off);
+            if (ln >= off) x += n;
         }
-        *num_unique = static_cast<std::int32_t>(u);
+        warp_tot = __shfl_sync(0xffffffffu, x, 31);
+        return x - v;
+    };
+
+    std::uint32_t wc0, wc1, wu0, wu1;
+    const std::uint32_t ec0 = warp_scan_excl(c0, lane, wc0);
+    const std::uint32_t ec1 = warp_scan_excl(c1, lane, wc1);
+    const std::uint32_t eu0 = warp_scan_excl(u0, lane, wu0);
+    const std::uint32_t eu1 = warp_scan_excl(u1, lane, wu1);
+
+    __shared__ std::uint32_t s_wc[16];
+    __shared__ std::uint32_t s_wu[16];
+    if (lane == 0) {
+        s_wc[warp]     = wc0;
+        s_wc[warp + 8] = wc1;
+        s_wu[warp]     = wu0;
+        s_wu[warp + 8] = wu1;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        std::uint32_t vc = (lane < 16) ? s_wc[lane] : 0u;
+        std::uint32_t vu = (lane < 16) ? s_wu[lane] : 0u;
+        std::uint32_t tc, tu;
+        const std::uint32_t sc = warp_scan_excl(vc, lane, tc);
+        const std::uint32_t su = warp_scan_excl(vu, lane, tu);
+        if (lane < 16) {
+            s_wc[lane] = sc;
+            s_wu[lane] = su;
+        }
+        if (lane == 0) *num_unique = static_cast<std::int32_t>(tu);
+    }
+    __syncthreads();
+
+    if (c0 > 0u) {
+        const std::uint32_t off = s_wc[warp] + ec0;
+        const std::uint32_t u   = s_wu[warp] + eu0;
+        s_cur[tid]    = off;
+        unique_e[u]   = tid;
+        group_off[u]  = static_cast<std::int32_t>(off);
+        group_cnt[u]  = static_cast<std::int32_t>(c0);
+    }
+    if (c1 > 0u) {
+        const std::uint32_t off = s_wc[warp + 8] + ec1;
+        const std::uint32_t u   = s_wu[warp + 8] + eu1;
+        s_cur[tid + 256] = off;
+        unique_e[u]      = tid + 256;
+        group_off[u]     = static_cast<std::int32_t>(off);
+        group_cnt[u]     = static_cast<std::int32_t>(c1);
     }
     __syncthreads();
 
@@ -261,6 +311,44 @@ __global__ __launch_bounds__(256) void moe_up_decode_grouped_kernel(
     const std::int64_t row_idx = static_cast<std::int64_t>(e) * inter_dim + row;
     const std::uint8_t* w_base = w1 + row_idx * 384;
     const std::uint8_t* s_base = w1_scale + row_idx * 24;
+
+    // Fast branchless singleton path (~80-90% of unique experts at T=2..8!): 1 acc, 1 ptr, 0 branches!
+    if (cnt == 1) {
+        const int pair          = gp[off];
+        const __nv_bfloat16* hp = h_p + static_cast<std::int64_t>(pair / kTopK) * kLatent;
+        float dot               = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 3; ++p) {
+            const int kb             = p * 8 + sub;
+            const float sc           = mx::ue8m0_to_f32(s_base[kb]);
+            const uint4 w_raw        = ld_stream_u4(w_base + kb * 16, pol);
+            const std::uint32_t w[4] = {w_raw.x, w_raw.y, w_raw.z, w_raw.w};
+            const __nv_bfloat16* xp  = hp + kb * 32;
+            float blk_dot            = 0.0f;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint4 x_raw        = *reinterpret_cast<const uint4*>(xp + g * 8);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x_raw);
+                std::uint32_t f16x2[4];
+                mx::f16x2_from_e2m1x8(w[g], f16x2);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 xf = __bfloat1622float2(x2[j]);
+                    const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(&f16x2[j]));
+                    blk_dot         = fmaf(xf.x, wf.x, fmaf(xf.y, wf.y, blk_dot));
+                }
+            }
+            dot = fmaf(blk_dot, sc, dot);
+        }
+        dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+        dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+        dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+        if (sub == 0) {
+            act_out[static_cast<std::int64_t>(pair) * inter_dim + row] =
+                __float2bfloat16_rn(mx::clamped_relu2_f32(dot, dims::kClampedRelu2Max));
+        }
+        return;
+    }
 
     for (int t0 = 0; t0 < cnt; t0 += 4) {
         const int chunk = min(4, cnt - t0);
@@ -415,6 +503,37 @@ __global__ __launch_bounds__(256) void moe_down_decode_grouped_kernel(
     const std::uint64_t pol      = l2::policy<l2::Evict::first>();
     const std::int64_t w_row     = static_cast<std::int64_t>(e) * kLatent + d;
     const __nv_bfloat16* act_p   = pdl_coherent(act);
+
+    // Fast branchless singleton path (~80-90% of unique experts at T=2..8!): 1 acc, 1 ptr, 0 branches!
+    if (cnt == 1) {
+        const int pair          = gp[off];
+        const __nv_bfloat16* ap = act_p + static_cast<std::int64_t>(pair) * inter_dim;
+        float acc               = 0.0f;
+        for (std::int32_t kb = lane; kb < k_blocks; kb += 32) {
+            const float sc               = mx::ue8m0_to_f32(w2_scale[w_row * k_blocks + kb]);
+            const uint4 w_raw            = ld_stream_u4(w2 + w_row * row_bytes + kb * 16, pol);
+            const std::uint32_t words[4] = {w_raw.x, w_raw.y, w_raw.z, w_raw.w};
+            const __nv_bfloat16* ab      = ap + kb * 32;
+            float blk_dot                = 0.0f;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint4 a_raw        = *reinterpret_cast<const uint4*>(ab + g * 8);
+                const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&a_raw);
+                std::uint32_t f16x2[4];
+                mx::f16x2_from_e2m1x8(words[g], f16x2);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 af = __bfloat1622float2(a2[j]);
+                    const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(&f16x2[j]));
+                    blk_dot         = fmaf(af.x, wf.x, fmaf(af.y, wf.y, blk_dot));
+                }
+            }
+            acc = fmaf(blk_dot, sc, acc);
+        }
+        const float total = warp_sum(acc);
+        if (lane == 0) down_tmp[static_cast<std::int64_t>(pair) * kLatent + d] = total;
+        return;
+    }
 
     for (int t0 = 0; t0 < cnt; t0 += 4) {
         const int chunk = min(4, cnt - t0);

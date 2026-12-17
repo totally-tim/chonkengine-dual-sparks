@@ -28,7 +28,7 @@ namespace {
 constexpr int kE       = dims::kExperts;       // 512
 constexpr int kTopK    = dims::kTopK;          // 10
 constexpr int kLatent  = dims::kExpertLatent;  // 768
-constexpr int kTileM   = 32;                   // tokens per expert tile (2 warps x 16)
+constexpr int kTileM   = 64;                   // tokens per expert tile (4 warps x 16 -> 1 tile/expert at T=2048!)
 constexpr int kTileN   = 64;                   // output rows per CTA (2 warps x 4 x 8)
 constexpr int kTileK   = 64;                   // 2 x k32 block-scale steps
 
@@ -172,12 +172,12 @@ __device__ __forceinline__ void w4a8_mma_step(
 
 // -----------------------------------------------------------------------------
 // Grouped Up GEMM (W4A8) + ClampedRelu2 + direct MXFP8 quantization into (act_q, act_s)!
-// Grid: (inter_dim / 64, max_tiles). Block: 128 threads (2 token-warps x 2 row-warps).
+// Grid: (inter_dim / 64, max_tiles). Block: 256 threads (4 token-warps x 2 row-warps = 64x64 tile).
 // Notice each CTA owns 64 consecutive N-columns = 2 exact MXFP8 32-element output blocks!
 // So after ClampedRelu2, we quantize directly in SMEM into act_q/act_s with zero extra launch!
 // -----------------------------------------------------------------------------
 template <bool UseNativeW4A8>
-__global__ __launch_bounds__(128, 2) void moe_prefill_up_w4a8_kernel(
+__global__ __launch_bounds__(256, 2) void moe_prefill_up_w4a8_kernel(
     const std::uint8_t* __restrict__ x_q, const std::uint8_t* __restrict__ x_s,
     const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w1_scale,
     const int4* __restrict__ tiles, const std::int32_t* __restrict__ tiles_n,
@@ -195,10 +195,11 @@ __global__ __launch_bounds__(128, 2) void moe_prefill_up_w4a8_kernel(
     const int tid      = static_cast<int>(threadIdx.x);
     const int warp     = tid >> 5;
     const int lane     = tid & 31;
-    const int warp_m   = warp >> 1;  // 0..1 -> 16 tokens each
+    const int warp_m   = warp >> 1;  // 0..3 -> 16 tokens each (64 tokens/CTA)
     const int warp_n   = warp & 1;   // 0..1 -> 32 cols each (4 x m16n8)
     const int group_id = lane >> 2;  // 0..7
     const int thr_in_g = lane & 3;   // 0..3
+    const bool active_m = (warp_m * 16 < count);
 
     __shared__ alignas(16) std::uint8_t sA[kTileM][kTileK + 16];
     __shared__ std::uint8_t sSA[kTileM][2];
@@ -222,9 +223,9 @@ __global__ __launch_bounds__(128, 2) void moe_prefill_up_w4a8_kernel(
     constexpr int kBlocksK = kLatent >> 5;  // 24
     for (int k0 = 0; k0 < kLatent; k0 += kTileK) {
         const int kb0 = k0 >> 5;
-        // Load A: 32x64 bytes = 2048 B -> 128 threads x 16 B each!
+        // Load A: 64x64 bytes = 4096 B -> 256 threads x 16 B each!
         {
-            const int lr  = tid >> 2;        // 0..31
+            const int lr  = tid >> 2;        // 0..63
             const int lc  = (tid & 3) * 16;  // 0,16,32,48
             const int tok = s_tok[lr];
             if (tok >= 0) {
@@ -239,8 +240,8 @@ __global__ __launch_bounds__(128, 2) void moe_prefill_up_w4a8_kernel(
                 if ((tid & 3) == 0) { sSA[lr][0] = 0; sSA[lr][1] = 0; }
             }
         }
-        // Load B (MXFP4): 64x32 bytes = 2048 B -> 128 threads x 16 B each!
-        {
+        // Load B (MXFP4): 64x32 bytes = 2048 B -> first 128 threads x 16 B each!
+        if (tid < 128) {
             const int lr  = tid >> 1;        // 0..63
             const int lc  = (tid & 1) * 16;  // 0, 16
             const int gn  = block_n + lr;
@@ -259,37 +260,41 @@ __global__ __launch_bounds__(128, 2) void moe_prefill_up_w4a8_kernel(
         }
         __syncthreads();
 
+        if (active_m) {
 #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            const int row0 = warp_m * 16 + group_id;
-            const int row1 = row0 + 8;
+            for (int ks = 0; ks < 2; ++ks) {
+                const int row0 = warp_m * 16 + group_id;
+                const int row1 = row0 + 8;
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int nb_base = warp_n * 32 + nt * 8;
-                const int nb_row  = nb_base + group_id;
-                w4a8_mma_step<UseNativeW4A8>(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
-                                             sA, sSA, sB, sSB, row0, row1, nb_row, nb_base, ks,
-                                             thr_in_g);
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int nb_base = warp_n * 32 + nt * 8;
+                    const int nb_row  = nb_base + group_id;
+                    w4a8_mma_step<UseNativeW4A8>(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                                                 sA, sSA, sB, sSB, row0, row1, nb_row, nb_base, ks,
+                                                 thr_in_g);
+                }
             }
         }
         __syncthreads();
     }
 
-    // Stage ClampedRelu2 outputs in s_out[32][64] so we can quantize the 2x 32-wide MXFP8 blocks directly!
-    const int om0 = warp_m * 16 + group_id;
-    const int om1 = om0 + 8;
+    // Stage ClampedRelu2 outputs in s_out[64][64] so we can quantize the 2x 32-wide MXFP8 blocks directly!
+    if (active_m) {
+        const int om0 = warp_m * 16 + group_id;
+        const int om1 = om0 + 8;
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        const int on0 = warp_n * 32 + nt * 8 + thr_in_g * 2;
-        s_out[om0][on0]     = mx::clamped_relu2_f32(acc[nt][0], dims::kClampedRelu2Max);
-        s_out[om0][on0 + 1] = mx::clamped_relu2_f32(acc[nt][1], dims::kClampedRelu2Max);
-        s_out[om1][on0]     = mx::clamped_relu2_f32(acc[nt][2], dims::kClampedRelu2Max);
-        s_out[om1][on0 + 1] = mx::clamped_relu2_f32(acc[nt][3], dims::kClampedRelu2Max);
+        for (int nt = 0; nt < 4; ++nt) {
+            const int on0 = warp_n * 32 + nt * 8 + thr_in_g * 2;
+            s_out[om0][on0]     = mx::clamped_relu2_f32(acc[nt][0], dims::kClampedRelu2Max);
+            s_out[om0][on0 + 1] = mx::clamped_relu2_f32(acc[nt][1], dims::kClampedRelu2Max);
+            s_out[om1][on0]     = mx::clamped_relu2_f32(acc[nt][2], dims::kClampedRelu2Max);
+            s_out[om1][on0 + 1] = mx::clamped_relu2_f32(acc[nt][3], dims::kClampedRelu2Max);
+        }
     }
     __syncthreads();
 
-    // 128 threads quantize 32 rows x 2 blocks (64 blocks of 32 elems -> 2 threads per 32-elem block = 16 elems/thread).
-    const int row   = tid >> 2;        // 0..31
+    // 256 threads quantize 64 rows x 2 blocks (128 blocks of 32 elems -> 2 threads per 32-elem block = 16 elems/thread).
+    const int row   = tid >> 2;        // 0..63
     const int blk   = (tid >> 1) & 1;  // 0 or 1 (cols 0..31 or 32..63)
     const int half  = tid & 1;         // 0 or 1 (16 elems each)
     if (row < count) {
@@ -322,10 +327,10 @@ __global__ __launch_bounds__(128, 2) void moe_prefill_up_w4a8_kernel(
 
 // -----------------------------------------------------------------------------
 // Grouped Down GEMM (W4A8): act_q/act_s [count, inter_dim] x w2[e] [768, inter_dim] -> down BF16.
-// Grid: (768 / 64 = 12, max_tiles). Block: 128 threads.
+// Grid: (768 / 64 = 12, max_tiles). Block: 256 threads (64x64 tile).
 // -----------------------------------------------------------------------------
 template <bool UseNativeW4A8>
-__global__ __launch_bounds__(128, 2) void moe_prefill_down_w4a8_kernel(
+__global__ __launch_bounds__(256, 2) void moe_prefill_down_w4a8_kernel(
     const std::uint8_t* __restrict__ act_q, const std::uint8_t* __restrict__ act_s,
     const std::uint8_t* __restrict__ w2, const std::uint8_t* __restrict__ w2_scale,
     const int4* __restrict__ tiles, const std::int32_t* __restrict__ tiles_n,
@@ -342,10 +347,11 @@ __global__ __launch_bounds__(128, 2) void moe_prefill_down_w4a8_kernel(
     const int tid      = static_cast<int>(threadIdx.x);
     const int warp     = tid >> 5;
     const int lane     = tid & 31;
-    const int warp_m   = warp >> 1;
-    const int warp_n   = warp & 1;
+    const int warp_m   = warp >> 1;  // 0..3 -> 16 tokens each
+    const int warp_n   = warp & 1;   // 0..1 -> 32 cols each
     const int group_id = lane >> 2;
     const int thr_in_g = lane & 3;
+    const bool active_m = (warp_m * 16 < count);
 
     __shared__ alignas(16) std::uint8_t sA[kTileM][kTileK + 16];
     __shared__ std::uint8_t sSA[kTileM][2];
@@ -380,7 +386,7 @@ __global__ __launch_bounds__(128, 2) void moe_prefill_down_w4a8_kernel(
                 if ((tid & 3) == 0) { sSA[lr][0] = 0; sSA[lr][1] = 0; }
             }
         }
-        {
+        if (tid < 128) {
             const int lr = tid >> 1;
             const int lc = (tid & 1) * 16;
             const int gn = block_n + lr;
@@ -399,36 +405,40 @@ __global__ __launch_bounds__(128, 2) void moe_prefill_down_w4a8_kernel(
         }
         __syncthreads();
 
+        if (active_m) {
 #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            const int row0 = warp_m * 16 + group_id;
-            const int row1 = row0 + 8;
+            for (int ks = 0; ks < 2; ++ks) {
+                const int row0 = warp_m * 16 + group_id;
+                const int row1 = row0 + 8;
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                const int nb_base = warp_n * 32 + nt * 8;
-                const int nb_row  = nb_base + group_id;
-                w4a8_mma_step<UseNativeW4A8>(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
-                                             sA, sSA, sB, sSB, row0, row1, nb_row, nb_base, ks,
-                                             thr_in_g);
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int nb_base = warp_n * 32 + nt * 8;
+                    const int nb_row  = nb_base + group_id;
+                    w4a8_mma_step<UseNativeW4A8>(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                                                 sA, sSA, sB, sSB, row0, row1, nb_row, nb_base, ks,
+                                                 thr_in_g);
+                }
             }
         }
         __syncthreads();
     }
 
-    const int om0 = warp_m * 16 + group_id;
-    const int om1 = om0 + 8;
+    if (active_m) {
+        const int om0 = warp_m * 16 + group_id;
+        const int om1 = om0 + 8;
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        const int on0 = block_n + warp_n * 32 + nt * 8 + thr_in_g * 2;
-        if (om0 < count) {
-            const std::int64_t dst = static_cast<std::int64_t>(pair_begin + om0) * kLatent + on0;
-            down_out[dst]     = __float2bfloat16_rn(acc[nt][0]);
-            down_out[dst + 1] = __float2bfloat16_rn(acc[nt][1]);
-        }
-        if (om1 < count) {
-            const std::int64_t dst = static_cast<std::int64_t>(pair_begin + om1) * kLatent + on0;
-            down_out[dst]     = __float2bfloat16_rn(acc[nt][2]);
-            down_out[dst + 1] = __float2bfloat16_rn(acc[nt][3]);
+        for (int nt = 0; nt < 4; ++nt) {
+            const int on0 = block_n + warp_n * 32 + nt * 8 + thr_in_g * 2;
+            if (om0 < count) {
+                const std::int64_t dst = static_cast<std::int64_t>(pair_begin + om0) * kLatent + on0;
+                down_out[dst]     = __float2bfloat16_rn(acc[nt][0]);
+                down_out[dst + 1] = __float2bfloat16_rn(acc[nt][1]);
+            }
+            if (om1 < count) {
+                const std::int64_t dst = static_cast<std::int64_t>(pair_begin + om1) * kLatent + on0;
+                down_out[dst]     = __float2bfloat16_rn(acc[nt][2]);
+                down_out[dst + 1] = __float2bfloat16_rn(acc[nt][3]);
+            }
         }
     }
 }
@@ -530,17 +540,17 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
     const dim3 grid_up(div_up(experts.inter_dim, kTileN), static_cast<unsigned int>(max_tiles));
     const dim3 grid_dn(kLatent / kTileN, static_cast<unsigned int>(max_tiles));
     if (moe_w4a8_use_ref()) {
-        moe_prefill_up_w4a8_kernel<false><<<grid_up, 128, 0, stream>>>(
+        moe_prefill_up_w4a8_kernel<false><<<grid_up, 256, 0, stream>>>(
             ws.x_q, ws.x_s, experts.w1, experts.w1_scale, ws.tiles, ws.tiles_n, ws.pair_token,
             experts.inter_dim, ws.act_q, ws.act_s);
-        moe_prefill_down_w4a8_kernel<false><<<grid_dn, 128, 0, stream>>>(
+        moe_prefill_down_w4a8_kernel<false><<<grid_dn, 256, 0, stream>>>(
             ws.act_q, ws.act_s, experts.w2, experts.w2_scale, ws.tiles, ws.tiles_n,
             experts.inter_dim, ws.down);
     } else {
-        moe_prefill_up_w4a8_kernel<true><<<grid_up, 128, 0, stream>>>(
+        moe_prefill_up_w4a8_kernel<true><<<grid_up, 256, 0, stream>>>(
             ws.x_q, ws.x_s, experts.w1, experts.w1_scale, ws.tiles, ws.tiles_n, ws.pair_token,
             experts.inter_dim, ws.act_q, ws.act_s);
-        moe_prefill_down_w4a8_kernel<true><<<grid_dn, 128, 0, stream>>>(
+        moe_prefill_down_w4a8_kernel<true><<<grid_dn, 256, 0, stream>>>(
             ws.act_q, ws.act_s, experts.w2, experts.w2_scale, ws.tiles, ws.tiles_n,
             experts.inter_dim, ws.down);
     }

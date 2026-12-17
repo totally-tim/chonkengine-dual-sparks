@@ -234,33 +234,32 @@ __global__ __launch_bounds__(256) void gdp_conv_step_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// 4. Register-Resident Gated DeltaProduct Recurrence Core (1 CTA = 1 head!).
-//    Block: 256 threads = 64 v-rows x 4 k-lanes (each thread holds 32 floats of S[v_row][k_lane*32..+31]).
+// 4. Register-Resident 1-Warp Zero-Barrier Gated DeltaProduct Recurrence Core.
+//    Block: 32 threads (1 warp) = 8 v-rows x 4 k-lanes (each thread holds 32 floats of S[v_row]).
+//    Grid: H * 8 CTAs (96 CTAs at TP=2 -> 100% SM occupancy on GB10, 0 __syncthreads()!).
 // -----------------------------------------------------------------------------
-__device__ __forceinline__ void load_norm_vec128_smem(
-    const __nv_bfloat16* __restrict__ src, float* s_vec, int tid) {
-    // Threads 0..127 load the 128 BF16 elements into s_vec[0..127] and L2-normalize across 4 warps.
-    __shared__ float s_warp_sq[4];
-    float val = 0.0f;
-    if (tid < kDKey) {
-        val = __bfloat162float(src[tid]);
-        float sq = warp_sum(val * val);
-        if ((tid & 31) == 0) s_warp_sq[tid >> 5] = sq;
-    }
-    __syncthreads();
-    if (tid < kDKey) {
-        const float inv = rsqrtf(s_warp_sq[0] + s_warp_sq[1] + s_warp_sq[2] + s_warp_sq[3] + kL2Eps);
-        s_vec[tid] = val * inv;
-    }
-    __syncthreads();
+constexpr int kGdpVBlocks = kDVal / 8;  // 8 CTAs per head (8 v-rows per 32-thread warp CTA)
+
+__device__ __forceinline__ void load_norm_vec128_warp(
+    const __nv_bfloat16* __restrict__ src, float* s_vec, int lane) {
+    const uint2 raw          = *reinterpret_cast<const uint2*>(src + lane * 4);
+    const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    const float2 f0          = __bfloat1622float2(p2[0]);
+    const float2 f1          = __bfloat1622float2(p2[1]);
+    const float sq           = warp_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
+    const float inv          = rsqrtf(sq + kL2Eps);
+    *reinterpret_cast<float4*>(s_vec + lane * 4) =
+        make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
+    __syncwarp();
 }
 
 // Apply one full token (decay + 3 Householder updates + q-read) to register-resident S_reg[32].
-__device__ __forceinline__ void gdp_step_token(
+// Zero __syncthreads(): single-warp lockstep with coalesced uint2 + float4 SMEM loads.
+__device__ __forceinline__ void gdp_step_token_warp(
     float (&S_reg)[32], const __nv_bfloat16* __restrict__ q_ptr,
     const __nv_bfloat16* __restrict__ k_ptr, const __nv_bfloat16* __restrict__ v_ptr,
     float g_log, const float* __restrict__ beta3, __nv_bfloat16* __restrict__ o_ptr,
-    float* s_qk, float* s_v, int tid, int v_row, int k_lane) {
+    float* s_qk, int lane, int v_row, int k_lane) {
     const float decay = __expf(g_log);
 #pragma unroll
     for (int j = 0; j < 32; ++j) S_reg[j] *= decay;
@@ -268,47 +267,64 @@ __device__ __forceinline__ void gdp_step_token(
     // 3 consecutive Householder rank-1 delta-rule updates:
 #pragma unroll
     for (int u = 0; u < kNH; ++u) {
-        load_norm_vec128_smem(k_ptr + u * kDKey, s_qk, tid);
-        if (tid < kDVal) s_v[tid] = __bfloat162float(v_ptr[u * kDVal + tid]);
-        __syncthreads();
-
-        const float* kp = s_qk + k_lane * 32;
-        float dot       = 0.0f;
+        load_norm_vec128_warp(k_ptr + u * kDKey, s_qk, lane);
+        const float v_val  = __bfloat162float(v_ptr[u * kDVal + v_row]);
+        const float4* kp4  = reinterpret_cast<const float4*>(s_qk + k_lane * 32);
+        float4 kv[8];
+        float dot = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 32; ++j) dot = fmaf(S_reg[j], kp[j], dot);
-        // Reduce across the 4 k-lanes owning v_row!
+        for (int i = 0; i < 8; ++i) {
+            kv[i] = kp4[i];
+            dot   = fmaf(S_reg[i * 4 + 0], kv[i].x, dot);
+            dot   = fmaf(S_reg[i * 4 + 1], kv[i].y, dot);
+            dot   = fmaf(S_reg[i * 4 + 2], kv[i].z, dot);
+            dot   = fmaf(S_reg[i * 4 + 3], kv[i].w, dot);
+        }
         dot += __shfl_xor_sync(0xffffffffu, dot, 1);
         dot += __shfl_xor_sync(0xffffffffu, dot, 2);
 
-        const float delta = beta3[u] * (s_v[v_row] - dot);
+        const float delta = beta3[u] * (v_val - dot);
 #pragma unroll
-        for (int j = 0; j < 32; ++j) S_reg[j] = fmaf(delta, kp[j], S_reg[j]);
-        __syncthreads();
+        for (int i = 0; i < 8; ++i) {
+            S_reg[i * 4 + 0] = fmaf(delta, kv[i].x, S_reg[i * 4 + 0]);
+            S_reg[i * 4 + 1] = fmaf(delta, kv[i].y, S_reg[i * 4 + 1]);
+            S_reg[i * 4 + 2] = fmaf(delta, kv[i].z, S_reg[i * 4 + 2]);
+            S_reg[i * 4 + 3] = fmaf(delta, kv[i].w, S_reg[i * 4 + 3]);
+        }
+        __syncwarp();
     }
 
     // Read state with L2-normalized q * (1 / sqrt(128)):
-    load_norm_vec128_smem(q_ptr, s_qk, tid);
-    const float* qp = s_qk + k_lane * 32;
-    float out_dot   = 0.0f;
+    load_norm_vec128_warp(q_ptr, s_qk, lane);
+    const float4* qp4 = reinterpret_cast<const float4*>(s_qk + k_lane * 32);
+    float out_dot     = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) out_dot = fmaf(S_reg[j], qp[j], out_dot);
+    for (int i = 0; i < 8; ++i) {
+        const float4 qv = qp4[i];
+        out_dot         = fmaf(S_reg[i * 4 + 0], qv.x, out_dot);
+        out_dot         = fmaf(S_reg[i * 4 + 1], qv.y, out_dot);
+        out_dot         = fmaf(S_reg[i * 4 + 2], qv.z, out_dot);
+        out_dot         = fmaf(S_reg[i * 4 + 3], qv.w, out_dot);
+    }
     out_dot += __shfl_xor_sync(0xffffffffu, out_dot, 1);
     out_dot += __shfl_xor_sync(0xffffffffu, out_dot, 2);
     if (k_lane == 0) {
         o_ptr[v_row] = __float2bfloat16_rn(out_dot * kQScale);
     }
-    __syncthreads();
+    __syncwarp();
 }
 
-__global__ __launch_bounds__(256) void gdp_recurrent_prefill_kernel(
+__global__ __launch_bounds__(32) void gdp_recurrent_prefill_kernel(
     const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
     const float* __restrict__ beta, const float* state_in,
     float* state_out, __nv_bfloat16* __restrict__ core_out,
     std::int32_t T, std::int32_t H) {
-    const int h      = static_cast<int>(blockIdx.x);
-    const int tid    = static_cast<int>(threadIdx.x);
-    const int v_row  = tid >> 2;  // 0..63
-    const int k_lane = tid & 3;   // 0..3
+    const int hv     = static_cast<int>(blockIdx.x);
+    const int h      = hv >> 3;
+    const int v_blk  = hv & 7;
+    const int lane   = static_cast<int>(threadIdx.x);
+    const int v_row  = v_blk * 8 + (lane >> 2);  // 0..63
+    const int k_lane = lane & 3;                 // 0..3
 
     const std::int32_t q_dim = H * kDKey;
     const std::int32_t k_dim = H * kNH * kDKey;
@@ -332,8 +348,7 @@ __global__ __launch_bounds__(256) void gdp_recurrent_prefill_kernel(
         for (int j = 0; j < 32; ++j) S_reg[j] = 0.0f;
     }
 
-    __shared__ float s_qk[kDKey];
-    __shared__ float s_v[kDVal];
+    __shared__ alignas(16) float s_qk[kDKey];
 
     for (std::int32_t t = 0; t < T; ++t) {
         const __nv_bfloat16* row = conv_out + static_cast<std::int64_t>(t) * C;
@@ -343,7 +358,7 @@ __global__ __launch_bounds__(256) void gdp_recurrent_prefill_kernel(
         const float g_log        = g[static_cast<std::int64_t>(t) * H + h];
         const float* b3          = beta + static_cast<std::int64_t>(t) * (H * kNH) + h * kNH;
         __nv_bfloat16* o_p       = core_out + static_cast<std::int64_t>(t) * (H * kDVal) + h * kDVal;
-        gdp_step_token(S_reg, q_p, k_p, v_p, g_log, b3, o_p, s_qk, s_v, tid, v_row, k_lane);
+        gdp_step_token_warp(S_reg, q_p, k_p, v_p, g_log, b3, o_p, s_qk, lane, v_row, k_lane);
     }
 
     if (state_out != nullptr) {
@@ -355,18 +370,20 @@ __global__ __launch_bounds__(256) void gdp_recurrent_prefill_kernel(
     }
 }
 
-__global__ __launch_bounds__(256) void gdp_recurrent_prefill_packed_kernel(
+__global__ __launch_bounds__(32) void gdp_recurrent_prefill_packed_kernel(
     const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
     const float* __restrict__ beta, float* __restrict__ rec_pool, std::int32_t layer,
     GdpPackedSeqTable table, __nv_bfloat16* __restrict__ core_out, std::int32_t H) {
-    const int h       = static_cast<int>(blockIdx.x);
+    const int hv      = static_cast<int>(blockIdx.x);
+    const int h       = hv >> 3;
+    const int v_blk   = hv & 7;
     const int seq_idx = static_cast<int>(blockIdx.y);
     if (seq_idx >= table.num_seqs) return;
 
     const GdpPackedSeqDesc d = table.seqs[seq_idx];
-    const int tid    = static_cast<int>(threadIdx.x);
-    const int v_row  = tid >> 2;
-    const int k_lane = tid & 3;
+    const int lane   = static_cast<int>(threadIdx.x);
+    const int v_row  = v_blk * 8 + (lane >> 2);
+    const int k_lane = lane & 3;
 
     const std::size_t layer_elems = static_cast<std::size_t>(H) * kDVal * kDKey;
     const std::size_t slot_elems  = static_cast<std::size_t>(gdp_dims::kLayers) * layer_elems;
@@ -395,8 +412,7 @@ __global__ __launch_bounds__(256) void gdp_recurrent_prefill_packed_kernel(
     const std::int32_t k_dim = H * kNH * kDKey;
     const std::int32_t C     = q_dim + k_dim + H * kNH * kDVal;
 
-    __shared__ float s_qk[kDKey];
-    __shared__ float s_v[kDVal];
+    __shared__ alignas(16) float s_qk[kDKey];
 
     for (std::int32_t i = 0; i < d.length; ++i) {
         const std::int64_t t     = d.offset + i;
@@ -407,7 +423,7 @@ __global__ __launch_bounds__(256) void gdp_recurrent_prefill_packed_kernel(
         const float g_log        = g[t * H + h];
         const float* b3          = beta + t * (H * kNH) + h * kNH;
         __nv_bfloat16* o_p       = core_out + t * (H * kDVal) + h * kDVal;
-        gdp_step_token(S_reg, q_p, k_p, v_p, g_log, b3, o_p, s_qk, s_v, tid, v_row, k_lane);
+        gdp_step_token_warp(S_reg, q_p, k_p, v_p, g_log, b3, o_p, s_qk, lane, v_row, k_lane);
     }
 
     float4* dp = reinterpret_cast<float4*>(st + head_off);
@@ -418,7 +434,7 @@ __global__ __launch_bounds__(256) void gdp_recurrent_prefill_packed_kernel(
 }
 
 template <bool RecordMode, bool Batched>
-__global__ __launch_bounds__(256) void gdp_recurrent_step_kernel(
+__global__ __launch_bounds__(32) void gdp_recurrent_step_kernel(
     const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
     const float* __restrict__ beta, float* __restrict__ rec_pool, std::int32_t layer,
     const GdpStepControl* __restrict__ ctrl, const std::int32_t* __restrict__ active_slots,
@@ -427,12 +443,14 @@ __global__ __launch_bounds__(256) void gdp_recurrent_step_kernel(
     pdl_wait();
     pdl_trigger();
 
-    const int h      = static_cast<int>(blockIdx.x);
+    const int hv     = static_cast<int>(blockIdx.x);
+    const int h      = hv >> 3;
+    const int v_blk  = hv & 7;
     const int b      = Batched ? static_cast<int>(blockIdx.y) : 0;
     if (b >= B) return;
-    const int tid    = static_cast<int>(threadIdx.x);
-    const int v_row  = tid >> 2;
-    const int k_lane = tid & 3;
+    const int lane   = static_cast<int>(threadIdx.x);
+    const int v_row  = v_blk * 8 + (lane >> 2);
+    const int k_lane = lane & 3;
 
     const std::int32_t slot = Batched ? pdl_coherent(active_slots)[b] : pdl_coherent(ctrl)->source_slot;
     if (slot < 0) return;
@@ -464,8 +482,7 @@ __global__ __launch_bounds__(256) void gdp_recurrent_step_kernel(
     const float* g_in          = pdl_coherent(g);
     const float* beta_in       = pdl_coherent(beta);
 
-    __shared__ float s_qk[kDKey];
-    __shared__ float s_v[kDVal];
+    __shared__ alignas(16) float s_qk[kDKey];
 
     for (std::int32_t t = 0; t < T; ++t) {
         const std::int64_t row   = static_cast<std::int64_t>(b) * T + t;
@@ -478,21 +495,28 @@ __global__ __launch_bounds__(256) void gdp_recurrent_step_kernel(
         __nv_bfloat16* o_p       = core_out + row * (H * kDVal) + h * kDVal;
 
         if constexpr (RecordMode) {
-            const std::size_t col =
-                (static_cast<std::size_t>(b) * gdp_dims::kLayers + layer) * kMaxW + t;
-            __nv_bfloat16* rk = records.key + col * k_dim + h * (kNH * kDKey);
-            __nv_bfloat16* rv = records.value + col * v_dim + h * (kNH * kDVal);
-            for (int i = tid; i < kNH * kDKey; i += 256) rk[i] = k_p[i];
-            if (tid < kNH * kDVal) rv[tid] = v_p[tid];
-            if (tid == 0) {
-                float* rg = records.gate + (col * H + h) * 4;
-                rg[0] = g_log;
-                rg[1] = b3[0];
-                rg[2] = b3[1];
-                rg[3] = b3[2];
+            if (v_blk == 0) {
+                const std::size_t col =
+                    (static_cast<std::size_t>(b) * gdp_dims::kLayers + layer) * kMaxW + t;
+                uint4* rk4       = reinterpret_cast<uint4*>(records.key + col * k_dim + h * (kNH * kDKey));
+                const uint4* kp4 = reinterpret_cast<const uint4*>(k_p);
+                // 384 BF16 = 48 uint4s (32 threads -> 2 iterations)
+                rk4[lane] = kp4[lane];
+                if (lane < 16) rk4[32 + lane] = kp4[32 + lane];
+                // 192 BF16 = 24 uint4s
+                uint4* rv4       = reinterpret_cast<uint4*>(records.value + col * v_dim + h * (kNH * kDVal));
+                const uint4* vp4 = reinterpret_cast<const uint4*>(v_p);
+                if (lane < 24) rv4[lane] = vp4[lane];
+                if (lane == 0) {
+                    float* rg = records.gate + (col * H + h) * 4;
+                    rg[0] = g_log;
+                    rg[1] = b3[0];
+                    rg[2] = b3[1];
+                    rg[3] = b3[2];
+                }
             }
         }
-        gdp_step_token(S_reg, q_p, k_p, v_p, g_log, b3, o_p, s_qk, s_v, tid, v_row, k_lane);
+        gdp_step_token_warp(S_reg, q_p, k_p, v_p, g_log, b3, o_p, s_qk, lane, v_row, k_lane);
     }
 
     if constexpr (!RecordMode) {
@@ -508,13 +532,15 @@ __global__ __launch_bounds__(256) void gdp_recurrent_step_kernel(
 // 5. Speculative Fold: replay [0, commit) records into destination slot across ALL 32 layers!
 // -----------------------------------------------------------------------------
 template <bool Batched>
-__global__ __launch_bounds__(256) void gdp_fold_recurrent_kernel(
+__global__ __launch_bounds__(32) void gdp_fold_recurrent_kernel(
     float* __restrict__ rec_pool, GdpRecords records, const GdpStepControl* __restrict__ ctrl,
     const std::int32_t* __restrict__ active_slots, const std::int32_t* __restrict__ dst_slots,
     const std::int32_t* __restrict__ commit_counts, std::int32_t B, std::int32_t H,
     std::int32_t max_w) {
-    // Grid: (H, 32 * B)
-    const int h      = static_cast<int>(blockIdx.x);
+    // Grid: (H * 8, 32 * B)
+    const int hv     = static_cast<int>(blockIdx.x);
+    const int h      = hv >> 3;
+    const int v_blk  = hv & 7;
     const int lb     = static_cast<int>(blockIdx.y);
     const int b      = lb / gdp_dims::kLayers;
     const int layer  = lb % gdp_dims::kLayers;
@@ -529,9 +555,9 @@ __global__ __launch_bounds__(256) void gdp_fold_recurrent_kernel(
     if (commit > max_w) commit = max_w;
     if (commit == 0 && src_slot == dst_slot) return;
 
-    const int tid    = static_cast<int>(threadIdx.x);
-    const int v_row  = tid >> 2;
-    const int k_lane = tid & 3;
+    const int lane   = static_cast<int>(threadIdx.x);
+    const int v_row  = v_blk * 8 + (lane >> 2);
+    const int k_lane = lane & 3;
 
     const std::size_t layer_elems = static_cast<std::size_t>(H) * kDVal * kDKey;
     const std::size_t slot_elems  = static_cast<std::size_t>(gdp_dims::kLayers) * layer_elems;
@@ -556,8 +582,7 @@ __global__ __launch_bounds__(256) void gdp_fold_recurrent_kernel(
 
     const std::int32_t k_dim = H * kNH * kDKey;
     const std::int32_t v_dim = H * kNH * kDVal;
-    __shared__ float s_qk[kDKey];
-    __shared__ float s_v[kDVal];
+    __shared__ alignas(16) float s_qk[kDKey];
 
     for (std::int32_t t = 0; t < commit; ++t) {
         const std::size_t col    = (static_cast<std::size_t>(b) * gdp_dims::kLayers + layer) * kMaxW + t;
@@ -570,21 +595,31 @@ __global__ __launch_bounds__(256) void gdp_fold_recurrent_kernel(
 
 #pragma unroll
         for (int u = 0; u < kNH; ++u) {
-            load_norm_vec128_smem(k_p + u * kDKey, s_qk, tid);
-            if (tid < kDVal) s_v[tid] = __bfloat162float(v_p[u * kDVal + tid]);
-            __syncthreads();
-
-            const float* kp = s_qk + k_lane * 32;
-            float dot       = 0.0f;
+            load_norm_vec128_warp(k_p + u * kDKey, s_qk, lane);
+            const float v_val = __bfloat162float(v_p[u * kDVal + v_row]);
+            const float4* kp4 = reinterpret_cast<const float4*>(s_qk + k_lane * 32);
+            float4 kv[8];
+            float dot = 0.0f;
 #pragma unroll
-            for (int j = 0; j < 32; ++j) dot = fmaf(S_reg[j], kp[j], dot);
+            for (int i = 0; i < 8; ++i) {
+                kv[i] = kp4[i];
+                dot   = fmaf(S_reg[i * 4 + 0], kv[i].x, dot);
+                dot   = fmaf(S_reg[i * 4 + 1], kv[i].y, dot);
+                dot   = fmaf(S_reg[i * 4 + 2], kv[i].z, dot);
+                dot   = fmaf(S_reg[i * 4 + 3], kv[i].w, dot);
+            }
             dot += __shfl_xor_sync(0xffffffffu, dot, 1);
             dot += __shfl_xor_sync(0xffffffffu, dot, 2);
 
-            const float delta = rg[1 + u] * (s_v[v_row] - dot);
+            const float delta = rg[1 + u] * (v_val - dot);
 #pragma unroll
-            for (int j = 0; j < 32; ++j) S_reg[j] = fmaf(delta, kp[j], S_reg[j]);
-            __syncthreads();
+            for (int i = 0; i < 8; ++i) {
+                S_reg[i * 4 + 0] = fmaf(delta, kv[i].x, S_reg[i * 4 + 0]);
+                S_reg[i * 4 + 1] = fmaf(delta, kv[i].y, S_reg[i * 4 + 1]);
+                S_reg[i * 4 + 2] = fmaf(delta, kv[i].z, S_reg[i * 4 + 2]);
+                S_reg[i * 4 + 3] = fmaf(delta, kv[i].w, S_reg[i * 4 + 3]);
+            }
+            __syncwarp();
         }
     }
 
@@ -836,7 +871,7 @@ void gdp_recurrent_prefill(const __nv_bfloat16* conv_out, const float* g, const 
                            std::int32_t T, cudaStream_t stream, std::int32_t tp) {
     if (T <= 0) return;
     const std::int32_t H = gdp_dims::heads(tp);
-    gdp_recurrent_prefill_kernel<<<static_cast<unsigned int>(H), 256, 0, stream>>>(
+    gdp_recurrent_prefill_kernel<<<static_cast<unsigned int>(H * kGdpVBlocks), 32, 0, stream>>>(
         conv_out, g, beta, state_in, state_out, core_out, T, H);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -859,8 +894,9 @@ void gdp_recurrent_prefill_packed(const __nv_bfloat16* conv_out, const float* g,
                                   cudaStream_t stream) {
     if (table.num_seqs <= 0) return;
     const std::int32_t H = gdp_dims::heads(pool.tp);
-    const dim3 grid(static_cast<unsigned int>(H), static_cast<unsigned int>(table.num_seqs));
-    gdp_recurrent_prefill_packed_kernel<<<grid, 256, 0, stream>>>(
+    const dim3 grid(static_cast<unsigned int>(H * kGdpVBlocks),
+                    static_cast<unsigned int>(table.num_seqs));
+    gdp_recurrent_prefill_packed_kernel<<<grid, 32, 0, stream>>>(
         conv_out, g, beta, pool.recurrent, layer, table, core_out, H);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -892,9 +928,9 @@ void gdp_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const f
                           cudaStream_t stream) {
     const std::int32_t H = gdp_dims::heads(pool.tp);
     CUDA_CHECK(pdl_launch(gdp_recurrent_step_kernel<false, false>,
-                          dim3(static_cast<unsigned int>(H)), dim3(256), 0, stream, conv_out, g,
-                          beta, pool.recurrent, layer, control, nullptr, GdpRecords{}, 1, 1,
-                          core_out, H));
+                          dim3(static_cast<unsigned int>(H * kGdpVBlocks)), dim3(32), 0, stream,
+                          conv_out, g, beta, pool.recurrent, layer, control, nullptr, GdpRecords{},
+                          1, 1, core_out, H));
 }
 
 void gdp_recurrent_decode_batched(const __nv_bfloat16* conv_out, const float* g, const float* beta,
@@ -903,8 +939,8 @@ void gdp_recurrent_decode_batched(const __nv_bfloat16* conv_out, const float* g,
                                   cudaStream_t stream) {
     if (B <= 0) return;
     const std::int32_t H = gdp_dims::heads(pool.tp);
-    const dim3 grid(static_cast<unsigned int>(H), static_cast<unsigned int>(B));
-    CUDA_CHECK(pdl_launch(gdp_recurrent_step_kernel<false, true>, grid, dim3(256), 0, stream,
+    const dim3 grid(static_cast<unsigned int>(H * kGdpVBlocks), static_cast<unsigned int>(B));
+    CUDA_CHECK(pdl_launch(gdp_recurrent_step_kernel<false, true>, grid, dim3(32), 0, stream,
                           conv_out, g, beta, pool.recurrent, layer, nullptr, active_slots,
                           GdpRecords{}, B, 1, core_out, H));
 }
@@ -937,9 +973,9 @@ void gdp_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
                           std::int32_t T, __nv_bfloat16* core_out, cudaStream_t stream) {
     const std::int32_t H = gdp_dims::heads(pool.tp);
     CUDA_CHECK(pdl_launch(gdp_recurrent_step_kernel<true, false>,
-                          dim3(static_cast<unsigned int>(H)), dim3(256), 0, stream, conv_out, g,
-                          beta, pool.recurrent, layer, control, nullptr, records, 1, T, core_out,
-                          H));
+                          dim3(static_cast<unsigned int>(H * kGdpVBlocks)), dim3(32), 0, stream,
+                          conv_out, g, beta, pool.recurrent, layer, control, nullptr, records, 1, T,
+                          core_out, H));
 }
 
 void gdp_recurrent_record_batched(const __nv_bfloat16* conv_out, const float* g, const float* beta,
@@ -949,8 +985,8 @@ void gdp_recurrent_record_batched(const __nv_bfloat16* conv_out, const float* g,
                                   cudaStream_t stream) {
     if (B <= 0) return;
     const std::int32_t H = gdp_dims::heads(pool.tp);
-    const dim3 grid(static_cast<unsigned int>(H), static_cast<unsigned int>(B));
-    CUDA_CHECK(pdl_launch(gdp_recurrent_step_kernel<true, true>, grid, dim3(256), 0, stream,
+    const dim3 grid(static_cast<unsigned int>(H * kGdpVBlocks), static_cast<unsigned int>(B));
+    CUDA_CHECK(pdl_launch(gdp_recurrent_step_kernel<true, true>, grid, dim3(32), 0, stream,
                           conv_out, g, beta, pool.recurrent, layer, nullptr, active_slots, records,
                           B, T_per_seq, core_out, H));
 }
@@ -959,7 +995,7 @@ void gdp_fold(const GdpStatePool& pool, const GdpRecords& records, const GdpStep
               std::int32_t width, cudaStream_t stream) {
     const std::int32_t H = gdp_dims::heads(pool.tp);
     const std::int32_t C = gdp_dims::conv_channels(pool.tp);
-    gdp_fold_recurrent_kernel<false><<<dim3(H, gdp_dims::kLayers), 256, 0, stream>>>(
+    gdp_fold_recurrent_kernel<false><<<dim3(H * kGdpVBlocks, gdp_dims::kLayers), 32, 0, stream>>>(
         pool.recurrent, records, control, nullptr, nullptr, nullptr, 1, H, width);
     gdp_fold_conv_kernel<false><<<dim3(div_up(C, 256), gdp_dims::kLayers), 256, 0, stream>>>(
         pool.conv, records.conv, control, nullptr, nullptr, nullptr, 1, C, width);
@@ -973,7 +1009,7 @@ void gdp_fold_batched(const GdpStatePool& pool, const GdpRecords& records, std::
     if (B <= 0) return;
     const std::int32_t H = gdp_dims::heads(pool.tp);
     const std::int32_t C = gdp_dims::conv_channels(pool.tp);
-    gdp_fold_recurrent_kernel<true><<<dim3(H, gdp_dims::kLayers * B), 256, 0, stream>>>(
+    gdp_fold_recurrent_kernel<true><<<dim3(H * kGdpVBlocks, gdp_dims::kLayers * B), 32, 0, stream>>>(
         pool.recurrent, records, nullptr, active_slots, dst_slots, commit_counts, B, H, T_per_seq);
     gdp_fold_conv_kernel<true><<<dim3(div_up(C, 256), gdp_dims::kLayers * B), 256, 0, stream>>>(
         pool.conv, records.conv, nullptr, active_slots, dst_slots, commit_counts, B, C, T_per_seq);
