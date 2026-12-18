@@ -211,7 +211,7 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
                      mtp_btable_dev_, max_keys, /*batched=*/false, 1, commit_count, nullptr, 0, s,
                      /*cache_only=*/false, /*last_row_only=*/true);
     const __nv_bfloat16* last_h = ws.mtp_hid;
-    fwd.lm_head(last_h, 1, ws.logits, s);
+    fwd.mtp_lm_head(last_h, 1, ws.logits, s);
     if (depth > 1) {
         CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, last_h, kHidden * sizeof(__nv_bfloat16),
                                    cudaMemcpyDeviceToDevice, s));
@@ -235,7 +235,7 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
     for (int32_t d = 1; d < depth; ++d) {
         fwd.run_mtp_step(&mtp_drafts_dev_[d - 1], mtp_prev_h_dev_, &mtp_in_dev_->dpos[d], 1,
                          mtp_btable_dev_, max_keys, /*batched=*/false, 1, 1, nullptr, 0, s);
-        fwd.lm_head(ws.mtp_hid, 1, ws.logits, s);
+        fwd.mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
         if (d + 1 < depth) {
             CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, ws.mtp_hid, kHidden * sizeof(__nv_bfloat16),
                                        cudaMemcpyDeviceToDevice, s));
@@ -369,7 +369,7 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, in
     fwd.run_mtp_step(mtp_batch_in_dev_->term_toks, mtp_prev_h_dev_, mtp_batch_in_dev_->dpos[0],
                      B_bucket, nullptr, max_keys, /*batched=*/true, B_bucket, 1, mtp_btable_dev_,
                      max_pages, s);
-    fwd.lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
+    fwd.mtp_lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
     if (depth > 1) {
         CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, ws.mtp_hid,
                                    static_cast<std::size_t>(B_bucket) * kHidden * sizeof(__nv_bfloat16),
@@ -393,7 +393,7 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, in
         fwd.run_mtp_step(mtp_drafts_dev_ + static_cast<std::size_t>(d - 1) * B_bucket,
                          mtp_prev_h_dev_, mtp_batch_in_dev_->dpos[d], B_bucket, nullptr, max_keys,
                          /*batched=*/true, B_bucket, 1, mtp_btable_dev_, max_pages, s);
-        fwd.lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
+        fwd.mtp_lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
         if (d + 1 < depth) {
             CUDA_CHECK(cudaMemcpyAsync(
                 mtp_prev_h_dev_, ws.mtp_hid,
@@ -743,6 +743,21 @@ void BatchStepRunner::warmup_graphs() {
     }
     if (max_running_ >= 2) {
         (void)get_or_capture_graph(2, 1, dense_k);
+        if (rt_.has_mtp()) {
+            (void)get_or_capture_graph(2, 3, dense_k);
+            (void)get_or_capture_mtp_batch_graph(2, 0, 2, dense_k);
+            (void)get_or_capture_mtp_batch_graph(2, 1, 2, dense_k);
+        }
+    }
+    if (max_running_ >= 4 && rt_.has_mtp()) {
+        (void)get_or_capture_graph(4, 2, dense_k);
+        (void)get_or_capture_mtp_batch_graph(4, 0, 1, dense_k);
+        (void)get_or_capture_mtp_batch_graph(4, 1, 1, dense_k);
+    }
+    if (max_running_ >= 8 && rt_.has_mtp()) {
+        (void)get_or_capture_graph(8, 2, dense_k);
+        (void)get_or_capture_mtp_batch_graph(8, 0, 1, dense_k);
+        (void)get_or_capture_mtp_batch_graph(8, 1, 1, dense_k);
     }
     CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
 }

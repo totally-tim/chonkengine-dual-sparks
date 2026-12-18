@@ -148,6 +148,7 @@ public:
     [[nodiscard]] const F32Weight& readout_logit() const noexcept { return readout_logit_; }
     [[nodiscard]] const F32Weight& final_norm() const noexcept { return final_norm_; }
     [[nodiscard]] const DenseWeight& lm_head() const noexcept { return lm_head_; }
+    [[nodiscard]] const kernels::Mxfp4Weight& mtp_lm_head() const noexcept { return mtp_lm_head_; }
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
     [[nodiscard]] const EmbeddingTable& embedding() const noexcept { return embedding_; }
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.loaded; }
@@ -171,6 +172,7 @@ private:
     F32Weight readout_logit_;
     F32Weight final_norm_;
     DenseWeight lm_head_;
+    kernels::Mxfp4Weight mtp_lm_head_;
     MtpWeights mtp_;
     EmbeddingTable embedding_;
     int tp_size_ = 1;

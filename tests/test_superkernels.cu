@@ -276,113 +276,173 @@ void test_wide_res(cudaStream_t stream) {
 }
 
 void test_mxfp8_linear(cudaStream_t stream) {
-    constexpr int M = 32, N = 256, K = 3072;
+    constexpr int N = 384, K = 3072;
     std::mt19937 rng(123);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
 
-    std::vector<__nv_bfloat16> hx(M * K), hw(N * K);
-    for (auto& v : hx) v = f2bf(dist(rng));
+    std::vector<__nv_bfloat16> hw(N * K);
     for (auto& v : hw) v = f2bf(dist(rng));
 
-    DeviceBuffer dx(M * K * 2), dw_bf(N * K * 2), dw_q(N * K), dw_s(N * (K / 32)),
-        do_a16(M * N * 2), do_a8(M * N * 2), dws(linear_mxfp8_workspace_bytes(K, M));
-    CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), dx.bytes, cudaMemcpyHostToDevice));
+    DeviceBuffer dw_bf(N * K * 2), dw_q(N * K), dw_s(N * (K / 32)),
+        dw4_q(N * (K / 2)), dw4_s(N * (K / 32));
     CUDA_CHECK(cudaMemcpy(dw_bf.p, hw.data(), dw_bf.bytes, cudaMemcpyHostToDevice));
 
     quantize_bf16_to_mxfp8_auto(static_cast<const __nv_bfloat16*>(dw_bf.p), N, K,
                                 static_cast<std::uint8_t*>(dw_q.p),
                                 static_cast<std::uint8_t*>(dw_s.p), stream);
+    quantize_bf16_to_mxfp4_auto(static_cast<const __nv_bfloat16*>(dw_bf.p), N, K,
+                                static_cast<std::uint8_t*>(dw4_q.p),
+                                static_cast<std::uint8_t*>(dw4_s.p), stream);
     Mxfp8Weight mw{static_cast<const std::uint8_t*>(dw_q.p),
                    static_cast<const std::uint8_t*>(dw_s.p), N, K};
+    Mxfp4Weight mw4{static_cast<const std::uint8_t*>(dw4_q.p),
+                    static_cast<const std::uint8_t*>(dw4_s.p), N, K};
 
-    linear_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, mw,
-                 linear_clamped_relu2(static_cast<__nv_bfloat16*>(do_a16.p), 16.0f),
-                 dws.p, dws.bytes, stream, Mxfp8LinearPath::A16);
-    linear_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, mw,
-                 linear_clamped_relu2(static_cast<__nv_bfloat16*>(do_a8.p), 16.0f),
-                 dws.p, dws.bytes, stream, Mxfp8LinearPath::A8);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Cover all 3 double-buffered MXFP8 GEMM tile shapes (BM=16, BM=32, BM=64xBN=128) + prequantized!
+    for (int M : {12, 24, 96}) {
+        std::vector<__nv_bfloat16> hx(M * K);
+        for (auto& v : hx) v = f2bf(dist(rng));
 
-    std::vector<__nv_bfloat16> g16(M * N), g8(M * N);
-    CUDA_CHECK(cudaMemcpy(g16.data(), do_a16.p, g16.size() * 2, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(g8.data(), do_a8.p, g8.size() * 2, cudaMemcpyDeviceToHost));
+        DeviceBuffer dx(M * K * 2), do_a16(M * N * 2), do_a8(M * N * 2), do_pq(M * N * 2),
+            daq(M * K), das(M * (K / 32)), dws(linear_mxfp8_workspace_bytes(K, M));
+        CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), dx.bytes, cudaMemcpyHostToDevice));
 
-    double num = 0.0, den = 0.0;
-    for (int i = 0; i < M * N; ++i) {
-        const double a = bf2f(g16[i]), b = bf2f(g8[i]);
-        num += (a - b) * (a - b);
-        den += a * a + 1e-9;
+        linear_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, mw,
+                     linear_clamped_relu2(static_cast<__nv_bfloat16*>(do_a16.p), 16.0f),
+                     dws.p, dws.bytes, stream, Mxfp8LinearPath::A16);
+        linear_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, mw,
+                     linear_clamped_relu2(static_cast<__nv_bfloat16*>(do_a8.p), 16.0f),
+                     dws.p, dws.bytes, stream, Mxfp8LinearPath::A8);
+        quantize_activations_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, K,
+                                   static_cast<std::uint8_t*>(daq.p),
+                                   static_cast<std::uint8_t*>(das.p), stream);
+        linear_mxfp8_prequantized(static_cast<const std::uint8_t*>(daq.p),
+                                  static_cast<const std::uint8_t*>(das.p), M, mw,
+                                  linear_clamped_relu2(static_cast<__nv_bfloat16*>(do_pq.p), 16.0f),
+                                  stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<__nv_bfloat16> g16(M * N), g8(M * N), gpq(M * N);
+        CUDA_CHECK(cudaMemcpy(g16.data(), do_a16.p, g16.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g8.data(), do_a8.p, g8.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(gpq.data(), do_pq.p, gpq.size() * 2, cudaMemcpyDeviceToHost));
+
+        double num = 0.0, den = 0.0, pq_diff = 0.0;
+        for (int i = 0; i < M * N; ++i) {
+            const double a = bf2f(g16[i]), b = bf2f(g8[i]), c = bf2f(gpq[i]);
+            num += (a - b) * (a - b);
+            den += a * a + 1e-9;
+            pq_diff = std::max(pq_diff, std::abs(b - c));
+        }
+        const double rel_l2 = std::sqrt(num / den);
+        CHECK(rel_l2 < 0.08, "mxfp8 A16 vs native A8 rel_l2 too high");
+        CHECK(pq_diff == 0.0, "linear_mxfp8_prequantized must match linear_mxfp8 A8 bit-for-bit");
+        std::cout << "[PASS] OCP MXFP8 linear M=" << M << " (rel_l2=" << rel_l2 << ", pq_diff=0)\n";
     }
-    const double rel_l2 = std::sqrt(num / den);
-    CHECK(rel_l2 < 0.08, "mxfp8 A16 vs native A8 rel_l2 too high");
-    std::cout << "[PASS] OCP MXFP8 linear (A16 GEMV vs native A8 MMA + ClampedRelu2, rel_l2=" << rel_l2 << ")\n";
+
+    // Verify lossless draft lm_head MXFP4 quantizer + GEMV for T=1, 4, 12.
+    for (int M : {1, 4, 12}) {
+        std::vector<__nv_bfloat16> hx(M * K);
+        for (auto& v : hx) v = f2bf(dist(rng));
+        DeviceBuffer dx(M * K * 2), do_f32(M * N * 4), do_ref(M * N * 4),
+            dws(linear_mxfp8_workspace_bytes(K, M));
+        CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), dx.bytes, cudaMemcpyHostToDevice));
+        linear_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, mw,
+                     linear_store_f32(static_cast<float*>(do_ref.p)), dws.p, dws.bytes, stream,
+                     Mxfp8LinearPath::A16);
+        linear_mxfp4(static_cast<const __nv_bfloat16*>(dx.p), M, mw4,
+                     linear_store_f32(static_cast<float*>(do_f32.p)), stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> gf4(M * N), gref(M * N);
+        CUDA_CHECK(cudaMemcpy(gf4.data(), do_f32.p, gf4.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(gref.data(), do_ref.p, gref.size() * 4, cudaMemcpyDeviceToHost));
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int i = 0; i < M * N; ++i) {
+            CHECK(std::isfinite(gf4[i]), "linear_mxfp4 non-finite output");
+            dot += double(gf4[i]) * double(gref[i]);
+            na += double(gf4[i]) * double(gf4[i]);
+            nb += double(gref[i]) * double(gref[i]);
+        }
+        const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+        CHECK(cos_sim > 0.985, "linear_mxfp4 cosine similarity vs MXFP8 too low");
+        std::cout << "[PASS] OCP MXFP4 draft lm_head GEMV M=" << M << " (cos=" << cos_sim << ")\n";
+    }
 }
 
 void test_mxfp4_moe(cudaStream_t stream) {
-    constexpr int M = 6;
     constexpr int inter = 2048;  // TP=2 inter
     std::mt19937 rng(99);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
 
-    std::vector<__nv_bfloat16> hh(M * 768);
-    std::vector<float> hlog(M * 512), hbias(512);
-    for (auto& v : hh) v = f2bf(dist(rng));
-    for (auto& v : hlog) v = dist(rng) * 4.0f;
-    for (auto& v : hbias) v = dist(rng);
-
-    // Allocate small random MXFP4 weights for all 512 experts (only ~128 MB for inter=2048 -> fits easily).
     const std::size_t w1_sz  = std::size_t(512) * inter * 384;
     const std::size_t w1s_sz = std::size_t(512) * inter * 24;
     const std::size_t w2_sz  = std::size_t(512) * 768 * (inter / 2);
     const std::size_t w2s_sz = std::size_t(512) * 768 * (inter / 32);
 
-    DeviceBuffer dh(hh.size() * 2), dlog(hlog.size() * 4), dbias(hbias.size() * 4),
-        dw1(w1_sz), dw1s(w1s_sz), dw2(w2_sz), dw2s(w2s_sz),
-        dy_dec(M * 768 * 2), dy_pre(M * 768 * 2),
-        dws_dec(moe_decode_workspace_bytes(M, 2)),
-        dws_pre(moe_prefill_workspace_bytes(M, 2));
-
-    // Fill weights with clean deterministic pattern (non-zero E2M1 codes, UE8M0 = 123 = 2^-4).
+    DeviceBuffer dw1(w1_sz), dw1s(w1s_sz), dw2(w2_sz), dw2s(w2s_sz);
     CUDA_CHECK(cudaMemset(dw1.p, 0x29, w1_sz));    // lo=0x9(-0.5), hi=0x2(+1.0)
     CUDA_CHECK(cudaMemset(dw1s.p, 123, w1s_sz));
     CUDA_CHECK(cudaMemset(dw2.p, 0x1A, w2_sz));    // lo=0xA(-1.0), hi=0x1(+0.5)
     CUDA_CHECK(cudaMemset(dw2s.p, 123, w2s_sz));
-    CUDA_CHECK(cudaMemcpy(dh.p, hh.data(), dh.bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dlog.p, hlog.data(), dlog.bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dbias.p, hbias.data(), dbias.bytes, cudaMemcpyHostToDevice));
 
     Mxfp4Experts exp{static_cast<const std::uint8_t*>(dw1.p),
                      static_cast<const std::uint8_t*>(dw1s.p),
                      static_cast<const std::uint8_t*>(dw2.p),
                      static_cast<const std::uint8_t*>(dw2s.p), inter};
 
-    auto wsd = make_moe_decode_workspace(dws_dec.p, M, 2);
-    moe_route(static_cast<const float*>(dlog.p), static_cast<const float*>(dbias.p), M, wsd.idx,
-              wsd.wts, stream);
-    moe_group_decode(wsd.idx, M, wsd, stream);
-    moe_up_decode(static_cast<const __nv_bfloat16*>(dh.p), M, wsd.idx, exp, wsd.act, stream, &wsd);
-    moe_down_combine_decode(wsd.act, M, wsd.idx, wsd.wts, exp, static_cast<__nv_bfloat16*>(dy_dec.p),
-                            stream, &wsd);
+    std::vector<float> hbias(512);
+    for (auto& v : hbias) v = dist(rng);
+    DeviceBuffer dbias(hbias.size() * 4);
+    CUDA_CHECK(cudaMemcpy(dbias.p, hbias.data(), dbias.bytes, cudaMemcpyHostToDevice));
 
-    auto wsp = make_moe_prefill_workspace(dws_pre.p, M, 2);
-    moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
-                static_cast<const float*>(dbias.p), M, exp, static_cast<__nv_bfloat16*>(dy_pre.p),
-                wsp, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Test both small-M TM=16 (M=12) and prefill TM=64 (M=80) double-buffered W4A8 paths!
+    for (int M : {12, 80}) {
+        std::vector<__nv_bfloat16> hh(M * 768);
+        std::vector<float> hlog(M * 512);
+        for (auto& v : hh) v = f2bf(dist(rng));
+        for (auto& v : hlog) v = dist(rng) * 4.0f;
 
-    std::vector<__nv_bfloat16> gd(M * 768), gp(M * 768);
-    CUDA_CHECK(cudaMemcpy(gd.data(), dy_dec.p, gd.size() * 2, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(gp.data(), dy_pre.p, gp.size() * 2, cudaMemcpyDeviceToHost));
+        DeviceBuffer dh(hh.size() * 2), dlog(hlog.size() * 4),
+            dy_dec(M * 768 * 2), dy_pre(M * 768 * 2),
+            dws_dec(moe_decode_workspace_bytes(8, 2)),
+            dws_pre(moe_prefill_workspace_bytes(M, 2));
+        CUDA_CHECK(cudaMemcpy(dh.p, hh.data(), dh.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dlog.p, hlog.data(), dlog.bytes, cudaMemcpyHostToDevice));
 
-    double num = 0.0, den = 0.0;
-    for (int i = 0; i < M * 768; ++i) {
-        const double a = bf2f(gd[i]), b = bf2f(gp[i]);
-        num += (a - b) * (a - b);
-        den += a * a + 1e-9;
+        auto wsd = make_moe_decode_workspace(dws_dec.p, 8, 2);
+        for (int off = 0; off < M; off += 8) {
+            const int chunk = std::min(8, M - off);
+            moe_route(static_cast<const float*>(dlog.p) + off * 512,
+                      static_cast<const float*>(dbias.p), chunk, wsd.idx, wsd.wts, stream);
+            if (chunk >= 2) moe_group_decode(wsd.idx, chunk, wsd, stream);
+            moe_up_decode(static_cast<const __nv_bfloat16*>(dh.p) + off * 768, chunk, wsd.idx, exp,
+                          wsd.act, stream, chunk >= 2 ? &wsd : nullptr);
+            moe_down_combine_decode(wsd.act, chunk, wsd.idx, wsd.wts, exp,
+                                    static_cast<__nv_bfloat16*>(dy_dec.p) + off * 768, stream,
+                                    chunk >= 2 ? &wsd : nullptr);
+        }
+
+        auto wsp = make_moe_prefill_workspace(dws_pre.p, M, 2);
+        moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
+                    static_cast<const float*>(dbias.p), M, exp,
+                    static_cast<__nv_bfloat16*>(dy_pre.p), wsp, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<__nv_bfloat16> gd(M * 768), gp(M * 768);
+        CUDA_CHECK(cudaMemcpy(gd.data(), dy_dec.p, gd.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(gp.data(), dy_pre.p, gp.size() * 2, cudaMemcpyDeviceToHost));
+
+        double num = 0.0, den = 0.0;
+        for (int i = 0; i < M * 768; ++i) {
+            const double a = bf2f(gd[i]), b = bf2f(gp[i]);
+            num += (a - b) * (a - b);
+            den += a * a + 1e-9;
+        }
+        const double rel_l2 = std::sqrt(num / den);
+        CHECK(rel_l2 < 0.08, "MXFP4 MoE decode vs prefill W4A8 mismatch");
+        std::cout << "[PASS] MXFP4 Shortcut Latent MoE M=" << M << " (TM=" << (M <= 32 ? 16 : 64)
+                  << ", rel_l2=" << rel_l2 << ")\n";
     }
-    const double rel_l2 = std::sqrt(num / den);
-    CHECK(rel_l2 < 0.08, "MXFP4 MoE decode vs prefill W4A8 mismatch");
-    std::cout << "[PASS] MXFP4 Shortcut Latent MoE (decode vs native W4A8 prefill, rel_l2=" << rel_l2 << ")\n";
 }
 
 void test_gdp_parity(cudaStream_t stream) {

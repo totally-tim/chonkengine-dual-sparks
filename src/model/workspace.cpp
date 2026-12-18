@@ -42,9 +42,11 @@ std::size_t bind_workspace(const WorkspaceOptions& opt, void* memory, Workspace&
     ws.vision_chunk_pos = b.alloc<std::int32_t>(T);
     ws.seq              = b.alloc<std::uint32_t>(4);
 
-    ws.X      = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kStreams * kHidden);
-    ws.norm_a = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
-    ws.norm_b = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
+    ws.X        = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kStreams * kHidden);
+    ws.norm_a   = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
+    ws.norm_a_q = b.alloc<std::uint8_t>(static_cast<std::size_t>(T) * kHidden);
+    ws.norm_a_s = b.alloc<std::uint8_t>(static_cast<std::size_t>(T) * (kHidden >> 5));
+    ws.norm_b   = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
     ws.out_a   = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
     ws.out_b   = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
     ws.ar_pack = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * (kHidden + kExpertLatent));

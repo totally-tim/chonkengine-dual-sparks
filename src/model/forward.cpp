@@ -59,6 +59,16 @@ void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w
     }
 }
 
+void Forward::dense_norm_a(std::int32_t T, const DenseWeight& w, const k::LinearEpilogueParams& ep,
+                           bool prequant_a, cudaStream_t s) {
+    Workspace& ws = *ctx_.ws;
+    if (prequant_a && w.is_mxfp8()) {
+        k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.mxfp8, ep, s);
+    } else {
+        dense(ws.norm_a, T, w, ep, s);
+    }
+}
+
 void Forward::dense_bf16(const __nv_bfloat16* x, std::int32_t T, const k::Bf16Weight& w,
                          const k::LinearEpilogueParams& ep, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
@@ -78,7 +88,7 @@ void Forward::allreduce_bf16(std::uint32_t slot, const __nv_bfloat16* in, __nv_b
 }
 
 void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
-                      __nv_bfloat16* defer_ar_dst) {
+                      __nv_bfloat16* defer_ar_dst, bool prequant_a) {
     Workspace& ws      = *ctx_.ws;
     ModelState& st     = *ctx_.state;
     const auto& L      = ctx_.weights->layer(block_idx);
@@ -87,7 +97,7 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
     const std::int32_t T  = io.T;
     const std::int32_t tp = ctx_.tp_size;
 
-    dense(ws.norm_a, T, w.wqkv_gate, k::linear_store_bf16(ws.gdp_qkv_gate), s);
+    dense_norm_a(T, w.wqkv_gate, k::linear_store_bf16(ws.gdp_qkv_gate), prequant_a, s);
     dense_bf16(ws.norm_a, T, w.w_decay_beta, k::linear_store_f32(ws.gdp_decay_beta), s);
     k::gdp_gating(ws.gdp_decay_beta, w.A_log.data, w.dt_bias.data, ws.gdp_g, ws.gdp_beta, T, s, tp);
 
@@ -150,7 +160,7 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
 
 void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t slot_id,
                       const __nv_bfloat16* x_in, __nv_bfloat16* out_buf, const StepIo& io,
-                      cudaStream_t s, __nv_bfloat16* defer_ar_dst) {
+                      cudaStream_t s, __nv_bfloat16* defer_ar_dst, bool prequant_a) {
     Workspace& ws       = *ctx_.ws;
     const auto& st      = ctx_.state->dsa(cache_idx);
     const std::int32_t T       = io.T;
@@ -164,7 +174,12 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
     const bool need_sparse     = (max_k > kIndexerTopK);
 
     // 1. QKV projection + KV cache append.
-    dense(x_in, T, w.qkv, k::linear_store_bf16(ws.dsa_qkv), s);
+    if (prequant_a && x_in == ws.norm_a && w.qkv.is_mxfp8()) {
+        k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.qkv.mxfp8,
+                                     k::linear_store_bf16(ws.dsa_qkv), s);
+    } else {
+        dense(x_in, T, w.qkv, k::linear_store_bf16(ws.dsa_qkv), s);
+    }
     if (io.packed) {
         k::dsa_kv_append_packed(st.kv, ws.dsa_qkv, q_dim, io.positions, io.dsa_packed, s);
     } else if (io.batched) {
@@ -266,13 +281,27 @@ void Forward::run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* s
 void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
                              const __nv_bfloat16* ffn_in, const __nv_bfloat16* y_lat,
                              __nv_bfloat16* combined_out, std::int32_t T, bool overlap,
-                             cudaStream_t s) {
+                             cudaStream_t s, bool prequant_a, __nv_bfloat16* defer_ar_dst) {
     Workspace& ws         = *ctx_.ws;
     const std::int32_t tp = ctx_.tp_size;
 
-    const std::uint32_t sh_slot = pick_ar_slot(slot_id + 1, static_cast<std::size_t>(T) * kHidden);
-    __nv_bfloat16* sh_partial =
-        (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(sh_slot) : combined_out;
+    std::uint32_t sh_slot     = 0;
+    __nv_bfloat16* sh_partial = combined_out;
+    if (defer_ar_dst != nullptr) {
+        sh_partial = defer_ar_dst;
+    } else if (tp > 1) {
+        sh_slot    = pick_ar_slot(slot_id + 1, static_cast<std::size_t>(T) * kHidden);
+        sh_partial = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(sh_slot);
+    }
+
+    auto run_shared_w1 = [&]() {
+        if (prequant_a && ffn_in == ws.norm_a && w.shared_w1.is_mxfp8()) {
+            k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.mxfp8,
+                                         k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
+        } else {
+            dense(ffn_in, T, w.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
+        }
+    };
 
     if (overlap && ctx_.aux_stream != nullptr && fork_ev_ != nullptr && join_ev_ != nullptr) {
         // Overlap latent RMSNorm (writes this rank's contiguous 768/tp slice) with shared_w1!
@@ -282,20 +311,24 @@ void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
                                ctx_.tp_rank);
         CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
 
-        dense(ffn_in, T, w.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
+        run_shared_w1();
         dense(ws.ffn_h, T, w.shared_w2, k::linear_store_bf16(sh_partial), s);
         CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
         // Column-sharded up_proj [3072, 768/tp] adds directly into sh_partial before AllReduce!
         dense_bf16(ws.y_lat_norm, T, w.up_proj, k::linear_add_bf16(sh_partial), s);
-        allreduce_bf16(sh_slot, sh_partial, combined_out, static_cast<std::size_t>(T) * kHidden, s);
+        if (defer_ar_dst == nullptr) {
+            allreduce_bf16(sh_slot, sh_partial, combined_out, static_cast<std::size_t>(T) * kHidden, s);
+        }
         return;
     }
 
     k::moe_latent_rms_norm(y_lat, w.latent_norm.data, T, ws.y_lat_norm, s, tp, ctx_.tp_rank);
-    dense(ffn_in, T, w.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
+    run_shared_w1();
     dense(ws.ffn_h, T, w.shared_w2, k::linear_store_bf16(sh_partial), s);
     dense_bf16(ws.y_lat_norm, T, w.up_proj, k::linear_add_bf16(sh_partial), s);
-    allreduce_bf16(sh_slot, sh_partial, combined_out, static_cast<std::size_t>(T) * kHidden, s);
+    if (defer_ar_dst == nullptr) {
+        allreduce_bf16(sh_slot, sh_partial, combined_out, static_cast<std::size_t>(T) * kHidden, s);
+    }
 }
 
 void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* tiles) {
@@ -310,17 +343,33 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
         k::wide_res_vision_scatter(io.vision_embeds, io.vision_chunk_pos, io.vision_count, ws.X, s);
     }
 
+    // Pre-quantize norm_a inside WideRes when T > 8 (A8 Tensor Core GEMM path), saving ~76
+    // standalone quantize_activations_mxfp8 launches and ws.norm_a DRAM re-reads per trunk step!
+    const bool prequant_a = (T > 8) && (ctx_.mxfp8_path != k::Mxfp8LinearPath::A16);
+    auto attach_q = [&](k::WideResReadParams& rp) {
+        if (prequant_a) {
+            rp.out_mx_codes  = ws.norm_a_q;
+            rp.out_mx_scales = ws.norm_a_s;
+        }
+    };
+
     // Helper: build read params for entering block `b` (attention + optional shortcut MoE).
     auto block_entry_reads = [&](std::int32_t b, k::WideResReadParams& r1,
                                  k::WideResReadParams& r2) {
         const auto& B = ctx_.weights->layer(b);
         r1 = k::WideResReadParams{B.attn_conn.read_logit.data, B.attn_norm.data, ws.norm_a};
+        attach_q(r1);
         if (B.spec.ffn_kind == FfnKind::Moe) {
             r2 = k::WideResReadParams{B.moe.shortcut_read_logit.data, B.moe.shortcut_norm.data,
                                       ws.norm_b};
         } else {
             r2 = {};
         }
+    };
+
+    auto to_comm_read = [](const k::WideResReadParams& rp) noexcept -> comm::WideResReadSpec {
+        return comm::WideResReadSpec{rp.read_logit, rp.norm_weight, rp.out_bf16,
+                                     rp.out_mx_codes, rp.out_mx_scales, rp.rms_eps};
     };
 
     // Initial read for block 0.
@@ -332,22 +381,36 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
     for (std::int32_t b = 0; b < kLayers; ++b) {
         const auto& L = ctx_.weights->layer(b);
 
-        // For Shortcut MoE blocks on TP=2, pack mixer_out [T*3072] + routed y_lat [T*768] into ONE
-        // single RoCEv2 AllReduce (eliminating 28 RDMA barriers per token!).
-        // On decode/verify (T <= 8), linear_ws is untouched by GEMV kernels, so fork Shortcut MoE
-        // onto aux_stream concurrently with GDP/DSA mixer (hiding low-occupancy conv/rec/attn!).
-        const bool pack_ar     = (L.spec.ffn_kind == FfnKind::Moe && tp > 1);
-        const bool can_overlap = (L.spec.ffn_kind == FfnKind::Moe && ctx_.aux_stream != nullptr &&
-                                  fork_ev_ != nullptr && join_ev_ != nullptr &&
-                                  io.pass != Pass::Prefill && T <= 8);
-        const std::size_t mixer_elems  = static_cast<std::size_t>(T) * kHidden;
-        const std::size_t packed_elems = static_cast<std::size_t>(T) * (kHidden + kExpertLatent);
-        const std::uint32_t packed_slot = pick_ar_slot(b * 3, packed_elems);
-        __nv_bfloat16* mixer_out_ptr    = ws.out_a;
-        const __nv_bfloat16* y_lat_ptr  = ws.y_lat;
+        // On TP=2, fuse ALL 76 RoCEv2 AllReduces directly with 3-stream WideRes write + next
+        // read + RMSNorm (+ optional MXFP8 pre-quant + packed y_lat reduction on MoE layers)!
+        // For T <= 8 this overlaps loading X/norm_w with the RDMA RTT and cuts 76 kernel launches.
+        // On decode/verify (T <= 16), gate/down_proj use BF16 GEMV (0 workspace) and moe_decode/
+        // moe_prefill use dedicated workspaces, so aux_stream never conflicts with ws.linear_ws!
+        const bool is_moe      = (L.spec.ffn_kind == FfnKind::Moe);
+        const bool can_overlap = (is_moe && ctx_.aux_stream != nullptr && fork_ev_ != nullptr &&
+                                  join_ev_ != nullptr && io.pass != Pass::Prefill &&
+                                  T <= k::kLinearBf16GemvMaxTokens);
+        const std::size_t mixer_elems = static_cast<std::size_t>(T) * kHidden;
+        const std::size_t ar_elems =
+            is_moe ? (static_cast<std::size_t>(T) * (kHidden + kExpertLatent)) : mixer_elems;
 
-        if (pack_ar) {
-            __nv_bfloat16* tx = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(packed_slot);
+        // Determine post-mixer WideRes read params before launching fused AllReduce+WideRes.
+        k::WideResReadParams post_mixer_r1{}, post_mixer_r2{};
+        if (L.spec.ffn_kind == FfnKind::None) {
+            if (b + 1 < kLayers) {
+                block_entry_reads(b + 1, post_mixer_r1, post_mixer_r2);
+            } else {
+                post_mixer_r1 = k::WideResReadParams{ctx_.weights->readout_logit().data,
+                                                     ctx_.weights->final_norm().data, ws.hidden};
+            }
+        } else {
+            post_mixer_r1 = k::WideResReadParams{L.ffn_conn.read_logit.data, L.ffn_norm.data, ws.norm_a};
+            attach_q(post_mixer_r1);
+        }
+
+        if (tp > 1) {
+            const std::uint32_t mixer_slot = pick_ar_slot(b * 3, ar_elems);
+            __nv_bfloat16* tx = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(mixer_slot);
             if (can_overlap) {
                 CUDA_CHECK(cudaEventRecord(fork_ev_, s));
                 CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
@@ -355,22 +418,28 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                                        ctx_.aux_stream);
                 CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
                 if (L.spec.is_dsa) {
-                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx);
+                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx, prequant_a);
                 } else {
-                    run_gdp(b, io, s, tx);
+                    run_gdp(b, io, s, tx, prequant_a);
                 }
                 CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
             } else {
                 if (L.spec.is_dsa) {
-                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx);
+                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx, prequant_a);
                 } else {
-                    run_gdp(b, io, s, tx);
+                    run_gdp(b, io, s, tx, prequant_a);
                 }
-                run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
+                if (is_moe) {
+                    run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
+                }
             }
-            allreduce_bf16(packed_slot, tx, ws.ar_pack, packed_elems, s);
-            mixer_out_ptr = ws.ar_pack;
-            y_lat_ptr     = ws.ar_pack + mixer_elems;
+            const comm::WideResWriteSpec attn_ws{L.attn_conn.write_logit.data,
+                                                 L.attn_conn.retention_logit.data,
+                                                 kWideResMaxForget};
+            comm::launch_tp2_allreduce_wide_res(s, ctx_.comm->device_handle(), mixer_slot, tx,
+                                                ws.X, T, attn_ws, to_comm_read(post_mixer_r1),
+                                                to_comm_read(post_mixer_r2),
+                                                is_moe ? ws.y_lat : nullptr);
         } else {
             if (can_overlap) {
                 CUDA_CHECK(cudaEventRecord(fork_ev_, s));
@@ -378,64 +447,29 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                 run_moe_routed_partial(L.moe, ws.norm_b, ws.y_lat, T, io.pass, ctx_.aux_stream);
                 CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
                 if (L.spec.is_dsa) {
-                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s);
+                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, nullptr, prequant_a);
                 } else {
-                    run_gdp(b, io, s);
+                    run_gdp(b, io, s, nullptr, prequant_a);
                 }
                 CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
             } else {
                 if (L.spec.is_dsa) {
-                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s);
+                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, nullptr, prequant_a);
                 } else {
-                    run_gdp(b, io, s);
+                    run_gdp(b, io, s, nullptr, prequant_a);
                 }
-                if (L.spec.ffn_kind == FfnKind::Moe) {
+                if (is_moe) {
                     run_moe_routed_partial(L.moe, ws.norm_b, ws.y_lat, T, io.pass, s);
                 }
             }
+            k::WideResWriteParams attn_w{ws.out_a, nullptr, L.attn_conn.write_logit.data,
+                                         L.attn_conn.retention_logit.data, kWideResMaxForget};
+            k::wide_res_write_read_norm(ws.X, T, attn_w, post_mixer_r1, post_mixer_r2, s);
         }
 
-        // Prepare next read parameters.
-        k::WideResWriteParams attn_w{mixer_out_ptr, nullptr, L.attn_conn.write_logit.data,
-                                     L.attn_conn.retention_logit.data, kWideResMaxForget};
-        if (L.spec.ffn_kind == FfnKind::None) {
-            // No FFN: write mixer output and fuse next block's entry reads!
-            if (b + 1 < kLayers) {
-                block_entry_reads(b + 1, r1, r2);
-            } else {
-                r1 = k::WideResReadParams{ctx_.weights->readout_logit().data,
-                                          ctx_.weights->final_norm().data, ws.hidden};
-                r2 = {};
-            }
-            k::wide_res_write_read_norm(ws.X, T, attn_w, r1, r2, s);
-            continue;
-        }
+        if (L.spec.ffn_kind == FfnKind::None) continue;
 
-        // Write mixer output + read post-attention FFN input -> ws.norm_a.
-        k::WideResReadParams ffn_r{L.ffn_conn.read_logit.data, L.ffn_norm.data, ws.norm_a};
-        k::wide_res_write_read_norm(ws.X, T, attn_w, ffn_r, {}, s);
-
-        // FFN (Dense or Shortcut Latent MoE).
-        k::WideResWriteParams ffn_w{};
-        ffn_w.write_logit     = L.ffn_conn.write_logit.data;
-        ffn_w.retention_logit = L.ffn_conn.retention_logit.data;
-        ffn_w.max_forget      = kWideResMaxForget;
-
-        if (L.spec.ffn_kind == FfnKind::Dense) {
-            dense(ws.norm_a, T, L.dense_ffn.w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
-            const std::uint32_t slot = pick_ar_slot(b * 3 + 1, static_cast<std::size_t>(T) * kHidden);
-            __nv_bfloat16* partial =
-                (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(slot) : ws.out_a;
-            dense(ws.ffn_h, T, L.dense_ffn.w2, k::linear_store_bf16(partial), s);
-            allreduce_bf16(slot, partial, ws.out_a, static_cast<std::size_t>(T) * kHidden, s);
-            ffn_w.update = ws.out_a;
-        } else {
-            run_moe_finish(L.moe, b * 3 + 1, ws.norm_a, y_lat_ptr, ws.out_a, T, can_overlap, s);
-            ffn_w.update       = ws.out_a;
-            ffn_w.extra_update = nullptr;
-        }
-
-        // Write FFN output (+ routed extra_update) and fuse next block's reads (or final readout on b=39)!
+        // Prepare next block's entry reads (or final readout on b=39) for post-FFN WideRes!
         if (b + 1 < kLayers) {
             block_entry_reads(b + 1, r1, r2);
         } else {
@@ -443,7 +477,38 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                                       ctx_.weights->final_norm().data, ws.hidden};
             r2 = {};
         }
-        k::wide_res_write_read_norm(ws.X, T, ffn_w, r1, r2, s);
+
+        // FFN (Dense or Shortcut Latent MoE) + fused TP=2 AllReduce & WideRes write+read+norm!
+        if (tp > 1) {
+            const std::uint32_t ffn_slot = pick_ar_slot(b * 3 + 1, mixer_elems);
+            __nv_bfloat16* tx = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ffn_slot);
+            if (L.spec.ffn_kind == FfnKind::Dense) {
+                dense_norm_a(T, L.dense_ffn.w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max),
+                             prequant_a, s);
+                dense(ws.ffn_h, T, L.dense_ffn.w2, k::linear_store_bf16(tx), s);
+            } else {
+                run_moe_finish(L.moe, b * 3 + 1, ws.norm_a, ws.y_lat, ws.out_a, T, can_overlap, s,
+                               prequant_a, tx);
+            }
+            const comm::WideResWriteSpec ffn_ws{L.ffn_conn.write_logit.data,
+                                                L.ffn_conn.retention_logit.data,
+                                                kWideResMaxForget};
+            comm::launch_tp2_allreduce_wide_res(s, ctx_.comm->device_handle(), ffn_slot, tx,
+                                                ws.X, T, ffn_ws, to_comm_read(r1),
+                                                to_comm_read(r2));
+        } else {
+            if (L.spec.ffn_kind == FfnKind::Dense) {
+                dense_norm_a(T, L.dense_ffn.w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max),
+                             prequant_a, s);
+                dense(ws.ffn_h, T, L.dense_ffn.w2, k::linear_store_bf16(ws.out_a), s);
+            } else {
+                run_moe_finish(L.moe, b * 3 + 1, ws.norm_a, ws.y_lat, ws.out_a, T, can_overlap, s,
+                               prequant_a);
+            }
+            k::WideResWriteParams ffn_w{ws.out_a, nullptr, L.ffn_conn.write_logit.data,
+                                        L.ffn_conn.retention_logit.data, kWideResMaxForget};
+            k::wide_res_write_read_norm(ws.X, T, ffn_w, r1, r2, s);
+        }
     }
 
     // 3. Optional lm_head projection.
@@ -460,6 +525,17 @@ void Forward::lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* log
                       cudaStream_t s, const k::HeadTiles* tiles) {
     if (rows <= 0) return;
     dense(hidden, rows, ctx_.weights->lm_head(), k::linear_store_f32(logits, tiles), s);
+}
+
+void Forward::mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits,
+                          cudaStream_t s) {
+    if (rows <= 0) return;
+    const auto& fp4 = ctx_.weights->mtp_lm_head();
+    if (fp4.codes != nullptr) {
+        k::linear_mxfp4(hidden, rows, fp4, k::linear_store_f32(logits), s);
+    } else {
+        lm_head(hidden, rows, logits, s);
+    }
 }
 
 void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev_hidden,

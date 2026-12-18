@@ -133,6 +133,15 @@ struct Bump {
         return w;
     }
 
+    k::Mxfp4Weight alloc_mxfp4(std::int32_t n, std::int32_t col) {
+        k::Mxfp4Weight w;
+        w.codes  = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (col >> 1));
+        w.scales = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (col >> 5));
+        w.n      = n;
+        w.k      = col;
+        return w;
+    }
+
     k::Mxfp4Experts alloc_experts(std::int32_t inter) {
         k::Mxfp4Experts e;
         e.inter_dim = inter;
@@ -463,6 +472,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         w.readout_logit_ = bd.alloc_f32(kStreams);
         w.final_norm_    = bd.alloc_f32(kHidden);
         w.lm_head_       = bd.alloc_dense(kVocab / tp, kHidden, use_mxfp8_head);
+        if (has_mtp && use_mxfp8_head) {
+            // Lossless MXFP4 draft lm_head (100 MB/rank): cuts MTP draft lm_head DRAM reads 2x
+            // while trunk verification continues using exact MXFP8 lm_head.
+            w.mtp_lm_head_ = bd.alloc_mxfp4(kVocab / tp, kHidden);
+        }
 
         for (int b = 0; b < kLayers; ++b) {
             BlockWeights& L = w.layers_[static_cast<std::size_t>(b)];
@@ -586,6 +600,14 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         stg.ensure(static_cast<std::size_t>(v_local) * kHidden);
         read_bf16_slice(model, "output.weight", r * v_local, v_local, 0, kHidden, stg.host_bf16.data());
         upload_dense_mat(stg.host_bf16.data(), nullptr, w.lm_head_, stg, stream, w.stats_);
+        if (w.mtp_lm_head_.codes != nullptr) {
+            // stg.bf16_buf already holds output.weight on GPU from upload_dense_mat above.
+            k::quantize_bf16_to_mxfp4_auto(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p),
+                                           w.mtp_lm_head_.n, w.mtp_lm_head_.k,
+                                           const_cast<std::uint8_t*>(w.mtp_lm_head_.codes),
+                                           const_cast<std::uint8_t*>(w.mtp_lm_head_.scales), stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
     }
 
     // All 40 decoder blocks.

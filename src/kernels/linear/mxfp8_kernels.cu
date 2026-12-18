@@ -256,11 +256,11 @@ void launch_mxfp8_gemv_cfg(const __nv_bfloat16* x, std::int32_t tokens, const Mx
 template <int Tokens, class Output>
 void launch_mxfp8_gemv_t(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp8Weight& w,
                          Output output, cudaStream_t stream) {
-    // Choose KSplit so (K/32) is evenly divisible by KSplit*16 (zero idle K-tail warps!):
-    //   K <= 1024 (e.g. gdp.wo TP=2 K=768):   KSplit=1, RowWarps=8, RowsPerWarp=2 (16 rows/CTA, 0 sync!)
-    //   K == 2048/3072/6144 (exact mult 1024): KSplit=2, RowWarps=4, RowsPerWarp=2 (8 rows/CTA, 0 tail!)
-    //   Large K with small N (e.g. N <= 512):  KSplit=4, RowWarps=2, RowsPerWarp=2 (4 rows/CTA)
-    if (w.k <= 1024) {
+    // Choose KSplit for high SM occupancy with zero wasted K-tail:
+    //   K <= 1024 or N >= 3072 (>= 192 CTAs on 48 SMs): KSplit=1, RowWarps=8, RowsPerWarp=2 (0 SMEM, 0 sync!)
+    //   Small N (N <= 512):                             KSplit=4, RowWarps=2, RowsPerWarp=2 (4 rows/CTA)
+    //   Medium N (512 < N < 3072, K > 1024):            KSplit=2, RowWarps=4, RowsPerWarp=2 (8 rows/CTA)
+    if (w.k <= 1024 || w.n >= 3072) {
         launch_mxfp8_gemv_cfg<Tokens, 2, 8, 1>(x, tokens, w, output, stream);
     } else if (w.n <= 512) {
         launch_mxfp8_gemv_cfg<Tokens, 2, 2, 4>(x, tokens, w, output, stream);
@@ -281,20 +281,23 @@ void dispatch_mxfp8_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp
 }
 
 // -----------------------------------------------------------------------------
-// 3. Prefill / batched OCP MXFP8 x MXFP8 Tensor Core GEMM (BM=64, BN=64, BK=64).
-//    Uses native sm_120a/sm_121a mma.sync.aligned.m16n8k32.kind::mxf8f6f4.block_scale!
-//    Tile layout: 4 token-warps x 2 row-warps = 8 warps = 256 threads/CTA.
-//      Each warp computes 1x4 tiles of m16n8 (16 tokens x 32 output rows).
+// 3. Double-buffered Blackwell OCP MXFP8 x MXFP8 Tensor Core GEMM.
+//    Instantiated for:
+//      - Small-M decode/verify (9..16):  BM=16, BN=64, 1x4 warps (128 threads, 0 idle warps!)
+//      - Mid-M verify (17..32):          BM=32, BN=64, 2x4 warps (256 threads, 0 idle warps!)
+//      - Prefill / large batch (T > 32): BM=64, BN=128, 4x2 warps (256 threads, 2x A reuse!)
+//    Uses 2-stage double-buffered SMEM (1 __syncthreads() per K=64 instead of 2) and native
+//    mma.sync.aligned.m16n8k32.kind::mxf8f6f4.block_scale!
 // -----------------------------------------------------------------------------
-template <class Output, bool UseNativeMx>
-__global__ __launch_bounds__(256, 2) void mxfp8_gemm_kernel(
+template <int BM, int BN, int WarpsM, int WarpsN, class Output, bool UseNativeMx>
+__global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void mxfp8_gemm_kernel(
     const std::uint8_t* __restrict__ a_codes, const std::uint8_t* __restrict__ a_scales,
     const std::uint8_t* __restrict__ b_codes, const std::uint8_t* __restrict__ b_scales,
     std::int32_t M, std::int32_t N, std::int32_t K, Output output) {
-    constexpr int BM      = 64;
-    constexpr int BN      = 64;
-    constexpr int BK      = 64;  // 2 k32 block-scale MMA steps per K-tile
-    constexpr int kBlocks = BK / 32;  // 2
+    constexpr int BK       = 64;  // 2 k32 block-scale MMA steps per K-tile
+    constexpr int kBlocks  = BK / 32;  // 2
+    constexpr int kThreads = WarpsM * WarpsN * 32;
+    constexpr int kNTiles  = BN / (WarpsN * 8);
 
     const int block_m = static_cast<int>(blockIdx.y) * BM;
     const int block_n = static_cast<int>(blockIdx.x) * BN;
@@ -303,68 +306,80 @@ __global__ __launch_bounds__(256, 2) void mxfp8_gemm_kernel(
     const int tid      = static_cast<int>(threadIdx.x);
     const int warp     = tid >> 5;
     const int lane     = tid & 31;
-    const int warp_m   = warp >> 1;   // 0..3 -> 16 tokens each
-    const int warp_n   = warp & 1;    // 0..1 -> 32 output rows each (4 x m16n8)
+    const int warp_m   = warp / WarpsN;
+    const int warp_n   = warp % WarpsN;
     const int group_id = lane >> 2;   // 0..7
     const int thr_in_g = lane & 3;    // 0..3
 
-    // Shared memory staging for A (64x64 E4M3 + 64x2 UE8M0) and B (64x64 E4M3 + 64x2 UE8M0).
-    // Padded row stride 64+16=80 bytes avoids bank conflicts cleanly.
-    __shared__ alignas(16) std::uint8_t sA[BM][BK + 16];
-    __shared__ alignas(16) std::uint8_t sB[BN][BK + 16];
-    __shared__ std::uint8_t sSA[BM][kBlocks];
-    __shared__ std::uint8_t sSB[BN][kBlocks];
+    __shared__ alignas(16) std::uint8_t sA[2][BM][BK + 16];
+    __shared__ alignas(16) std::uint8_t sB[2][BN][BK + 16];
+    __shared__ std::uint8_t sSA[2][BM][kBlocks];
+    __shared__ std::uint8_t sSB[2][BN][kBlocks];
 
-    float acc[4][4];  // [n_tile 0..3][c0..c3]
+    float acc[kNTiles][4];
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
+    for (int nt = 0; nt < kNTiles; ++nt) {
 #pragma unroll
         for (int c = 0; c < 4; ++c) acc[nt][c] = 0.0f;
     }
 
     const std::int32_t k_blocks_total = K >> 5;
 
-    for (std::int32_t k0 = 0; k0 < K; k0 += BK) {
+    auto load_tile = [&](std::int32_t k0, int st) {
         const std::int32_t kb0 = k0 >> 5;
-
-        // Cooperative vectorized 16-byte loads: 256 threads load 64x64 = 4096 B (16B/thread).
-        const int lr = tid >> 2;          // 0..63
-        const int lc = (tid & 3) * 16;    // 0, 16, 32, 48
-        {
+#pragma unroll
+        for (int i = tid; i < BM * 4; i += kThreads) {
+            const int lr = i >> 2;
+            const int lc = (i & 3) * 16;
             const int gm = block_m + lr;
             if (gm < M) {
-                *reinterpret_cast<uint4*>(&sA[lr][lc]) =
+                *reinterpret_cast<uint4*>(&sA[st][lr][lc]) =
                     *reinterpret_cast<const uint4*>(a_codes + static_cast<std::int64_t>(gm) * K + k0 + lc);
-                if ((tid & 3) == 0) {
-                    sSA[lr][0] = a_scales[static_cast<std::int64_t>(gm) * k_blocks_total + kb0];
-                    sSA[lr][1] = a_scales[static_cast<std::int64_t>(gm) * k_blocks_total + kb0 + 1];
+                if ((i & 3) == 0) {
+                    sSA[st][lr][0] = a_scales[static_cast<std::int64_t>(gm) * k_blocks_total + kb0];
+                    sSA[st][lr][1] = a_scales[static_cast<std::int64_t>(gm) * k_blocks_total + kb0 + 1];
                 }
             } else {
-                *reinterpret_cast<uint4*>(&sA[lr][lc]) = make_uint4(0, 0, 0, 0);
-                if ((tid & 3) == 0) {
-                    sSA[lr][0] = 0;
-                    sSA[lr][1] = 0;
+                *reinterpret_cast<uint4*>(&sA[st][lr][lc]) = make_uint4(0, 0, 0, 0);
+                if ((i & 3) == 0) {
+                    sSA[st][lr][0] = 0;
+                    sSA[st][lr][1] = 0;
                 }
             }
         }
-        {
+#pragma unroll
+        for (int i = tid; i < BN * 4; i += kThreads) {
+            const int lr = i >> 2;
+            const int lc = (i & 3) * 16;
             const int gn = block_n + lr;
             if (gn < N) {
-                *reinterpret_cast<uint4*>(&sB[lr][lc]) =
+                *reinterpret_cast<uint4*>(&sB[st][lr][lc]) =
                     *reinterpret_cast<const uint4*>(b_codes + static_cast<std::int64_t>(gn) * K + k0 + lc);
-                if ((tid & 3) == 0) {
-                    sSB[lr][0] = b_scales[static_cast<std::int64_t>(gn) * k_blocks_total + kb0];
-                    sSB[lr][1] = b_scales[static_cast<std::int64_t>(gn) * k_blocks_total + kb0 + 1];
+                if ((i & 3) == 0) {
+                    sSB[st][lr][0] = b_scales[static_cast<std::int64_t>(gn) * k_blocks_total + kb0];
+                    sSB[st][lr][1] = b_scales[static_cast<std::int64_t>(gn) * k_blocks_total + kb0 + 1];
                 }
             } else {
-                *reinterpret_cast<uint4*>(&sB[lr][lc]) = make_uint4(0, 0, 0, 0);
-                if ((tid & 3) == 0) {
-                    sSB[lr][0] = 0;
-                    sSB[lr][1] = 0;
+                *reinterpret_cast<uint4*>(&sB[st][lr][lc]) = make_uint4(0, 0, 0, 0);
+                if ((i & 3) == 0) {
+                    sSB[st][lr][0] = 0;
+                    sSB[st][lr][1] = 0;
                 }
             }
         }
-        __syncthreads();
+    };
+
+    // Prologue: stage tile k0 = 0 into bank 0.
+    load_tile(0, 0);
+    __syncthreads();
+
+    int stage = 0;
+    for (std::int32_t k0 = 0; k0 < K; k0 += BK) {
+        const std::int32_t next_k0 = k0 + BK;
+        const int next_stage       = stage ^ 1;
+        if (next_k0 < K) {
+            load_tile(next_k0, next_stage);
+        }
 
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
@@ -372,40 +387,40 @@ __global__ __launch_bounds__(256, 2) void mxfp8_gemm_kernel(
             const int row0  = warp_m * 16 + group_id;
             const int row1  = row0 + 8;
 
-            const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(&sA[row0][k_sub + thr_in_g * 4]);
-            const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(&sA[row1][k_sub + thr_in_g * 4]);
-            const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(&sA[row0][k_sub + 16 + thr_in_g * 4]);
-            const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(&sA[row1][k_sub + 16 + thr_in_g * 4]);
+            const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(&sA[stage][row0][k_sub + thr_in_g * 4]);
+            const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(&sA[stage][row1][k_sub + thr_in_g * 4]);
+            const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(&sA[stage][row0][k_sub + 16 + thr_in_g * 4]);
+            const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(&sA[stage][row1][k_sub + 16 + thr_in_g * 4]);
 
             if constexpr (UseNativeMx) {
                 const std::uint32_t sf_a =
-                    static_cast<std::uint32_t>(sSA[(thr_in_g & 1) ? row1 : row0][ks]);
+                    static_cast<std::uint32_t>(sSA[stage][(thr_in_g & 1) ? row1 : row0][ks]);
 #pragma unroll
-                for (int nt = 0; nt < 4; ++nt) {
-                    const int nb_row       = warp_n * 32 + nt * 8 + group_id;
-                    const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(&sB[nb_row][k_sub + thr_in_g * 4]);
-                    const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(&sB[nb_row][k_sub + 16 + thr_in_g * 4]);
-                    const std::uint32_t sf_b = static_cast<std::uint32_t>(sSB[nb_row][ks]);
+                for (int nt = 0; nt < kNTiles; ++nt) {
+                    const int nb_row       = warp_n * (kNTiles * 8) + nt * 8 + group_id;
+                    const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(&sB[stage][nb_row][k_sub + thr_in_g * 4]);
+                    const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(&sB[stage][nb_row][k_sub + 16 + thr_in_g * 4]);
+                    const std::uint32_t sf_b = static_cast<std::uint32_t>(sSB[stage][nb_row][ks]);
                     mx::mma_mxfp8_mxfp8_m16n8k32(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
                                                  a0, a1, a2, a3, b0, b1, sf_a, sf_b);
                 }
             } else {
-                // Exact reference path: FP8 m16n8k32 unscaled MMA + exact UE8M0 scale product in FP32.
-                const float sa0 = mx::ue8m0_to_f32(sSA[row0][ks]);
-                const float sa1 = mx::ue8m0_to_f32(sSA[row1][ks]);
+                const float sa0 = mx::ue8m0_to_f32(sSA[stage][row0][ks]);
+                const float sa1 = mx::ue8m0_to_f32(sSA[stage][row1][ks]);
 #pragma unroll
-                for (int nt = 0; nt < 4; ++nt) {
-                    const int nb_row       = warp_n * 32 + nt * 8 + group_id;
-                    const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(&sB[nb_row][k_sub + thr_in_g * 4]);
-                    const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(&sB[nb_row][k_sub + 16 + thr_in_g * 4]);
+                for (int nt = 0; nt < kNTiles; ++nt) {
+                    const int nb_base      = warp_n * (kNTiles * 8) + nt * 8;
+                    const int nb_row       = nb_base + group_id;
+                    const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(&sB[stage][nb_row][k_sub + thr_in_g * 4]);
+                    const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(&sB[stage][nb_row][k_sub + 16 + thr_in_g * 4]);
                     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
                     asm volatile(
                         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-                    const float sb0 = mx::ue8m0_to_f32(sSB[warp_n * 32 + nt * 8 + thr_in_g * 2][ks]);
-                    const float sb1 = mx::ue8m0_to_f32(sSB[warp_n * 32 + nt * 8 + thr_in_g * 2 + 1][ks]);
+                    const float sb0 = mx::ue8m0_to_f32(sSB[stage][nb_base + thr_in_g * 2][ks]);
+                    const float sb1 = mx::ue8m0_to_f32(sSB[stage][nb_base + thr_in_g * 2 + 1][ks]);
                     acc[nt][0] = fmaf(d0, sa0 * sb0, acc[nt][0]);
                     acc[nt][1] = fmaf(d1, sa0 * sb1, acc[nt][1]);
                     acc[nt][2] = fmaf(d2, sa1 * sb0, acc[nt][2]);
@@ -413,15 +428,19 @@ __global__ __launch_bounds__(256, 2) void mxfp8_gemm_kernel(
                 }
             }
         }
-        __syncthreads();
+
+        if (next_k0 < K) {
+            __syncthreads();
+            stage = next_stage;
+        }
     }
 
     // Store outputs through epilogue.
     const int out_m0 = block_m + warp_m * 16 + group_id;
     const int out_m1 = out_m0 + 8;
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        const int out_n0 = block_n + warp_n * 32 + nt * 8 + thr_in_g * 2;
+    for (int nt = 0; nt < kNTiles; ++nt) {
+        const int out_n0 = block_n + warp_n * (kNTiles * 8) + nt * 8 + thr_in_g * 2;
         const int out_n1 = out_n0 + 1;
         if (out_m0 < M) {
             if (out_n0 < N) output.store(out_n0, out_m0, acc[nt][0]);
@@ -434,20 +453,193 @@ __global__ __launch_bounds__(256, 2) void mxfp8_gemm_kernel(
     }
 }
 
+template <int BM, int BN, int WarpsM, int WarpsN, class Output>
+void launch_mxfp8_gemm_cfg(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
+                           std::int32_t tokens, const Mxfp8Weight& w, Output output,
+                           cudaStream_t stream) {
+    const dim3 grid(div_up(w.n, BN), div_up(tokens, BM));
+    const dim3 block(WarpsM * WarpsN * 32);
+    if (mxfp8_use_ref_mma()) {
+        mxfp8_gemm_kernel<BM, BN, WarpsM, WarpsN, Output, false><<<grid, block, 0, stream>>>(
+            a_codes, a_scales, w.codes, w.scales, tokens, w.n, w.k, output);
+    } else {
+        mxfp8_gemm_kernel<BM, BN, WarpsM, WarpsN, Output, true><<<grid, block, 0, stream>>>(
+            a_codes, a_scales, w.codes, w.scales, tokens, w.n, w.k, output);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <class Output>
 void launch_mxfp8_gemm(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
                        std::int32_t tokens, const Mxfp8Weight& w, Output output,
                        cudaStream_t stream) {
-    const dim3 grid(div_up(w.n, 64), div_up(tokens, 64));
-    const dim3 block(256);
-    if (mxfp8_use_ref_mma()) {
-        mxfp8_gemm_kernel<Output, false><<<grid, block, 0, stream>>>(
-            a_codes, a_scales, w.codes, w.scales, tokens, w.n, w.k, output);
+    if (tokens <= 16) {
+        launch_mxfp8_gemm_cfg<16, 64, 1, 4>(a_codes, a_scales, tokens, w, output, stream);
+    } else if (tokens <= 32) {
+        launch_mxfp8_gemm_cfg<32, 64, 2, 4>(a_codes, a_scales, tokens, w, output, stream);
     } else {
-        mxfp8_gemm_kernel<Output, true><<<grid, block, 0, stream>>>(
-            a_codes, a_scales, w.codes, w.scales, tokens, w.n, w.k, output);
+        launch_mxfp8_gemm_cfg<64, 128, 4, 2>(a_codes, a_scales, tokens, w, output, stream);
     }
-    CUDA_CHECK(cudaGetLastError());
+}
+
+// -----------------------------------------------------------------------------
+// 4. Bandwidth-saturated OCP MXFP4 (E2M1FN, block-32 UE8M0) A16 GEMV for lossless
+//    MTP draft lm_head (halves draft lm_head DRAM reads from 201 MB to 100 MB/rank!).
+//    Zero SMEM, zero __syncthreads(), 100% coalesced 512B/warp weight bursts.
+// -----------------------------------------------------------------------------
+template <int Tokens, int RowsPerWarp, int RowWarps, class Output, bool FullTokens>
+__global__ __launch_bounds__(RowWarps * 32) void mxfp4_gemv_kernel(
+    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+    const std::uint8_t* __restrict__ scales, std::int32_t n, std::int32_t k,
+    std::int32_t live_tokens, Output output) {
+    if constexpr (FullTokens) live_tokens = Tokens;
+
+    const int warp     = static_cast<int>(threadIdx.x) >> 5;
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    const int row_base = (static_cast<int>(blockIdx.x) * RowWarps + warp) * RowsPerWarp;
+    if (detail::head_tile_inactive(output, row_base, RowsPerWarp)) return;
+
+    pdl_wait();
+    pdl_trigger();
+    x = pdl_coherent(x);
+
+    const std::int32_t k_blocks  = k >> 5;
+    const std::int32_t row_bytes = k >> 1;
+    const std::uint64_t pol      = l2::policy<l2::Evict::first>();
+
+    float acc[RowsPerWarp][Tokens];
+#pragma unroll
+    for (int r = 0; r < RowsPerWarp; ++r) {
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) acc[r][t] = 0.0f;
+    }
+
+    // 32 lanes x 16 bytes (32 E2M1 nibbles = 1 block-32) = 512 contiguous bytes/warp!
+    for (std::int32_t kb = lane; kb < k_blocks; kb += 32) {
+        const std::int64_t k_off = static_cast<std::int64_t>(kb) * 32;
+
+        uint4 x_raw[Tokens][4];
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            if (FullTokens || t < live_tokens) {
+                const __nv_bfloat16* xp = x + static_cast<std::int64_t>(t) * k + k_off;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    x_raw[t][g] = *reinterpret_cast<const uint4*>(xp + g * 8);
+                }
+            }
+        }
+
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const std::int32_t row = row_base + r;
+            if (row >= n) continue;
+
+            const float sc         = mx::ue8m0_to_f32(scales[static_cast<std::int64_t>(row) * k_blocks + kb]);
+            const std::uint8_t* wp = codes + static_cast<std::int64_t>(row) * row_bytes + static_cast<std::int64_t>(kb) * 16;
+            uint4 w_raw;
+            if constexpr (l2::hinted<l2::Evict::first>) {
+                asm volatile(
+                    "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                    : "=r"(w_raw.x), "=r"(w_raw.y), "=r"(w_raw.z), "=r"(w_raw.w)
+                    : "l"(wp), "l"(pol));
+            } else {
+                asm volatile(
+                    "ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(w_raw.x), "=r"(w_raw.y), "=r"(w_raw.z), "=r"(w_raw.w)
+                    : "l"(wp));
+            }
+            const std::uint32_t ww[4] = {w_raw.x, w_raw.y, w_raw.z, w_raw.w};
+
+            float bdot[Tokens];
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) bdot[t] = 0.0f;
+
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                std::uint32_t f16x2[4];
+                mx::f16x2_from_e2m1x8(ww[g], f16x2);
+                float2 wf[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wf[j] = __half22float2(*reinterpret_cast<const __half2*>(&f16x2[j]));
+                }
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    if (FullTokens || t < live_tokens) {
+                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x_raw[t][g]);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float2 xf = __bfloat1622float2(x2[j]);
+                            bdot[t]         = fmaf(xf.x, wf[j].x, fmaf(xf.y, wf[j].y, bdot[t]));
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                if (FullTokens || t < live_tokens) {
+                    acc[r][t] = fmaf(bdot[t], sc, acc[r][t]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < RowsPerWarp; ++r) {
+        const std::int32_t row = row_base + r;
+        if (row >= n) continue;
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            if (FullTokens || t < live_tokens) {
+                const float total = warp_sum(acc[r][t]);
+                if (lane == 0) output.store(row, t, total);
+            }
+        }
+    }
+}
+
+template <int Tokens, int RowsPerWarp, class Output>
+void launch_mxfp4_gemv_cfg(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp4Weight& w,
+                           Output output, cudaStream_t stream) {
+    constexpr int kRowWarps = 8;
+    const int blocks        = div_up(w.n, kRowWarps * RowsPerWarp);
+    if (tokens == Tokens) {
+        CUDA_CHECK(pdl_launch(mxfp4_gemv_kernel<Tokens, RowsPerWarp, kRowWarps, Output, true>,
+                              dim3(blocks), dim3(kRowWarps * 32), 0, stream, x, w.codes, w.scales,
+                              w.n, w.k, Tokens, output));
+    } else {
+        CUDA_CHECK(pdl_launch(mxfp4_gemv_kernel<Tokens, RowsPerWarp, kRowWarps, Output, false>,
+                              dim3(blocks), dim3(kRowWarps * 32), 0, stream, x, w.codes, w.scales,
+                              w.n, w.k, tokens, output));
+    }
+}
+
+template <class Output>
+void dispatch_mxfp4_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp4Weight& w,
+                         Output output, cudaStream_t stream) {
+    if (tokens == 1)      return launch_mxfp4_gemv_cfg<1, 4>(x, tokens, w, output, stream);
+    if (tokens == 2)      return launch_mxfp4_gemv_cfg<2, 4>(x, tokens, w, output, stream);
+    if (tokens == 3)      return launch_mxfp4_gemv_cfg<3, 2>(x, tokens, w, output, stream);
+    if (tokens == 4)      return launch_mxfp4_gemv_cfg<4, 2>(x, tokens, w, output, stream);
+    return launch_mxfp4_gemv_cfg<8, 2>(x, tokens, w, output, stream);
+}
+
+template <LinearEpilogue Kind>
+void dispatch_mxfp4_kind(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp4Weight& w,
+                         const LinearEpilogueParams& ep, cudaStream_t stream) {
+    using Traits = detail::EpilogueTraits<Kind>;
+    for (std::int32_t off = 0; off < tokens; off += 8) {
+        const std::int32_t chunk = std::min<std::int32_t>(8, tokens - off);
+        auto sub_ep              = ep;
+        if constexpr (Kind == LinearEpilogue::StoreF32) {
+            sub_ep.out = static_cast<float*>(ep.out) + static_cast<std::int64_t>(off) * w.n;
+        } else {
+            sub_ep.out = static_cast<__nv_bfloat16*>(ep.out) + static_cast<std::int64_t>(off) * w.n;
+        }
+        dispatch_mxfp4_gemv(x + static_cast<std::int64_t>(off) * w.k, chunk, w,
+                            Traits::make(sub_ep, w.n), stream);
+    }
 }
 
 template <LinearEpilogue Kind>
@@ -538,6 +730,61 @@ void linear_mxfp8(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp8Weight
         return;
     }
     throw std::invalid_argument("linear_mxfp8: unknown epilogue");
+}
+
+void linear_mxfp8_prequantized(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
+                               std::int32_t tokens, const Mxfp8Weight& weight,
+                               const LinearEpilogueParams& epilogue, cudaStream_t stream) {
+    if (tokens <= 0) return;
+    if ((weight.k & 63) != 0) {
+        throw std::invalid_argument("linear_mxfp8_prequantized: k must be multiple of 64");
+    }
+    switch (epilogue.kind) {
+    case LinearEpilogue::StoreBf16:
+        launch_mxfp8_gemm(a_codes, a_scales, tokens, weight,
+                          detail::EpilogueTraits<LinearEpilogue::StoreBf16>::make(epilogue, weight.n),
+                          stream);
+        return;
+    case LinearEpilogue::StoreF32:
+        launch_mxfp8_gemm(a_codes, a_scales, tokens, weight,
+                          detail::EpilogueTraits<LinearEpilogue::StoreF32>::make(epilogue, weight.n),
+                          stream);
+        return;
+    case LinearEpilogue::ClampedRelu2:
+        launch_mxfp8_gemm(a_codes, a_scales, tokens, weight,
+                          detail::EpilogueTraits<LinearEpilogue::ClampedRelu2>::make(epilogue, weight.n),
+                          stream);
+        return;
+    case LinearEpilogue::AddBf16:
+        launch_mxfp8_gemm(a_codes, a_scales, tokens, weight,
+                          detail::EpilogueTraits<LinearEpilogue::AddBf16>::make(epilogue, weight.n),
+                          stream);
+        return;
+    }
+    throw std::invalid_argument("linear_mxfp8_prequantized: unknown epilogue");
+}
+
+void linear_mxfp4(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp4Weight& weight,
+                  const LinearEpilogueParams& epilogue, cudaStream_t stream) {
+    if (tokens <= 0) return;
+    if ((weight.k & 31) != 0) {
+        throw std::invalid_argument("linear_mxfp4: k must be multiple of 32");
+    }
+    switch (epilogue.kind) {
+    case LinearEpilogue::StoreBf16:
+        dispatch_mxfp4_kind<LinearEpilogue::StoreBf16>(x, tokens, weight, epilogue, stream);
+        return;
+    case LinearEpilogue::StoreF32:
+        dispatch_mxfp4_kind<LinearEpilogue::StoreF32>(x, tokens, weight, epilogue, stream);
+        return;
+    case LinearEpilogue::ClampedRelu2:
+        dispatch_mxfp4_kind<LinearEpilogue::ClampedRelu2>(x, tokens, weight, epilogue, stream);
+        return;
+    case LinearEpilogue::AddBf16:
+        dispatch_mxfp4_kind<LinearEpilogue::AddBf16>(x, tokens, weight, epilogue, stream);
+        return;
+    }
+    throw std::invalid_argument("linear_mxfp4: unknown epilogue");
 }
 
 }  // namespace chonkengine::kernels

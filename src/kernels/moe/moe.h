@@ -28,7 +28,7 @@ struct Mxfp4Experts {
     std::int32_t inter_dim       = dims::kExpertInter;  // 4096 (TP=1) or 2048 (TP=2)
 };
 
-inline constexpr std::int32_t kMoeDecodeMaxTokens = 24;
+inline constexpr std::int32_t kMoeDecodeMaxTokens = 8;
 
 struct MoeDecodeWorkspace {
     std::int32_t* idx          = nullptr;  // [max_m][10]

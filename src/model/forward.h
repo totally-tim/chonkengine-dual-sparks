@@ -88,6 +88,9 @@ public:
     void lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits, cudaStream_t s,
                  const kernels::HeadTiles* tiles = nullptr);
 
+    // Lossless fast draft lm_head for MTP steps (uses MXFP4 mtp_lm_head when loaded, else lm_head).
+    void mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits, cudaStream_t s);
+
     // Run one built-in MTP step (mtp_layers.0):
     //   tokens [T] + prev_hidden [T][3072] at `positions` -> post-mtp_norm hidden in ws.mtp_hid.
     //   - cache_only: only populate MTP KV + indexer K cache (prompt warmup; skips attn+MoE!).
@@ -104,22 +107,25 @@ private:
     std::uint32_t pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept;
     void dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
+    void dense_norm_a(std::int32_t T, const DenseWeight& w,
+                      const kernels::LinearEpilogueParams& ep, bool prequant_a, cudaStream_t s);
     void dense_bf16(const __nv_bfloat16* x, std::int32_t T, const kernels::Bf16Weight& w,
                     const kernels::LinearEpilogueParams& ep, cudaStream_t s);
     void allreduce_bf16(std::uint32_t slot, const __nv_bfloat16* in, __nv_bfloat16* out,
                         std::size_t elems, cudaStream_t s);
 
     void run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
-                 __nv_bfloat16* defer_ar_dst = nullptr);
+                 __nv_bfloat16* defer_ar_dst = nullptr, bool prequant_a = false);
     void run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t slot_id,
                  const __nv_bfloat16* x_in, __nv_bfloat16* out_buf, const StepIo& io,
-                 cudaStream_t s, __nv_bfloat16* defer_ar_dst = nullptr);
+                 cudaStream_t s, __nv_bfloat16* defer_ar_dst = nullptr, bool prequant_a = false);
     void run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* shortcut_in,
                                 __nv_bfloat16* lat_partial_dst, std::int32_t T, Pass pass,
                                 cudaStream_t s);
     void run_moe_finish(const MoeWeights& w, std::int32_t slot_id, const __nv_bfloat16* ffn_in,
                         const __nv_bfloat16* y_lat, __nv_bfloat16* combined_out, std::int32_t T,
-                        bool overlap, cudaStream_t s);
+                        bool overlap, cudaStream_t s, bool prequant_a = false,
+                        __nv_bfloat16* defer_ar_dst = nullptr);
 
     ForwardContext ctx_{};
     cudaEvent_t fork_ev_           = nullptr;

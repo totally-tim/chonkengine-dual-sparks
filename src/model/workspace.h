@@ -34,9 +34,11 @@ struct Workspace {
     std::uint32_t* seq             = nullptr;  // [4]
 
     // 3-stream Wide Residual & normalized activations.
-    __nv_bfloat16* X       = nullptr;  // [T][3][3072]
-    __nv_bfloat16* norm_a  = nullptr;  // [T][3072] (mixer / FFN input)
-    __nv_bfloat16* norm_b  = nullptr;  // [T][3072] (shortcut MoE input)
+    __nv_bfloat16* X        = nullptr;  // [T][3][3072]
+    __nv_bfloat16* norm_a   = nullptr;  // [T][3072] (mixer / FFN input)
+    std::uint8_t* norm_a_q  = nullptr;  // [T][3072] fused pre-quantized MXFP8 E4M3FN
+    std::uint8_t* norm_a_s  = nullptr;  // [T][96]   fused pre-quantized MXFP8 UE8M0
+    __nv_bfloat16* norm_b   = nullptr;  // [T][3072] (shortcut MoE input)
     __nv_bfloat16* out_a   = nullptr;  // [T][3072] (mixer / dense / shared output)
     __nv_bfloat16* out_b   = nullptr;  // [T][3072] (routed MoE output)
     __nv_bfloat16* ar_pack = nullptr;  // [T][3840] (packed mixer[3072] + y_lat[768] AllReduce dst)
