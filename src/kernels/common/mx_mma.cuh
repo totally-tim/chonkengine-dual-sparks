@@ -53,34 +53,6 @@ __device__ __forceinline__ std::uint8_t amax_to_ue8m0_e4m3(float amax, float& in
     return static_cast<std::uint8_t>(e8);
 }
 
-// Compute upward power-of-two UE8M0 scale for OCP MXFP4 (E2M1FN, max representable = 6.0).
-__device__ __forceinline__ std::uint8_t amax_to_ue8m0_e2m1(float amax, float& inv_scale_out) {
-    const float raw        = amax * (1.0f / 6.0f);
-    const std::uint32_t b  = __float_as_uint(raw);
-    const std::uint32_t e  = (b >> 23) & 0xFFu;
-    const std::uint32_t m  = b & 0x7FFFFFu;
-    const std::uint32_t up = (m != 0u) && ((e != 0u) || (m > 0x400000u)) ? 1u : 0u;
-    const std::uint32_t e8 = min(e + up, 254u);
-    inv_scale_out          = (e8 == 0u) ? 0.0f : __uint_as_float((254u - e8) << 23);
-    return static_cast<std::uint8_t>(e8);
-}
-
-// Exact round-to-nearest-even float -> OCP E2M1FN 4-bit nibble.
-__device__ __forceinline__ std::uint8_t f32_to_e2m1_nibble(float v) {
-    const std::uint8_t sign = (v < 0.0f) ? 8u : 0u;
-    const float a           = fabsf(v);
-    std::uint8_t mag;
-    if (a <= 0.25f)      mag = 0u;  // 0.0 (even)
-    else if (a < 0.75f)  mag = 1u;  // 0.5 (odd)
-    else if (a <= 1.25f) mag = 2u;  // 1.0 (even)
-    else if (a < 1.75f)  mag = 3u;  // 1.5 (odd)
-    else if (a <= 2.5f)  mag = 4u;  // 2.0 (even)
-    else if (a < 3.5f)   mag = 5u;  // 3.0 (odd)
-    else if (a <= 5.0f)  mag = 6u;  // 4.0 (even)
-    else                 mag = 7u;  // 6.0 (odd)
-    return static_cast<std::uint8_t>(sign | mag);
-}
-
 // Decode 2 E4M3FN bytes packed in u16 to FP16x2 (native single instruction on sm_120a/sm_121a).
 __device__ __forceinline__ std::uint32_t f16x2_from_e4m3x2(std::uint16_t v) {
     std::uint32_t r;

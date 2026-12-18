@@ -117,27 +117,12 @@ void quantize_bf16_with_qscale_to_mxfp8(const __nv_bfloat16* src, const float* q
                                         std::int32_t n, std::int32_t k, std::uint8_t* codes_out,
                                         std::uint8_t* scales_out, cudaStream_t stream);
 
-struct Mxfp4Weight {
-    const std::uint8_t* codes  = nullptr;  // [n][k/2] packed E2M1x2 (low nibble = even col)
-    const std::uint8_t* scales = nullptr;  // [n][k/32] UE8M0 block-32 scales
-    std::int32_t n             = 0;
-    std::int32_t k             = 0;
-};
-
 void linear_mxfp8_prequantized(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
                                std::int32_t tokens, const Mxfp8Weight& weight,
                                const LinearEpilogueParams& epilogue, cudaStream_t stream);
 
-void linear_mxfp4(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp4Weight& weight,
-                  const LinearEpilogueParams& epilogue, cudaStream_t stream);
-
 // Quantize unscaled BF16 weight [n][k] into OCP MXFP8 (block-32 UE8M0) on GPU (for --fp8-gdp / --fp8-lm-head).
 void quantize_bf16_to_mxfp8_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
-                                 std::uint8_t* codes_out, std::uint8_t* scales_out,
-                                 cudaStream_t stream);
-
-// Quantize unscaled BF16 weight [n][k] into OCP MXFP4 (E2M1FN, block-32 UE8M0) on GPU (for lossless draft lm_head).
-void quantize_bf16_to_mxfp4_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                                  std::uint8_t* codes_out, std::uint8_t* scales_out,
                                  cudaStream_t stream);
 

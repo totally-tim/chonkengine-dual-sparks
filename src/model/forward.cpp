@@ -527,17 +527,6 @@ void Forward::lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* log
     dense(hidden, rows, ctx_.weights->lm_head(), k::linear_store_f32(logits, tiles), s);
 }
 
-void Forward::mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits,
-                          cudaStream_t s) {
-    if (rows <= 0) return;
-    const auto& fp4 = ctx_.weights->mtp_lm_head();
-    if (fp4.codes != nullptr) {
-        k::linear_mxfp4(hidden, rows, fp4, k::linear_store_f32(logits), s);
-    } else {
-        lm_head(hidden, rows, logits, s);
-    }
-}
-
 void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev_hidden,
                            const std::int32_t* positions, std::int32_t T,
                            const std::int32_t* block_table, std::int32_t max_keys, bool batched,

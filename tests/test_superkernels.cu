@@ -283,20 +283,14 @@ void test_mxfp8_linear(cudaStream_t stream) {
     std::vector<__nv_bfloat16> hw(N * K);
     for (auto& v : hw) v = f2bf(dist(rng));
 
-    DeviceBuffer dw_bf(N * K * 2), dw_q(N * K), dw_s(N * (K / 32)),
-        dw4_q(N * (K / 2)), dw4_s(N * (K / 32));
+    DeviceBuffer dw_bf(N * K * 2), dw_q(N * K), dw_s(N * (K / 32));
     CUDA_CHECK(cudaMemcpy(dw_bf.p, hw.data(), dw_bf.bytes, cudaMemcpyHostToDevice));
 
     quantize_bf16_to_mxfp8_auto(static_cast<const __nv_bfloat16*>(dw_bf.p), N, K,
                                 static_cast<std::uint8_t*>(dw_q.p),
                                 static_cast<std::uint8_t*>(dw_s.p), stream);
-    quantize_bf16_to_mxfp4_auto(static_cast<const __nv_bfloat16*>(dw_bf.p), N, K,
-                                static_cast<std::uint8_t*>(dw4_q.p),
-                                static_cast<std::uint8_t*>(dw4_s.p), stream);
     Mxfp8Weight mw{static_cast<const std::uint8_t*>(dw_q.p),
                    static_cast<const std::uint8_t*>(dw_s.p), N, K};
-    Mxfp4Weight mw4{static_cast<const std::uint8_t*>(dw4_q.p),
-                    static_cast<const std::uint8_t*>(dw4_s.p), N, K};
 
     // Cover all 3 double-buffered MXFP8 GEMM tile shapes (BM=16, BM=32, BM=64xBN=128) + prequantized!
     for (int M : {12, 24, 96}) {
@@ -338,34 +332,6 @@ void test_mxfp8_linear(cudaStream_t stream) {
         CHECK(rel_l2 < 0.08, "mxfp8 A16 vs native A8 rel_l2 too high");
         CHECK(pq_diff == 0.0, "linear_mxfp8_prequantized must match linear_mxfp8 A8 bit-for-bit");
         std::cout << "[PASS] OCP MXFP8 linear M=" << M << " (rel_l2=" << rel_l2 << ", pq_diff=0)\n";
-    }
-
-    // Verify lossless draft lm_head MXFP4 quantizer + GEMV for T=1, 4, 12.
-    for (int M : {1, 4, 12}) {
-        std::vector<__nv_bfloat16> hx(M * K);
-        for (auto& v : hx) v = f2bf(dist(rng));
-        DeviceBuffer dx(M * K * 2), do_f32(M * N * 4), do_ref(M * N * 4),
-            dws(linear_mxfp8_workspace_bytes(K, M));
-        CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), dx.bytes, cudaMemcpyHostToDevice));
-        linear_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, mw,
-                     linear_store_f32(static_cast<float*>(do_ref.p)), dws.p, dws.bytes, stream,
-                     Mxfp8LinearPath::A16);
-        linear_mxfp4(static_cast<const __nv_bfloat16*>(dx.p), M, mw4,
-                     linear_store_f32(static_cast<float*>(do_f32.p)), stream);
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        std::vector<float> gf4(M * N), gref(M * N);
-        CUDA_CHECK(cudaMemcpy(gf4.data(), do_f32.p, gf4.size() * 4, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(gref.data(), do_ref.p, gref.size() * 4, cudaMemcpyDeviceToHost));
-        double dot = 0.0, na = 0.0, nb = 0.0;
-        for (int i = 0; i < M * N; ++i) {
-            CHECK(std::isfinite(gf4[i]), "linear_mxfp4 non-finite output");
-            dot += double(gf4[i]) * double(gref[i]);
-            na += double(gf4[i]) * double(gf4[i]);
-            nb += double(gref[i]) * double(gref[i]);
-        }
-        const double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
-        CHECK(cos_sim > 0.985, "linear_mxfp4 cosine similarity vs MXFP8 too low");
-        std::cout << "[PASS] OCP MXFP4 draft lm_head GEMV M=" << M << " (cos=" << cos_sim << ")\n";
     }
 }
 

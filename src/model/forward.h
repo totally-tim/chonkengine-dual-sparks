@@ -88,9 +88,6 @@ public:
     void lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits, cudaStream_t s,
                  const kernels::HeadTiles* tiles = nullptr);
 
-    // Lossless fast draft lm_head for MTP steps (uses MXFP4 mtp_lm_head when loaded, else lm_head).
-    void mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits, cudaStream_t s);
-
     // Run one built-in MTP step (mtp_layers.0):
     //   tokens [T] + prev_hidden [T][3072] at `positions` -> post-mtp_norm hidden in ws.mtp_hid.
     //   - cache_only: only populate MTP KV + indexer K cache (prompt warmup; skips attn+MoE!).

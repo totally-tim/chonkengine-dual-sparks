@@ -526,10 +526,11 @@ public:
             radix_tree_ = std::make_unique<cache::RadixTree>(*kv_alloc_, *gdp_pool_, tip_cache_.get());
 
             cache::SchedulerConfig scfg{};
-            scfg.max_running         = rt_->state().max_running();
-            scfg.max_pending         = static_cast<int>(options_.max_pending_requests);
-            scfg.prefill_chunk_size  = static_cast<int>(options_.prefill_chunk);
-            scfg.checkpoint_interval = static_cast<int>(options_.checkpoint_interval);
+            scfg.max_running              = rt_->state().max_running();
+            scfg.max_pending              = static_cast<int>(options_.max_pending_requests);
+            scfg.prefill_chunk_size       = static_cast<int>(options_.prefill_chunk);
+            scfg.mixed_prefill_chunk_size = (scfg.prefill_chunk_size >= 2048) ? 1024 : 0;
+            scfg.checkpoint_interval      = static_cast<int>(options_.checkpoint_interval);
             scfg.max_context         = static_cast<std::uint32_t>(rt_->state().capacity());
             scfg.default_spec_width  = model::kStepMaxTokens;
             scfg.high_batch_spec_width = model::kMtpDrafts + 1;
