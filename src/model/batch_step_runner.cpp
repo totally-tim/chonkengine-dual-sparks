@@ -613,9 +613,42 @@ void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_tok
 }
 
 void BatchStepRunner::draft_after_prefill_batch(std::span<const PrefillDraftItem> items) {
+    if (items.size() == 1) {
+        const auto& it = items[0];
+        draft_after_prefill(it.active_slot, it.first_token, it.prompt_len, it.sampling, it.seed,
+                            it.enable_mtp, it.max_drafts);
+        return;
+    }
+    std::vector<MtpBatchJob> jobs;
+    jobs.reserve(items.size());
+    cudaStream_t s = rt_.stream();
     for (const auto& item : items) {
-        draft_after_prefill(item.active_slot, item.first_token, item.prompt_len, item.sampling,
-                            item.seed, item.enable_mtp, item.max_drafts);
+        if (item.active_slot < 0 || item.active_slot >= max_running_) continue;
+        if (item.sampling.uses_token_counts()) {
+            const int32_t toks[1] = {item.first_token};
+            note_slot_tokens(item.active_slot, toks);
+        }
+        if (!item.enable_mtp || !rt_.has_mtp() || item.prompt_len <= 0) {
+            slot_mtp_count_[static_cast<std::size_t>(item.active_slot)] = 0;
+            continue;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            slot_mtp_hidden_dev_ +
+                static_cast<std::size_t>(item.active_slot) * kStepMaxTokens * kHidden,
+            rt_.slot_last_hidden(item.active_slot), kHidden * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, s));
+        MtpBatchJob job{};
+        job.slot           = item.active_slot;
+        job.mtp_start_pos  = item.prompt_len - 1;
+        job.commit_count   = 1;
+        job.commit_toks[0] = item.first_token;
+        job.sampling       = item.sampling;
+        job.seed           = item.seed;
+        job.depth          = (item.max_drafts > 0) ? std::min(item.max_drafts, kMtpDrafts) : kMtpDrafts;
+        jobs.push_back(job);
+    }
+    if (!jobs.empty()) {
+        run_mtp_draft_batch(jobs);
     }
 }
 

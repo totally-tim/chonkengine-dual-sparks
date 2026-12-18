@@ -576,7 +576,7 @@ void test_gdp_parity(cudaStream_t stream) {
 
     // Also verify 2D conv + Chunked WY TF32 Tensor Core prefill (T=75 cold + T=64 warm in-place!)
     // against sequential step-by-step decode for BOTH outputs AND final FP32 recurrent state!
-    for (int T_long : {75, 128, 300}) {
+    for (int T_long : {75, 128, 300, 560}) {
         std::vector<__nv_bfloat16> hq_l(T_long * LD);
         std::vector<float> hdb_l(T_long * 4 * H);
         for (auto& v : hq_l) v = f2bf(dist(rng));
@@ -999,18 +999,25 @@ void test_attention_oracle(cudaStream_t stream, DsaKvFormat format, int heads, i
 }
 
 void test_indexer_mma(cudaStream_t stream) {
-    // Verify Blackwell FP8 Tensor Core scorer (B==1, chunk >= 16) vs exact host FP32 oracle
-    // on both full 64-query tile and partial 19-query tail (83 rows total, 3000 keys, shuffled pages).
-    constexpr int rows     = 83;
-    constexpr int max_keys = 3000;
+    // Verify Blackwell FP8 Tensor Core scorer (B==1) vs exact host FP32 oracle across:
+    //   - rows=83  (64 + 19 partial tile)
+    //   - rows=137 (64 + 64 + 9 tail + rows 0..31 dense / ONLY rows 32..63 sparse for s_max_n!)
+    for (int rows : {83, 137}) {
+    constexpr int max_keys = 3100;
     constexpr int pages    = (max_keys + 63) / 64;
     constexpr int stride   = pages * 64;
     auto tables            = page_tables(1, pages, false);
     std::vector<int> positions(rows);
-    for (int t = 0; t < rows; ++t) positions[t] = (t < 3) ? (2045 + t) : (2900 + t);
+    for (int t = 0; t < rows; ++t) {
+        if (rows == 137) {
+            positions[t] = (t < 32) ? (2000 + t) : (2900 + t);
+        } else {
+            positions[t] = (t < 3) ? (2045 + t) : (2900 + t);
+        }
+    }
     std::vector<std::uint8_t> k(stride * 128), q(rows * 512);
     std::vector<float> scales(stride), weights(rows * 4);
-    std::mt19937 rng(4242);
+    std::mt19937 rng(4242 + rows);
     auto code = [&] {
         const auto bits = rng();
         return static_cast<std::uint8_t>((bits & 0x80) | ((bits >> 8) % 124));
@@ -1025,7 +1032,8 @@ void test_indexer_mma(cudaStream_t stream) {
     TestBuffer<int> dp(positions), dt(tables), ids_mma(rows * top_k), cnt_mma(rows),
         ids_ref(rows * top_k), cnt_ref(rows);
     DsaIndexerCache cache{pages, dk.p, ds.p};
-    TestBuffer<float> ws_mma(64 * stride), ws_ref(stride);
+    TestBuffer<float> ws_mma(72 * stride), ws_ref(stride);
+    ws_mma.storage.fill(0x7f);  // poison scratch to catch skipped-page stale reads
 
     dsa_indexer_score_topk(dq.p, dw.p, cache, dp.p, rows, max_keys, ws_mma.p, ws_mma.storage.bytes,
                            ids_mma.p, cnt_mma.p, stream, dt.p);
@@ -1060,6 +1068,7 @@ void test_indexer_mma(cudaStream_t stream) {
     const double recall = static_cast<double>(total_overlap) / std::max(1, total_checked);
     CHECK(recall > 0.999, "FP8 MMA indexer top-2048 recall too low");
     std::cout << "[PASS] DSA FP8 Tensor Core MMA scorer (T=" << rows << ", recall=" << recall << ")\n";
+    }
 }
 
 void test_dsa_oracles(cudaStream_t stream, bool stress) {

@@ -329,6 +329,12 @@ __global__ __launch_bounds__(256) void gdp_conv_step_kernel(
 // -----------------------------------------------------------------------------
 constexpr int kGdpVBlocks = kDVal / 8;  // 8 CTAs per head (8 v-rows per 32-thread warp CTA)
 
+// Bank-conflict-free float4 swizzle for 128-float (32-float4) shared vector s_qk:
+//   load_norm_vec128_warp writes vector j = lane (0..31);
+//   gdp_step_token_warp / fold reads vector j = 8 * (lane & 3) + i (stride 8 -> 4-way conflict without swizzle!).
+//   j ^ (j >> 3) maps all 4 k-lanes onto distinct bank quartets while keeping stores conflict-free.
+__device__ __forceinline__ int gdp_qk_vec_idx(int j) { return j ^ (j >> 3); }
+
 __device__ __forceinline__ void load_norm_vec128_warp(
     const __nv_bfloat16* __restrict__ src, float* s_vec, int lane) {
     const uint2 raw          = *reinterpret_cast<const uint2*>(src + lane * 4);
@@ -337,13 +343,13 @@ __device__ __forceinline__ void load_norm_vec128_warp(
     const float2 f1          = __bfloat1622float2(p2[1]);
     const float sq           = warp_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
     const float inv          = rsqrtf(sq + kL2Eps);
-    *reinterpret_cast<float4*>(s_vec + lane * 4) =
+    reinterpret_cast<float4*>(s_vec)[gdp_qk_vec_idx(lane)] =
         make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
     __syncwarp();
 }
 
 // Apply one full token (decay + 3 Householder updates + q-read) to register-resident S_reg[32].
-// Zero __syncthreads(): single-warp lockstep with coalesced uint2 + float4 SMEM loads.
+// Zero __syncthreads(): single-warp lockstep with coalesced uint2 + conflict-free float4 SMEM loads.
 __device__ __forceinline__ void gdp_step_token_warp(
     float (&S_reg)[32], const __nv_bfloat16* __restrict__ q_ptr,
     const __nv_bfloat16* __restrict__ k_ptr, const __nv_bfloat16* __restrict__ v_ptr,
@@ -353,17 +359,17 @@ __device__ __forceinline__ void gdp_step_token_warp(
 #pragma unroll
     for (int j = 0; j < 32; ++j) S_reg[j] *= decay;
 
+    const float4* s_qk4 = reinterpret_cast<const float4*>(s_qk);
     // 3 consecutive Householder rank-1 delta-rule updates:
 #pragma unroll
     for (int u = 0; u < kNH; ++u) {
         load_norm_vec128_warp(k_ptr + u * kDKey, s_qk, lane);
-        const float v_val  = __bfloat162float(v_ptr[u * kDVal + v_row]);
-        const float4* kp4  = reinterpret_cast<const float4*>(s_qk + k_lane * 32);
+        const float v_val = __bfloat162float(v_ptr[u * kDVal + v_row]);
         float4 kv[8];
         float dot = 0.0f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            kv[i] = kp4[i];
+            kv[i] = s_qk4[gdp_qk_vec_idx(k_lane * 8 + i)];
             dot   = fmaf(S_reg[i * 4 + 0], kv[i].x, dot);
             dot   = fmaf(S_reg[i * 4 + 1], kv[i].y, dot);
             dot   = fmaf(S_reg[i * 4 + 2], kv[i].z, dot);
@@ -385,11 +391,10 @@ __device__ __forceinline__ void gdp_step_token_warp(
 
     // Read state with L2-normalized q * (1 / sqrt(128)):
     load_norm_vec128_warp(q_ptr, s_qk, lane);
-    const float4* qp4 = reinterpret_cast<const float4*>(s_qk + k_lane * 32);
-    float out_dot     = 0.0f;
+    float out_dot = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const float4 qv = qp4[i];
+        const float4 qv = s_qk4[gdp_qk_vec_idx(k_lane * 8 + i)];
         out_dot         = fmaf(S_reg[i * 4 + 0], qv.x, out_dot);
         out_dot         = fmaf(S_reg[i * 4 + 1], qv.y, out_dot);
         out_dot         = fmaf(S_reg[i * 4 + 2], qv.z, out_dot);
@@ -1043,23 +1048,25 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_state_scan_kernel(
         }
     }
 
-    for (int c_idx = 0; c_idx < num_chunks; ++c_idx) {
-        const std::size_t hc       = static_cast<std::size_t>(h) * num_chunks + c_idx;
-        const std::int32_t t0      = c_idx * kGdpChunkT;
-        const int c_len            = min(kGdpChunkT, T - t0);
-        const __nv_bfloat16* w_src = ws.W + hc * (kGdpChunkL * kDKey);
-        const __nv_bfloat16* u_src = ws.U + hc * (kGdpChunkL * kDVal) + v_base;
-        const __nv_bfloat16* q_src = ws.Q + hc * (kGdpChunkT * kDKey);
-        const __nv_bfloat16* m_src = ws.M + hc * (kGdpChunkT * kGdpChunkL);
-        const __nv_bfloat16* k_src = ws.K_T + hc * (kDKey * kGdpChunkL);
-
-        // 1. Async-load W (768 u4s), Q (256 u4s), M (96 u4s), U (96 u4s) via cp.async!
+    auto issue_wu = [&](std::size_t hc_idx) {
+        const __nv_bfloat16* w_src = ws.W + hc_idx * (kGdpChunkL * kDKey);
+        const __nv_bfloat16* u_src = ws.U + hc_idx * (kGdpChunkL * kDVal) + v_base;
 #pragma unroll
         for (int i = tid; i < kGdpChunkL * 16; i += 128) {
             const int r = i >> 4;
             const int c = (i & 15) * 8;
             gdp_cp_async16(&sW[r][bf_swiz128(r, c)], w_src + r * kDKey + c);
         }
+        if (tid < kGdpChunkL * 2) {
+            const int r = tid >> 1;
+            const int c = (tid & 1) * 8;
+            gdp_cp_async16(&sU[r][c], u_src + r * kDVal + c);
+        }
+        gdp_cp_async_commit();
+    };
+    auto issue_qm = [&](std::size_t hc_idx) {
+        const __nv_bfloat16* q_src = ws.Q + hc_idx * (kGdpChunkT * kDKey);
+        const __nv_bfloat16* m_src = ws.M + hc_idx * (kGdpChunkT * kGdpChunkL);
 #pragma unroll
         for (int i = tid; i < kGdpChunkT * 16; i += 128) {
             const int r = i >> 4;
@@ -1071,14 +1078,23 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_state_scan_kernel(
             const int c = (tid % 6) * 8;
             gdp_cp_async16(&sM[r][c], m_src + r * kGdpChunkL + c);
         }
-        if (tid < kGdpChunkL * 2) {
-            const int r = tid >> 1;
-            const int c = (tid & 1) * 8;
-            gdp_cp_async16(&sU[r][c], u_src + r * kDVal + c);
-        }
         gdp_cp_async_commit();
+    };
 
-        // While cp.async runs, materialize BF16 sS[16][128] directly from S_reg!
+    // Prologue: pre-issue chunk 0 W, U, Q, M!
+    const std::size_t hc0 = static_cast<std::size_t>(h) * num_chunks;
+    issue_wu(hc0);
+    issue_qm(hc0);
+
+    for (int c_idx = 0; c_idx < num_chunks; ++c_idx) {
+        const std::size_t hc       = hc0 + c_idx;
+        const bool has_next        = (c_idx + 1 < num_chunks);
+        const std::int32_t t0      = c_idx * kGdpChunkT;
+        const int c_len            = min(kGdpChunkT, T - t0);
+        const __nv_bfloat16* k_src = ws.K_T + hc * (kDKey * kGdpChunkL);
+        const float decay_end      = ws.G_end[hc];
+
+        // 1. Materialize BF16 sS[16][128] from S_reg while chunk c_idx W/U/Q/M arrive!
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const int k0 = warp * 32 + nt * 8 + tg * 2;
@@ -1115,7 +1131,10 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_state_scan_kernel(
             sD_T[v0 + 0][j1] = __float2bfloat16_rn(u1.x - d2);
             sD_T[v0 + 1][j1] = __float2bfloat16_rn(u1.y - d3);
         }
-        __syncthreads();  // publishes sD_T; sK_T stays in flight!
+        __syncthreads();  // publishes sD_T AND retires all sW/sU readers!
+
+        // Pre-issue next chunk's sW (12 KiB) + sU (1.5 KiB) while O and S update run!
+        if (has_next) issue_wu(hc + 1);
 
         // 4. O = (Q_scaled @ S^T + M @ D) * kQScale -> store BF16 core_out!
         if (warp < 2) {
@@ -1138,11 +1157,16 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_state_scan_kernel(
             }
         }
 
-        // 5. Wait for sK_T, then update S_reg = decay_end * S_reg + sD_T @ sK_T^T IN REGISTERS!
-        gdp_cp_async_wait<0>();
+        // 5. Wait ONLY for sK_T (leaving next-chunk sW/sU in flight!) and retire sQ/sM/sS readers!
+        if (has_next) gdp_cp_async_wait<1>();
+        else          gdp_cp_async_wait<0>();
         __syncthreads();
 
-        const float decay_end = ws.G_end[hc];
+        // Pre-issue next chunk's sQ (4 KiB) + sM (1.5 KiB) while S_reg update runs!
+        if (has_next) issue_qm(hc + 1);
+
+        // 6. Update S_reg = decay_end * S_reg + sD_T @ sK_T^T IN REGISTERS!
+        //    (Does not touch sS, so next iter's step 1 can overwrite sS without another barrier!)
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             S_reg[nt][0] *= decay_end;
@@ -1152,7 +1176,6 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_state_scan_kernel(
             warp_gemm_nt_bf16_pad48(&sD_T[0][0], &sK_T[warp * 32 + nt * 8][0], kGdpChunkL,
                                     S_reg[nt][0], S_reg[nt][1], S_reg[nt][2], S_reg[nt][3], gid, tg);
         }
-        __syncthreads();
     }
 
     if (state_out != nullptr) {
@@ -1327,16 +1350,16 @@ __global__ __launch_bounds__(32) void gdp_fold_recurrent_kernel(
 #pragma unroll
         for (int j = 0; j < 32; ++j) S_reg[j] *= decay;
 
+        const float4* s_qk4 = reinterpret_cast<const float4*>(s_qk);
 #pragma unroll
         for (int u = 0; u < kNH; ++u) {
             load_norm_vec128_warp(k_p + u * kDKey, s_qk, lane);
             const float v_val = __bfloat162float(v_p[u * kDVal + v_row]);
-            const float4* kp4 = reinterpret_cast<const float4*>(s_qk + k_lane * 32);
             float4 kv[8];
             float dot = 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                kv[i] = kp4[i];
+                kv[i] = s_qk4[gdp_qk_vec_idx(k_lane * 8 + i)];
                 dot   = fmaf(S_reg[i * 4 + 0], kv[i].x, dot);
                 dot   = fmaf(S_reg[i * 4 + 1], kv[i].y, dot);
                 dot   = fmaf(S_reg[i * 4 + 2], kv[i].z, dot);
@@ -1618,14 +1641,32 @@ void gdp_recurrent_prefill(const __nv_bfloat16* conv_out, const float* g, const 
                            void* workspace, std::size_t workspace_bytes) {
     if (T <= 0) return;
     const std::int32_t H = gdp_dims::heads(tp);
-    const std::size_t need = gdp_chunk_workspace_bytes(T, H);
+    // Panelize into <= 512-token L2-resident WY slabs (~13.3 MiB at TP=2, fitting inside GB10's
+    // 24 MiB L2 instead of spilling 53.3 MiB x 32 layers = 3.57 GB to DRAM!) while carrying FP32
+    // state_out strictly in sequence.
+#ifdef CHONKENGINE_GB10
+    constexpr std::int32_t kPanelT = 512;
+    const std::int32_t panel_t     = (state_out != nullptr && T > kPanelT) ? kPanelT : T;
+#else
+    const std::int32_t panel_t     = T;
+#endif
+    const std::size_t need         = gdp_chunk_workspace_bytes(panel_t, H);
     if (T >= 32 && workspace != nullptr && workspace_bytes >= need) {
-        const std::int32_t nc = div_up(T, kGdpChunkT);
-        auto ws               = make_gdp_chunk_workspace(workspace, T, H);
-        gdp_chunk_wy_prep_kernel<<<dim3(static_cast<unsigned int>(nc), static_cast<unsigned int>(H)),
-                                   128, 0, stream>>>(conv_out, g, beta, T, H, nc, ws);
-        gdp_chunk_state_scan_kernel<<<static_cast<unsigned int>(H * kGdpChunkVBlks), 128, 0, stream>>>(
-            ws, state_in, state_out, core_out, T, H, nc);
+        const std::int32_t C     = gdp_dims::conv_channels(tp);
+        const std::int32_t out_d = H * kDVal;
+        for (std::int32_t t_off = 0; t_off < T; t_off += panel_t) {
+            const std::int32_t cur_t = std::min(panel_t, T - t_off);
+            const std::int32_t nc    = div_up(cur_t, kGdpChunkT);
+            auto ws                  = make_gdp_chunk_workspace(workspace, cur_t, H);
+            const float* p_in        = (t_off == 0) ? state_in : state_out;
+            gdp_chunk_wy_prep_kernel<<<dim3(static_cast<unsigned int>(nc), static_cast<unsigned int>(H)),
+                                       128, 0, stream>>>(
+                conv_out + static_cast<std::int64_t>(t_off) * C,
+                g + static_cast<std::int64_t>(t_off) * H,
+                beta + static_cast<std::int64_t>(t_off) * (H * kNH), cur_t, H, nc, ws);
+            gdp_chunk_state_scan_kernel<<<static_cast<unsigned int>(H * kGdpChunkVBlks), 128, 0, stream>>>(
+                ws, p_in, state_out, core_out + static_cast<std::int64_t>(t_off) * out_d, cur_t, H, nc);
+        }
     } else {
         gdp_recurrent_prefill_kernel<<<static_cast<unsigned int>(H * kGdpVBlocks), 32, 0, stream>>>(
             conv_out, g, beta, state_in, state_out, core_out, T, H);
@@ -1669,7 +1710,7 @@ void gdp_recurrent_prefill_packed(const __nv_bfloat16* conv_out, const float* g,
     for (int i = 0; i < table.num_seqs; ++i) {
         const auto& d = table.seqs[i];
         if (d.length >= 32 && workspace != nullptr &&
-            workspace_bytes >= gdp_chunk_workspace_bytes(d.length, H)) {
+            workspace_bytes >= gdp_chunk_workspace_bytes(std::min<std::int32_t>(d.length, 512), H)) {
             any_chunked = true;
             break;
         }

@@ -315,10 +315,15 @@ struct alignas(16) Scores {
 };
 
 struct Tile {
-    Stripe k[kWarps], v[kWarps];
+    Stripe v[kWarps];
     Scores scores[2];
 };
-static_assert(sizeof(Tile) * 2 == 40 * 1024);
+
+struct Shared {
+    Stripe k[kWarps];
+    Tile tiles[2];
+};
+static_assert(sizeof(Shared) == 32 * 1024);
 
 struct Page {
     int offset, pp;
@@ -396,17 +401,17 @@ struct Pending {
         }
     }
 
-    __device__ __forceinline__ void stage(Tile& tile, int warp, int lane) const {
+    __device__ __forceinline__ void stage(Stripe& keys, Stripe& values, int lane) const {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int key = i * 4 + lane / 8;
             const int col = lane & 7;
             if constexpr (Fp8) {
-                tile.k[warp].at(key, col) = expand_fp8(k[i]);
-                tile.v[warp].at(key, col) = expand_fp8(v[i]);
+                keys.at(key, col)   = expand_fp8(k[i]);
+                values.at(key, col) = expand_fp8(v[i]);
             } else {
-                tile.k[warp].at(key, col) = k[i];
-                tile.v[warp].at(key, col) = v[i];
+                keys.at(key, col)   = k[i];
+                values.at(key, col) = v[i];
             }
         }
     }
@@ -430,12 +435,13 @@ struct Query {
 // K[16,64] @ Q[8,64]^T uses all 16 MMA rows even for a single TP=2 query.
 // Each lane stores two heads for keys r and r+8.
 template <int Groups>
-__device__ __forceinline__ void score(Tile& tile, const Query (&q)[Groups], int warp, int lane) {
+__device__ __forceinline__ void score(Stripe& keys, Tile& tile, const Query (&q)[Groups],
+                                      int warp, int lane) {
     float dot[Groups][4]{};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         unsigned a0, a1, a2, a3;
-        const auto addr = smem_addr(&tile.k[warp].at(lane & 15, 2 * i + lane / 16));
+        const auto addr = smem_addr(&keys.at(lane & 15, 2 * i + lane / 16));
         ldmatrix_x4(a0, a1, a2, a3, addr);
 #pragma unroll
         for (int g = 0; g < Groups; ++g) {
@@ -526,7 +532,7 @@ struct Output {
 };
 
 template <int Groups, bool Fp8>
-__device__ __forceinline__ void attend(Tile (&tiles)[2], const DsaKvCache& cache,
+__device__ __forceinline__ void attend(Shared& smem, const DsaKvCache& cache,
                                        const __nv_bfloat16* qkv, int group_stride,
                                        const KeyList& keys, int n0, int n1, __nv_bfloat16* out) {
     const int warp = threadIdx.x / 32;
@@ -543,11 +549,12 @@ __device__ __forceinline__ void attend(Tile (&tiles)[2], const DsaKvCache& cache
     pending.fetch(cache, first_page.slot(cache.num_pages), warp, lane);
 #pragma unroll
     for (int g = 0; g < Groups; ++g) q[g].load(qkv + g * group_stride, warp, lane);
-    pending.stage(tiles[0], warp, lane);
+    Stripe& k = smem.k[warp];
+    pending.stage(k, smem.tiles[0].v[warp], lane);
     int bank = 0;
 
     for (int first = 0; first < keys.count; first += kKeys) {
-        Tile& tile = tiles[bank];
+        Tile& tile = smem.tiles[bank];
         const unsigned valid = pending.valid;
         const Scale current = pending.scale;
         const bool more = first + kKeys < keys.count;
@@ -558,9 +565,9 @@ __device__ __forceinline__ void attend(Tile (&tiles)[2], const DsaKvCache& cache
             pos = keys.position(first + 3 * kKeys, lane);
         }
         __syncwarp();
-        score(tile, q, warp, lane);
-        // All four stripes contribute to each dot. Alternating score buffers
-        // also lets this barrier retire the previous tile's readers.
+        score(k, tile, q, warp, lane);
+        // Publish all four score stripes and retire every K read before
+        // staging the next tile. V and cross-warp scores still alternate.
         __syncthreads();
 
         Scale scale[4]{};
@@ -583,7 +590,7 @@ __device__ __forceinline__ void attend(Tile (&tiles)[2], const DsaKvCache& cache
         }
 
         bank ^= 1;
-        if (more) pending.stage(tiles[bank], warp, lane);
+        if (more) pending.stage(k, smem.tiles[bank].v[warp], lane);
 #pragma unroll
         for (int j = 0; j < 8; j += 2) {
             unsigned b0, b1, b2, b3;
@@ -603,7 +610,7 @@ __device__ __forceinline__ void attend(Tile (&tiles)[2], const DsaKvCache& cache
 }  // namespace prefill
 
 template <bool Fp8>
-__global__ __launch_bounds__(128) void dsa_attention_prefill_kernel(
+__global__ __launch_bounds__(128, 3) void dsa_attention_prefill_kernel(
     DsaKvCache cache, const __nv_bfloat16* __restrict__ qkv, int q_heads,
     const int* __restrict__ positions, const int* __restrict__ selected,
     const int* __restrict__ counts, const int* __restrict__ block_tables,
@@ -649,12 +656,12 @@ __global__ __launch_bounds__(128) void dsa_attention_prefill_kernel(
     const prefill::KeyList keys{ids, table, max(n, neighbor), max(count, neighbor)};
     const int ld = (q_heads + 2) * kD;
     const auto* q = pdl_coherent(qkv) + static_cast<std::int64_t>(t) * ld;
-    __shared__ prefill::Tile tiles[2];
+    __shared__ prefill::Shared smem;
     if (q_heads == 16 || neighbor) {
-        prefill::attend<2, Fp8>(tiles, cache, q, neighbor ? ld : 8 * kD, keys,
+        prefill::attend<2, Fp8>(smem, cache, q, neighbor ? ld : 8 * kD, keys,
                                 count, neighbor ? neighbor : count, dst);
     } else {
-        prefill::attend<1, Fp8>(tiles, cache, q, 0, keys, count, 0, dst);
+        prefill::attend<1, Fp8>(smem, cache, q, 0, keys, count, 0, dst);
     }
 }
 

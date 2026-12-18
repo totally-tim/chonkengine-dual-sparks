@@ -210,6 +210,18 @@ void launch_tp2_allreduce_wide_res(cudaStream_t stream,
                                    const WideResReadSpec& r2 = {},
                                    __nv_bfloat16* y_lat_out = nullptr);
 
+// Fused 3-stream WideRes write + dual read + RMSNorm + optional y_lat reduction for a slot whose
+// TX/RX ranges have ALREADY been exchanged via launch_tp2_signal_stripes_range + wait_stripe.
+void launch_tp2_wide_res_reduce_ready(cudaStream_t stream,
+                                      const DeviceCommHandle& handle,
+                                      std::uint32_t slot,
+                                      __nv_bfloat16* X,
+                                      std::int32_t T,
+                                      const WideResWriteSpec& write_spec,
+                                      const WideResReadSpec& r1,
+                                      const WideResReadSpec& r2 = {},
+                                      __nv_bfloat16* y_lat_out = nullptr);
+
 // TP=2 only. Reduce [T][3072] to BF16 residual and normalize it with one or two
 // weights. Both MTP launches accept the slot's TX base or an input outside
 // the slot. Weights and outputs must be 16-byte aligned. The residual and

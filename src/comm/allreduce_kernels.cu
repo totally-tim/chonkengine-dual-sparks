@@ -2651,4 +2651,49 @@ void launch_tp2_allreduce_wide_res(cudaStream_t stream,
     }
 }
 
+void launch_tp2_wide_res_reduce_ready(cudaStream_t stream,
+                                      const DeviceCommHandle& handle,
+                                      std::uint32_t slot,
+                                      __nv_bfloat16* X,
+                                      std::int32_t T,
+                                      const WideResWriteSpec& write_spec,
+                                      const WideResReadSpec& r1,
+                                      const WideResReadSpec& r2,
+                                      __nv_bfloat16* y_lat_out) {
+    if (T <= 0) { return; }
+    if (handle.world_size <= 1) {
+        throw std::logic_error("launch_tp2_wide_res_reduce_ready requires TP=2");
+    }
+    WideResReadSpec eff_r1 = r1;
+    WideResReadSpec eff_r2 = r2;
+    if (eff_r1.read_logit == nullptr && eff_r2.read_logit != nullptr) {
+        eff_r1 = eff_r2;
+        eff_r2 = {};
+    }
+    const bool do_r1                = (eff_r1.read_logit != nullptr);
+    const bool do_r2                = (eff_r2.read_logit != nullptr);
+    const bool has_y_lat            = (y_lat_out != nullptr);
+    const std::size_t elems_per_tok = has_y_lat ? (kWrHidden + kWrLatent) : kWrHidden;
+    const std::size_t bytes =
+        collective_bytes(static_cast<std::size_t>(T), elems_per_tok * sizeof(__nv_bfloat16));
+    validate_launch(handle, slot, bytes, X);
+    const auto* tx = handle.tx_buf_as<const __nv_bfloat16>(slot);
+    const auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot);
+
+    auto run = [&]<bool R1, bool R2, bool YLat>() {
+        tp2_wide_res_reduce_kernel<true, false, R1, R2, YLat>
+            <<<static_cast<unsigned int>(T), kWrThreads, 0, stream>>>(
+                tx, rx, X, T, write_spec, eff_r1, eff_r2, y_lat_out);
+    };
+    if (has_y_lat) {
+        if (do_r1 && do_r2) run.template operator()<true, true, true>();
+        else if (do_r1)     run.template operator()<true, false, true>();
+        else                run.template operator()<false, false, true>();
+    } else {
+        if (do_r1 && do_r2) run.template operator()<true, true, false>();
+        else if (do_r1)     run.template operator()<true, false, false>();
+        else                run.template operator()<false, false, false>();
+    }
+}
+
 } // namespace chonkengine::comm

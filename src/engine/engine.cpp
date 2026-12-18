@@ -145,6 +145,7 @@ enum class TpCmd : std::uint32_t {
     PrefillPacked = 8,
     DraftAfterPrefill = 9,
     DecodeStep = 10,
+    DraftAfterPrefillBatch = 11,
 };
 
 struct BinWriter {
@@ -1351,6 +1352,8 @@ private:
 
         std::vector<cache::PrefillChunkResult> results(K);
         std::vector<std::pair<std::uint64_t, FinishReason>> to_finish;
+        std::vector<model::BatchStepRunner::PrefillDraftItem> draft_items;
+        draft_items.reserve(K);
         for (std::size_t i = 0; i < K; ++i) {
             const auto& item = items[i];
             auto& req        = *req_ptrs[i];
@@ -1380,24 +1383,32 @@ private:
                 const int32_t auto_cap = (K >= 3) ? 1 : ((preqs[i].sampling.temperature > 0.0f) ? 2 : 3);
                 m_dep = (m_dep > 0) ? std::min(m_dep, auto_cap) : auto_cap;
             }
-            if (options_.tp_size == 2) {
-                BinWriter w;
-                w.put(item.active_slot);
-                w.put(first_tokens[i]);
-                w.put(end_len);
-                w.put(preqs[i].sampling);
-                w.put(req.sampling.seed);
-                w.put(static_cast<std::uint8_t>(want_mtp ? 1 : 0));
-                w.put(m_dep);
-                send_frame(rt_->comm(), TpCmd::DraftAfterPrefill, w);
-            }
-            runner_->draft_after_prefill(item.active_slot, first_tokens[i], end_len,
-                                         preqs[i].sampling, req.sampling.seed, want_mtp, m_dep);
+            draft_items.push_back(model::BatchStepRunner::PrefillDraftItem{
+                item.active_slot, first_tokens[i], end_len, preqs[i].sampling, req.sampling.seed,
+                want_mtp, m_dep});
 
             results[i].first_generated_token = first_tokens[i];
             results[i].finished              = finished;
             results[i].finish_reason         = reason;
             if (finished) to_finish.emplace_back(item.request_id, reason);
+        }
+
+        if (!draft_items.empty()) {
+            if (options_.tp_size == 2) {
+                BinWriter w;
+                w.put(static_cast<std::uint32_t>(draft_items.size()));
+                for (const auto& di : draft_items) {
+                    w.put(di.active_slot);
+                    w.put(di.first_token);
+                    w.put(di.prompt_len);
+                    w.put(di.sampling);
+                    w.put(di.seed);
+                    w.put(static_cast<std::uint8_t>(di.enable_mtp ? 1 : 0));
+                    w.put(di.max_drafts);
+                }
+                send_frame(rt_->comm(), TpCmd::DraftAfterPrefillBatch, w);
+            }
+            runner_->draft_after_prefill_batch(draft_items);
         }
 
         scheduler_->finish_prefill_batch(results);
@@ -1772,6 +1783,21 @@ private:
                 const auto m_dep      = rd.get<int32_t>();
                 runner_->draft_after_prefill(slot, first_tok, prompt_len, scfg, seed, want_mtp,
                                              m_dep);
+                break;
+            }
+            case TpCmd::DraftAfterPrefillBatch: {
+                const auto count = rd.get<std::uint32_t>();
+                std::vector<model::BatchStepRunner::PrefillDraftItem> items(count);
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    items[i].active_slot = rd.get<int32_t>();
+                    items[i].first_token = rd.get<int32_t>();
+                    items[i].prompt_len  = rd.get<int32_t>();
+                    items[i].sampling    = rd.get<kernels::SamplingConfig>();
+                    items[i].seed        = rd.get<std::uint64_t>();
+                    items[i].enable_mtp  = rd.get<std::uint8_t>() != 0;
+                    items[i].max_drafts  = rd.get<int32_t>();
+                }
+                runner_->draft_after_prefill_batch(items);
                 break;
             }
             case TpCmd::DecodeStep: {
