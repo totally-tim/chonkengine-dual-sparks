@@ -177,4 +177,37 @@ void launch_tp2_sum_gr_write_stripe(cudaStream_t stream,
                                     float* X,
                                     const StripeWaitParams* wait = nullptr);
 
+struct WideResReadSpec {
+    const float* read_logit  = nullptr;  // [3] (if null, this read is skipped)
+    const float* norm_w      = nullptr;  // [3072]
+    __nv_bfloat16* out_bf16  = nullptr;  // [T][3072]
+    std::uint8_t* out_q      = nullptr;  // optional [T][3072] E4M3FN
+    std::uint8_t* out_s      = nullptr;  // optional [T][96] UE8M0
+    float eps                = 1e-5f;
+};
+
+struct WideResWriteSpec {
+    const float* write_logit     = nullptr;  // [3]
+    const float* retention_logit = nullptr;  // [3]
+    float max_forget             = 0.5f;
+};
+
+// Fused TP=2 BF16 AllReduce + 3-stream WideRes write + 1-or-2 reads + RMSNorm (+ optional MXFP8 quant).
+// Payload in partial_in / slot TX buffer is:
+//   - When y_lat_out == nullptr: T * 3072 BF16 elements (mixer or FFN partial).
+//   - When y_lat_out != nullptr: packed [T * 3072 mixer | T * 768 y_lat] = T * 3840 BF16 elements,
+//     writing the reduced [T * 768] BF16 vector into y_lat_out!
+// Zero-copy TX when partial_in == handle.tx_buf(slot).
+// 100% CUDA-Graph-native. Supports both TP=2 and world_size <= 1.
+void launch_tp2_allreduce_wide_res(cudaStream_t stream,
+                                   const DeviceCommHandle& handle,
+                                   std::uint32_t slot,
+                                   const __nv_bfloat16* partial_in,
+                                   __nv_bfloat16* X,
+                                   std::int32_t T,
+                                   const WideResWriteSpec& write_spec,
+                                   const WideResReadSpec& r1,
+                                   const WideResReadSpec& r2 = {},
+                                   __nv_bfloat16* y_lat_out = nullptr);
+
 } // namespace chonkengine::comm
