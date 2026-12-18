@@ -16,6 +16,9 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#if defined(__linux__)
+#    include <malloc.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <stop_token>
@@ -54,6 +57,12 @@ std::jthread bound_rank_teardown() {
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(__linux__)
+    // Cap glibc secondary arenas and route >=128 KiB JSON/token buffers through mmap/munmap so
+    // multi-MB HTTP requests across worker threads return memory to the OS immediately.
+    (void)::mallopt(M_ARENA_MAX, 4);
+    (void)::mallopt(M_MMAP_THRESHOLD, 131072);
+#endif
     chonkengine::serve::ServeOptions options;
     try {
         options = chonkengine::serve::parse_serve_options(argc, argv);
