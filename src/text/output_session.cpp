@@ -316,8 +316,8 @@ public:
           preserve_special(preserve_specials(output)),
           require_tool_call(output.require_tool_call),
           split_reasoning(starts_in_reasoning && !output.raw),
-          parse_tools(!output.raw && tool_call_output_ != nullptr),
-          tool_call_output(output.raw ? nullptr : tool_call_output_,
+          parse_tools(!output.raw && output.parse_tool_calls && tool_call_output_ != nullptr),
+          tool_call_output(parse_tools ? tool_call_output_ : nullptr,
                            output.tool_name_max_length) {
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
