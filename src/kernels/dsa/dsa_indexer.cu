@@ -368,6 +368,174 @@ __global__ __launch_bounds__(256) void dsa_indexer_score_tiled_kernel(
     }
 }
 
+// -----------------------------------------------------------------------------
+// 2B. Blackwell FP8 Tensor Core Indexer Scorer (B == 1, chunk >= 16):
+//     64 queries x 64 keys (1 physical page) per CTA (256 threads = 4x2 warps).
+//     Uses mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 across all 4 heads
+//     with zero-bank-conflict XOR-swizzled SMEM -> 8x less K DRAM reads + ~10x compute!
+// -----------------------------------------------------------------------------
+constexpr int kMmaQueryTile = 64;
+
+__device__ __forceinline__ int idx_swiz128(int row, int byte_col) {
+    return byte_col ^ ((row & 7) << 4);
+}
+
+__global__ __launch_bounds__(256, 2) void dsa_indexer_score_mma_kernel(
+    const std::uint8_t* __restrict__ q_fp8, const float* __restrict__ w_eff,
+    DsaIndexerCache cache, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ block_table, int row_base, int chunk,
+    float* __restrict__ scores_out, int score_stride) {
+    const int page     = static_cast<int>(blockIdx.x);
+    const int key_base = page * kDsaPageTokens;
+    const int local_t  = static_cast<int>(blockIdx.y) * kMmaQueryTile;
+    const int rows     = min(kMmaQueryTile, chunk - local_t);
+    const int t0       = row_base + local_t;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;   // 0..7
+    const int lane = tid & 31;   // 0..31
+
+    __shared__ int s_n[kMmaQueryTile];
+    __shared__ int s_max_n;
+    if (tid == 0) s_max_n = 0;
+    if (tid < kMmaQueryTile) {
+        const int n = (tid < rows) ? (positions[t0 + tid] + 1) : 0;
+        s_n[tid]    = n;
+        if (n > kTopK) atomicMax(&s_max_n, n);
+    }
+    __syncthreads();
+    const int max_n = s_max_n;
+    if (max_n <= kTopK || key_base >= max_n) return;
+
+    const int pp = block_table ? block_table[page] : page;
+    const std::int64_t slot_base = static_cast<std::int64_t>(pp) * kDsaPageTokens;
+
+    __shared__ alignas(16) std::uint8_t sK[kDsaPageTokens][kIdxD];
+    __shared__ alignas(16) std::uint8_t sQ[kMmaQueryTile][kIdxD];
+    __shared__ float sK_scale[kDsaPageTokens];
+    __shared__ float sW[kMmaQueryTile][kIdxH];
+
+    // Load 64 keys x 128 E4M3 = 8 KiB = 512 uint4s (2 uint4s/thread) + 64 k_scales + 64x4 w_eff!
+#pragma unroll
+    for (int i = tid; i < kDsaPageTokens * 8; i += 256) {
+        const int kr = i >> 3;
+        const int kc = (i & 7) * 16;
+        const uint4 v = (key_base + kr < max_n)
+                            ? *reinterpret_cast<const uint4*>(
+                                  cache.k_fp8 + (slot_base + kr) * kIdxD + kc)
+                            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&sK[kr][idx_swiz128(kr, kc)]) = v;
+    }
+    if (tid < kDsaPageTokens) {
+        sK_scale[tid] = (key_base + tid < max_n) ? cache.k_scale[slot_base + tid] : 0.0f;
+    }
+    if (tid < kMmaQueryTile * kIdxH) {
+        const int qr = tid >> 2;
+        const int h  = tid & 3;
+        sW[qr][h]    = (qr < rows) ? w_eff[static_cast<std::int64_t>(t0 + qr) * kIdxH + h] : 0.0f;
+    }
+
+    // 4 M-warps (16 queries/warp) x 2 N-warps (32 keys = 4 N-tiles of 8/warp).
+    const int warp_m   = warp >> 1;  // 0..3
+    const int warp_n   = warp & 1;   // 0..1
+    const int group_id = lane >> 2;  // 0..7
+    const int thr_in_g = lane & 3;   // 0..3
+    const int qr0      = warp_m * 16 + group_id;
+    const int qr1      = qr0 + 8;
+
+    float score[4][4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) score[nt][c] = 0.0f;
+    }
+
+#pragma unroll
+    for (int h = 0; h < kIdxH; ++h) {
+        // Load Q_h[64][128] E4M3 (512 uint4s -> 2/thread) from L2-resident q_fp8!
+#pragma unroll
+        for (int i = tid; i < kMmaQueryTile * 8; i += 256) {
+            const int qr  = i >> 3;
+            const int qc  = (i & 7) * 16;
+            const uint4 v = (qr < rows && s_n[qr] > kTopK)
+                                ? *reinterpret_cast<const uint4*>(
+                                      q_fp8 + (static_cast<std::int64_t>(t0 + qr) * kIdxH + h) * kIdxD + qc)
+                                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sQ[qr][idx_swiz128(qr, qc)]) = v;
+        }
+        __syncthreads();
+
+        const float wh0 = sW[qr0][h];
+        const float wh1 = sW[qr1][h];
+
+        float dot[4][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) dot[nt][c] = 0.0f;
+        }
+
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_sub = ks * 32;
+            const int c0    = k_sub + thr_in_g * 4;
+            const int c1    = k_sub + 16 + thr_in_g * 4;
+            const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(&sQ[qr0][idx_swiz128(qr0, c0)]);
+            const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(&sQ[qr1][idx_swiz128(qr1, c0)]);
+            const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(&sQ[qr0][idx_swiz128(qr0, c1)]);
+            const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(&sQ[qr1][idx_swiz128(qr1, c1)]);
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int kr           = warp_n * 32 + nt * 8 + group_id;
+                const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(&sK[kr][idx_swiz128(kr, c0)]);
+                const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(&sK[kr][idx_swiz128(kr, c1)]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(dot[nt][0]), "+f"(dot[nt][1]), "+f"(dot[nt][2]), "+f"(dot[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            if (dot[nt][0] > 0.0f) score[nt][0] = fmaf(wh0, dot[nt][0], score[nt][0]);
+            if (dot[nt][1] > 0.0f) score[nt][1] = fmaf(wh0, dot[nt][1], score[nt][1]);
+            if (dot[nt][2] > 0.0f) score[nt][2] = fmaf(wh1, dot[nt][2], score[nt][2]);
+            if (dot[nt][3] > 0.0f) score[nt][3] = fmaf(wh1, dot[nt][3], score[nt][3]);
+        }
+        if (h + 1 < kIdxH) __syncthreads();
+    }
+
+    const int n0 = (qr0 < rows) ? s_n[qr0] : 0;
+    const int n1 = (qr1 < rows) ? s_n[qr1] : 0;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int kc0 = warp_n * 32 + nt * 8 + thr_in_g * 2;
+        const int kc1 = kc0 + 1;
+        const int kp0 = key_base + kc0;
+        const int kp1 = key_base + kc1;
+        const float ks0 = sK_scale[kc0];
+        const float ks1 = sK_scale[kc1];
+        if (n0 > kTopK) {
+            float* dst0 = scores_out + static_cast<std::int64_t>(local_t + qr0) * score_stride + kp0;
+            if (kp1 < n0) {
+                *reinterpret_cast<float2*>(dst0) = make_float2(score[nt][0] * ks0, score[nt][1] * ks1);
+            } else if (kp0 < n0) {
+                dst0[0] = score[nt][0] * ks0;
+            }
+        }
+        if (n1 > kTopK) {
+            float* dst1 = scores_out + static_cast<std::int64_t>(local_t + qr1) * score_stride + kp0;
+            if (kp1 < n1) {
+                *reinterpret_cast<float2*>(dst1) = make_float2(score[nt][2] * ks0, score[nt][3] * ks1);
+            } else if (kp0 < n1) {
+                dst1[0] = score[nt][2] * ks0;
+            }
+        }
+    }
+}
+
 // Each warp owns one contiguous range for all four digits and the final scatter.
 // The same private histograms give us both the cutoff and per-range output counts.
 __global__ __launch_bounds__(256) void dsa_indexer_radix_topk_kernel(
@@ -573,7 +741,11 @@ void dsa_indexer_score_topk_batched(const std::uint8_t* q_fp8, const float* w_ef
     for (int base = 0; base < T;) {
         const int chunk = std::min(capacity, T - base);
         if (max_keys > kTopK) {
-            if (chunk >= 4) {
+            if (B == 1 && chunk >= 16) {
+                const dim3 grid(pages, div_up(chunk, kMmaQueryTile));
+                dsa_indexer_score_mma_kernel<<<grid, 256, 0, stream>>>(
+                    q_fp8, w_eff, cache, positions, block_tables, base, chunk, scores, stride);
+            } else if (chunk >= 4) {
                 const dim3 grid(pages, div_up(chunk, kQueryTile));
                 dsa_indexer_score_tiled_kernel<<<grid, 256, 0, stream>>>(
                     q_fp8, w_eff, cache, positions, block_tables, max_pages_per_seq, T_per_seq,

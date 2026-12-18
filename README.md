@@ -10,11 +10,11 @@ Based on [`qwengine-dual-sparks`](https://github.com/totally-tim/qwengine-dual-s
 
 - **40-block / 72-sublayer hybrid trunk**:
   - **3-stream BF16 Wide Residual** (`num_residuals = 3`, `dim = 3072`, `max_forget = 0.1`) with fused TP=2 RoCEv2 `AllReduce + WideRes write + dual-branch read + RMSNorm + optional MXFP8 pre-quantization` across all 76 trunk collective boundaries (overlapping `X` and `norm_w` preloads with RDMA RTT for `T <= 8`).
-  - **32 Gated DeltaProduct (GDP) linear attention layers** (`24` Q/K/V heads, `k_dim = 128`, `v_dim = 64`, `num_householder = 3`, causal `conv1d` width 4, Mamba2 `RMSNorm(x * silu(z))`) with 96-CTA single-warp zero-barrier register-resident FP32 state `S[64][128]` (bit-exact across prefill, decode, verify, and fold) and BF16 radix checkpoints (`6.94 MiB/slot/rank` at TP=2, preserving each slot's last hidden vector for MTP cache hits).
-  - **8 NoPE Sparse MQA (DSA) attention layers** (`16` Q heads, `1` KV head, `head_dim = 256`, `top_k = 2048`) with an 8-query tiled FP8 Lightning Indexer + 256-thread ballot radix top-K, 4-key double-buffered attention, and paged `fp8_ds_mla` KV cache (`528 B/tok/layer`, about 6.75 GB for a full 1,048,576-token context across 8 trunk layers plus 1 MTP layer).
+  - **32 Gated DeltaProduct (GDP) linear attention layers** (`24` Q/K/V heads, `k_dim = 128`, `v_dim = 64`, `num_householder = 3`, causal `conv1d` width 4, Mamba2 `RMSNorm(x * silu(z))`) with 2D-parallel `conv1d` + 2-stage chunked WY BF16 Tensor Core prefill (`m16n8k16` for `T >= 32`), 96-CTA single-warp zero-barrier register-resident FP32 state `S[64][128]` for decode, verify, and fold, and BF16 radix checkpoints (`6.94 MiB/slot/rank` at TP=2, preserving each slot's last hidden vector for MTP cache hits).
+  - **8 NoPE Sparse MQA (DSA) attention layers** (`16` Q heads, `1` KV head, `head_dim = 256`, `top_k = 2048`) with a 64x64 FP8 Tensor Core Lightning Indexer (`m16n8k32` for prefill) + 256-thread ballot radix top-K, double-buffered BF16 Tensor Core prefill attention (with dense TP=2 query pairing, pipelined sparse gathers, and two-part BF16 probability residuals), 4-key double-buffered split-K decode attention, and paged `fp8_ds_mla` KV cache (`528 B/tok/layer`, about 6.75 GB for a full 1,048,576-token context across 8 trunk layers plus 1 MTP layer).
   - **28 Shortcut Latent MXFP4 MoE layers** (`512` routed experts, `top_k = 10`, `latent = 768`, `inter = 4096`, sharded to `2048/rank` at TP=2, `routed_scale = 3.16`, Clamped Squared-ReLU) and **4 Dense Clamped Squared-ReLU FFNs**.
-  - **Blackwell `sm_120a`/`sm_121a` microscaling Tensor Cores**: double-buffered `mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{e4m3.e4m3,e4m3.e2m1}.f32.ue8m0` for OCP MXFP8 dense GEMM (`BM=16/32` verify and `BM=64, BN=128` prefill) and W4A8 MXFP4 expert-grouped MoE prefill (`TileM=64, TileN=128` with union-reused SMEM and parallel tile scan), plus branchless singleton-fast-path MoE decode (`T <= 24`) and coalesced 512B-burst MXFP8 decode GEMV.
-  - **Packed Shortcut-MoE + Mixer RoCEv2 AllReduce**: combines the `3072`-element mixer partial and `768`-element MoE latent partial into one `3840`-element fused RDMA AllReduce across all 28 MoE blocks and MTP, removing 29 RDMA barriers per step and overlapping routed MoE with mixer work on `aux_stream` for `T <= 16`.
+  - **Blackwell `sm_120a`/`sm_121a` microscaling Tensor Cores**: 2/3-stage `cp.async` XOR-swizzled `mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{e4m3.e4m3,e4m3.e2m1}.f32.ue8m0` for OCP MXFP8 dense GEMM (`BM=16/32` verify, `BM=64/128, BN=128` GroupN=4 L2-swizzled prefill) and W4A8 MXFP4 expert-grouped MoE prefill (`TileM=64, TileN=128` with union-reused SMEM and parallel tile scan), plus packed-HFMA2 FP16-activation MoE decode (`T <= 24`, zero-stack routing, `<= 64` regs/thread) and PDL-preloaded pipelined MXFP8 decode GEMV.
+  - **Packed Shortcut-MoE + Mixer RoCEv2 AllReduce**: combines the `3072`-element mixer partial and `768`-element MoE latent partial into one `3840`-element fused RDMA AllReduce across all 28 MoE blocks and MTP (with fused TP=2 `AllReduce + RMSNorm / AddRMSNorm` across MTP boundaries and GB10 `head_verify_topk`), removing 29 RDMA barriers per step and overlapping routed MoE with mixer work on `aux_stream` for `T <= 16`.
 - **Built-in 3-token MTP and prompt lookup**: CUDA-graphed 1 to 3 depth MTP drafting for both single-user (`B=1`) and batched (`B=2..32`) decoding (`mtp_layers.0`, BF16 KV cache) with exact greedy and lossless rejection-sampling verification (`temperature > 0`, `top_p`, `min_p = 0.005`), plus n-gram prompt lookup.
 - **30-layer Pixtral Vision Encoder**: CUDA ViT (`2048` hidden, `16` heads, `6144` SwiGLU, interleaved complex 2D RoPE, channel-major 2x2 patch merger, GeLU-tanh projector), TP=2 sharded (`~1.67 GB/rank`), ~24 ms encode time on 224x224 images.
 - **Tekken v15 and Mistral v15 wire protocol**: BPE tokenizer verified against `mistral-common==2.0.0rc1`, `[SYSTEM_PROMPT]` / `[AVAILABLE_TOOLS]` / `[MODEL_SETTINGS]` / `[INST]` / `[THINK]`..`[/THINK]` / `[TOOL_CALLS]..[ARGS]` formatting, `reasoning_effort` (`low`, `high`, `max`), forced `tool_choice`, and thinking-safe `json_schema` and `json_object` logit bitmasking.
@@ -44,18 +44,20 @@ Measured isolated on two NVIDIA DGX Sparks (`sm_121a`, 121 GiB unified memory ea
 
 | Workload (`chonkengine-serve`, default config) | Wall throughput | Pure decode / prefill | Notes |
 |---|---:|---:|---|
-| `B=1`, `t=1.0, min_p=0.005` (320 toks) | **87.2 tok/s** | **89.4 tok/s** | 2.08 tok/round (53.9% MTP accept) |
-| `B=4`, `t=1.0, min_p=0.005` (1,280 toks) | **179.3 tok/s** (44.8/user) | **186.5 tok/s** | 1.60 tok/round (59.4% MTP accept) |
-| `B=8`, `t=1.0, min_p=0.005` (2,560 toks) | **250.8 tok/s** (31.3/user) | **260.0 tok/s** | 1.64 tok/round (63.4% MTP accept) |
-| 41K cold prefill + sparse DSA needle (`40,994` toks) | 15.49 s prefill | **2,646.2 tok/s** prefill, **108.1 tok/s** decode | Exact needle recall (`TITAN-8841-DELTA`) |
-| 41K warm Radix prefix cache hit (`40,960 / 41,001`) | **0.41 s** total | 99.9% cached | Exact 4-digit recall (`8841`) |
+| `B=1`, `t=1.0, min_p=0.005` (320 toks) | **83.3 to 85.0 tok/s** | **85.0 to 87.1 tok/s** | `21.9–23.6 ms/step` (`74.3 tok/s` 4-prompt mean at `37%` accept) |
+| `B=4`, `t=1.0, min_p=0.005` (1,280 toks) | **195.5 tok/s** (48.9/user) | **212.4 tok/s** | `185.6–195.5` wall across runs (1.62 tok/round) |
+| `B=8`, `t=1.0, min_p=0.005` (2,560 toks) | **262.8 tok/s** (32.9/user) | **272.6 tok/s** | `256.1–262.8` wall across runs (1.56 tok/round) |
+| 41K cold prefill + sparse DSA needle (`41,016` toks) | 8.74 s prefill | **4,694.6 tok/s** prefill, **104.3 tok/s** decode | Exact needle recall (`TITAN-8841-DELTA`) |
+| 56K cold prefill + sparse DSA needle (`55,966` toks) | 12.35 s prefill | **4,529.9 tok/s** prefill, **104.0 tok/s** decode | Exact needle recall (`TITAN-8841-DELTA`) |
+| 41K warm Radix prefix cache hit (`40,960 / 41,007`) | **0.48 s** total | 99.9% cached (`0.085 s` prefill) | Exact 4-digit recall (`8841`) |
 
-Microbenchmark peak throughput (`chonkengine-profile`, `--fp8-gdp --fp8-lm-head`, TP=2):
+Microbenchmark throughput (`chonkengine-profile`, `--fp8-gdp --fp8-lm-head`, TP=2):
 
-- Plain `B=1` `T=1` (`--no-mtp`): **72.69 tok/s** (`13.76 ms/step`; 2,048-token prefill **2,388 tok/s**).
-- `B=1` MTP-3: **141.21 tok/s** at 78.3% accept (`23.72 ms/step`: `16.93 ms` T=4 trunk verify + `6.79 ms` CUDA-graphed 3-token MTP; 1,024-token prefill **1,764 tok/s**).
-- `B=4` MTP-1: **345.75 tok/s** (`86.44 tok/s/user`, `21.98 ms/step`; 4,096-token prefill **2,512 tok/s**).
-- `B=8` MTP-1 / MTP-3: **453.85 tok/s** (`33.49 ms/step`) / **700.21 tok/s** (`87.53 tok/s/user`, `42.42 ms/step`; 8,192-token prefill **2,756 tok/s**).
+- Pure trunk prefill (`--prefill-breakdown`, `FUSED_RUN_TRUNK`): **5,504 tok/s** (`372.1 ms` for 2,048 dense tokens) and **4,503 tok/s** (`454.8 ms` for 2,048 tokens at 41K sparse offset).
+- Plain `B=1` `T=1` (`--no-mtp`): **70.01 tok/s** (`14.28 ms/step`; 2,048-token cold profile prefill **2,738 tok/s**).
+- `B=1` MTP-3: **164.77 tok/s** at 90.6% accept (`22.57 ms/step`: `16.86 ms` T=4 trunk verify + `5.71 ms` CUDA-graphed 3-token MTP; 1,024-token prefill **2,160 tok/s**).
+- `B=4` MTP-1: **370.57 tok/s** (`92.64 tok/s/user`, `21.25 ms/step`; 4,096-token prefill **3,519 tok/s**).
+- `B=8` MTP-1 / MTP-3: **523.06 tok/s** (`30.11 ms/step`) / **766.87 tok/s** (`95.86 tok/s/user`, `38.79 ms/step`; 8,192-token prefill **3,958 tok/s**).
 
 Earlier precision and speculation ablation (`6e082a5`, live HTTP on Python, prose, and math prompts):
 

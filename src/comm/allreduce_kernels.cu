@@ -1,4 +1,5 @@
 #include "comm/allreduce_kernels.cuh"
+#include "core/model_dims.h"
 
 #include <cuda_fp8.h>
 
@@ -1810,7 +1811,213 @@ void dispatch_wide_res_impl(cudaStream_t stream,
     }
 }
 
+// MTP uses the WideRes row and packed latent layout. The attention and
+// shortcut norms share the sum of squares of one BF16 residual.
+static_assert(kWrHidden == dims::kHidden && kWrLatent == dims::kExpertLatent);
+
+struct MtpNormParams {
+    __nv_bfloat16* residual;
+    const float* norm_w;
+    __nv_bfloat16* out;
+    const float* norm_w2;
+    __nv_bfloat16* out2;
+    __nv_bfloat16* y_lat;
+    const uint4* tx = nullptr;
+    const uint4* rx = nullptr;
+};
+
+enum class MtpOp { Linear, LinearShortcut, Attention, Moe };
+
+template <MtpOp Op, bool FuseWait, bool Publish = false>
+__global__ __launch_bounds__(kWrThreads) void tp2_mtp_norm_kernel(
+    DeviceCommHandle handle, std::uint32_t slot, std::uint32_t bytes, MtpNormParams p) {
+    static_assert(!Publish || FuseWait);
+    constexpr bool add         = Op == MtpOp::Attention || Op == MtpOp::Moe;
+    const int tid              = static_cast<int>(threadIdx.x);
+    const int lane             = tid & 31;
+    const int warp             = tid >> 5;
+    const int col              = tid * 8;
+    const std::size_t t        = blockIdx.x;
+    const std::size_t m        = t * kWrVecsPerRow + tid;
+    const std::size_t y        = t * kWrLatVecsPerRow + tid;
+    const std::size_t packed_y = gridDim.x * kWrVecsPerRow + y;
+
+    std::uint64_t tag = 0;
+    if constexpr (Publish) {
+        if (tid == 0) tag = publish_collective<true>(handle, slot, bytes);
+    }
+
+    const uint4 local = ld_cs_u4(p.tx + m);
+    uint4 local_y{}, prev{};
+    if constexpr (Op == MtpOp::Attention) {
+        if (tid < kWrLatVecsPerRow) local_y = ld_cs_u4(p.tx + packed_y);
+    }
+    if constexpr (add) prev = ld_ca_u4(p.residual + t * kWrHidden + col);
+    float w[8], w2[8];
+    wr_load_norm_w_ca(p.norm_w, col, w);
+    if constexpr (Op == MtpOp::LinearShortcut) wr_load_norm_w_ca(p.norm_w2, col, w2);
+
+    if constexpr (FuseWait) {
+        if (tid == 0) {
+            if constexpr (!Publish) {
+                // A separate publication node fixes ar_seq for the whole grid.
+                const auto split = compute_dual_rail_split(
+                    bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+                tag = make_trailer_tag(handle.d_seq->ar_seq, bytes, split.use_dual_rail);
+            }
+            wait_for_trailer(handle.d_seq, &handle.d_rx_trailer_a[slot].seq, tag);
+            if (trailer_tag_dual_rail(tag)) {
+                wait_for_trailer(handle.d_seq, &handle.d_rx_trailer_b[slot].seq, tag);
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint4 update = wr_add_u4_bf16(local, ld_cv_u4(p.rx + m));
+    if constexpr (Op == MtpOp::Attention) {
+        if (tid < kWrLatVecsPerRow) {
+            const uint4 peer_y = ld_cv_u4(p.rx + packed_y);
+            reinterpret_cast<uint4*>(p.y_lat)[y] = wr_add_u4_bf16(local_y, peer_y);
+        }
+    }
+
+    float v[8];
+    wr_unpack_u4_to_f32(update, v);
+    float sq = 0.0f;
+    if constexpr (add) {
+        // mtp_add_rms_norm rounds twice: once at the collective boundary,
+        // then again after adding the update to the old residual in FP32.
+        float r[8];
+        wr_unpack_u4_to_f32(prev, r);
+        alignas(16) __nv_bfloat16 rb[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            rb[i] = __float2bfloat16_rn(r[i] + v[i]);
+            v[i]  = __bfloat162float(rb[i]);
+            sq += v[i] * v[i];
+        }
+        reinterpret_cast<uint4*>(p.residual)[m] = *reinterpret_cast<const uint4*>(rb);
+    } else {
+        reinterpret_cast<uint4*>(p.residual)[m] = update;
+        // Plain mtp_rms_norm accumulates pairs, unlike the add kernel.
+#pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            sq += v[i] * v[i] + v[i + 1] * v[i + 1];
+        }
+    }
+
+    // Same two XOR butterflies and zero padding as mtp.cu::block_sum_12.
+    __shared__ float sums[kWrWarps];
+    sq = warp_sum_f32(sq);
+    if (lane == 0) sums[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        const float total = warp_sum_f32(lane < kWrWarps ? sums[lane] : 0.0f);
+        if (lane == 0) sums[0] = total;
+    }
+    __syncthreads();
+    const float total_sq = sums[0];
+    wr_store_norm_out(v, total_sq, dims::kRmsEps, w, p.out + t * kWrHidden, nullptr, nullptr,
+                      col, lane);
+    if constexpr (Op == MtpOp::LinearShortcut) {
+        wr_store_norm_out(v, total_sq, dims::kRmsEps, w2, p.out2 + t * kWrHidden, nullptr, nullptr,
+                          col, lane);
+    }
+}
+
+bool ranges_overlap(const void* a, std::size_t a_bytes, const void* b, std::size_t b_bytes) {
+    if (!a || !b) return false;
+    const auto x = reinterpret_cast<std::uintptr_t>(a);
+    const auto y = reinterpret_cast<std::uintptr_t>(b);
+    return x >= y ? x - y < b_bytes : y - x < a_bytes;
+}
+
+template <MtpOp Op>
+void dispatch_mtp_norm(cudaStream_t stream, const DeviceCommHandle& handle, std::uint32_t slot,
+                       const __nv_bfloat16* partial_in, std::int32_t T, MtpNormParams p) {
+    if (T <= 0) return;
+    if (handle.world_size != 2 || !partial_in || !p.residual || !p.norm_w || !p.out ||
+        (p.norm_w2 == nullptr) != (p.out2 == nullptr)) {
+        throw std::invalid_argument("MTP AllReduce requires TP=2 and complete norm inputs/outputs");
+    }
+    if (!is_16b_aligned_host(p.residual) || !is_16b_aligned_host(p.norm_w) ||
+        !is_16b_aligned_host(p.out) || !is_16b_aligned_host(p.norm_w2) ||
+        !is_16b_aligned_host(p.out2) || !is_16b_aligned_host(p.y_lat)) {
+        throw std::invalid_argument("MTP AllReduce weights and outputs must be 16-byte aligned");
+    }
+
+    const auto rows = static_cast<std::size_t>(T);
+    const auto hidden_bytes = collective_bytes(rows, kWrHidden * sizeof(__nv_bfloat16));
+    const auto latent_bytes = collective_bytes(rows, kWrLatent * sizeof(__nv_bfloat16));
+    const auto bytes = hidden_bytes + (Op == MtpOp::Attention ? latent_bytes : 0u);
+    validate_launch(handle, slot, bytes, p.residual);
+    auto* tx               = handle.tx_buf_as<__nv_bfloat16>(slot);
+    p.tx                   = reinterpret_cast<const uint4*>(tx);
+    p.rx                   = handle.rx_buf_as<const uint4>(slot);
+    const bool direct_tx   = partial_in == tx;
+    const auto* extra      = p.out2 ? p.out2 : p.y_lat;
+    const auto extra_bytes = p.out2 ? hidden_bytes : latent_bytes;
+    auto overlaps_slot = [&](const void* ptr, std::size_t len) {
+        return ranges_overlap(ptr, len, p.tx, slot_capacity(slot)) ||
+               ranges_overlap(ptr, len, p.rx, slot_capacity(slot));
+    };
+    // The peer can write RX before our copy-in finishes.
+    if ((!direct_tx && overlaps_slot(partial_in, bytes)) ||
+        overlaps_slot(p.residual, hidden_bytes) || overlaps_slot(p.out, hidden_bytes) ||
+        overlaps_slot(extra, extra_bytes) ||
+        ranges_overlap(p.residual, hidden_bytes, p.out, hidden_bytes) ||
+        ranges_overlap(p.residual, hidden_bytes, extra, extra_bytes) ||
+        ranges_overlap(p.out, hidden_bytes, extra, extra_bytes)) {
+        throw std::invalid_argument("MTP AllReduce: overlapping buffers");
+    }
+
+    const auto size = static_cast<std::uint32_t>(bytes);
+    const auto grid = static_cast<unsigned>(T);
+    if (direct_tx && T <= kWrLowLatencyMaxT && bytes <= kFusedSingleCtaMaxBytes) {
+        if (T == 1) {
+            tp2_mtp_norm_kernel<Op, true, true><<<1, kWrThreads, 0, stream>>>(handle, slot, size, p);
+        } else {
+            tp2_publish_gr_kernel<<<1, 1, 0, stream>>>(handle, slot, size);
+            tp2_mtp_norm_kernel<Op, true><<<grid, kWrThreads, 0, stream>>>(handle, slot, size, p);
+        }
+    } else {
+        if (!direct_tx) {
+            const auto elems = bytes / sizeof(__nv_bfloat16);
+            tp2_copy_bf16_to_tx_kernel<<<bulk_grid_size(elems / 8), kBulkThreads, 0, stream>>>(
+                partial_in, tx, elems);
+        }
+        tp2_signal_and_wait_kernel<<<1, 1, 0, stream>>>(handle, slot, size);
+        tp2_mtp_norm_kernel<Op, false><<<grid, kWrThreads, 0, stream>>>(handle, slot, size, p);
+    }
+}
+
 } // namespace
+
+void launch_tp2_allreduce_mtp_rms_norm(cudaStream_t stream, const DeviceCommHandle& handle,
+                                       std::uint32_t slot, const __nv_bfloat16* partial_in,
+                                       __nv_bfloat16* residual, std::int32_t T,
+                                       const float* norm_w1, __nv_bfloat16* out1,
+                                       const float* norm_w2, __nv_bfloat16* out2) {
+    const MtpNormParams p{residual, norm_w1, out1, norm_w2, out2, nullptr};
+    if (norm_w2) {
+        dispatch_mtp_norm<MtpOp::LinearShortcut>(stream, handle, slot, partial_in, T, p);
+    } else {
+        dispatch_mtp_norm<MtpOp::Linear>(stream, handle, slot, partial_in, T, p);
+    }
+}
+
+void launch_tp2_allreduce_mtp_add_rms_norm(cudaStream_t stream, const DeviceCommHandle& handle,
+                                           std::uint32_t slot, const __nv_bfloat16* partial_in,
+                                           __nv_bfloat16* residual, std::int32_t T,
+                                           const float* norm_w, __nv_bfloat16* out,
+                                           __nv_bfloat16* y_lat_out) {
+    const MtpNormParams p{residual, norm_w, out, nullptr, nullptr, y_lat_out};
+    if (y_lat_out) {
+        dispatch_mtp_norm<MtpOp::Attention>(stream, handle, slot, partial_in, T, p);
+    } else {
+        dispatch_mtp_norm<MtpOp::Moe>(stream, handle, slot, partial_in, T, p);
+    }
+}
 
 void launch_tp2_allreduce_bf16(cudaStream_t stream,
                                const DeviceCommHandle& handle,

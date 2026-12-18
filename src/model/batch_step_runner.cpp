@@ -216,9 +216,10 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
         CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, last_h, kHidden * sizeof(__nv_bfloat16),
                                    cudaMemcpyDeviceToDevice, s));
     }
-    k::head_local_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_, nullptr,
-                       mtp_local_topk_dev_, s, nullptr,
-                       static_cast<unsigned long long*>(ws.sample_ws));
+    // Both MTP sampling and verification consume only the winner on greedy
+    // rows. Stochastic rows still need the full proposal or target support.
+    k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                        mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
     const k::LocalTopKEntry* peer = nullptr;
     if (rt_.tp_size() == 2) {
         comm::launch_tp2_exchange_topk(
@@ -240,9 +241,8 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
             CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, ws.mtp_hid, kHidden * sizeof(__nv_bfloat16),
                                        cudaMemcpyDeviceToDevice, s));
         }
-        k::head_local_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_, nullptr,
-                           mtp_local_topk_dev_, s, nullptr,
-                           static_cast<unsigned long long*>(ws.sample_ws));
+        k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                            mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
         if (rt_.tp_size() == 2) {
             comm::launch_tp2_exchange_topk(
                 s, rt_.comm()->device_handle(), /*slot=*/127u,
@@ -375,9 +375,8 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, in
                                    static_cast<std::size_t>(B_bucket) * kHidden * sizeof(__nv_bfloat16),
                                    cudaMemcpyDeviceToDevice, s));
     }
-    k::head_local_topk_batched(ws.logits, B_bucket, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
-                               nullptr, mtp_local_topk_dev_, s, nullptr, 1,
-                               static_cast<unsigned long long*>(ws.sample_ws));
+    k::head_verify_topk(ws.logits, B_bucket, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                        mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
     if (rt_.tp_size() == 2) {
         comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), /*slot=*/127u,
                                        reinterpret_cast<const comm::TopKPair*>(mtp_local_topk_dev_),
@@ -400,9 +399,8 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, in
                 static_cast<std::size_t>(B_bucket) * kHidden * sizeof(__nv_bfloat16),
                 cudaMemcpyDeviceToDevice, s));
         }
-        k::head_local_topk_batched(ws.logits, B_bucket, v_local, v_off, k::kDraftSupport,
-                                   mtp_cfg_dev_, nullptr, mtp_local_topk_dev_, s, nullptr, 1,
-                                   static_cast<unsigned long long*>(ws.sample_ws));
+        k::head_verify_topk(ws.logits, B_bucket, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                            mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
         if (rt_.tp_size() == 2) {
             comm::launch_tp2_exchange_topk(
                 s, rt_.comm()->device_handle(), /*slot=*/127u,
@@ -662,11 +660,10 @@ void BatchStepRunner::enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int
     fwd.run_trunk(io, s, (rt_.tp_size() == 2) ? &in_dev_->head_tiles : nullptr);
 
     // 4. Local Top-K extraction + optional TP=2 dual-rail RoCEv2 Top-K exchange.
-    k::head_local_topk_batched(ws.logits, M, v_local, v_off, k::kDraftSupport, row_cfgs_dev_,
-                               nullptr, ws.local_topk, s, (T_bucket > 1) ? in_dev_->drafts : nullptr,
-                               T_bucket, static_cast<unsigned long long*>(ws.sample_ws),
-                               static_cast<const uint32_t*>(mask_dev_.p), in_dev_->mask_row_idx,
-                               static_cast<int32_t>(mask_words_));
+    k::head_verify_topk(ws.logits, M, v_local, v_off, k::kDraftSupport, row_cfgs_dev_,
+                        ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
+                        T_bucket > 1 ? in_dev_->drafts : nullptr, T_bucket,
+                        static_cast<const uint32_t*>(mask_dev_.p), in_dev_->mask_row_idx);
     const k::LocalTopKEntry* peer = nullptr;
     if (rt_.tp_size() == 2) {
         comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), /*slot=*/126u,

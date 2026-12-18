@@ -106,7 +106,8 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
             k::gdp_conv_prefill_packed(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi,
                                        io.gdp_packed, ws.gdp_conv_out, s);
             k::gdp_recurrent_prefill_packed(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta, st.gdp_pool(),
-                                            gi, io.gdp_packed, ws.gdp_core, s);
+                                            gi, io.gdp_packed, ws.gdp_core, s, ws.linear_ws,
+                                            ws.linear_ws_bytes);
         } else {
             __nv_bfloat16* conv_dst = st.gdp_conv(gi, io.active_slot);
             float* rec_dst          = st.gdp_recurrent(gi, io.active_slot);
@@ -114,7 +115,7 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
                                 conv_dst, ws.gdp_conv_out, T, s, tp);
             k::gdp_recurrent_prefill(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta,
                                      io.cold_start ? nullptr : rec_dst, rec_dst, ws.gdp_core, T, s,
-                                     tp);
+                                     tp, ws.linear_ws, ws.linear_ws_bytes);
         }
     } else if (io.pass == Pass::Decode) {
         if (io.batched) {
@@ -534,33 +535,49 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
                            const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
                            cudaStream_t s, bool cache_only, bool last_row_only) {
     if (T <= 0 || !ctx_.weights->has_mtp()) return;
-    Workspace& ws         = *ctx_.ws;
-    const auto& mw        = ctx_.weights->mtp();
-    const std::int32_t tp = ctx_.tp_size;
+    Workspace& ws           = *ctx_.ws;
+    const auto& mw          = ctx_.weights->mtp();
+    const std::int32_t tp   = ctx_.tp_size;
+    const auto handle       = tp > 1 ? ctx_.comm->device_handle() : comm::DeviceCommHandle{};
+    const bool do_last_only = !cache_only && last_row_only && T > 1 && !batched;
+    const bool shortcut_all = !cache_only && !do_last_only;
+    const std::int32_t rows = do_last_only ? 1 : T;
 
-    // 1. Embed next tokens -> norm_e & norm_h -> mtp_linear -> TP=2 AllReduce -> ws.mtp_res.
+    const std::size_t lin_elems    = static_cast<std::size_t>(T) * kHidden;
+    const std::size_t mixer_elems  = static_cast<std::size_t>(rows) * kHidden;
+    const std::size_t packed_elems = static_cast<std::size_t>(rows) * (kHidden + kExpertLatent);
+
+    // Check capacity before any producer writes directly into a slot.
+    constexpr auto max_elems = comm::kLargeSlotBytes / sizeof(__nv_bfloat16);
+    if (tp > 1 && (lin_elems > max_elems || (!cache_only && packed_elems > max_elems))) {
+        throw std::invalid_argument("MTP AllReduce payload exceeds the largest RDMA slot");
+    }
+
+    // Project every row, including those needed only for cache append.
     k::wide_res_embed_gather(ctx_.weights->embedding().device, tokens, T, nullptr, ws.mtp_emb, s);
     k::mtp_prepare_input(ws.mtp_emb, prev_hidden, mw.norm_e.data, mw.norm_h.data, T, tp,
                          ctx_.tp_rank, ws.mtp_in, s);
-    const std::uint32_t lin_slot = pick_ar_slot(121, static_cast<std::size_t>(T) * kHidden);
-    __nv_bfloat16* lin_dst =
-        (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(lin_slot) : ws.mtp_res;
-    dense(ws.mtp_in, T, mw.mtp_linear, k::linear_store_bf16(lin_dst), s);
-    allreduce_bf16(lin_slot, lin_dst, ws.mtp_res, static_cast<std::size_t>(T) * kHidden, s);
+    if (tp > 1) {
+        // Packed prefill issues consecutive cache-only calls. Choose alternating
+        // large slots even for short chunks, still sending only T rows. Batched
+        // cache append uses its own small slot before the terminal projection.
+        const auto slot_elems = cache_only && !batched ? max_elems : lin_elems;
+        const auto lin_slot   = pick_ar_slot(cache_only ? 120 : 121, slot_elems);
+        auto* tx              = handle.tx_buf_as<__nv_bfloat16>(lin_slot);
+        dense(ws.mtp_in, T, mw.mtp_linear, k::linear_store_bf16(tx), s);
+        comm::launch_tp2_allreduce_mtp_rms_norm(
+            s, handle, lin_slot, tx, ws.mtp_res, T, mw.attn_norm.data, ws.norm_a,
+            shortcut_all ? mw.moe.shortcut_norm.data : nullptr, shortcut_all ? ws.norm_b : nullptr);
+    } else {
+        dense(ws.mtp_in, T, mw.mtp_linear, k::linear_store_bf16(ws.mtp_res), s);
+        k::mtp_rms_norm(ws.mtp_res, mw.attn_norm.data, T, ws.norm_a, s);
+        if (shortcut_all) k::mtp_rms_norm(ws.mtp_res, mw.moe.shortcut_norm.data, T, ws.norm_b, s);
+    }
 
-    // 2. Pre-attention norm on ws.mtp_res -> ws.norm_a.
-    k::mtp_rms_norm(ws.mtp_res, mw.attn_norm.data, T, ws.norm_a, s);
-
-    // Fast cache-only or last-row-only path (valid because Mistral 5 Nano has ONE MTP layer:
-    // nonterminal rows only need their KV + indexer K appended to cache!).
-    const bool do_last_only = (!cache_only && last_row_only && T > 1 && !batched);
-    if (cache_only || do_last_only) {
-        const auto& st             = ctx_.state->dsa(kMtpCache);
-        const std::int32_t q_heads = kDsaHeads / tp;
-        const std::int32_t q_dim   = q_heads * kDsaHeadDim;
-        const std::int32_t qkv_ld  = q_dim + 2 * kDsaHeadDim;
-
-        // Populate MTP KV cache + indexer K cache for ALL T tokens.
+    if (!shortcut_all) {
+        const auto& st           = ctx_.state->dsa(kMtpCache);
+        const std::int32_t q_dim = (kDsaHeads / tp) * kDsaHeadDim;
+        // Nonterminal rows only need their KV and indexer K appended.
         dense(ws.norm_a, T, mw.dsa.qkv, k::linear_store_bf16(ws.dsa_qkv), s);
         if (batched) {
             k::dsa_kv_append_batched(st.kv, ws.dsa_qkv, q_dim, positions, block_tables,
@@ -580,16 +597,36 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
                                    nullptr, s, block_table);
         }
         if (cache_only) return;
+    }
 
-        // Finish ONLY the terminal row (last = T - 1) into ws.mtp_hid[0]!
+    auto* residual = ws.mtp_res + (lin_elems - mixer_elems);
+    if (do_last_only) k::mtp_rms_norm(residual, mw.moe.shortcut_norm.data, 1, ws.norm_b, s);
+
+    const auto pass  = rows > k::kMoeDecodeMaxTokens ? Pass::Prefill : Pass::Decode;
+    const auto pslot = tp > 1 ? pick_ar_slot(122, packed_elems) : 0u;
+    auto* attn_dst   = tp > 1 ? handle.tx_buf_as<__nv_bfloat16>(pslot) : ws.out_a;
+    auto* lat_dst    = tp > 1 ? attn_dst + mixer_elems : ws.y_lat;
+
+    // Gate and down_proj are workspace-free BF16 GEMVs here. Only DSA can
+    // use linear_ws, and routed experts use their own moe_decode allocation.
+    const bool overlap = ctx_.aux_stream && fork_ev_ && join_ev_ && pass != Pass::Prefill &&
+                         rows <= k::kLinearBf16GemvMaxTokens;
+    if (overlap) {
+        CUDA_CHECK(cudaEventRecord(fork_ev_, s));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
+        run_moe_routed_partial(mw.moe, ws.norm_b, lat_dst, rows, pass, ctx_.aux_stream);
+        CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
+    }
+
+    if (do_last_only) {
+        const auto& st                 = ctx_.state->dsa(kMtpCache);
+        const std::int32_t q_heads     = kDsaHeads / tp;
+        const std::int32_t qkv_ld      = (q_heads + 2) * kDsaHeadDim;
         const std::int32_t last        = T - 1;
-        __nv_bfloat16* res_last        = ws.mtp_res + static_cast<std::size_t>(last) * kHidden;
         const __nv_bfloat16* x_last    = ws.norm_a + static_cast<std::size_t>(last) * kHidden;
         const __nv_bfloat16* qkv_last  = ws.dsa_qkv + static_cast<std::size_t>(last) * qkv_ld;
         const __nv_bfloat16* kw_last   = ws.idx_kw + static_cast<std::size_t>(last) * kIndexerKwRows;
         const std::int32_t* pos_last   = positions + last;
-
-        k::mtp_rms_norm(res_last, mw.moe.shortcut_norm.data, 1, ws.norm_b, s);
 
         const std::int32_t max_k = std::min<std::int32_t>(
             ctx_.state->capacity(), std::max<std::int32_t>(1, max_keys));
@@ -607,72 +644,42 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
 
         k::dsa_attention(st.kv, qkv_last, q_heads, pos_last, ws.dsa_selected, ws.dsa_counts, 1,
                          ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s, block_table);
-
-        const std::size_t mixer_elems  = kHidden;
-        const std::size_t packed_elems = kHidden + kExpertLatent;
-        const __nv_bfloat16* attn_out  = ws.out_a;
-        const __nv_bfloat16* y_lat_ptr = ws.y_lat;
-        if (tp > 1) {
-            const std::uint32_t pslot = pick_ar_slot(122, packed_elems);
-            __nv_bfloat16* tx         = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(pslot);
-            dense(ws.dsa_attn_out, 1, mw.dsa.wo, k::linear_store_bf16(tx), s);
-            run_moe_routed_partial(mw.moe, ws.norm_b, tx + mixer_elems, 1, Pass::Decode, s);
-            allreduce_bf16(pslot, tx, ws.ar_pack, packed_elems, s);
-            attn_out  = ws.ar_pack;
-            y_lat_ptr = ws.ar_pack + mixer_elems;
-        } else {
-            dense(ws.dsa_attn_out, 1, mw.dsa.wo, k::linear_store_bf16(ws.out_a), s);
-            run_moe_routed_partial(mw.moe, ws.norm_b, ws.y_lat, 1, Pass::Decode, s);
-        }
-
-        k::mtp_add_rms_norm(res_last, attn_out, nullptr, mw.ffn_norm.data, 1, ws.norm_a, s);
-        const bool mtp_overlap =
-            (ctx_.aux_stream != nullptr && fork_ev_ != nullptr && join_ev_ != nullptr);
-        run_moe_finish(mw.moe, 123, ws.norm_a, y_lat_ptr, ws.out_a, 1, mtp_overlap, s);
-        k::mtp_add_rms_norm(res_last, ws.out_a, nullptr, mw.final_norm.data, 1, ws.mtp_hid, s);
-        return;
-    }
-
-    k::mtp_rms_norm(ws.mtp_res, mw.moe.shortcut_norm.data, T, ws.norm_b, s);
-
-    // 3. MTP Sparse-MQA + Routed MoE partial packed into ONE RoCEv2 AllReduce on TP=2!
-    StepIo dsa_io{};
-    dsa_io.pass              = (T > k::kMoeDecodeMaxTokens) ? Pass::Prefill : Pass::Decode;
-    dsa_io.T                 = T;
-    dsa_io.positions         = positions;
-    dsa_io.last_position     = std::max(0, max_keys - 1);
-    dsa_io.block_table       = block_table;
-    dsa_io.batched           = batched;
-    dsa_io.B                 = B;
-    dsa_io.T_per_seq         = T_per_seq;
-    dsa_io.block_tables      = block_tables;
-    dsa_io.max_pages_per_seq = max_pages_per_seq;
-
-    const std::size_t mixer_elems  = static_cast<std::size_t>(T) * kHidden;
-    const std::size_t packed_elems = static_cast<std::size_t>(T) * (kHidden + kExpertLatent);
-    const __nv_bfloat16* attn_out  = ws.out_a;
-    const __nv_bfloat16* y_lat_ptr = ws.y_lat;
-    if (tp > 1) {
-        const std::uint32_t pslot = pick_ar_slot(122, packed_elems);
-        __nv_bfloat16* tx         = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(pslot);
-        run_dsa(mw.dsa, kMtpCache, 122, ws.norm_a, ws.out_a, dsa_io, s, tx);
-        run_moe_routed_partial(mw.moe, ws.norm_b, tx + mixer_elems, T, dsa_io.pass, s);
-        allreduce_bf16(pslot, tx, ws.ar_pack, packed_elems, s);
-        attn_out  = ws.ar_pack;
-        y_lat_ptr = ws.ar_pack + mixer_elems;
+        dense(ws.dsa_attn_out, 1, mw.dsa.wo, k::linear_store_bf16(attn_dst), s);
     } else {
-        run_dsa(mw.dsa, kMtpCache, 122, ws.norm_a, ws.out_a, dsa_io, s);
-        run_moe_routed_partial(mw.moe, ws.norm_b, ws.y_lat, T, dsa_io.pass, s);
+        StepIo dsa_io{};
+        dsa_io.pass              = pass;
+        dsa_io.T                 = T;
+        dsa_io.positions         = positions;
+        dsa_io.last_position     = std::max(0, max_keys - 1);
+        dsa_io.block_table       = block_table;
+        dsa_io.batched           = batched;
+        dsa_io.B                 = B;
+        dsa_io.T_per_seq         = T_per_seq;
+        dsa_io.block_tables      = block_tables;
+        dsa_io.max_pages_per_seq = max_pages_per_seq;
+        run_dsa(mw.dsa, kMtpCache, 122, ws.norm_a, ws.out_a, dsa_io, s, attn_dst);
     }
 
-    // 4. Residual add + post-attention ffn_norm -> ws.norm_a.
-    k::mtp_add_rms_norm(ws.mtp_res, attn_out, nullptr, mw.ffn_norm.data, T, ws.norm_a, s);
+    if (overlap) {
+        CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
+    } else {
+        run_moe_routed_partial(mw.moe, ws.norm_b, lat_dst, rows, pass, s);
+    }
 
-    // 5. MTP Shortcut Latent MoE finish + final residual add + mtp_norm -> ws.mtp_hid!
-    const bool mtp_overlap = (ctx_.aux_stream != nullptr && fork_ev_ != nullptr &&
-                              join_ev_ != nullptr && dsa_io.pass != Pass::Prefill && T <= 8);
-    run_moe_finish(mw.moe, 123, ws.norm_a, y_lat_ptr, ws.out_a, T, mtp_overlap, s);
-    k::mtp_add_rms_norm(ws.mtp_res, ws.out_a, nullptr, mw.final_norm.data, T, ws.mtp_hid, s);
+    if (tp > 1) {
+        comm::launch_tp2_allreduce_mtp_add_rms_norm(
+            s, handle, pslot, attn_dst, residual, rows, mw.ffn_norm.data, ws.norm_a, ws.y_lat);
+        // run_moe_finish normally selects slot_id + 1 for the combined partial.
+        const auto ffn_slot = pick_ar_slot(124, mixer_elems);
+        auto* tx            = handle.tx_buf_as<__nv_bfloat16>(ffn_slot);
+        run_moe_finish(mw.moe, 123, ws.norm_a, ws.y_lat, ws.out_a, rows, overlap, s, false, tx);
+        comm::launch_tp2_allreduce_mtp_add_rms_norm(
+            s, handle, ffn_slot, tx, residual, rows, mw.final_norm.data, ws.mtp_hid);
+    } else {
+        k::mtp_add_rms_norm(residual, ws.out_a, nullptr, mw.ffn_norm.data, rows, ws.norm_a, s);
+        run_moe_finish(mw.moe, 123, ws.norm_a, ws.y_lat, ws.out_a, rows, overlap, s);
+        k::mtp_add_rms_norm(residual, ws.out_a, nullptr, mw.final_norm.data, rows, ws.mtp_hid, s);
+    }
 }
 
 }  // namespace chonkengine::model

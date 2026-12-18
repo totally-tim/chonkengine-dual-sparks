@@ -83,9 +83,12 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
         if (tp > 1) comm::launch_tp2_allreduce_bf16(s, comm->device_handle(), slot, in, out, elems);
     };
 
-    std::vector<int32_t> h_tok(static_cast<std::size_t>(T), 1000);
+    std::vector<int32_t> h_tok(static_cast<std::size_t>(T));
     std::vector<int32_t> h_pos(static_cast<std::size_t>(T));
-    for (int i = 0; i < T; ++i) h_pos[static_cast<std::size_t>(i)] = pos0 + i;
+    for (int i = 0; i < T; ++i) {
+        h_tok[static_cast<std::size_t>(i)] = 1000 + ((i * 137) % 4096);
+        h_pos[static_cast<std::size_t>(i)] = pos0 + i;
+    }
     CUDA_CHECK(cudaMemcpyAsync(ws.tokens, h_tok.data(), static_cast<std::size_t>(T) * 4,
                                cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaMemcpyAsync(ws.positions, h_pos.data(), static_cast<std::size_t>(T) * 4,
@@ -97,7 +100,7 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
     EventTimer tm;
     std::map<std::string, double> us;
 
-    // Warmup one full trunk pass first.
+    // Warmup one full trunk pass first, then time actual fused run_trunk!
     model::StepIo warm{};
     warm.pass           = (T == 1) ? model::Pass::Decode : model::Pass::Verify;
     warm.T              = T;
@@ -110,6 +113,10 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
     CUDA_CHECK(cudaStreamSynchronize(s));
 
     constexpr int kReps = 5;
+    double fused_trunk_us = 0.0;
+    for (int rep = 0; rep < kReps; ++rep) {
+        fused_trunk_us += tm.measure_us(s, [&] { rt.forward().run_trunk(warm, s); });
+    }
     for (int rep = 0; rep < kReps; ++rep) {
         us["01_embed_wideres"] += tm.measure_us(s, [&] {
             k::wide_res_embed_gather(wts.embedding().device, ws.tokens, T, ws.X, nullptr, s);
@@ -312,6 +319,512 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
         }
         std::cout << "  " << std::left << std::setw(28) << "TOTAL_SUM" << std::right << std::setw(7)
                   << (total / 1000.0) << " ms\n";
+        std::cout << "  " << std::left << std::setw(28) << "FUSED_RUN_TRUNK" << std::right << std::setw(7)
+                  << ((fused_trunk_us / kReps) / 1000.0) << " ms\n";
+    }
+}
+
+void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
+    using namespace dims;
+    namespace k = chonkengine::kernels;
+    if (!rt.has_mtp()) return;
+
+    cudaStream_t s  = rt.stream();
+    auto& ws        = rt.ws();
+    auto& st        = rt.state();
+    const auto& wts = rt.weights();
+    const auto& mw  = wts.mtp();
+    const int tp    = rt.tp_size();
+    auto* comm      = rt.comm();
+    k::CublasLtContext cublas_ctx;
+
+    auto dense = [&](const __nv_bfloat16* x, int32_t rows, const model::DenseWeight& w,
+                     const k::LinearEpilogueParams& ep) {
+        if (w.is_mxfp8()) {
+            k::linear_mxfp8(x, rows, w.mxfp8, ep, ws.linear_ws, ws.linear_ws_bytes, s);
+        } else {
+            k::linear_bf16(x, rows, w.bf16, ep, &cublas_ctx, ws.linear_ws, ws.linear_ws_bytes, s);
+        }
+    };
+    auto dense_bf16 = [&](const __nv_bfloat16* x, int32_t rows, const k::Bf16Weight& w,
+                          const k::LinearEpilogueParams& ep) {
+        k::linear_bf16(x, rows, w, ep, &cublas_ctx, ws.linear_ws, ws.linear_ws_bytes, s);
+    };
+    auto ar = [&](uint32_t slot, const __nv_bfloat16* in, __nv_bfloat16* out, std::size_t elems) {
+        if (tp > 1) comm::launch_tp2_allreduce_bf16(s, comm->device_handle(), slot, in, out, elems);
+    };
+
+    int32_t h_tok = 1042;
+    int32_t h_pos = pos0;
+    CUDA_CHECK(cudaMemcpyAsync(ws.tokens, &h_tok, 4, cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaMemcpyAsync(ws.positions, &h_pos, 4, cudaMemcpyHostToDevice, s));
+    k::SamplingConfig cfg{};
+    cfg.temperature = 1.0f;
+    cfg.min_p       = 0.005f;
+    DeviceBuffer d_cfg(sizeof(cfg));
+    CUDA_CHECK(cudaMemcpyAsync(d_cfg.p, &cfg, sizeof(cfg), cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    const int32_t v_local = kVocab / tp;
+    const int32_t v_off   = rt.tp_rank() * v_local;
+
+    // Warmup.
+    rt.forward().run_mtp_step(ws.tokens, ws.hidden, ws.positions, 1, st.block_table_slot(0),
+                              pos0 + 1, false, 1, 1, nullptr, 0, s);
+    rt.forward().lm_head(ws.mtp_hid, 1, ws.logits, s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    EventTimer tm;
+    std::map<std::string, double> us;
+    constexpr int kReps = 10;
+    double full_step_us = 0.0;
+    for (int rep = 0; rep < kReps; ++rep) {
+        full_step_us += tm.measure_us(s, [&] {
+            rt.forward().run_mtp_step(ws.tokens, ws.hidden, ws.positions, 1, st.block_table_slot(0),
+                                      pos0 + 1, false, 1, 1, nullptr, 0, s);
+            rt.forward().lm_head(ws.mtp_hid, 1, ws.logits, s);
+            k::head_local_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
+                               static_cast<const k::SamplingConfig*>(d_cfg.p), nullptr,
+                               ws.local_topk, s, nullptr,
+                               static_cast<unsigned long long*>(ws.sample_ws));
+            if (tp == 2) {
+                comm::launch_tp2_exchange_topk(
+                    s, comm->device_handle(), 127u,
+                    reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
+                    reinterpret_cast<comm::TopKPair*>(ws.peer_topk), 1, k::kDraftSupport);
+            }
+        });
+    }
+
+    const int32_t qh    = kDsaHeads / tp;
+    const int32_t q_dim = qh * kDsaHeadDim;
+    const auto& dst     = st.dsa(model::kMtpCache);
+    for (int rep = 0; rep < kReps; ++rep) {
+        us["01_embed_prep_linear"] += tm.measure_us(s, [&] {
+            k::wide_res_embed_gather(wts.embedding().device, ws.tokens, 1, nullptr, ws.mtp_emb, s);
+            k::mtp_prepare_input(ws.mtp_emb, ws.hidden, mw.norm_e.data, mw.norm_h.data, 1, tp,
+                                 rt.tp_rank(), ws.mtp_in, s);
+            __nv_bfloat16* dst0 =
+                (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(121u) : ws.mtp_res;
+            dense(ws.mtp_in, 1, mw.mtp_linear, k::linear_store_bf16(dst0));
+        });
+        us["02_ar1_plus_2norms"] += tm.measure_us(s, [&] {
+            if (tp > 1) ar(121u, comm->device_handle().tx_buf_as<__nv_bfloat16>(121u), ws.mtp_res, kHidden);
+            k::mtp_rms_norm(ws.mtp_res, mw.attn_norm.data, 1, ws.norm_a, s);
+            k::mtp_rms_norm(ws.mtp_res, mw.moe.shortcut_norm.data, 1, ws.norm_b, s);
+        });
+        __nv_bfloat16* tx2 =
+            (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(122u) : ws.out_a;
+        us["03_dsa"] += tm.measure_us(s, [&] {
+            dense(ws.norm_a, 1, mw.dsa.qkv, k::linear_store_bf16(ws.dsa_qkv));
+            k::dsa_kv_append(dst.kv, ws.dsa_qkv, q_dim, ws.positions, 1, s, st.block_table_slot(0));
+            dense_bf16(ws.norm_a, 1, mw.dsa.idx_kw, k::linear_store_bf16(ws.idx_kw));
+            k::dsa_indexer_prepare(nullptr, ws.idx_kw, mw.dsa.idx_k_norm_w.data,
+                                   mw.dsa.idx_k_norm_b.data, ws.positions, 1, dst.indexer, nullptr,
+                                   nullptr, s, st.block_table_slot(0));
+            k::dsa_attention(dst.kv, ws.dsa_qkv, qh, ws.positions, ws.dsa_selected, ws.dsa_counts,
+                             1, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s,
+                             st.block_table_slot(0));
+            dense(ws.dsa_attn_out, 1, mw.dsa.wo, k::linear_store_bf16(tx2));
+        });
+        us["04_moe_routed"] += tm.measure_us(s, [&] {
+            __nv_bfloat16* lat_dst = (tp > 1) ? (tx2 + kHidden) : ws.y_lat;
+            dense_bf16(ws.norm_b, 1, mw.moe.gate, k::linear_store_f32(ws.router));
+            dense_bf16(ws.norm_b, 1, mw.moe.down_proj, k::linear_store_bf16(ws.h_lat));
+            k::moe_route(ws.router, mw.moe.router_biases.data, 1, ws.moe_decode.idx, ws.moe_decode.wts, s);
+            k::moe_up_decode(ws.h_lat, 1, ws.moe_decode.idx, mw.moe.experts, ws.moe_decode.act, s, &ws.moe_decode);
+            k::moe_down_combine_decode(ws.moe_decode.act, 1, ws.moe_decode.idx, ws.moe_decode.wts,
+                                       mw.moe.experts, lat_dst, s, &ws.moe_decode);
+        });
+        us["05_ar2_plus_addnorm"] += tm.measure_us(s, [&] {
+            if (tp > 1) ar(122u, tx2, ws.ar_pack, kHidden + kExpertLatent);
+            k::mtp_add_rms_norm(ws.mtp_res, (tp > 1) ? ws.ar_pack : ws.out_a, nullptr,
+                                mw.ffn_norm.data, 1, ws.norm_a, s);
+        });
+        __nv_bfloat16* tx3 =
+            (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(123u) : ws.out_a;
+        us["06_moe_finish"] += tm.measure_us(s, [&] {
+            const __nv_bfloat16* y_lat = (tp > 1) ? (ws.ar_pack + kHidden) : ws.y_lat;
+            k::moe_latent_rms_norm(y_lat, mw.moe.latent_norm.data, 1, ws.y_lat_norm, s, tp, rt.tp_rank());
+            dense(ws.norm_a, 1, mw.moe.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
+            dense(ws.ffn_h, 1, mw.moe.shared_w2, k::linear_store_bf16(tx3));
+            dense_bf16(ws.y_lat_norm, 1, mw.moe.up_proj, k::linear_add_bf16(tx3));
+        });
+        us["07_ar3_plus_finalnorm"] += tm.measure_us(s, [&] {
+            if (tp > 1) ar(123u, tx3, ws.out_a, kHidden);
+            k::mtp_add_rms_norm(ws.mtp_res, ws.out_a, nullptr, mw.final_norm.data, 1, ws.mtp_hid, s);
+        });
+        us["08_lm_head"] += tm.measure_us(s, [&] {
+            dense(ws.mtp_hid, 1, wts.lm_head(), k::linear_store_f32(ws.logits));
+        });
+        us["09_local_topk"] += tm.measure_us(s, [&] {
+            k::head_local_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
+                               static_cast<const k::SamplingConfig*>(d_cfg.p), nullptr,
+                               ws.local_topk, s, nullptr,
+                               static_cast<unsigned long long*>(ws.sample_ws));
+        });
+        if (tp == 2) {
+            us["10_exchange_topk"] += tm.measure_us(s, [&] {
+                comm::launch_tp2_exchange_topk(
+                    s, comm->device_handle(), 127u,
+                    reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
+                    reinterpret_cast<comm::TopKPair*>(ws.peer_topk), 1, k::kDraftSupport);
+            });
+        }
+    }
+
+    if (rt.tp_rank() == 0) {
+        double total = 0.0;
+        for (const auto& [k_name, v] : us) total += v / kReps;
+        std::cout << std::fixed << std::setprecision(3)
+                  << "\n=== MTP DRAFT BREAKDOWN (T=1, pos=" << pos0 << ", tp=" << tp << ") ===\n";
+        for (const auto& [k_name, v] : us) {
+            const double ms = (v / kReps) / 1000.0;
+            std::cout << "  " << std::left << std::setw(28) << k_name << std::right << std::setw(7)
+                      << ms << " ms (" << std::setw(5) << std::setprecision(1)
+                      << (100.0 * (v / kReps) / total) << std::setprecision(3) << "%)\n";
+        }
+        std::cout << "  " << std::left << std::setw(28) << "TOTAL_SUM" << std::right << std::setw(7)
+                  << (total / 1000.0) << " ms\n";
+        std::cout << "  " << std::left << std::setw(28) << "FUSED_1TOK_DRAFT" << std::right << std::setw(7)
+                  << ((full_step_us / kReps) / 1000.0) << " ms\n";
+    }
+}
+
+void seed_sparse_cache_from_first_chunk(model::ModelRuntime& rt, int32_t target_pos0) {
+    if (target_pos0 <= 0) return;
+    cudaStream_t s = rt.stream();
+    auto& st       = rt.state();
+    const int32_t seed_pages  = 32;  // 2048 tokens from chunk 0
+    const int32_t total_pages = (target_pos0 + 2048 + 63) / 64;
+    std::vector<int32_t> btable(static_cast<std::size_t>(total_pages));
+    for (int32_t p = 0; p < total_pages; ++p) btable[static_cast<std::size_t>(p)] = p;
+    st.upload_block_table(0, btable, 0, s);
+
+    // Replicate the first 32 real populated pages into distinct physical pages 32..total_pages-1
+    // so sparse indexer scoring & attention read realistic non-zero FP8 data from distinct DRAM pages.
+    for (int32_t c = 0; c < dims::kDsaLayers; ++c) {
+        const auto& ds = st.dsa(c);
+        const std::size_t kv_chunk_toks = static_cast<std::size_t>(seed_pages) * 64u;
+        for (int32_t p0 = seed_pages; p0 < total_pages; p0 += seed_pages) {
+            const int32_t cnt = std::min(seed_pages, total_pages - p0);
+            const std::size_t dst_tok0 = static_cast<std::size_t>(p0) * 64u;
+            const std::size_t cnt_toks = static_cast<std::size_t>(cnt) * 64u;
+            (void)kv_chunk_toks;
+            if (ds.kv.format == kernels::DsaKvFormat::Fp8) {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(ds.kv.k) + dst_tok0 * 256u,
+                                           ds.kv.k, cnt_toks * 256u, cudaMemcpyDeviceToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(ds.kv.v) + dst_tok0 * 256u,
+                                           ds.kv.v, cnt_toks * 256u, cudaMemcpyDeviceToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(ds.kv.k_scale + dst_tok0 * 2u,
+                                           ds.kv.k_scale, cnt_toks * 2u * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(ds.kv.v_scale + dst_tok0 * 2u,
+                                           ds.kv.v_scale, cnt_toks * 2u * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, s));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<__nv_bfloat16*>(ds.kv.k) + dst_tok0 * 256u,
+                                           ds.kv.k, cnt_toks * 256u * 2u, cudaMemcpyDeviceToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<__nv_bfloat16*>(ds.kv.v) + dst_tok0 * 256u,
+                                           ds.kv.v, cnt_toks * 256u * 2u, cudaMemcpyDeviceToDevice, s));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(ds.indexer.k_fp8 + dst_tok0 * 128u,
+                                       ds.indexer.k_fp8, cnt_toks * 128u,
+                                       cudaMemcpyDeviceToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(ds.indexer.k_scale + dst_tok0,
+                                       ds.indexer.k_scale, cnt_toks * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, s));
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(s));
+}
+
+void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
+    using namespace dims;
+    namespace k = chonkengine::kernels;
+
+    cudaStream_t s  = rt.stream();
+    auto& ws        = rt.ws();
+    auto& st        = rt.state();
+    const auto& wts = rt.weights();
+    const int tp    = rt.tp_size();
+    auto* comm      = rt.comm();
+    k::CublasLtContext cublas_ctx;
+
+    auto dense = [&](const __nv_bfloat16* x, int32_t rows, const model::DenseWeight& w,
+                     const k::LinearEpilogueParams& ep) {
+        if (w.is_mxfp8()) {
+            k::linear_mxfp8(x, rows, w.mxfp8, ep, ws.linear_ws, ws.linear_ws_bytes, s);
+        } else {
+            k::linear_bf16(x, rows, w.bf16, ep, &cublas_ctx, ws.linear_ws, ws.linear_ws_bytes, s);
+        }
+    };
+    auto dense_norm_a = [&](int32_t rows, const model::DenseWeight& w,
+                            const k::LinearEpilogueParams& ep) {
+        if (w.is_mxfp8()) {
+            k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, rows, w.mxfp8, ep, s);
+        } else {
+            dense(ws.norm_a, rows, w, ep);
+        }
+    };
+    auto dense_bf16 = [&](const __nv_bfloat16* x, int32_t rows, const k::Bf16Weight& w,
+                          const k::LinearEpilogueParams& ep) {
+        k::linear_bf16(x, rows, w, ep, &cublas_ctx, ws.linear_ws, ws.linear_ws_bytes, s);
+    };
+    uint32_t large_toggle = 0;
+    auto pick_slot = [&](int32_t base_id, std::size_t elems) -> uint32_t {
+        if (elems * sizeof(__nv_bfloat16) <= comm::kSmallSlotBytes) {
+            return static_cast<uint32_t>(base_id & 127);
+        }
+        return 128u + (large_toggle++ & 1u);
+    };
+    auto ar = [&](uint32_t slot, const __nv_bfloat16* in, __nv_bfloat16* out, std::size_t elems) {
+        if (tp > 1) comm::launch_tp2_allreduce_bf16(s, comm->device_handle(), slot, in, out, elems);
+    };
+    auto attach_q = [&](k::WideResReadParams& rp) {
+        rp.out_mx_codes  = ws.norm_a_q;
+        rp.out_mx_scales = ws.norm_a_s;
+    };
+
+    const int32_t total_pages = (pos0 + T + 63) / 64;
+    std::vector<int32_t> btable(static_cast<std::size_t>(total_pages));
+    for (int32_t p = 0; p < total_pages; ++p) btable[static_cast<std::size_t>(p)] = p;
+    st.upload_block_table(0, btable, 0, s);
+
+    std::vector<int32_t> h_tok(static_cast<std::size_t>(T));
+    std::vector<int32_t> h_pos(static_cast<std::size_t>(T));
+    for (int i = 0; i < T; ++i) {
+        h_tok[static_cast<std::size_t>(i)] = 1000 + ((i * 17) % 8192);
+        h_pos[static_cast<std::size_t>(i)] = pos0 + i;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(ws.tokens, h_tok.data(), static_cast<std::size_t>(T) * 4,
+                               cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaMemcpyAsync(ws.positions, h_pos.data(), static_cast<std::size_t>(T) * 4,
+                               cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    model::StepIo warm{};
+    warm.pass           = model::Pass::Prefill;
+    warm.T              = T;
+    warm.tokens         = ws.tokens;
+    warm.positions      = ws.positions;
+    warm.block_table    = st.block_table_slot(0);
+    warm.last_position  = pos0 + T - 1;
+    warm.active_slot    = 0;
+    warm.cold_start     = (pos0 == 0);
+    warm.compute_logits = true;
+    warm.last_row_only  = true;
+    rt.forward().run_trunk(warm, s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    EventTimer tm;
+    constexpr int kReps = 3;
+    double fused_us = 0.0;
+    for (int rep = 0; rep < kReps; ++rep) {
+        fused_us += tm.measure_us(s, [&] { rt.forward().run_trunk(warm, s); });
+    }
+
+    const bool need_sparse = (pos0 + T > kIndexerTopK);
+    std::map<std::string, double> us;
+    for (int rep = 0; rep < kReps; ++rep) {
+        us["01_embed_wideres"] += tm.measure_us(s, [&] {
+            k::wide_res_embed_gather(wts.embedding().device, ws.tokens, T, ws.X, nullptr, s);
+            const auto& L0 = wts.layer(0);
+            k::WideResReadParams r1{L0.attn_conn.read_logit.data, L0.attn_norm.data, ws.norm_a};
+            attach_q(r1);
+            k::wide_res_read_norm(ws.X, T, r1, {}, s);
+        });
+
+        for (int b = 0; b < kLayers; ++b) {
+            const auto& L          = wts.layer(b);
+            const bool is_moe      = (L.spec.ffn_kind == FfnKind::Moe);
+            const std::size_t mel  = static_cast<std::size_t>(T) * kHidden;
+            const std::size_t ael  = is_moe ? (static_cast<std::size_t>(T) * (kHidden + kExpertLatent)) : mel;
+            const uint32_t pslot   = pick_slot(b * 3, ael);
+            __nv_bfloat16* tx =
+                (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(pslot) : ws.out_a;
+
+            if (!L.spec.is_dsa) {
+                const auto& w = L.gdp;
+                const int gi  = L.spec.gdp_idx;
+                __nv_bfloat16* conv_dst = st.gdp_conv(gi, 0);
+                float* rec_dst          = st.gdp_recurrent(gi, 0);
+                us["02a_gdp_qkvg_x32"] += tm.measure_us(s, [&] {
+                    dense_norm_a(T, w.wqkv_gate, k::linear_store_bf16(ws.gdp_qkv_gate));
+                });
+                us["02b_gdp_db_gating_x32"] += tm.measure_us(s, [&] {
+                    dense_bf16(ws.norm_a, T, w.w_decay_beta, k::linear_store_f32(ws.gdp_decay_beta));
+                    k::gdp_gating(ws.gdp_decay_beta, w.A_log.data, w.dt_bias.data, ws.gdp_g,
+                                  ws.gdp_beta, T, s, tp);
+                });
+                us["02c_gdp_conv_x32"] += tm.measure_us(s, [&] {
+                    k::gdp_conv_prefill(ws.gdp_qkv_gate, w.conv.data, pos0 == 0 ? nullptr : conv_dst,
+                                        conv_dst, ws.gdp_conv_out, T, s, tp);
+                });
+                us["02d_gdp_rec_prefill_x32"] += tm.measure_us(s, [&] {
+                    k::gdp_recurrent_prefill(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta,
+                                             pos0 == 0 ? nullptr : rec_dst, rec_dst, ws.gdp_core,
+                                             T, s, tp, ws.linear_ws, ws.linear_ws_bytes);
+                });
+                us["02e_gdp_out_norm_x32"] += tm.measure_us(s, [&] {
+                    k::gdp_out_norm(ws.gdp_core, ws.gdp_qkv_gate, T, w.o_norm.data, ws.gdp_normed,
+                                    s, tp);
+                });
+                us["02f_gdp_wo_x32"] += tm.measure_us(s, [&] {
+                    dense(ws.gdp_normed, T, w.wo, k::linear_store_bf16(tx));
+                });
+            } else {
+                const auto& w       = L.dsa;
+                const auto& dst     = st.dsa(L.spec.dsa_idx);
+                const int32_t qh    = kDsaHeads / tp;
+                const int32_t q_dim = qh * kDsaHeadDim;
+                us["03a_dsa_proj_x8"] += tm.measure_us(s, [&] {
+                    dense_norm_a(T, w.qkv, k::linear_store_bf16(ws.dsa_qkv));
+                    dense_bf16(ws.norm_a, T, w.idx_kw, k::linear_store_bf16(ws.idx_kw));
+                    if (need_sparse) {
+                        k::dsa_layernorm_3072(ws.norm_a, w.idx_q_norm_w.data, w.idx_q_norm_b.data,
+                                              T, ws.idx_q_in, s);
+                        dense(ws.idx_q_in, T, w.idx_wq_b, k::linear_store_bf16(ws.idx_q));
+                    }
+                });
+                us["03b_dsa_kv_idxprep_x8"] += tm.measure_us(s, [&] {
+                    k::dsa_kv_append(dst.kv, ws.dsa_qkv, q_dim, ws.positions, T, s,
+                                     st.block_table_slot(0));
+                    k::dsa_indexer_prepare(need_sparse ? ws.idx_q : nullptr, ws.idx_kw,
+                                           w.idx_k_norm_w.data, w.idx_k_norm_b.data, ws.positions,
+                                           T, dst.indexer, need_sparse ? ws.idx_q_fp8 : nullptr,
+                                           need_sparse ? ws.idx_w_eff : nullptr, s,
+                                           st.block_table_slot(0));
+                });
+                if (need_sparse) {
+                    us["03c_dsa_idx_score_topk_x8"] += tm.measure_us(s, [&] {
+                        k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, dst.indexer,
+                                                  ws.positions, T, pos0 + T, ws.score_ws,
+                                                  ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts,
+                                                  s, st.block_table_slot(0));
+                    });
+                }
+                us["03d_dsa_attn_x8"] += tm.measure_us(s, [&] {
+                    k::dsa_attention(dst.kv, ws.dsa_qkv, qh, ws.positions, ws.dsa_selected,
+                                     ws.dsa_counts, T, ws.attn_ws, ws.attn_ws_bytes,
+                                     ws.dsa_attn_out, s, st.block_table_slot(0));
+                });
+                us["03e_dsa_wo_x8"] += tm.measure_us(s, [&] {
+                    dense(ws.dsa_attn_out, T, w.wo, k::linear_store_bf16(tx));
+                });
+            }
+
+            if (is_moe) {
+                __nv_bfloat16* lat_dst = (tp > 1) ? (tx + mel) : ws.y_lat;
+                us["05a_moe_gate_down_x28"] += tm.measure_us(s, [&] {
+                    dense_bf16(ws.norm_b, T, L.moe.gate, k::linear_store_f32(ws.router));
+                    dense_bf16(ws.norm_b, T, L.moe.down_proj, k::linear_store_bf16(ws.h_lat));
+                });
+                us["05b_moe_prefill_w4a8_x28"] += tm.measure_us(s, [&] {
+                    k::moe_prefill(ws.h_lat, ws.router, L.moe.router_biases.data, T, L.moe.experts,
+                                   lat_dst, ws.moe_prefill, s);
+                });
+            }
+
+            if (tp > 1) {
+                us["06_allreduce_all"] += tm.measure_us(s, [&] {
+                    ar(pslot, tx, is_moe ? ws.ar_pack : ws.out_a, ael);
+                });
+            }
+            const __nv_bfloat16* mixer_out = (tp > 1 && is_moe) ? ws.ar_pack : ws.out_a;
+            const __nv_bfloat16* y_lat = (tp > 1 && is_moe) ? (ws.ar_pack + mel) : ws.y_lat;
+
+            if (L.spec.ffn_kind == FfnKind::None) {
+                us["01_embed_wideres"] += tm.measure_us(s, [&] {
+                    k::WideResWriteParams aw{mixer_out, nullptr, L.attn_conn.write_logit.data,
+                                             L.attn_conn.retention_logit.data, kWideResMaxForget};
+                    const auto& N = wts.layer(b + 1);
+                    k::WideResReadParams r1{N.attn_conn.read_logit.data, N.attn_norm.data, ws.norm_a};
+                    attach_q(r1);
+                    k::WideResReadParams r2{};
+                    if (N.spec.ffn_kind == FfnKind::Moe) {
+                        r2 = {N.moe.shortcut_read_logit.data, N.moe.shortcut_norm.data, ws.norm_b};
+                    }
+                    k::wide_res_write_read_norm(ws.X, T, aw, r1, r2, s);
+                });
+                continue;
+            }
+
+            us["01_embed_wideres"] += tm.measure_us(s, [&] {
+                k::WideResWriteParams aw{mixer_out, nullptr, L.attn_conn.write_logit.data,
+                                         L.attn_conn.retention_logit.data, kWideResMaxForget};
+                k::WideResReadParams fr{L.ffn_conn.read_logit.data, L.ffn_norm.data, ws.norm_a};
+                attach_q(fr);
+                k::wide_res_write_read_norm(ws.X, T, aw, fr, {}, s);
+            });
+
+            const uint32_t fslot = pick_slot(b * 3 + 2, mel);
+            __nv_bfloat16* ftx =
+                (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(fslot) : ws.out_a;
+
+            if (L.spec.ffn_kind == FfnKind::Dense) {
+                us["04_dense_ffn_x4"] += tm.measure_us(s, [&] {
+                    dense_norm_a(T, L.dense_ffn.w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
+                    dense(ws.ffn_h, T, L.dense_ffn.w2, k::linear_store_bf16(ftx));
+                });
+                if (tp > 1) {
+                    us["06_allreduce_all"] += tm.measure_us(s, [&] { ar(fslot, ftx, ws.out_a, mel); });
+                }
+            } else {
+                us["05c_moe_latnorm_x28"] += tm.measure_us(s, [&] {
+                    k::moe_latent_rms_norm(y_lat, L.moe.latent_norm.data, T, ws.y_lat_norm, s, tp,
+                                           rt.tp_rank());
+                });
+                us["05d_moe_shared_up_x28"] += tm.measure_us(s, [&] {
+                    dense_norm_a(T, L.moe.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
+                    dense(ws.ffn_h, T, L.moe.shared_w2, k::linear_store_bf16(ftx));
+                    dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_add_bf16(ftx));
+                });
+                if (tp > 1) {
+                    us["06_allreduce_all"] += tm.measure_us(s, [&] { ar(fslot, ftx, ws.out_a, mel); });
+                }
+            }
+
+            us["01_embed_wideres"] += tm.measure_us(s, [&] {
+                k::WideResWriteParams fw{ws.out_a, nullptr, L.ffn_conn.write_logit.data,
+                                         L.ffn_conn.retention_logit.data, kWideResMaxForget};
+                k::WideResReadParams r1{}, r2{};
+                if (b + 1 < kLayers) {
+                    const auto& N = wts.layer(b + 1);
+                    r1            = {N.attn_conn.read_logit.data, N.attn_norm.data, ws.norm_a};
+                    attach_q(r1);
+                    if (N.spec.ffn_kind == FfnKind::Moe) {
+                        r2 = {N.moe.shortcut_read_logit.data, N.moe.shortcut_norm.data, ws.norm_b};
+                    }
+                } else {
+                    r1 = {wts.readout_logit().data, wts.final_norm().data, ws.hidden};
+                }
+                k::wide_res_write_read_norm(ws.X, T, fw, r1, r2, s);
+            });
+        }
+
+        us["07_lm_head_last"] += tm.measure_us(s, [&] {
+            dense(ws.hidden + static_cast<std::int64_t>(T - 1) * kHidden, 1, wts.lm_head(),
+                  k::linear_store_f32(ws.logits));
+        });
+    }
+
+    if (rt.tp_rank() == 0) {
+        double total = 0.0;
+        for (const auto& [k_name, v] : us) total += v / kReps;
+        const double fused_ms = (fused_us / kReps) / 1000.0;
+        std::cout << std::fixed << std::setprecision(2)
+                  << "\n=== PREFILL BREAKDOWN (T=" << T << ", pos0=" << pos0
+                  << ", sparse=" << need_sparse << ", tp=" << tp << ") ===\n";
+        for (const auto& [k_name, v] : us) {
+            const double ms = (v / kReps) / 1000.0;
+            std::cout << "  " << std::left << std::setw(28) << k_name << std::right << std::setw(7)
+                      << ms << " ms (" << std::setw(5) << (100.0 * (v / kReps) / total) << "%)\n";
+        }
+        std::cout << "  " << std::left << std::setw(28) << "TOTAL_SUM" << std::right << std::setw(7)
+                  << (total / 1000.0) << " ms (" << (T / (total / 1e6)) << " tok/s)\n";
+        std::cout << "  " << std::left << std::setw(28) << "FUSED_RUN_TRUNK" << std::right << std::setw(7)
+                  << fused_ms << " ms (" << (T / (fused_ms / 1000.0)) << " tok/s)\n";
     }
 }
 
@@ -327,7 +840,8 @@ int main(int argc, char** argv) {
     int batch_size     = 1;
     int mtp_drafts     = 3;
     float temperature  = 0.0f;
-    bool breakdown     = false;
+    bool breakdown         = false;
+    bool prefill_breakdown = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -353,17 +867,31 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-drafts") mtp_drafts = std::stoi(next());
         else if (a == "--temp") temperature = std::stof(next());
         else if (a == "--breakdown") breakdown = true;
+        else if (a == "--prefill-breakdown") prefill_breakdown = true;
     }
 
     if (opts.model_dir.empty()) {
         std::cerr << "usage: chonkengine-profile --model-dir PATH [--tp-size 1|2 --tp-rank 0|1] "
                      "[--fp8-gdp] [--fp8-lm-head] [--no-mtp] [--prefill-len 512] [--steps 32] "
-                     "[--batch 1] [--breakdown]\n";
+                     "[--batch 1] [--breakdown] [--prefill-breakdown]\n";
         return 1;
+    }
+
+    if (prefill_breakdown) {
+        opts.max_context = 49152;
+        opts.max_running = 2;
     }
 
     opts.enable_vision = false;
     model::ModelRuntime rt(opts);
+
+    if (prefill_breakdown) {
+        run_prefill_breakdown(rt, 2048, 0);
+        seed_sparse_cache_from_first_chunk(rt, 40960);
+        run_prefill_breakdown(rt, 2048, 40960);
+        return 0;
+    }
+
     model::BatchStepRunner runner(rt, /*use_graphs=*/true);
     runner.warmup_graphs();
 
@@ -395,6 +923,8 @@ int main(int argc, char** argv) {
     if (breakdown) {
         run_stage_breakdown(rt, 1, prefill_len);
         run_stage_breakdown(rt, 4, prefill_len);
+        run_stage_breakdown(rt, 16, prefill_len);
+        run_mtp_breakdown(rt, prefill_len);
         return 0;
     }
 

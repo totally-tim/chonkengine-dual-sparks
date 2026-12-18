@@ -13,6 +13,7 @@
 #include "core/model_dims.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -33,7 +34,7 @@ inline constexpr std::int32_t kMoeDecodeMaxTokens = 24;
 struct MoeDecodeWorkspace {
     std::int32_t* idx          = nullptr;  // [max_m][10]
     float* wts                 = nullptr;  // [max_m][10]
-    __nv_bfloat16* act         = nullptr;  // [max_m][10][inter_dim]
+    __half* act                = nullptr;  // [max_m][10][inter_dim] FP16 in [0, 256] (zero overflow, 10-bit mantissa)
     float* down_tmp            = nullptr;  // [max_m][10][768] (FP32 in L2 -> exact M==1 parity!)
     std::int32_t* unique_e     = nullptr;  // [max_m * 10]
     std::int32_t* group_off    = nullptr;  // [max_m * 10]
@@ -56,15 +57,15 @@ void moe_route(const float* router_logits, const float* router_biases, std::int3
 void moe_group_decode(const std::int32_t* idx, std::int32_t M, const MoeDecodeWorkspace& ws,
                       cudaStream_t stream);
 
-// Decode/verify Up + ClampedRelu2: h_lat BF16 [M][768] -> act BF16 [M][10][inter_dim].
+// Decode/verify Up + ClampedRelu2: h_lat BF16 [M][768] -> act FP16 [M][10][inter_dim].
 // When `ws != nullptr && M >= 2`, uses expert-deduplicated multi-token kernel (call moe_group_decode first).
 void moe_up_decode(const __nv_bfloat16* h_lat, std::int32_t M, const std::int32_t* idx,
-                   const Mxfp4Experts& experts, __nv_bfloat16* act, cudaStream_t stream,
+                   const Mxfp4Experts& experts, __half* act, cudaStream_t stream,
                    const MoeDecodeWorkspace* ws = nullptr);
 
-// Decode/verify Down + weighted combine: act BF16 [M][10][inter_dim] -> y_lat BF16 [M][768].
+// Decode/verify Down + weighted combine: act FP16 [M][10][inter_dim] -> y_lat BF16 [M][768].
 // When `ws != nullptr && M >= 2`, uses expert-deduplicated multi-token kernel (call moe_group_decode first).
-void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
+void moe_down_combine_decode(const __half* act, std::int32_t M, const std::int32_t* idx,
                              const float* wts, const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
                              cudaStream_t stream, const MoeDecodeWorkspace* ws = nullptr);
 
