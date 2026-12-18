@@ -5,6 +5,7 @@
 // a multiple of 8 (per slice) is accepted, as is any N (rows >= n are not loaded or stored for
 // elementwise outputs). K-split warps are reduced in a fixed order (deterministic).
 
+#include "core/model_dims.h"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/pdl.cuh"
@@ -14,6 +15,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace chonkengine::kernels::detail {
 
@@ -45,49 +47,31 @@ __device__ __forceinline__ uint4 load_bf16_weight_cg(const __nv_bfloat16* p) {
     return v;
 }
 
-// Fold two router rows across the live token tile in parallel. Each output
-// retains warp_sum's XOR order (16,8,4,2,1) followed by K slices 0 through 7.
-// The lane group holding an output writes its partial directly to shared memory.
-template <int Tokens>
-__device__ __forceinline__ void store_router_logits(const float (&acc)[2][Tokens], OutF32 out,
-                                                     int row, int live, int lane, int warp) {
-    static_assert(Tokens == 4 || Tokens == 8 || Tokens == 16);
-    constexpr int count = 2 * Tokens;
-    constexpr int step = 32 / count;
-    __shared__ float part[8][count];
-    float v[count];
-#pragma unroll
-    for (int i = 0; i < count; ++i) v[i] = acc[i % 2][i / 2];
-#pragma unroll
-    for (int d = 16; d >= step; d >>= 1) {
-        const bool hi = (lane & d) != 0;
-#pragma unroll
-        for (int i = 0; i < d / step; ++i) {
-            const float a = v[i], b = v[i + d / step];
-            v[i] = (hi ? b : a) + __shfl_xor_sync(kFullWarpMask, hi ? a : b, d);
+// Each CTA owns two adjacent rows of just one projection. The virtual row
+// index spans both matrices, while each output keeps its own leading dimension.
+struct Bf16GateDown {
+    const __nv_bfloat16* down_proj;
+    float* router;
+    __nv_bfloat16* h_lat;
+
+    __device__ __forceinline__ void store(int row, int token, float value) const {
+        if (row < dims::kExperts) {
+            router[token * dims::kExperts + row] = value;
+        } else {
+            h_lat[token * dims::kExpertLatent + (row - dims::kExperts)] = __float2bfloat16_rn(value);
         }
     }
-    const float sum = warp_sum<step>(v[0]);
-    if (lane % step == 0) part[warp][lane / step] = sum;
-    __syncthreads();
-    if (warp == 0 && lane < 2 * live) {
-        float total = part[0][lane];
-#pragma unroll
-        for (int s = 1; s < 8; ++s) total += part[s][lane];
-        out.store(row + lane % 2, lane / 2, total);
-    }
-}
+};
 
-// Programmatic dependent (pdl.cuh): each lane's first weight step loads via ld.global.cg before
-// pdl_wait() (pinned above the wait), the activations after it; accumulation order is unchanged.
+// A 3072-column projection split six ways has two 256-column steps per warp.
+// Issue both immutable weight packs before waiting for the activation producer.
 template <int Tokens, int RowsPerWarp, int RowWarps, int KSplit, class Output, class RowPolicy,
-          bool PairRows, bool FullTokens = false, bool Router = false>
-__global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
+          bool PairRows, bool FullTokens = false, bool TwoPacks = false>
+__global__ __launch_bounds__(RowWarps * KSplit * 32) void bf16_gemv_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
     std::int32_t n, std::int32_t k, std::int32_t live_tokens, Output output,
     RowPolicy row_policy) {
     if constexpr (FullTokens) live_tokens = Tokens;
-    static_assert(!Router, "Mistral 5 Nano router uses standard bf16_gemv_kernel");
     constexpr int kStoredPerWarp = PairRows ? RowsPerWarp / 2 : RowsPerWarp;
     using Reduce                 = WarpKSplitReduce<KSplit, RowWarps, RowsPerWarp * Tokens>;
     __shared__ typename Reduce::Storage reduce_storage;
@@ -98,30 +82,37 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
     const int row_warp  = warp % RowWarps;
     const int k_slice   = warp / RowWarps;
     const int row_begin = (static_cast<int>(blockIdx.x) * RowWarps + row_warp) * kStoredPerWarp;
-    // The pair/group policies are only registered for N that the grid tiles exactly.
     const int row_limit = PairRows ? n / 2 : n;
-    const int slice_k   = k / KSplit;
-    const int k_begin   = k_slice * slice_k;
-    const int k_end     = k_begin + slice_k;
+    if constexpr (TwoPacks) {
+        static_assert(KSplit == 6 && RowWarps == 1 && dims::kHidden == KSplit * 512);
+        k = dims::kHidden;
+    }
+    const int slice_k = k / KSplit;
+    const int k_begin = k_slice * slice_k;
+    const int k_end   = k_begin + slice_k;
 
     const auto load_weight_packs = [&](int kk, uint4 (&wp)[RowsPerWarp]) {
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) {
             const int row = row_policy.weight_row(row_begin, r);
-            wp[r]         = make_uint4(0, 0, 0, 0);
-            if (PairRows || row < n) {
-                wp[r] = load_bf16_weight_cg(weight + static_cast<std::int64_t>(row) * k + kk);
+            if constexpr (std::is_same_v<Output, Bf16GateDown>) {
+                static_assert(TwoPacks && RowsPerWarp == 2 && dims::kExperts % 2 == 0 &&
+                              dims::kExpertLatent % 2 == 0);
+                const bool gate = row_begin < dims::kExperts;
+                const auto* w   = gate ? weight : output.down_proj;
+                const int local = gate ? row : row - dims::kExperts;
+                wp[r] = load_bf16_weight_cg(w + local * k + kk);
+            } else {
+                wp[r] = make_uint4(0, 0, 0, 0);
+                if (PairRows || row < n) {
+                    wp[r] = load_bf16_weight_cg(weight + static_cast<std::int64_t>(row) * k + kk);
+                }
             }
         }
     };
 
     float acc[RowsPerWarp][Tokens] = {};
-    uint4 wp[RowsPerWarp];
-    int kk = k_begin + lane * 8;
-    if (kk < k_end) load_weight_packs(kk, wp);
-    pdl_wait();
-    const __nv_bfloat16* const xs = pdl_coherent(x);
-    while (kk < k_end) {
+    const auto accumulate = [&](const __nv_bfloat16* xs, int kk, const uint4 (&wp)[RowsPerWarp]) {
         float w[RowsPerWarp][8];
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) {
@@ -148,12 +139,27 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
                 for (int i = 0; i < 8; ++i) acc[r][t] = fmaf(w[r][i], v[i], acc[r][t]);
             }
         }
-        kk += 256;
-        if (kk < k_end) load_weight_packs(kk, wp);
-    }
+    };
 
-    if constexpr (Router) {
-        return store_router_logits(acc, output, row_begin, live_tokens, lane, warp);
+    uint4 wp[RowsPerWarp];
+    int kk = k_begin + lane * 8;
+    if constexpr (TwoPacks) {
+        uint4 second[RowsPerWarp];
+        load_weight_packs(kk, wp);
+        load_weight_packs(kk + 256, second);
+        pdl_wait();
+        const auto* xs = pdl_coherent(x);
+        accumulate(xs, kk, wp);
+        accumulate(xs, kk + 256, second);
+    } else {
+        if (kk < k_end) load_weight_packs(kk, wp);
+        pdl_wait();
+        const auto* xs = pdl_coherent(x);
+        while (kk < k_end) {
+            accumulate(xs, kk, wp);
+            kk += 256;
+            if (kk < k_end) load_weight_packs(kk, wp);
+        }
     }
 
     // Butterfly reduction: every lane holds every total; lane t finishes token t.

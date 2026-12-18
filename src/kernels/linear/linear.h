@@ -107,6 +107,13 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
                  const LinearEpilogueParams& epilogue, CublasLtContext* cublas, void* workspace,
                  std::size_t workspace_bytes, cudaStream_t stream);
 
+// Shared input [T,3072] -> router [T,512] and h_lat [T,768] in one GEMV for T <= 16.
+// Other shapes use two linear_bf16 calls with the same stream and workspace.
+void linear_bf16_gate_down(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& gate,
+                           const Bf16Weight& down_proj, float* router, __nv_bfloat16* h_lat,
+                           CublasLtContext* cublas, void* workspace, std::size_t workspace_bytes,
+                           cudaStream_t stream);
+
 // -----------------------------------------------------------------------------
 // Startup GPU weight quantizers (exact Mistral 5 OCP MXFP8).
 // -----------------------------------------------------------------------------
