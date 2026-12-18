@@ -341,8 +341,20 @@ struct RequestState {
                    ? static_cast<int32_t>(output_limit - generated_tokens.size())
                    : 0;
     }
-    std::vector<TokenId> control_queue;  // pending thinking-budget forced tokens
+    [[nodiscard]] int32_t remaining_model_tokens() const noexcept {
+        return static_cast<int32_t>(output_session->model_token_budget_remaining(
+            static_cast<std::uint32_t>(remaining_output_tokens())));
+    }
     std::size_t control_cursor = 0;
+    [[nodiscard]] TokenId next_forced_token() {
+        const auto control = output_session->pending_control_tokens();
+        if (!control.empty()) return control[control_cursor];
+        if (structured.valid() && structured.is_active()) {
+            const auto forced = structured.compute_forced_tokens(1);
+            if (!forced.empty()) return forced.front();
+        }
+        return -1;
+    }
     std::string content_accum;
     std::string reasoning_accum;
 
@@ -762,13 +774,12 @@ private:
 
     model::BatchStepRunner::PrefillDraftItem prefill_draft(
         const RequestState& req, int32_t slot, TokenId first, int32_t end_len,
-        const kernels::SamplingConfig& sampling, std::size_t batch, bool finished,
-        bool enter_ctrl) const {
-        const int32_t remaining = req.remaining_output_tokens();
-        const bool cache = rt_->has_mtp() && !finished && remaining > 0;
-        const bool suppressed = enter_ctrl || (req.structured.valid() && req.structured.is_active());
-        const int32_t depth = cache && !suppressed
-                                  ? std::min(mtp_depth(batch, sampling.temperature), remaining - 1)
+        const kernels::SamplingConfig& sampling, std::size_t batch, bool finished) const {
+        const bool cache = rt_->has_mtp() && !finished && req.remaining_output_tokens() > 0;
+        const int32_t room = req.remaining_model_tokens();
+        const bool structured = req.structured.valid() && req.structured.is_active();
+        const int32_t depth = cache && !structured && room > 1
+                                  ? std::min(mtp_depth(batch, sampling.temperature), room - 1)
                                   : 0;
         return {slot, first, end_len, sampling, req.sampling.seed, cache, depth};
     }
@@ -855,20 +866,37 @@ private:
         runner_->reset_slot(slot, prompt, generated);
     }
 
-    void handle_emitted_tokens(RequestState& req, std::span<const TokenId> new_toks,
-                               bool is_control, std::uint32_t remaining_budget,
-                               FinishReason limit_reason, bool& out_finished,
-                               FinishReason& out_reason, bool& out_enter_control) {
-        out_finished      = false;
-        out_reason        = FinishReason::None;
-        out_enter_control = false;
-
-        text::OutputDecision dec =
-            is_control ? req.output_session->preview_control(new_toks, remaining_budget)
-                       : req.output_session->preview_model(new_toks, remaining_budget, limit_reason);
+    text::OutputDecision handle_emitted_tokens(RequestState& req, std::span<const TokenId> new_toks) {
+        const auto remaining = static_cast<std::uint32_t>(req.remaining_output_tokens());
+        const auto capacity = static_cast<std::uint32_t>(rt_->state().capacity());
+        const auto limit = req.prompt_summary.prompt_tokens + req.output_limit >= capacity
+                               ? FinishReason::ContextCapacity
+                               : FinishReason::OutputLimit;
+        const auto control = req.output_session->pending_control_tokens();
+        text::OutputDecision dec;
+        text::PublishedOutput published;
+        if (control.empty()) {
+            dec = req.output_session->preview_model(new_toks, remaining, limit);
+            published = req.output_session->commit_preview();
+        } else {
+            // The device and scheduler consume one forced token per step. The
+            // frontend accepts the entire control span in a single transaction.
+            if (new_toks.size() != 1 || new_toks.front() != control[req.control_cursor]) {
+                throw std::logic_error("unexpected forced thinking token");
+            }
+            dec.accepted_tokens = 1;
+            if (req.control_cursor + 1 == control.size()) {
+                const auto budget = remaining + static_cast<std::uint32_t>(req.control_cursor);
+                (void)req.output_session->preview_control(control, budget);
+                published = req.output_session->commit_preview();
+                req.control_cursor = 0;
+            } else {
+                ++req.control_cursor;
+                dec.continuation = text::ContinuationAction::ApplyTargetControl;
+            }
+        }
 
         const std::uint32_t kept = dec.accepted_tokens;
-        auto published           = req.output_session->commit_preview();
 
         for (std::uint32_t i = 0; i < kept; ++i) {
             const TokenId tok = new_toks[i];
@@ -888,23 +916,26 @@ private:
             }
         }
 
-        if (dec.finished()) {
-            out_finished = true;
-            out_reason   = dec.finish_reason;
-            return;
+        // A generated [THINK] can start reasoning after admission. The suffix
+        // must fit in full and leave at least one post-close model token.
+        if (control.empty() && dec.continuation == text::ContinuationAction::ApplyTargetControl &&
+            req.output_session->pending_control_tokens().size() >= remaining - kept) {
+            dec.finish_reason = limit;
         }
-        if (dec.continuation == text::ContinuationAction::ApplyTargetControl) {
-            const auto ctrl = req.output_session->pending_control_tokens();
-            req.control_queue.assign(ctrl.begin(), ctrl.end());
-            req.control_cursor = 0;
-            out_enter_control  = true;
-        }
+        return dec;
     }
 
     void complete_request(RequestState& req, FinishReason reason) {
         const auto now = Clock::now();
-        // Flush any buffered output on terminal reason.
-        if (reason == FinishReason::Cancelled || reason == FinishReason::ContextCapacity) {
+        if (reason != FinishReason::Cancelled && !req.output_session->pending_control_tokens().empty()) {
+            req.prompt.release_images();
+            req.finish_err(std::make_exception_ptr(RequestError(
+                RequestErrorKind::ThinkingBudgetCapacityInsufficient,
+                "output capacity cannot fit the thinking control suffix and one response token")));
+            return;
+        }
+        // Model preview already terminalized budget and context limits.
+        if (reason == FinishReason::Cancelled) {
             (void)req.output_session->preview_terminal(reason);
             auto pub = req.output_session->commit_preview();
             for (auto& d : pub) {
@@ -1081,8 +1112,8 @@ private:
             std::lock_guard<std::mutex> lk(stats_mu_);
             stats_.total_prompt_tokens += req.prompt_summary.prompt_tokens;
             stats_.reused_prompt_tokens += req.reused_prompt_tokens;
-        } else if (req.last_active_slot != pf.active_slot) {
-            // Resumed from KV-pressure preemption onto a different active slot: rebuild counts!
+        } else if (pf.block_table_offset == 0 || req.last_active_slot != pf.active_slot) {
+            // Re-admission uploads the whole table, even if a slot was reused.
             broadcast_reset_slot(pf.active_slot, req.prompt.token_ids, pf.start_pos == 0,
                                  req.generated_tokens);
             req.last_active_slot = pf.active_slot;
@@ -1147,10 +1178,7 @@ private:
         const std::uint32_t* local_mask = nullptr;
         int32_t forced_first            = -1;
         if (pf.is_final_chunk) {
-            if (req.structured.valid() && req.structured.is_active()) {
-                auto forced = req.structured.compute_forced_tokens(1);
-                if (!forced.empty()) forced_first = forced[0];
-            }
+            forced_first = req.next_forced_token();
             if (forced_first < 0) {
                 local_mask = build_constraint_mask(req, full_mask, &r1_mask);
             }
@@ -1220,15 +1248,10 @@ private:
 
         req.first_token_time = Clock::now();
         const TokenId toks[1] = {first_tok};
-        bool finished         = false;
-        FinishReason reason   = FinishReason::None;
-        bool enter_ctrl       = false;
-        handle_emitted_tokens(req, toks, /*is_control=*/false, req.remaining_output_tokens(),
-                              FinishReason::OutputLimit, finished, reason, enter_ctrl);
-
+        const auto decision = handle_emitted_tokens(req, toks);
         const auto draft = prefill_draft(req, pf.active_slot, first_tok,
                                          static_cast<int32_t>(pf.start_pos + pf.tokens.size()),
-                                         scfg, 1, finished, enter_ctrl);
+                                         scfg, 1, decision.finished());
         if (options_.tp_size == 2) {
             BinWriter w;
             w.put(draft.active_slot);
@@ -1246,14 +1269,14 @@ private:
         cache::PrefillChunkResult res{};
         res.request_id            = pf.request_id;
         res.first_generated_token = first_tok;
-        res.finished              = finished;
-        res.finish_reason         = reason;
+        res.finished              = decision.finished();
+        res.finish_reason         = decision.finish_reason;
         scheduler_->finish_prefill_chunk(res);
 
-        if (finished) {
+        if (decision.finished()) {
             auto req_ptr = std::move(active_[pf.request_id]);
             active_.erase(pf.request_id);
-            complete_request(*req_ptr, reason);
+            complete_request(*req_ptr, decision.finish_reason);
         }
     }
 
@@ -1290,7 +1313,7 @@ private:
                 std::lock_guard<std::mutex> lk(stats_mu_);
                 stats_.total_prompt_tokens += req.prompt_summary.prompt_tokens;
                 stats_.reused_prompt_tokens += req.reused_prompt_tokens;
-            } else if (req.last_active_slot != item.active_slot) {
+            } else if (item.block_table_offset == 0 || req.last_active_slot != item.active_slot) {
                 broadcast_reset_slot(item.active_slot, req.prompt.token_ids, item.start_pos == 0,
                                      req.generated_tokens);
                 req.last_active_slot = item.active_slot;
@@ -1313,10 +1336,7 @@ private:
             pr.is_final_chunk = item.is_final_chunk;
             pr.cold_start     = (item.start_pos == 0);
             if (item.is_final_chunk) {
-                if (req.structured.valid() && req.structured.is_active()) {
-                    auto forced = req.structured.compute_forced_tokens(1);
-                    if (!forced.empty()) pr.known_token = forced[0];
-                }
+                pr.known_token = req.next_forced_token();
                 if (pr.known_token < 0) {
                     pr.local_logit_mask = build_constraint_mask(req, full_masks[i], &r1_masks[i]);
                 }
@@ -1369,21 +1389,16 @@ private:
 
             req.first_token_time  = Clock::now();
             const TokenId toks[1] = {first_tokens[i]};
-            bool finished         = false;
-            FinishReason reason   = FinishReason::None;
-            bool enter_ctrl       = false;
-            handle_emitted_tokens(req, toks, /*is_control=*/false, req.remaining_output_tokens(),
-                                  FinishReason::OutputLimit, finished, reason, enter_ctrl);
-
+            const auto decision = handle_emitted_tokens(req, toks);
             draft_items.push_back(prefill_draft(
                 req, item.active_slot, first_tokens[i],
                 static_cast<int32_t>(item.start_pos + item.tokens.size()), preqs[i].sampling,
-                K, finished, enter_ctrl));
+                K, decision.finished()));
 
             results[i].first_generated_token = first_tokens[i];
-            results[i].finished              = finished;
-            results[i].finish_reason         = reason;
-            if (finished) to_finish.emplace_back(item.request_id, reason);
+            results[i].finished              = decision.finished();
+            results[i].finish_reason         = decision.finish_reason;
+            if (decision.finished()) to_finish.emplace_back(item.request_id, decision.finish_reason);
         }
 
         if (!draft_items.empty()) {
@@ -1420,7 +1435,6 @@ private:
         std::vector<std::vector<TokenId>> lookup_drafts(B);
         std::vector<std::vector<std::uint32_t>> full_masks(B);
         std::vector<text::CompactBitmask> r1_masks(B);
-        std::vector<bool> is_control_step(B, false);
 
         for (std::size_t b = 0; b < B; ++b) {
             const auto& de = decode_entries[b];
@@ -1440,26 +1454,16 @@ private:
             e.max_valid_drafts = 0;
             e.next_mtp_drafts = 0;
 
-            if (req.control_cursor < req.control_queue.size()) {
-                is_control_step[b] = true;
-                e.forced_token     = req.control_queue[req.control_cursor++];
-                continue;
-            }
+            e.forced_token = req.next_forced_token();
+            if (e.forced_token >= 0) continue;
 
             const bool structured = req.structured.valid() && req.structured.is_active();
-            if (structured) {
-                auto forced = req.structured.compute_forced_tokens(1);
-                if (!forced.empty()) {
-                    e.forced_token = forced[0];
-                    continue;
-                }
-            }
-
             e.local_logit_mask = build_constraint_mask(req, full_masks[b], &r1_masks[b]);
             if (structured || e.local_logit_mask != nullptr) continue;
 
+            const int32_t model_tokens = req.remaining_model_tokens();
             const int32_t room = std::max(0, std::min(rt_->state().capacity() - e.pos0,
-                                                      e.remaining_output_tokens) - 1);
+                                                      model_tokens) - 1);
             const int32_t max_sched_drafts = std::clamp(de.spec_width - 1, 0, room);
 
             if (req.lookup && max_sched_drafts > 0) {
@@ -1491,6 +1495,12 @@ private:
             if (e.enable_mtp && de.enable_dflash) {
                 e.next_mtp_drafts = mtp_depth(B, e.sampling.temperature);
                 e.max_valid_drafts = std::min(max_sched_drafts, e.next_mtp_drafts);
+                if (model_tokens < e.remaining_output_tokens) {
+                    // A fully accepted round can enter forced control. Keep
+                    // the MTP cache continuous even when no new draft fits.
+                    const int32_t next_room = std::max(0, model_tokens - e.max_valid_drafts - 2);
+                    e.next_mtp_drafts = std::min(e.next_mtp_drafts, next_room);
+                }
             }
         }
 
@@ -1553,29 +1563,18 @@ private:
                 req.spec_stats.plain_steps += 1;
             }
 
-            const auto cap = static_cast<std::uint32_t>(rt_->state().capacity());
-            const auto rem_budget = static_cast<std::uint32_t>(entries[b].remaining_output_tokens);
-            const FinishReason lim_reason = req.prompt_summary.prompt_tokens + req.output_limit >= cap
-                                                ? FinishReason::ContextCapacity
-                                                : FinishReason::OutputLimit;
-
-            bool finished       = false;
-            FinishReason reason = FinishReason::None;
-            bool enter_ctrl     = false;
-            auto round_toks     = o.tokens();
-            if (rem_budget > 0 && round_toks.size() > rem_budget) {
-                round_toks = round_toks.first(rem_budget);
-            }
-            handle_emitted_tokens(req, round_toks, is_control_step[b], rem_budget, lim_reason,
-                                  finished, reason, enter_ctrl);
-
-            total_committed += static_cast<std::uint64_t>(round_toks.size());
-            commits[b].request_id      = de.request_id;
-            commits[b].accepted_tokens.assign(round_toks.begin(), round_toks.end());
-            commits[b].allow_gen_end_checkpoint = o.allow_gen_end_checkpoint;
-            commits[b].finished        = finished;
-            commits[b].finish_reason   = reason;
-            if (finished) to_finish.emplace_back(de.request_id, reason);
+            const auto decision = handle_emitted_tokens(req, o.tokens());
+            const auto kept = o.tokens().first(decision.accepted_tokens);
+            total_committed += kept.size();
+            commits[b].request_id = de.request_id;
+            commits[b].accepted_tokens.assign(kept.begin(), kept.end());
+            // A custom stop can truncate a speculative round after the device
+            // folded the whole span. Never checkpoint that extra state.
+            commits[b].allow_gen_end_checkpoint = o.allow_gen_end_checkpoint &&
+                                                  kept.size() == o.tokens().size();
+            commits[b].finished      = decision.finished();
+            commits[b].finish_reason = decision.finish_reason;
+            if (decision.finished()) to_finish.emplace_back(de.request_id, decision.finish_reason);
         }
 
         auto post_ops = scheduler_->finish_decode_step(commits);
