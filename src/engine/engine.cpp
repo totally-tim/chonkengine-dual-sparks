@@ -336,6 +336,7 @@ struct RequestState {
     std::unique_ptr<text::PromptLookup> lookup;
     std::vector<TokenId> generated_tokens;
     std::uint32_t output_limit = 0;  // Generation capacity validated at admission.
+    TokenId stop_eos = -1;  // Only a terminal EOS may suppress an MTP refresh.
     [[nodiscard]] int32_t remaining_output_tokens() const noexcept {
         return generated_tokens.size() < output_limit
                    ? static_cast<int32_t>(output_limit - generated_tokens.size())
@@ -662,6 +663,12 @@ public:
         // Build OutputSession & validate thinking budget capacity up front.
         st->output_session = std::make_unique<text::OutputSession>(frontend_->make_output_session(
             st->prompt, st->options.stop, st->options.output, st->options.execution.thinking));
+        const auto eos = frontend_->default_stop_policy().token_ids.front();
+        const auto& stop = st->options.stop;
+        if (stop.include_model_defaults ||
+            std::find(stop.token_ids.begin(), stop.token_ids.end(), eos) != stop.token_ids.end()) {
+            st->stop_eos = eos;
+        }
         const auto requested = st->options.execution.requested_output_tokens;
         st->output_limit = requested > 0 ? std::min(requested, cap - prompt_len) : cap - prompt_len;
         st->output_session->validate_generation_capacity(st->output_limit);
@@ -1025,6 +1032,9 @@ private:
                     spec.page_vision_hashes = std::move(page_vhashes);
                     spec.max_new_tokens     = req->output_limit;
                     spec.sampling           = req->sampling;
+                    // OutputSession decides when to finish. A fixed-length
+                    // request can emit EOS and still need the same live slot.
+                    spec.stop_tokens.clear();
                     spec.allow_prefix_reuse = req->options.execution.allow_prefix_reuse;
                     spec.enable_dflash      = rt_->has_mtp();
                     spec.enable_lookup      = req->lookup != nullptr;
@@ -1448,7 +1458,7 @@ private:
             e.pos0        = static_cast<int32_t>(de.pos);
             e.sampling    = to_sampling_config(req.sampling);
             e.seed        = req.sampling.seed;
-            e.eos_token   = dims::kTokEos;
+            e.eos_token   = req.stop_eos;
             e.remaining_output_tokens = req.remaining_output_tokens();
             e.enable_mtp = rt_->has_mtp();
             e.max_valid_drafts = 0;
