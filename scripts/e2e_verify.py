@@ -241,6 +241,42 @@ def main() -> None:
         outs = list(ex.map(call_one, prompts))
     print(f"[8] concurrent B=4 ({time.monotonic() - t0:.2f}s): {[o.strip() for o in outs]}")
     assert "46" in outs[0] and "tokyo" in outs[1].lower() and "56" in outs[2] and "au" in outs[3].lower()
+
+    # 9. tool_choice "none" renders the same prompt as "auto" and returns no tool call
+    final_round = {
+        "model": args.model,
+        "messages": [
+            {"role": "user", "content": "Weather in Munich in celsius?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call00001",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": json.dumps({"city": "Munich", "unit": "celsius"}),
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call00001", "content": "4 degrees celsius, light rain"},
+        ],
+        "tools": tools,
+        "reasoning_effort": "low",
+        "temperature": 0.0,
+        "max_tokens": 128,
+    }
+    d_auto, _ = req("/v1/chat/completions", {**final_round, "tool_choice": "auto"})
+    d_none, dt = req("/v1/chat/completions", {**final_round, "tool_choice": "none"})
+    none_msg = d_none["choices"][0]["message"]
+    print(
+        f"[9] tool_choice none ({dt:.2f}s, prompt_tokens auto={d_auto['usage']['prompt_tokens']} "
+        f"none={d_none['usage']['prompt_tokens']}): {none_msg.get('content')!r}"
+    )
+    assert d_none["usage"]["prompt_tokens"] == d_auto["usage"]["prompt_tokens"]
+    assert not none_msg.get("tool_calls")
     print("ALL E2E VERIFICATION TESTS PASSED!")
 
 

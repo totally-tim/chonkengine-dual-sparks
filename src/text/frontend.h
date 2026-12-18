@@ -48,7 +48,8 @@ struct PreparedText {
     std::vector<PreparedImage> images;
     std::uint32_t image_tokens = 0;  // total [IMG] tokens across all images
     bool starts_in_reasoning   = false;
-    // Present iff the request declared tools; drives the streaming tool-call decoder.
+    // Present iff the request declared tools; drives the streaming tool-call decoder unless
+    // OutputOptions::parse_tool_calls is false.
     std::shared_ptr<const ToolCallOutputContract> tool_call_output;
     bool allow_prefix_reuse = true;
     PromptPreparationStats stats;
