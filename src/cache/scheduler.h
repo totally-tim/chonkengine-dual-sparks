@@ -159,6 +159,7 @@ struct RequestSpec {
     bool enable_dflash = true;
     std::int32_t rope_delta = 0;
     bool has_vision = false;
+    bool enable_lookup = false;  // Can verify proposals without a draft model or its checkpoint.
 };
 
 struct PrefillChunkResult {
@@ -283,6 +284,7 @@ private:
         std::vector<TokenId> stop_tokens;
         bool allow_prefix_reuse = true;
         bool enable_dflash = true;
+        bool enable_lookup = false;
         std::int32_t rope_delta = 0;
         bool has_vision = false;
         // Preserved across preemption so metrics and completion info remain accurate.
@@ -305,6 +307,7 @@ private:
         std::vector<TokenId> stop_tokens;
         bool allow_prefix_reuse = true;
         bool enable_dflash = true;
+        bool enable_lookup = false;
         std::int32_t rope_delta = 0;
         bool has_vision = false;
         int max_spec_width_override = 0;
