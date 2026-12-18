@@ -256,11 +256,11 @@ void launch_mxfp8_gemv_cfg(const __nv_bfloat16* x, std::int32_t tokens, const Mx
 template <int Tokens, class Output>
 void launch_mxfp8_gemv_t(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp8Weight& w,
                          Output output, cudaStream_t stream) {
-    // Choose KSplit for high SM occupancy with zero wasted K-tail:
-    //   K <= 1024 or N >= 3072 (>= 192 CTAs on 48 SMs): KSplit=1, RowWarps=8, RowsPerWarp=2 (0 SMEM, 0 sync!)
-    //   Small N (N <= 512):                             KSplit=4, RowWarps=2, RowsPerWarp=2 (4 rows/CTA)
-    //   Medium N (512 < N < 3072, K > 1024):            KSplit=2, RowWarps=4, RowsPerWarp=2 (8 rows/CTA)
-    if (w.k <= 1024 || w.n >= 3072) {
+    // Choose KSplit so (K/32) is evenly divisible by KSplit*16 (zero idle K-tail warps!):
+    //   K <= 1024 (e.g. gdp.wo TP=2 K=768):   KSplit=1, RowWarps=8, RowsPerWarp=2 (16 rows/CTA, 0 sync!)
+    //   Large K with small N (e.g. N <= 512):  KSplit=4, RowWarps=2, RowsPerWarp=2 (4 rows/CTA)
+    //   K == 2048/3072/6144 (exact mult 1024): KSplit=2, RowWarps=4, RowsPerWarp=2 (8 rows/CTA, 0 tail!)
+    if (w.k <= 1024) {
         launch_mxfp8_gemv_cfg<Tokens, 2, 8, 1>(x, tokens, w, output, stream);
     } else if (w.n <= 512) {
         launch_mxfp8_gemv_cfg<Tokens, 2, 2, 4>(x, tokens, w, output, stream);

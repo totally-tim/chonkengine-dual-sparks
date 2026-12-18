@@ -9,16 +9,16 @@ Based on [`qwengine-dual-sparks`](https://github.com/totally-tim/qwengine-dual-s
 `chonkengine` loads the official consolidated Hugging Face safetensors checkpoint for `mistralai/NemoChonk-Nano-95B-A7B-Preview` directly without an offline conversion step.
 
 - **40-block / 72-sublayer hybrid trunk**:
-  - **3-stream BF16 Wide Residual** (`num_residuals = 3`, `dim = 3072`, `max_forget = 0.1`) with fused write, dual-branch read, and RMSNorm kernels.
-  - **32 Gated DeltaProduct (GDP) linear attention layers** (`24` Q/K/V heads, `k_dim = 128`, `v_dim = 64`, `num_householder = 3`, causal `conv1d` width 4, Mamba2 `RMSNorm(x * silu(z))`) with register-resident FP32 state `S[64][128]` (exact across prefill, decode, verify, and fold) and BF16 radix checkpoints (`6.94 MiB/slot/rank` at TP=2).
-  - **8 NoPE Sparse MQA (DSA) attention layers** (`16` Q heads, `1` KV head, `head_dim = 256`, `top_k = 2048`) with a per-token FP8 Lightning Indexer and paged `fp8_ds_mla` KV cache (`528 B/tok/layer`, about 6.75 GB for a full 1,048,576-token context across 8 trunk layers plus 1 MTP layer).
+  - **3-stream BF16 Wide Residual** (`num_residuals = 3`, `dim = 3072`, `max_forget = 0.1`) with fused TP=2 RoCEv2 `AllReduce + WideRes write + dual-branch read + RMSNorm + optional MXFP8 pre-quantization` across all 76 trunk collective boundaries (overlapping `X` and `norm_w` preloads with RDMA RTT for `T <= 8`).
+  - **32 Gated DeltaProduct (GDP) linear attention layers** (`24` Q/K/V heads, `k_dim = 128`, `v_dim = 64`, `num_householder = 3`, causal `conv1d` width 4, Mamba2 `RMSNorm(x * silu(z))`) with 96-CTA single-warp zero-barrier register-resident FP32 state `S[64][128]` (bit-exact across prefill, decode, verify, and fold) and BF16 radix checkpoints (`6.94 MiB/slot/rank` at TP=2, preserving each slot's last hidden vector for MTP cache hits).
+  - **8 NoPE Sparse MQA (DSA) attention layers** (`16` Q heads, `1` KV head, `head_dim = 256`, `top_k = 2048`) with an 8-query tiled FP8 Lightning Indexer + 256-thread ballot radix top-K, 4-key double-buffered attention, and paged `fp8_ds_mla` KV cache (`528 B/tok/layer`, about 6.75 GB for a full 1,048,576-token context across 8 trunk layers plus 1 MTP layer).
   - **28 Shortcut Latent MXFP4 MoE layers** (`512` routed experts, `top_k = 10`, `latent = 768`, `inter = 4096`, sharded to `2048/rank` at TP=2, `routed_scale = 3.16`, Clamped Squared-ReLU) and **4 Dense Clamped Squared-ReLU FFNs**.
-  - **Blackwell `sm_120a`/`sm_121a` microscaling Tensor Cores**: `mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{e4m3.e4m3,e4m3.e2m1}.f32.ue8m0` for OCP MXFP8 dense GEMM and W4A8 MXFP4 expert-grouped MoE prefill, plus coalesced 512B-burst MXFP8 decode GEMV.
-  - **Packed Shortcut-MoE + Mixer RoCEv2 AllReduce**: combines the `3072`-element mixer partial and `768`-element MoE latent partial into one `3840`-element RDMA AllReduce across all 28 MoE blocks and MTP, removing 29 RDMA barriers per step.
-- **Built-in 3-token MTP and prompt lookup**: CUDA-graphed 1 to 3 depth MTP drafting (`mtp_layers.0`, BF16 KV cache) with exact greedy and lossless rejection-sampling verification (`temperature > 0`, `top_p`, `min_p = 0.005`), plus n-gram prompt lookup.
+  - **Blackwell `sm_120a`/`sm_121a` microscaling Tensor Cores**: double-buffered `mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{e4m3.e4m3,e4m3.e2m1}.f32.ue8m0` for OCP MXFP8 dense GEMM (`BM=16/32` verify and `BM=64, BN=128` prefill) and W4A8 MXFP4 expert-grouped MoE prefill (`TileM=64, TileN=128` with union-reused SMEM and parallel tile scan), plus branchless singleton-fast-path MoE decode (`T <= 24`) and coalesced 512B-burst MXFP8 decode GEMV.
+  - **Packed Shortcut-MoE + Mixer RoCEv2 AllReduce**: combines the `3072`-element mixer partial and `768`-element MoE latent partial into one `3840`-element fused RDMA AllReduce across all 28 MoE blocks and MTP, removing 29 RDMA barriers per step and overlapping routed MoE with mixer work on `aux_stream` for `T <= 16`.
+- **Built-in 3-token MTP and prompt lookup**: CUDA-graphed 1 to 3 depth MTP drafting for both single-user (`B=1`) and batched (`B=2..32`) decoding (`mtp_layers.0`, BF16 KV cache) with exact greedy and lossless rejection-sampling verification (`temperature > 0`, `top_p`, `min_p = 0.005`), plus n-gram prompt lookup.
 - **30-layer Pixtral Vision Encoder**: CUDA ViT (`2048` hidden, `16` heads, `6144` SwiGLU, interleaved complex 2D RoPE, channel-major 2x2 patch merger, GeLU-tanh projector), TP=2 sharded (`~1.67 GB/rank`), ~24 ms encode time on 224x224 images.
 - **Tekken v15 and Mistral v15 wire protocol**: BPE tokenizer verified against `mistral-common==2.0.0rc1`, `[SYSTEM_PROMPT]` / `[AVAILABLE_TOOLS]` / `[MODEL_SETTINGS]` / `[INST]` / `[THINK]`..`[/THINK]` / `[TOOL_CALLS]..[ARGS]` formatting, `reasoning_effort` (`low`, `high`, `max`), forced `tool_choice`, and thinking-safe `json_schema` and `json_object` logit bitmasking.
-- **Continuous batching and TinyLFU Radix Prefix Cache**: up to 32 concurrent requests, chunked and packed multi-request prefill, paged KV and BF16 GDP checkpointing, CUDA graphs across `(B, T, max_keys)` buckets, and OpenAI + SGLang HTTP endpoints (`/v1/chat/completions`, `/v1/models`, `/health`, `/metrics`, `/get_server_info`, `/get_load`, `/tokenize`).
+- **Continuous batching and TinyLFU Radix Prefix Cache**: up to 32 concurrent requests, chunked (`2048` pure / `1024` mixed with active decode) and packed multi-request prefill, TP=2-negotiated KV and BF16 GDP checkpoint pools (auto-sizing to `4,194,304` KV tokens and `4,096` GDP checkpoints on dual 128 GB Sparks while holding >= 24 GiB headroom), CUDA graphs across `(B, T, max_keys)` buckets up to 1M, and OpenAI + SGLang HTTP endpoints (`/v1/chat/completions`, `/v1/models`, `/health`, `/metrics`, `/get_server_info`, `/get_load`, `/tokenize`).
 
 ## Precision and speculation defaults
 
@@ -38,27 +38,37 @@ Opt-out flags for checkpoint-exact debugging or validation:
 
 ## Measured performance and quality
 
-### Live dual-Spark TP=2 throughput (`--ctx 1048576` + Pixtral-30L, CUDA 13.0.88)
+### Isolated dual-Spark TP=2 throughput (`--ctx 1048576` + Pixtral-30L, CUDA 13.0.88)
 
-Measured over live HTTP (`chonkengine-serve`) on two NVIDIA DGX Sparks (`sm_121a`, 121 GiB unified memory each, dual-rail ConnectX-7 RoCEv2, 47 GiB/rank total VRAM with 2.1M KV pool, 1,024 GDP checkpoints, and Pixtral-30L vision, 4 to 6 s load) on real Python, prose, and math prompts:
+Measured isolated on two NVIDIA DGX Sparks (`sm_121a`, 121 GiB unified memory each, dual-rail ConnectX-7 RoCEv2, `4,194,304` `fp8_ds_mla` KV tokens, `4,096` BF16 GDP checkpoints, Pixtral-30L vision, ~29 GiB free headroom per rank, 3.5 to 4 s warm weight load) over loopback HTTP (`chonkengine-serve`, default `--fp8-gdp --fp8-lm-head --spec auto`) on distinct code, systems, and long-context needle prompts:
+
+| Workload (`chonkengine-serve`, default config) | Wall throughput | Pure decode / prefill | Notes |
+|---|---:|---:|---|
+| `B=1`, `t=1.0, min_p=0.005` (320 toks) | **87.2 tok/s** | **89.4 tok/s** | 2.08 tok/round (53.9% MTP accept) |
+| `B=4`, `t=1.0, min_p=0.005` (1,280 toks) | **179.3 tok/s** (44.8/user) | **186.5 tok/s** | 1.60 tok/round (59.4% MTP accept) |
+| `B=8`, `t=1.0, min_p=0.005` (2,560 toks) | **250.8 tok/s** (31.3/user) | **260.0 tok/s** | 1.64 tok/round (63.4% MTP accept) |
+| 41K cold prefill + sparse DSA needle (`40,994` toks) | 15.49 s prefill | **2,646.2 tok/s** prefill, **108.1 tok/s** decode | Exact needle recall (`TITAN-8841-DELTA`) |
+| 41K warm Radix prefix cache hit (`40,960 / 41,001`) | **0.41 s** total | 99.9% cached | Exact 4-digit recall (`8841`) |
+
+Microbenchmark peak throughput (`chonkengine-profile`, `--fp8-gdp --fp8-lm-head`, TP=2):
+
+- Plain `B=1` `T=1` (`--no-mtp`): **72.69 tok/s** (`13.76 ms/step`; 2,048-token prefill **2,388 tok/s**).
+- `B=1` MTP-3: **141.21 tok/s** at 78.3% accept (`23.72 ms/step`: `16.93 ms` T=4 trunk verify + `6.79 ms` CUDA-graphed 3-token MTP; 1,024-token prefill **1,764 tok/s**).
+- `B=4` MTP-1: **345.75 tok/s** (`86.44 tok/s/user`, `21.98 ms/step`; 4,096-token prefill **2,512 tok/s**).
+- `B=8` MTP-1 / MTP-3: **453.85 tok/s** (`33.49 ms/step`) / **700.21 tok/s** (`87.53 tok/s/user`, `42.42 ms/step`; 8,192-token prefill **2,756 tok/s**).
+
+Earlier precision and speculation ablation (`6e082a5`, live HTTP on Python, prose, and math prompts):
 
 | Serving config (`--ctx 1048576`, `kv=fp8_ds_mla`) | `B=1` `t=0.0` | `B=1` `t=1.0, min_p=0.005` | `B=4` `t=1.0` | `B=8` `t=1.0` |
 |---|---:|---:|---:|---:|
 | BF16 GDP/head (`--bf16-gdp --bf16-lm-head`), MTP-3 | 60.3 tok/s | 61.0 tok/s | 133.0 (33.3/user) | 163.0 (20.4/user) |
 | `--fp8-gdp --bf16-lm-head`, MTP-3 | 71.4 tok/s | 72.8 tok/s | 148.6 (37.2/user) | 169.4 (21.2/user) |
 | `--bf16-gdp --fp8-lm-head`, MTP-3 | 76.4 tok/s | 77.1 tok/s | 154.9 (38.7/user) | 170.2 (21.3/user) |
-| `--fp8-gdp --fp8-lm-head`, no MTP (`--spec none`) | 65.1 tok/s | 67.0 tok/s | 166.3 (41.6/user) | **249.8 (31.2/user)** |
-| `--fp8-gdp --fp8-lm-head`, MTP-1 | 86.8 tok/s | 89.1 tok/s | **184.6 (46.2/user)** | 243.5 (30.4/user) |
+| `--fp8-gdp --fp8-lm-head`, no MTP (`--spec none`) | 65.1 tok/s | 67.0 tok/s | 166.3 (41.6/user) | 249.8 (31.2/user) |
+| `--fp8-gdp --fp8-lm-head`, MTP-1 | 86.8 tok/s | 89.1 tok/s | 184.6 (46.2/user) | 243.5 (30.4/user) |
 | `--fp8-gdp --fp8-lm-head`, MTP-2 | 83.4 tok/s | 95.8 tok/s | 165.9 (41.5/user) | 222.2 (27.8/user) |
 | `--fp8-gdp --fp8-lm-head`, MTP-3 | 88.0 tok/s | 91.8 tok/s | 159.3 (39.8/user) | 176.6 (22.1/user) |
-| **Default (`--fp8-gdp --fp8-lm-head --spec auto`)** | **88.1 tok/s** | **97.5 tok/s** | **183.2 (45.8/user)** | **247.6 (31.0/user)** |
-
-Microbenchmark peak throughput (`chonkengine-profile`, 1,024-token prompt, `--fp8-gdp --fp8-lm-head`, TP=2):
-
-- Plain `B=1` `T=1` (`--no-mtp`): **69.70 tok/s** (`14.35 ms/step`, prefill `1,452 tok/s`).
-- `B=1` MTP-3: **155.65 tok/s** (`24.25 ms/step`: `18.09 ms` T=4 trunk verify + `6.17 ms` CUDA-graphed 3-token MTP).
-- `B=4` MTP-3: **276.71 tok/s** (`69.18 tok/s/user`, `41.92 ms/step`, prefill `1,902 tok/s`).
-- `B=8` MTP-3: **456.99 tok/s** (`57.12 tok/s/user`, `50.77 ms/step`, prefill `1,978 tok/s`).
+| Default (`--fp8-gdp --fp8-lm-head --spec auto`) | 88.1 tok/s | 97.5 tok/s | 183.2 (45.8/user) | 247.6 (31.0/user) |
 
 ### Quality and logit fidelity (`scripts/quality_eval.py`, 4x RTX PRO 6000 Blackwell, `--ctx 131072`)
 
