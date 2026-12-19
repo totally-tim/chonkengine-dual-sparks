@@ -5,6 +5,13 @@ if(TARGET chonkengine_text)
   add_test(NAME mistral_frontend COMMAND test_mistral_frontend)
 endif()
 
+if(TARGET chonkengine_serve_protocol)
+  add_executable(test_serve_translate test_serve_translate.cpp)
+  chonkengine_internal_includes(test_serve_translate)
+  target_link_libraries(test_serve_translate PRIVATE chonkengine_serve_protocol)
+  add_test(NAME serve_translate COMMAND test_serve_translate)
+endif()
+
 if(TARGET chonkengine_cache)
   add_executable(test_radix_scheduler test_radix_scheduler.cpp)
   chonkengine_internal_includes(test_radix_scheduler)

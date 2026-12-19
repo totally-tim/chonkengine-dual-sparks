@@ -116,7 +116,7 @@ cmake --preset dev
 cmake --build --preset dev -j
 ```
 
-CPU-only frontend and scheduler tests (macOS or Linux without CUDA):
+CPU-only frontend, request translation and scheduler tests (macOS or Linux without CUDA):
 
 ```bash
 cmake --preset cpu-dev
@@ -131,7 +131,7 @@ CHONKENGINE_TEST_TEKKEN=~/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json \
   ctest --preset spark-dev --output-on-failure
 ```
 
-This runs `mistral_frontend` (Tekken v15 tokenizer, chat encoder, reasoning/tool parser, thinking-safe JSON schema matcher), `radix_scheduler` (TinyLFU radix cache and continuous batching), `comm_cpu`, and `superkernels` (GPU verification of Blackwell `mxf8f6f4` MMA, WideRes, MXFP8 linear, MXFP4 MoE, GDP prefill/decode/verify+fold, and DSA sparse MQA).
+This runs `mistral_frontend` (Tekken v15 tokenizer, chat encoder, reasoning/tool parser, thinking-safe JSON schema matcher), `serve_translate` (OpenAI request translation; `tool_choice: "none"` renders the same prompt as `"auto"` and returns no tool call), `radix_scheduler` (TinyLFU radix cache and continuous batching), `comm_cpu`, and `superkernels` (GPU verification of Blackwell `mxf8f6f4` MMA, WideRes, MXFP8 linear, MXFP4 MoE, GDP prefill/decode/verify+fold, and DSA sparse MQA).
 
 ### 4. Serve on dual DGX Sparks (TP=2, 1M context)
 
@@ -157,7 +157,7 @@ Rank 1 (`spark-2`):
   --tp-rail-a rocep1s0f0 --tp-rail-b roceP2p1s0f0 --tp-gid 3
 ```
 
-Verify all endpoints (streaming, reasoning, forced `tool_choice`, thinking-safe `json_schema`, Pixtral vision, sparse DSA needle, radix prefix cache, concurrent batching):
+Verify all endpoints (streaming, reasoning, forced `tool_choice`, `tool_choice: "none"`, thinking-safe `json_schema`, Pixtral vision, sparse DSA needle, radix prefix cache, concurrent batching):
 
 ```bash
 python3 scripts/e2e_verify.py --base-url http://127.0.0.1:8002

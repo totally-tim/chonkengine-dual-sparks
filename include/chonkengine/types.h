@@ -221,6 +221,8 @@ struct OutputOptions {
     bool raw                           = false;
     bool preserve_special_tokens       = false;
     bool require_tool_call             = false;
+    // false: emitted tool-call tokens stay text and no tool call is returned (tool_choice "none").
+    bool parse_tool_calls              = true;
     std::string forced_tool_name;
     std::uint32_t tool_name_max_length = 128;
 };

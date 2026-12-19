@@ -81,14 +81,6 @@ chonkengine::SamplingOverrides resolve_sampling_overrides(const SamplingParams& 
     return sampling;
 }
 
-std::vector<const ToolDefinition*> effective_tools(const GenerationRequest& request) {
-    std::vector<const ToolDefinition*> tools;
-    if (!request.uses_tools()) { return tools; }
-    tools.reserve(request.tools.size());
-    for (const ToolDefinition& tool : request.tools) { tools.push_back(&tool); }
-    return tools;
-}
-
 std::string render_tool_definition(const ToolDefinition& tool) {
     using Json  = RequestJson;
     Json schema = Json::parse(tool.input_schema_json);
@@ -207,10 +199,10 @@ chonkengine::PromptInput to_prompt_input(const GenerationRequest& request,
         input.options.reasoning_effort = chonkengine::ReasoningEffort::None;
     }
     input.options.response_format = request.response_format;
-    const std::vector<const ToolDefinition*> tools = effective_tools(request);
-    input.options.tool_jsons.reserve(tools.size());
-    for (const ToolDefinition* tool : tools) {
-        input.options.tool_jsons.push_back(render_tool_definition(*tool));
+    // Tools are rendered for tool_choice "none" too, so the prompt prefix matches the tool rounds.
+    input.options.tool_jsons.reserve(request.tools.size());
+    for (const ToolDefinition& tool : request.tools) {
+        input.options.tool_jsons.push_back(render_tool_definition(tool));
     }
     return input;
 }
@@ -232,6 +224,7 @@ chonkengine::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.response_format      = request.response_format;
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.require_tool_call       = request.tool_choice.mode == ToolChoiceMode::Required;
+    options.output.parse_tool_calls        = request.tool_choice.mode != ToolChoiceMode::None;
     options.output.forced_tool_name        = request.tool_choice.forced_function_name;
     options.output.raw                     = false;
     options.output.preserve_special_tokens = request.uses_tools() || request.has_tool_history();

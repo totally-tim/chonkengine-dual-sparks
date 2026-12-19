@@ -1,0 +1,159 @@
+// Request translation and prompt rendering for tool_choice. tool_choice "none" must render the
+// same prompt as "auto" (so the KV prefix cache matches the earlier tool rounds) while returning
+// no tool calls.
+#include "core/model_dims.h"
+#include "serve/openai_chat.h"
+#include "serve/serve_options.h"
+#include "serve/translate.h"
+#include "text/frontend.h"
+#include "text/tokenizer.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace chonkengine;
+using namespace chonkengine::serve;
+using Json = RequestJson;
+
+#define REQUIRE(cond)                                                                           \
+    do {                                                                                        \
+        if (!(cond)) {                                                                          \
+            std::cerr << "FAILED at " << __FILE__ << ":" << __LINE__ << ": " #cond << "\n";     \
+            std::exit(1);                                                                       \
+        }                                                                                       \
+    } while (0)
+
+// The final round of a tool loop: the call and its result are in the history.
+Json final_round_body(const char* tool_choice) {
+    Json body = {
+        {"model", "mistral-5-nano"},
+        {"messages",
+         Json::array({
+             {{"role", "system"}, {"content", "Be brief."}},
+             {{"role", "user"}, {"content", "Weather in Paris?"}},
+             {{"role", "assistant"},
+              {"content", ""},
+              {"tool_calls",
+               Json::array({{{"id", "call00001"},
+                             {"type", "function"},
+                             {"function",
+                              {{"name", "get_weather"}, {"arguments", R"({"city":"Paris"})"}}}}})}},
+             {{"role", "tool"}, {"tool_call_id", "call00001"}, {"content", "18 C, sunny"}},
+         })},
+    };
+    if (tool_choice != nullptr) {
+        body["tools"] = Json::array({{{"type", "function"},
+                                      {"function",
+                                       {{"name", "get_weather"},
+                                        {"description", "Current weather for a city."},
+                                        {"parameters",
+                                         {{"type", "object"},
+                                          {"properties", {{"city", {{"type", "string"}}}}},
+                                          {"required", Json::array({"city"})}}}}}}});
+        body["tool_choice"] = tool_choice;
+    }
+    return body;
+}
+
+struct Translated {
+    PromptInput input;
+    RequestOptions options;
+};
+
+Translated translate(const Json& body) {
+    const OpenAIChatRequest request = parse_chat_completion_request(body, RequestLimits{});
+    const ServeOptions server;
+    const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request.generation, server);
+    return Translated{
+        .input   = to_prompt_input(request.generation, semantics),
+        .options = to_request_options(request.generation, server, semantics),
+    };
+}
+
+void test_tool_choice_none_translation(const Translated& with_auto, const Translated& with_none,
+                                       const Translated& without_tools) {
+    REQUIRE(with_auto.input.options.tool_jsons.size() == 1);
+    REQUIRE(with_none.input.options.tool_jsons == with_auto.input.options.tool_jsons);
+    REQUIRE(without_tools.input.options.tool_jsons.empty());
+
+    REQUIRE(with_auto.options.output.parse_tool_calls);
+    REQUIRE(!with_none.options.output.parse_tool_calls);
+    REQUIRE(!with_none.options.output.require_tool_call);
+    // Tool history keeps special tokens visible in both modes.
+    REQUIRE(with_auto.options.output.preserve_special_tokens);
+    REQUIRE(with_none.options.output.preserve_special_tokens);
+}
+
+struct Generated {
+    std::string content;
+    std::vector<GeneratedToolCall> tool_calls;
+};
+
+// Feeds a model turn that emits a tool call through the request's output session.
+Generated generate_tool_call(const text::Frontend& frontend, const Translated& request) {
+    const text::PreparedText prompt = frontend.prepare(request.input);
+    text::OutputSession session     = frontend.make_output_session(
+        prompt, request.options.stop, request.options.output, request.options.execution.thinking);
+    std::vector<TokenId> tokens{dims::kTokToolCalls};
+    for (const TokenId id : frontend.tokenize_text("get_weather")) tokens.push_back(id);
+    tokens.push_back(dims::kTokArgs);
+    for (const TokenId id : frontend.tokenize_text(R"({"city": "Lyon"})")) tokens.push_back(id);
+    tokens.push_back(dims::kTokEos);
+
+    const auto decision = session.preview_model(tokens, 128, FinishReason::OutputLimit);
+    REQUIRE(decision.finish_reason == FinishReason::StopToken);
+    Generated out;
+    for (const OutputDelta& delta : session.commit_preview()) {
+        if (delta.channel == OutputChannel::Content) out.content += delta.text;
+    }
+    out.tool_calls = session.take_tool_calls();
+    return out;
+}
+
+void test_tool_choice_none_rendering(const std::filesystem::path& tekken_path,
+                                     const Translated& with_auto, const Translated& with_none,
+                                     const Translated& without_tools) {
+    const auto frontend = text::Frontend::load(tekken_path);
+
+    const std::string rendered_auto = frontend.render(with_auto.input);
+    REQUIRE(rendered_auto.find("[AVAILABLE_TOOLS]") != std::string::npos);
+    REQUIRE(frontend.render(with_none.input) == rendered_auto);
+    REQUIRE(frontend.render(without_tools.input).find("[AVAILABLE_TOOLS]") == std::string::npos);
+
+    const auto tokens_auto = frontend.prepare(with_auto.input).token_ids;
+    REQUIRE(frontend.prepare(with_none.input).token_ids == tokens_auto);
+    REQUIRE(frontend.prepare(without_tools.input).token_ids.size() < tokens_auto.size());
+
+    const Generated parsed = generate_tool_call(frontend, with_auto);
+    REQUIRE(parsed.tool_calls.size() == 1);
+    REQUIRE(parsed.tool_calls[0].name == "get_weather");
+    REQUIRE(parsed.content.empty());
+
+    // tool_choice "none" returns the emitted text and no tool call.
+    const Generated unparsed = generate_tool_call(frontend, with_none);
+    REQUIRE(unparsed.tool_calls.empty());
+    REQUIRE(unparsed.content == R"([TOOL_CALLS]get_weather[ARGS]{"city": "Lyon"})");
+}
+
+} // namespace
+
+int main() {
+    const Translated with_auto     = translate(final_round_body("auto"));
+    const Translated with_none     = translate(final_round_body("none"));
+    const Translated without_tools = translate(final_round_body(nullptr));
+    test_tool_choice_none_translation(with_auto, with_none, without_tools);
+
+    const char* tekken_env = std::getenv("CHONKENGINE_TEST_TEKKEN");
+    if (tekken_env && tekken_env[0] != '\0' && std::filesystem::exists(tekken_env)) {
+        test_tool_choice_none_rendering(tekken_env, with_auto, with_none, without_tools);
+        std::cout << "PASS: tool_choice translation + rendering and output against real tekken.json\n";
+    } else {
+        std::cout << "PASS: tool_choice translation (set CHONKENGINE_TEST_TEKKEN to check rendering)\n";
+    }
+    return 0;
+}
