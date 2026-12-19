@@ -20,12 +20,39 @@ constexpr std::int32_t select_mtp_keys_bucket(std::int32_t end_pos, std::int32_t
 // Dense rows only need counts. A sparse workspace must fit a complete padded
 // row, and intermediate chunks should end on a query tile when possible.
 inline constexpr int kQueryTile = 8;
+inline constexpr int kMmaQueryTile = 64;
 constexpr int dsa_score_capacity(int total, int stride, std::size_t workspace_bytes) noexcept {
     if (stride <= dims::kIndexerTopK) return total;
     const auto rows = workspace_bytes / (stride * sizeof(float));
     if (rows >= static_cast<std::size_t>(total)) return total;
     const int fit = static_cast<int>(rows);
     return fit >= kQueryTile ? fit - fit % kQueryTile : fit;
+}
+
+struct DsaScorePlan {
+    int capacity;
+    int mma_rows;
+};
+
+constexpr DsaScorePlan dsa_score_plan(int total, int stride, std::size_t workspace_bytes,
+                                      bool single_sequence) noexcept {
+    int capacity = dsa_score_capacity(total, stride, workspace_bytes);
+    if (!single_sequence || stride <= dims::kIndexerTopK) return {capacity, 0};
+
+    // Choose the reduction tree before retiling. A short physical slab can
+    // still belong to an MMA chunk, and a short original tail must stay SIMT.
+    int mma_rows = 0;
+    if (capacity >= 16) {
+        const int tail = total % capacity;
+        mma_rows = tail < 16 ? total - tail : total;
+    }
+#ifdef CHONKENGINE_GB10
+    // Bound the live score slab, leaving 8 MiB of L2 for keys, scales and IDs.
+    // Keep the reservation intact: it determines the scorer above and is shared with B > 1.
+    capacity = dsa_score_capacity(total, stride, std::min(workspace_bytes, std::size_t{16} << 20));
+#endif
+    if (capacity < total && capacity >= kMmaQueryTile) capacity -= capacity % kMmaQueryTile;
+    return {capacity, mma_rows};
 }
 
 }  // namespace chonkengine::kernels

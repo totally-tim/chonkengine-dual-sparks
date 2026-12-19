@@ -1,13 +1,13 @@
 // NoPE DSA Sparse MQA Attention superkernel for Mistral 5 Nano:
 //   H = 16 (TP=1) or 8 (TP=2) Q heads, KV = 1 MQA head, D = 256, scale = 1/16, NoPE.
 //   Supports native fp8_ds_mla KV cache (528 B/tok) AND BF16 KV cache (1024 B/tok).
-//   1 CTA = 8 warps = 8 Q heads sharing double-buffered groups of four MQA KV rows,
-//   with Split-K + exact FP32 online-softmax LSE merge for high SM occupancy at small T!
+//   Split-K with FP32 LSE merge for small batches, BF16 Tensor Core attention for prefill.
 
 #include "kernels/dsa/dsa.h"
 
 #include "core/device.h"
 #include "kernels/common/math.h"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
 #include "kernels/dsa/dsa_load.cuh"
@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <math_constants.h>
 #include <stdexcept>
+#include <type_traits>
 
 namespace chonkengine::kernels {
 namespace {
@@ -34,7 +35,7 @@ constexpr float kScaleLog2 = kScale * kLog2E;
 constexpr std::size_t align256(std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255u}; }
 
 int choose_splits(std::int32_t T, std::int32_t q_heads) noexcept {
-    // Each CTA handles 8 Q heads (1 group on TP=2, 2 groups on TP=1).
+    // The split-K kernel handles 8 Q heads per CTA.
     const int head_groups = q_heads / 8;
     const int base_ctas   = T * head_groups;
     if (base_ctas <= 2) return 16;
@@ -42,6 +43,15 @@ int choose_splits(std::int32_t T, std::int32_t q_heads) noexcept {
     if (base_ctas <= 24) return 4;
     if (base_ctas <= 64) return 2;
     return 1;
+}
+
+__device__ __forceinline__ int attention_length(int pos, int capacity, int table_pages) {
+    const int limit = table_pages ? min(capacity, table_pages * kDsaPageTokens) : capacity;
+    return static_cast<unsigned>(pos) < static_cast<unsigned>(limit) ? pos + 1 : 0;
+}
+
+__device__ __forceinline__ int key_count(int length, const int* counts, int t) {
+    return min(kTopK, max(0, length > kTopK ? counts[t] : length));
 }
 
 constexpr int kKeysPerTile = 4;
@@ -141,10 +151,10 @@ __global__ __launch_bounds__(256) void dsa_attention_kernel(
     const int lane      = tid & 31;
     const int h         = head_grp * 8 + warp;
 
-    const std::int32_t p      = pdl_coherent(positions)[t];
-    const std::int32_t n_keys = (p >= 0) ? (p + 1) : 0;
-    const bool is_sparse      = (n_keys > kTopK);
-    const std::int32_t total_k = is_sparse ? pdl_coherent(counts)[t] : n_keys;
+    const int n_keys = attention_length(pdl_coherent(positions)[t], cache.capacity_tokens,
+                                         Batched ? max_pages_per_seq : 0);
+    const bool is_sparse = n_keys > kTopK;
+    const int total_k    = key_count(n_keys, pdl_coherent(counts), t);
 
     const std::int32_t per_split = (total_k + splits - 1) / splits;
     const std::int32_t k_begin   = split_id * per_split;
@@ -172,8 +182,8 @@ __global__ __launch_bounds__(256) void dsa_attention_kernel(
     const auto* bt = block_tables ? pdl_coherent(block_tables) +
                                        static_cast<std::int64_t>(seq_id) * max_pages_per_seq
                                   : nullptr;
-    const auto* sel = is_sparse ? pdl_coherent(selected) + static_cast<std::int64_t>(t) * kTopK
-                                : nullptr;
+    const auto* sel = is_sparse && total_k ? pdl_coherent(selected) + static_cast<std::int64_t>(t) * kTopK
+                                           : nullptr;
     cache.k = pdl_coherent(cache.k);
     cache.v = pdl_coherent(cache.v);
     cache.k_scale = pdl_coherent(cache.k_scale);
@@ -274,6 +284,387 @@ __global__ __launch_bounds__(256) void dsa_attention_merge_kernel(
     out[static_cast<std::int64_t>(th) * kD + d] = __float2bfloat16_rn(o_sum * inv_l);
 }
 
+// Four warps own disjoint 64-wide stripes of Q, K, V and O. Only the FP32
+// dot products cross warps. A tile covers 16 keys and one or two groups of
+// eight heads (one TP=1 query, two dense TP=2 queries, or a single TP=2 row).
+namespace prefill {
+
+constexpr int kWarps = 4;
+constexpr int kKeys  = 16;
+constexpr int kCols  = kD / kWarps;
+static_assert(kCols == 64);
+
+struct Stripe {
+    uint4 data[kKeys][kCols / 8];
+
+    // One 128-bit vector per bank quartet. Both the eight vector stores
+    // across a row and the eight row addresses of ldmatrix are permutations.
+    __device__ __forceinline__ uint4& at(int row, int vec) {
+        return data[row][vec ^ (row & 7)];
+    }
+};
+
+struct alignas(16) Scores {
+    float partial[kWarps][kKeys][8];
+
+    // Write pairs of heads, read even and odd keys separately. Folding
+    // bit 2 into bit 0 makes even rows 0,2,4,6 distinct modulo four.
+    __device__ __forceinline__ float* row(int warp, int key) {
+        return partial[warp][key ^ ((key >> 2) & 1)];
+    }
+};
+
+struct Tile {
+    Stripe v[kWarps];
+    Scores scores[2];
+};
+
+struct Shared {
+    Stripe k[kWarps];
+    Tile tiles[2];
+};
+static_assert(sizeof(Shared) == 32 * 1024);
+
+struct Page {
+    int offset, pp;
+
+    __device__ __forceinline__ int slot(int pages) const {
+        if (static_cast<unsigned>(pp) >= static_cast<unsigned>(pages)) return -1;
+        return pp * kDsaPageTokens + offset;
+    }
+};
+
+struct KeyList {
+    const int* ids;
+    const int* table;
+    int length, count;
+
+    // Each of the first 16 lanes resolves one key for the whole warp.
+    __device__ __forceinline__ int position(int first, int lane) const {
+        const int i = first + lane;
+        if (lane >= kKeys || i >= count) return -1;
+        return ids ? ids[i] : i;
+    }
+
+    __device__ __forceinline__ Page lookup(int pos) const {
+        if (pos < 0 || pos >= length) return {0, -1};
+        const int lp = pos / kDsaPageTokens;
+        return {pos % kDsaPageTokens, table ? table[lp] : lp};
+    }
+};
+
+__device__ __forceinline__ uint2 expand_fp8(unsigned bits) {
+    const float4 x = decode_e4m3x4(bits);
+    const __nv_bfloat162 pairs[] = {__floats2bfloat162_rn(x.x, x.y),
+                                    __floats2bfloat162_rn(x.z, x.w)};
+    return pack_dsa_vector<uint2>(pairs);
+}
+
+__device__ __forceinline__ uint4 expand_fp8(uint2 bits) {
+    const uint2 a = expand_fp8(bits.x);
+    const uint2 b = expand_fp8(bits.y);
+    return make_uint4(a.x, a.y, b.x, b.y);
+}
+
+// Unscaled E4M3 is exactly representable in BF16. Each warp needs both
+// K scales for the dot product, but just its own 128-wide half's V scale.
+struct Scale {
+    float2 k;
+    float v;
+};
+
+template <bool Fp8>
+struct Pending {
+    using Vec = std::conditional_t<Fp8, uint2, uint4>;
+    Vec k[4], v[4];
+    Scale scale;
+    unsigned valid;
+
+    __device__ __forceinline__ void fetch(const DsaKvCache& cache, int slot, int warp, int lane) {
+        valid = __ballot_sync(kFullWarpMask, slot >= 0);
+        if constexpr (Fp8) {
+            scale = {};
+            if (slot >= 0) {
+                const auto group = static_cast<std::int64_t>(slot) * 2;
+                scale.k = load_vec<float2>(cache.k_scale + group);
+                scale.v = cache.v_scale[group + warp / 2];
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int s = __shfl_sync(kFullWarpMask, slot, 4 * i + lane / 8);
+            k[i] = v[i] = {};
+            if (s < 0) continue;
+            const auto idx = static_cast<std::int64_t>(s) * (kD / 8) + warp * 8 + (lane & 7);
+            k[i] = static_cast<const Vec*>(cache.k)[idx];
+            v[i] = static_cast<const Vec*>(cache.v)[idx];
+        }
+    }
+
+    __device__ __forceinline__ void stage(Stripe& keys, Stripe& values, int lane) const {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int key = i * 4 + lane / 8;
+            const int col = lane & 7;
+            if constexpr (Fp8) {
+                keys.at(key, col)   = expand_fp8(k[i]);
+                values.at(key, col) = expand_fp8(v[i]);
+            } else {
+                keys.at(key, col)   = k[i];
+                values.at(key, col) = v[i];
+            }
+        }
+    }
+};
+
+struct Query {
+    unsigned b[4][2];
+
+    __device__ __forceinline__ void load(const __nv_bfloat16* q, int warp, int lane) {
+        const int head = lane / 4;
+        const int col  = warp * kCols + 2 * (lane & 3);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const auto* p = q + head * kD + col + i * 16;
+            b[i][0] = load_vec<unsigned>(p);
+            b[i][1] = load_vec<unsigned>(p + 8);
+        }
+    }
+};
+
+// K[16,64] @ Q[8,64]^T uses all 16 MMA rows even for a single TP=2 query.
+// Each lane stores two heads for keys r and r+8.
+template <int Groups>
+__device__ __forceinline__ void score(Stripe& keys, Tile& tile, const Query (&q)[Groups],
+                                      int warp, int lane) {
+    float dot[Groups][4]{};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned a0, a1, a2, a3;
+        const auto addr = smem_addr(&keys.at(lane & 15, 2 * i + lane / 16));
+        ldmatrix_x4(a0, a1, a2, a3, addr);
+#pragma unroll
+        for (int g = 0; g < Groups; ++g) {
+            auto& c = dot[g];
+            mma_bf16(c[0], c[1], c[2], c[3], a0, a1, a2, a3, q[g].b[i][0], q[g].b[i][1]);
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+        const int head = 2 * (lane & 3);
+        store_vec(tile.scores[g].row(warp, lane / 4) + head, make_float2(dot[g][0], dot[g][1]));
+        store_vec(tile.scores[g].row(warp, lane / 4 + 8) + head, make_float2(dot[g][2], dot[g][3]));
+    }
+}
+
+__device__ __forceinline__ int score_key(int lane, int i) {
+    return 2 * (lane & 3) + (i & 1) + (i / 2) * 8;
+}
+
+template <bool Fp8>
+struct Softmax {
+    float maximum = -INFINITY;
+    float sum     = 0.0f;
+
+    // Four consecutive lanes cover a head. The four keys per lane are
+    // laid out as an MMA A fragment, with the low part in rows 8..15.
+    __device__ __forceinline__ uint4 update(Scores& scores, unsigned mask, int lane, float& alpha,
+                                            const Scale (&scale)[4]) {
+        float x[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int key = score_key(lane, i);
+            const int h   = lane / 4;
+            const float lo = scores.row(0, key)[h] + scores.row(1, key)[h];
+            const float hi = scores.row(2, key)[h] + scores.row(3, key)[h];
+            float dot = lo + hi;
+            if constexpr (Fp8) dot = lo * scale[i].k.x + hi * scale[i].k.y;
+            x[i] = (mask & (1u << key)) ? dot * kScaleLog2 : -CUDART_INF_F;
+        }
+        // An entirely masked tile must never evaluate -inf - -inf.
+        const float local = fmaxf(fmaxf(x[0], x[1]), fmaxf(x[2], x[3]));
+        const float next  = fmaxf(maximum, warp_max<4>(local));
+        const float base  = next == -CUDART_INF_F ? 0.0f : next;
+        alpha             = exp2f(maximum - base);
+        maximum           = next;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = exp2f(x[i] - base);
+        sum = fmaf(sum, alpha, warp_sum<4>((x[0] + x[1]) + (x[2] + x[3])));
+
+        // Fold the V scale into each weight only after summing the denominator.
+        if constexpr (Fp8) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[i] *= scale[i].v;
+        }
+
+        // A single BF16 probability loses too much precision when V cancels.
+        // Keep its rounding residual as a second BF16 operand of the same MMA.
+        __nv_bfloat162 a[4];
+#pragma unroll
+        for (int i = 0; i < 4; i += 2) {
+            a[i] = __floats2bfloat162_rn(x[i], x[i + 1]);
+            const float2 rounded = __bfloat1622float2(a[i]);
+            a[i + 1] = __floats2bfloat162_rn(x[i] - rounded.x, x[i + 1] - rounded.y);
+        }
+        return pack_dsa_vector<uint4>(a);
+    }
+};
+
+struct Output {
+    float x[8][2]{};
+
+    __device__ __forceinline__ void accumulate(int j, uint4 a, unsigned b0, unsigned b1, float alpha) {
+        float hi0 = 0, hi1 = 0, lo0 = 0, lo1 = 0;
+        mma_bf16(hi0, hi1, lo0, lo1, a.x, a.y, a.z, a.w, b0, b1);
+        x[j][0] = fmaf(x[j][0], alpha, hi0 + lo0);
+        x[j][1] = fmaf(x[j][1], alpha, hi1 + lo1);
+    }
+
+    __device__ __forceinline__ void store(__nv_bfloat16* out, float sum, int warp, int lane) const {
+        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        const int col = warp * kCols + 2 * (lane & 3);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            store_vec(out + (lane / 4) * kD + col + 8 * i,
+                      __floats2bfloat162_rn(x[i][0] * inv, x[i][1] * inv));
+        }
+    }
+};
+
+template <int Groups, bool Fp8>
+__device__ __forceinline__ void attend(Shared& smem, const DsaKvCache& cache,
+                                       const __nv_bfloat16* qkv, int group_stride,
+                                       const KeyList& keys, int n0, int n1, __nv_bfloat16* out) {
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    Query q[Groups];
+    Softmax<Fp8> softmax[Groups];
+    Output o[Groups];
+    Pending<Fp8> pending{};
+    const int first_pos = keys.position(0, lane);
+    const int next_pos = keys.position(kKeys, lane);
+    int pos = keys.position(2 * kKeys, lane);
+    const Page first_page = keys.lookup(first_pos);
+    Page page = keys.lookup(next_pos);
+    pending.fetch(cache, first_page.slot(cache.num_pages), warp, lane);
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) q[g].load(qkv + g * group_stride, warp, lane);
+    Stripe& k = smem.k[warp];
+    pending.stage(k, smem.tiles[0].v[warp], lane);
+    int bank = 0;
+
+    for (int first = 0; first < keys.count; first += kKeys) {
+        Tile& tile = smem.tiles[bank];
+        const unsigned valid = pending.valid;
+        const Scale current = pending.scale;
+        const bool more = first + kKeys < keys.count;
+        if (more) {
+            // Overlap the three dependent reads across successive tiles.
+            pending.fetch(cache, page.slot(cache.num_pages), warp, lane);
+            page = keys.lookup(pos);
+            pos = keys.position(first + 3 * kKeys, lane);
+        }
+        __syncwarp();
+        score(k, tile, q, warp, lane);
+        // Publish all four score stripes and retire every K read before
+        // staging the next tile. V and cross-warp scores still alternate.
+        __syncthreads();
+
+        Scale scale[4]{};
+        if constexpr (Fp8) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int key = score_key(lane, i);
+                scale[i].k.x = __shfl_sync(kFullWarpMask, current.k.x, key);
+                scale[i].k.y = __shfl_sync(kFullWarpMask, current.k.y, key);
+                scale[i].v   = __shfl_sync(kFullWarpMask, current.v, key);
+            }
+        }
+        uint4 prob[Groups];
+        float alpha[Groups];
+#pragma unroll
+        for (int g = 0; g < Groups; ++g) {
+            const int remaining = min(kKeys, max(0, (g == 0 ? n0 : n1) - first));
+            const unsigned mask = valid & ((1u << remaining) - 1u);
+            prob[g] = softmax[g].update(tile.scores[g], mask, lane, alpha[g], scale);
+        }
+
+        bank ^= 1;
+        if (more) pending.stage(k, smem.tiles[bank].v[warp], lane);
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            unsigned b0, b1, b2, b3;
+            const auto addr = smem_addr(&tile.v[warp].at(lane & 15, j + lane / 16));
+            ldmatrix_x4_t(b0, b1, b2, b3, addr);
+#pragma unroll
+            for (int g = 0; g < Groups; ++g) {
+                o[g].accumulate(j, prob[g], b0, b1, alpha[g]);
+                o[g].accumulate(j + 1, prob[g], b2, b3, alpha[g]);
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) o[g].store(out + g * 8 * kD, softmax[g].sum, warp, lane);
+}
+
+}  // namespace prefill
+
+template <bool Fp8>
+__global__ __launch_bounds__(128, 3) void dsa_attention_prefill_kernel(
+    DsaKvCache cache, const __nv_bfloat16* __restrict__ qkv, int q_heads,
+    const int* __restrict__ positions, const int* __restrict__ selected,
+    const int* __restrict__ counts, const int* __restrict__ block_tables,
+    int max_pages_per_seq, int T_per_seq, __nv_bfloat16* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+    const int t   = blockIdx.x;
+    const int seq = t / T_per_seq;
+    const int row = t - seq * T_per_seq;
+    positions = pdl_coherent(positions);
+    const int n = attention_length(positions[t], cache.capacity_tokens, max_pages_per_seq);
+
+    // Decide ownership on device so graph replay can change positions. Never
+    // pair across sequences or share a sparse row's selection with its neighbor.
+    int neighbor = 0;
+    if (q_heads == 8 && n > 0 && n <= kTopK && (row ^ 1) < T_per_seq) {
+        const int other = t + ((row & 1) ? -1 : 1);
+        const int m = attention_length(positions[other], cache.capacity_tokens, max_pages_per_seq);
+        if (m > 0 && m <= kTopK) {
+            if (row & 1) return;
+            neighbor = m;
+        }
+    }
+
+    auto* dst = out + static_cast<std::int64_t>(t) * q_heads * kD;
+    const int count = key_count(n, pdl_coherent(counts), t);
+    if (!count) {
+        for (int i = threadIdx.x; i < q_heads * kD / 8; i += blockDim.x) {
+            store_vec(dst + 8 * i, uint4{});
+        }
+        return;
+    }
+
+    cache.k       = pdl_coherent(cache.k);
+    cache.v       = pdl_coherent(cache.v);
+    cache.k_scale = pdl_coherent(cache.k_scale);
+    cache.v_scale = pdl_coherent(cache.v_scale);
+    const auto* table = block_tables ? pdl_coherent(block_tables) +
+                                           static_cast<std::int64_t>(seq) * max_pages_per_seq
+                                     : nullptr;
+    const auto* ids = n > kTopK ? pdl_coherent(selected) + static_cast<std::int64_t>(t) * kTopK
+                                : nullptr;
+    const prefill::KeyList keys{ids, table, max(n, neighbor), max(count, neighbor)};
+    const int ld = (q_heads + 2) * kD;
+    const auto* q = pdl_coherent(qkv) + static_cast<std::int64_t>(t) * ld;
+    __shared__ prefill::Shared smem;
+    if (q_heads == 16 || neighbor) {
+        prefill::attend<2, Fp8>(smem, cache, q, neighbor ? ld : 8 * kD, keys,
+                                count, neighbor ? neighbor : count, dst);
+    } else {
+        prefill::attend<1, Fp8>(smem, cache, q, 0, keys, count, 0, dst);
+    }
+}
+
 void launch_dsa_attention_impl(
     const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_heads,
     const std::int32_t* positions, const std::int32_t* selected, const std::int32_t* counts,
@@ -288,6 +679,15 @@ void launch_dsa_attention_impl(
                                  align256(th_total * splits * sizeof(float)) * 2u;
         if (workspace != nullptr && workspace_bytes >= need) break;
         splits >>= 1;
+    }
+
+    if (splits == 1 && T >= 16) {
+        const auto kernel = cache.format == DsaKvFormat::Fp8 ? dsa_attention_prefill_kernel<true>
+                                                             : dsa_attention_prefill_kernel<false>;
+        CUDA_CHECK(pdl_launch(kernel, dim3(T), dim3(prefill::kWarps * 32), 0, stream,
+                              cache, qkv, q_heads, positions, selected, counts, block_tables,
+                              max_pages_per_seq, batched ? T_per_seq : T, out));
+        return;
     }
 
     const dim3 grid(static_cast<unsigned int>(splits), static_cast<unsigned int>(T),
@@ -365,8 +765,8 @@ void dsa_attention_packed(const DsaKvCache& cache, const __nv_bfloat16* qkv, std
         const DsaPackedSeqDesc& d = table.seqs[s];
         dsa_attention(cache, qkv + static_cast<std::int64_t>(d.offset) * qkv_ld, q_heads,
                       positions + d.offset,
-                      selected + static_cast<std::int64_t>(d.offset) * kTopK,
-                      counts + d.offset, d.length, workspace, workspace_bytes,
+                      selected ? selected + static_cast<std::int64_t>(d.offset) * kTopK : nullptr,
+                      counts ? counts + d.offset : nullptr, d.length, workspace, workspace_bytes,
                       out + static_cast<std::int64_t>(d.offset) * (q_heads * kD), stream,
                       d.block_table);
     }

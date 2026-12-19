@@ -14,6 +14,9 @@
 #include <exception>
 #include <iomanip>
 #include <locale>
+#if defined(__linux__)
+#    include <malloc.h>
+#endif
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -101,14 +104,15 @@ bool is_unauthenticated_observability_path(std::string_view path) noexcept {
 
 HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> logger)
     : options_(std::move(options)), logger_(std::move(logger)) {
-    // Scale worker pool for multi-concurrency streaming plus telemetry and introspection.
+    // Scale worker pool for multi-concurrency streaming plus telemetry and introspection, while
+    // keeping thread count bounded so glibc arena / stack overhead stays flat over long soaks.
     const std::size_t max_running =
         std::max<std::size_t>(1U, static_cast<std::size_t>(options_.engine.max_running_requests));
     const std::size_t max_pending =
         static_cast<std::size_t>(options_.engine.max_pending_requests);
     const std::size_t admitted_capacity = max_running + max_pending;
     const std::size_t worker_count =
-        std::max<std::size_t>(128U, admitted_capacity + 16U);
+        std::clamp<std::size_t>(max_running * 2U + 16U, 64U, 96U);
     const std::size_t queued_tasks = std::max<std::size_t>(256U, admitted_capacity * 2U);
     server_.new_task_queue         = [worker_count, queued_tasks] {
         return new httplib::ThreadPool(worker_count, worker_count, queued_tasks);
@@ -170,6 +174,10 @@ void HttpServer::run_stats_reporter() {
                 prefill / seconds, decode / seconds, current.accepted_tokens_per_round_mtp,
                 effective_running_requests(current), current.waiting_requests);
         }
+#if defined(__linux__)
+        // Return freed small-object heap pages (nlohmann::json ASTs, token vectors) to the OS.
+        (void)::malloc_trim(0);
+#endif
         previous      = current;
         previous_time = now;
     }

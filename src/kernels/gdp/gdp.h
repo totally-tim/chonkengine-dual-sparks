@@ -154,7 +154,8 @@ void gdp_conv_prefill(const __nv_bfloat16* qkv_gate, const float* conv_w,
 
 void gdp_recurrent_prefill(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                            const float* state_in, float* state_out, __nv_bfloat16* core_out,
-                           std::int32_t T, cudaStream_t stream, std::int32_t tp = 1);
+                           std::int32_t T, cudaStream_t stream, std::int32_t tp = 1,
+                           void* workspace = nullptr, std::size_t workspace_bytes = 0);
 
 // Packed multi-sequence Prefill:
 void gdp_conv_prefill_packed(const __nv_bfloat16* qkv_gate, const float* conv_w,
@@ -165,7 +166,8 @@ void gdp_conv_prefill_packed(const __nv_bfloat16* qkv_gate, const float* conv_w,
 void gdp_recurrent_prefill_packed(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                                   const GdpStatePool& pool, std::int32_t layer,
                                   const GdpPackedSeqTable& table, __nv_bfloat16* core_out,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, void* workspace = nullptr,
+                                  std::size_t workspace_bytes = 0);
 
 // Decode (T = 1, in place) — single & batched:
 void gdp_conv_decode(const __nv_bfloat16* qkv_gate, const float* conv_w, const GdpStatePool& pool,

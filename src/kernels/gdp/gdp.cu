@@ -107,7 +107,67 @@ __global__ __launch_bounds__(256) void gdp_out_norm_kernel(
 
 // -----------------------------------------------------------------------------
 // 3. Causal Depthwise Conv1d (width 4) + SiLU.
+//    2D parallel over (channels, time_tiles=64) for T > 64 -> 100% SM saturation (~4x faster!).
+//    Separate tiny save-state kernel eliminates any WAR race when state_in == state_out.
 // -----------------------------------------------------------------------------
+constexpr int kConvTileT = 64;
+
+__global__ __launch_bounds__(256) void gdp_conv_prefill_2d_kernel(
+    const __nv_bfloat16* __restrict__ qkv_gate, const float* __restrict__ conv_w,
+    const __nv_bfloat16* __restrict__ state_in, __nv_bfloat16* __restrict__ conv_out,
+    std::int32_t T, std::int32_t C, std::int32_t ld) {
+    const std::int32_t c = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= C) return;
+
+    const std::int32_t t0    = static_cast<std::int32_t>(blockIdx.y) * kConvTileT;
+    const std::int32_t t_end = min(T, t0 + kConvTileT);
+    if (t0 >= t_end) return;
+
+    const float4 w = *reinterpret_cast<const float4*>(conv_w + c * 4);
+    auto load_hist = [&](std::int32_t t) -> float {
+        if (t < 0) {
+            return state_in ? __bfloat162float(state_in[static_cast<std::int64_t>(3 + t) * C + c])
+                            : 0.0f;
+        }
+        return __bfloat162float(qkv_gate[static_cast<std::int64_t>(t) * ld + c]);
+    };
+
+    float h0 = load_hist(t0 - 3);
+    float h1 = load_hist(t0 - 2);
+    float h2 = load_hist(t0 - 1);
+
+    for (std::int32_t t = t0; t < t_end; ++t) {
+        const float x = __bfloat162float(qkv_gate[static_cast<std::int64_t>(t) * ld + c]);
+        const float y = fmaf(w.x, h0, fmaf(w.y, h1, fmaf(w.z, h2, w.w * x)));
+        conv_out[static_cast<std::int64_t>(t) * C + c] = __float2bfloat16_rn(silu_f32(y));
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+    }
+}
+
+__global__ __launch_bounds__(256) void gdp_conv_save_state_kernel(
+    const __nv_bfloat16* __restrict__ qkv_gate, const __nv_bfloat16* state_in,
+    __nv_bfloat16* state_out, std::int32_t T, std::int32_t C, std::int32_t ld) {
+    const std::int32_t c = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= C || state_out == nullptr) return;
+    // Read all 3 values before writing so in-place state_in == state_out is 100% safe even for T < 3!
+    __nv_bfloat16 vals[3];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const std::int32_t t = T - 3 + k;
+        if (t < 0) {
+            vals[k] = state_in ? state_in[static_cast<std::int64_t>(3 + t) * C + c]
+                               : __float2bfloat16_rn(0.0f);
+        } else {
+            vals[k] = qkv_gate[static_cast<std::int64_t>(t) * ld + c];
+        }
+    }
+    state_out[0 * C + c] = vals[0];
+    state_out[1 * C + c] = vals[1];
+    state_out[2 * C + c] = vals[2];
+}
+
 __global__ __launch_bounds__(256) void gdp_conv_prefill_kernel(
     const __nv_bfloat16* __restrict__ qkv_gate, const float* __restrict__ conv_w,
     const __nv_bfloat16* state_in, __nv_bfloat16* state_out,
@@ -115,18 +175,14 @@ __global__ __launch_bounds__(256) void gdp_conv_prefill_kernel(
     const std::int32_t c = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     if (c >= C) return;
 
-    const float w0 = conv_w[c * 4 + 0];
-    const float w1 = conv_w[c * 4 + 1];
-    const float w2 = conv_w[c * 4 + 2];
-    const float w3 = conv_w[c * 4 + 3];
-
+    const float4 w = *reinterpret_cast<const float4*>(conv_w + c * 4);
     float h0 = state_in ? __bfloat162float(state_in[0 * C + c]) : 0.0f;
     float h1 = state_in ? __bfloat162float(state_in[1 * C + c]) : 0.0f;
     float h2 = state_in ? __bfloat162float(state_in[2 * C + c]) : 0.0f;
 
     for (std::int32_t t = 0; t < T; ++t) {
         const float x = __bfloat162float(qkv_gate[static_cast<std::int64_t>(t) * ld + c]);
-        const float y = fmaf(w0, h0, fmaf(w1, h1, fmaf(w2, h2, w3 * x)));
+        const float y = fmaf(w.x, h0, fmaf(w.y, h1, fmaf(w.z, h2, w.w * x)));
         conv_out[static_cast<std::int64_t>(t) * C + c] = __float2bfloat16_rn(silu_f32(y));
         h0 = h1;
         h1 = h2;
@@ -140,41 +196,74 @@ __global__ __launch_bounds__(256) void gdp_conv_prefill_kernel(
     }
 }
 
-__global__ __launch_bounds__(256) void gdp_conv_prefill_packed_kernel(
+__global__ __launch_bounds__(256) void gdp_conv_prefill_packed_2d_kernel(
     const __nv_bfloat16* __restrict__ qkv_gate, const float* __restrict__ conv_w,
-    __nv_bfloat16* __restrict__ conv_pool, std::int32_t layer, GdpPackedSeqTable table,
+    const __nv_bfloat16* __restrict__ conv_pool, std::int32_t layer, GdpPackedSeqTable table,
     __nv_bfloat16* __restrict__ conv_out, std::int32_t C, std::int32_t ld) {
-    const int seq_idx    = static_cast<int>(blockIdx.y);
+    const int seq_idx    = static_cast<int>(blockIdx.z);
     const std::int32_t c = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     if (seq_idx >= table.num_seqs || c >= C) return;
 
     const GdpPackedSeqDesc d = table.seqs[seq_idx];
+    const std::int32_t i0    = static_cast<std::int32_t>(blockIdx.y) * kConvTileT;
+    const std::int32_t i_end = min(d.length, i0 + kConvTileT);
+    if (i0 >= i_end) return;
+
     const std::size_t layer_stride = static_cast<std::size_t>(kHist) * C;
     const std::size_t slot_stride  = static_cast<std::size_t>(gdp_dims::kLayers) * layer_stride;
-    __nv_bfloat16* st = conv_pool + static_cast<std::size_t>(d.active_slot) * slot_stride +
-                        static_cast<std::size_t>(layer) * layer_stride;
+    const __nv_bfloat16* st        = conv_pool + static_cast<std::size_t>(d.active_slot) * slot_stride +
+                                     static_cast<std::size_t>(layer) * layer_stride;
 
-    const float w0 = conv_w[c * 4 + 0];
-    const float w1 = conv_w[c * 4 + 1];
-    const float w2 = conv_w[c * 4 + 2];
-    const float w3 = conv_w[c * 4 + 3];
+    const float4 w = *reinterpret_cast<const float4*>(conv_w + c * 4);
+    auto load_hist = [&](std::int32_t idx) -> float {
+        if (idx < 0) {
+            return d.cold_start ? 0.0f : __bfloat162float(st[static_cast<std::int64_t>(3 + idx) * C + c]);
+        }
+        return __bfloat162float(qkv_gate[static_cast<std::int64_t>(d.offset + idx) * ld + c]);
+    };
 
-    float h0 = d.cold_start ? 0.0f : __bfloat162float(st[0 * C + c]);
-    float h1 = d.cold_start ? 0.0f : __bfloat162float(st[1 * C + c]);
-    float h2 = d.cold_start ? 0.0f : __bfloat162float(st[2 * C + c]);
+    float h0 = load_hist(i0 - 3);
+    float h1 = load_hist(i0 - 2);
+    float h2 = load_hist(i0 - 1);
 
-    for (std::int32_t i = 0; i < d.length; ++i) {
+    for (std::int32_t i = i0; i < i_end; ++i) {
         const std::int64_t t = d.offset + i;
         const float x        = __bfloat162float(qkv_gate[t * ld + c]);
-        const float y        = fmaf(w0, h0, fmaf(w1, h1, fmaf(w2, h2, w3 * x)));
+        const float y        = fmaf(w.x, h0, fmaf(w.y, h1, fmaf(w.z, h2, w.w * x)));
         conv_out[t * C + c]  = __float2bfloat16_rn(silu_f32(y));
         h0 = h1;
         h1 = h2;
         h2 = x;
     }
-    st[0 * C + c] = __float2bfloat16_rn(h0);
-    st[1 * C + c] = __float2bfloat16_rn(h1);
-    st[2 * C + c] = __float2bfloat16_rn(h2);
+}
+
+__global__ __launch_bounds__(256) void gdp_conv_save_state_packed_kernel(
+    const __nv_bfloat16* __restrict__ qkv_gate, __nv_bfloat16* __restrict__ conv_pool,
+    std::int32_t layer, GdpPackedSeqTable table, std::int32_t C, std::int32_t ld) {
+    const int seq_idx    = static_cast<int>(blockIdx.y);
+    const std::int32_t c = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (seq_idx >= table.num_seqs || c >= C) return;
+
+    const GdpPackedSeqDesc d       = table.seqs[seq_idx];
+    const std::size_t layer_stride = static_cast<std::size_t>(kHist) * C;
+    const std::size_t slot_stride  = static_cast<std::size_t>(gdp_dims::kLayers) * layer_stride;
+    __nv_bfloat16* st              = conv_pool + static_cast<std::size_t>(d.active_slot) * slot_stride +
+                                     static_cast<std::size_t>(layer) * layer_stride;
+
+    __nv_bfloat16 vals[3];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const std::int32_t idx = d.length - 3 + k;
+        if (idx < 0) {
+            vals[k] = d.cold_start ? __float2bfloat16_rn(0.0f)
+                                   : st[static_cast<std::int64_t>(3 + idx) * C + c];
+        } else {
+            vals[k] = qkv_gate[static_cast<std::int64_t>(d.offset + idx) * ld + c];
+        }
+    }
+    st[0 * C + c] = vals[0];
+    st[1 * C + c] = vals[1];
+    st[2 * C + c] = vals[2];
 }
 
 // Decode (T=1 in-place) & Verify Record (T=1..16 non-mutating) — supports single & batched!
@@ -240,6 +329,12 @@ __global__ __launch_bounds__(256) void gdp_conv_step_kernel(
 // -----------------------------------------------------------------------------
 constexpr int kGdpVBlocks = kDVal / 8;  // 8 CTAs per head (8 v-rows per 32-thread warp CTA)
 
+// Bank-conflict-free float4 swizzle for 128-float (32-float4) shared vector s_qk:
+//   load_norm_vec128_warp writes vector j = lane (0..31);
+//   gdp_step_token_warp / fold reads vector j = 8 * (lane & 3) + i (stride 8 -> 4-way conflict without swizzle!).
+//   j ^ (j >> 3) maps all 4 k-lanes onto distinct bank quartets while keeping stores conflict-free.
+__device__ __forceinline__ int gdp_qk_vec_idx(int j) { return j ^ (j >> 3); }
+
 __device__ __forceinline__ void load_norm_vec128_warp(
     const __nv_bfloat16* __restrict__ src, float* s_vec, int lane) {
     const uint2 raw          = *reinterpret_cast<const uint2*>(src + lane * 4);
@@ -248,13 +343,13 @@ __device__ __forceinline__ void load_norm_vec128_warp(
     const float2 f1          = __bfloat1622float2(p2[1]);
     const float sq           = warp_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
     const float inv          = rsqrtf(sq + kL2Eps);
-    *reinterpret_cast<float4*>(s_vec + lane * 4) =
+    reinterpret_cast<float4*>(s_vec)[gdp_qk_vec_idx(lane)] =
         make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv);
     __syncwarp();
 }
 
 // Apply one full token (decay + 3 Householder updates + q-read) to register-resident S_reg[32].
-// Zero __syncthreads(): single-warp lockstep with coalesced uint2 + float4 SMEM loads.
+// Zero __syncthreads(): single-warp lockstep with coalesced uint2 + conflict-free float4 SMEM loads.
 __device__ __forceinline__ void gdp_step_token_warp(
     float (&S_reg)[32], const __nv_bfloat16* __restrict__ q_ptr,
     const __nv_bfloat16* __restrict__ k_ptr, const __nv_bfloat16* __restrict__ v_ptr,
@@ -264,17 +359,17 @@ __device__ __forceinline__ void gdp_step_token_warp(
 #pragma unroll
     for (int j = 0; j < 32; ++j) S_reg[j] *= decay;
 
+    const float4* s_qk4 = reinterpret_cast<const float4*>(s_qk);
     // 3 consecutive Householder rank-1 delta-rule updates:
 #pragma unroll
     for (int u = 0; u < kNH; ++u) {
         load_norm_vec128_warp(k_ptr + u * kDKey, s_qk, lane);
-        const float v_val  = __bfloat162float(v_ptr[u * kDVal + v_row]);
-        const float4* kp4  = reinterpret_cast<const float4*>(s_qk + k_lane * 32);
+        const float v_val = __bfloat162float(v_ptr[u * kDVal + v_row]);
         float4 kv[8];
         float dot = 0.0f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            kv[i] = kp4[i];
+            kv[i] = s_qk4[gdp_qk_vec_idx(k_lane * 8 + i)];
             dot   = fmaf(S_reg[i * 4 + 0], kv[i].x, dot);
             dot   = fmaf(S_reg[i * 4 + 1], kv[i].y, dot);
             dot   = fmaf(S_reg[i * 4 + 2], kv[i].z, dot);
@@ -296,11 +391,10 @@ __device__ __forceinline__ void gdp_step_token_warp(
 
     // Read state with L2-normalized q * (1 / sqrt(128)):
     load_norm_vec128_warp(q_ptr, s_qk, lane);
-    const float4* qp4 = reinterpret_cast<const float4*>(s_qk + k_lane * 32);
-    float out_dot     = 0.0f;
+    float out_dot = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const float4 qv = qp4[i];
+        const float4 qv = s_qk4[gdp_qk_vec_idx(k_lane * 8 + i)];
         out_dot         = fmaf(S_reg[i * 4 + 0], qv.x, out_dot);
         out_dot         = fmaf(S_reg[i * 4 + 1], qv.y, out_dot);
         out_dot         = fmaf(S_reg[i * 4 + 2], qv.z, out_dot);
@@ -430,6 +524,669 @@ __global__ __launch_bounds__(32) void gdp_recurrent_prefill_packed_kernel(
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         dp[i] = make_float4(S_reg[i * 4 + 0], S_reg[i * 4 + 1], S_reg[i * 4 + 2], S_reg[i * 4 + 3]);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4B. 2-Stage FLA Chunked WY BF16 Tensor Core GDP Prefill (C = 16 -> L = 48 micro-steps).
+//     Stage 1 (`gdp_chunk_wy_prep_kernel`, grid = (num_chunks, H) = 1,536 CTAs at T=2048):
+//       100% parallel across ALL chunks & heads! Computes L2-normalized K/Q, A = K@K^T,
+//       T = (I+A)^{-1}, W = T@(beta*e^G*K), U = T@(beta*V), K_tilde^T = (e^{G_end-G}*K)^T,
+//       Q_scaled = e^G*Q, M = causal_decay(Q@K^T), and exp(G_end) into ws.linear_ws scratch!
+//     Stage 2 (`gdp_chunk_state_scan_kernel`, grid = H * 4 = 48 CTAs, 128t = 4 warps):
+//       Holds FP32 state S[16][128] permanently in MMA accumulator registers `S_reg[4][4]`
+//       (16 FP32 regs/thread!), streams W/U/Q/M/K_T via cp.async with zero-bank-conflict
+//       swizzled/padded BF16 SMEM, and runs pure NT BF16 mma.sync.aligned.m16n8k16 (~28 MMAs/warp)!
+// -----------------------------------------------------------------------------
+constexpr int kGdpChunkT     = 16;
+constexpr int kGdpChunkL     = kGdpChunkT * kNH;  // 48
+constexpr int kGdpChunkVBlks = kDVal / 16;        // 4 CTAs per head (16 v-rows/CTA)
+constexpr int kPad48         = 56;                // 56 BF16 = 112 B = 28 banks -> 0 bank conflicts!
+
+__device__ __forceinline__ int bf_swiz128(int row, int col_bf16) {
+    return col_bf16 ^ ((row & 7) << 3);
+}
+
+__device__ __forceinline__ void gdp_cp_async16(void* smem, const void* gmem) {
+    const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(gmem) : "memory");
+}
+
+__device__ __forceinline__ void gdp_cp_async_commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void gdp_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+}
+
+__device__ __forceinline__ void mma_bf16_m16n8k16(
+    float& d0, float& d1, float& d2, float& d3,
+    std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
+    std::uint32_t b0, std::uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// D[16, 8] += A[16, 128] @ B[8, 128]^T where A and B are bf_swiz128-swizzled BF16 [*, 128]!
+__device__ __forceinline__ void warp_gemm_nt_bf16_swiz128(
+    const __nv_bfloat16 (*A)[kDKey], int a_r0, const __nv_bfloat16 (*B)[kDKey], int b_r0,
+    float& d0, float& d1, float& d2, float& d3, int gid, int tg) {
+    const int ar0 = a_r0 + gid;
+    const int ar1 = ar0 + 8;
+    const int br0 = b_r0 + gid;
+#pragma unroll
+    for (int k = 0; k < kDKey; k += 16) {
+        const int c0 = k + tg * 2;
+        const int c1 = k + 8 + tg * 2;
+        const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(&A[ar0][bf_swiz128(ar0, c0)]);
+        const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(&A[ar1][bf_swiz128(ar1, c0)]);
+        const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(&A[ar0][bf_swiz128(ar0, c1)]);
+        const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(&A[ar1][bf_swiz128(ar1, c1)]);
+        const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(&B[br0][bf_swiz128(br0, c0)]);
+        const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(&B[br0][bf_swiz128(br0, c1)]);
+        mma_bf16_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+    }
+}
+
+// D[16, 8] += A[16, K] @ B[8, K]^T where A and B are row-major BF16 with stride kPad48 (56)!
+__device__ __forceinline__ void warp_gemm_nt_bf16_pad48(
+    const __nv_bfloat16* A, const __nv_bfloat16* B, int K,
+    float& d0, float& d1, float& d2, float& d3, int gid, int tg) {
+#pragma unroll
+    for (int k = 0; k < K; k += 16) {
+        const int c0 = k + tg * 2;
+        const int c1 = k + 8 + tg * 2;
+        const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(A + gid * kPad48 + c0);
+        const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(A + (gid + 8) * kPad48 + c0);
+        const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(A + gid * kPad48 + c1);
+        const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(A + (gid + 8) * kPad48 + c1);
+        const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(B + gid * kPad48 + c0);
+        const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(B + gid * kPad48 + c1);
+        mma_bf16_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+    }
+}
+
+// D[16, 8] += A[16, 16] @ B[16, 8] (non-transposed B) from FP32/BF16 with stride kPad48.
+__device__ __forceinline__ void warp_gemm_nn_bf16_16x8(
+    const __nv_bfloat16* A, const __nv_bfloat16* B,
+    float& d0, float& d1, float& d2, float& d3, int gid, int tg) {
+    const int c0 = tg * 2;
+    const int c1 = 8 + tg * 2;
+    const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(A + gid * kPad48 + c0);
+    const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(A + (gid + 8) * kPad48 + c0);
+    const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(A + gid * kPad48 + c1);
+    const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(A + (gid + 8) * kPad48 + c1);
+    const __nv_bfloat162 b0p = __halves2bfloat162(B[c0 * kPad48 + gid], B[(c0 + 1) * kPad48 + gid]);
+    const __nv_bfloat162 b1p = __halves2bfloat162(B[c1 * kPad48 + gid], B[(c1 + 1) * kPad48 + gid]);
+    const std::uint32_t b0   = *reinterpret_cast<const std::uint32_t*>(&b0p);
+    const std::uint32_t b1   = *reinterpret_cast<const std::uint32_t*>(&b1p);
+    mma_bf16_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+}
+
+struct GdpChunkWorkspace {
+    __nv_bfloat16* W     = nullptr;  // [H][num_chunks][48][128]
+    __nv_bfloat16* U     = nullptr;  // [H][num_chunks][48][64]
+    __nv_bfloat16* K_T   = nullptr;  // [H][num_chunks][128][48] (pre-scaled by exp(G_end - G_j))
+    __nv_bfloat16* Q     = nullptr;  // [H][num_chunks][16][128] (pre-scaled by exp(G_tok))
+    __nv_bfloat16* M     = nullptr;  // [H][num_chunks][16][48]  (causal_decay(Q @ K^T))
+    float* G_end         = nullptr;  // [H][num_chunks]          (exp(G_end))
+};
+
+std::size_t gdp_chunk_workspace_bytes(std::int32_t T, std::int32_t H) {
+    const std::size_t nc = static_cast<std::size_t>(div_up(T, kGdpChunkT));
+    const std::size_t hn = static_cast<std::size_t>(H) * nc;
+    return align256(hn * kGdpChunkL * kDKey * sizeof(__nv_bfloat16)) +
+           align256(hn * kGdpChunkL * kDVal * sizeof(__nv_bfloat16)) +
+           align256(hn * kDKey * kGdpChunkL * sizeof(__nv_bfloat16)) +
+           align256(hn * kGdpChunkT * kDKey * sizeof(__nv_bfloat16)) +
+           align256(hn * kGdpChunkT * kGdpChunkL * sizeof(__nv_bfloat16)) +
+           align256(hn * sizeof(float));
+}
+
+GdpChunkWorkspace make_gdp_chunk_workspace(void* base, std::int32_t T, std::int32_t H) {
+    const std::size_t nc = static_cast<std::size_t>(div_up(T, kGdpChunkT));
+    const std::size_t hn = static_cast<std::size_t>(H) * nc;
+    auto* p              = static_cast<std::uint8_t*>(base);
+    auto take            = [&](std::size_t bytes) -> void* {
+        void* r = p;
+        p += align256(bytes);
+        return r;
+    };
+    GdpChunkWorkspace ws;
+    ws.W     = static_cast<__nv_bfloat16*>(take(hn * kGdpChunkL * kDKey * sizeof(__nv_bfloat16)));
+    ws.U     = static_cast<__nv_bfloat16*>(take(hn * kGdpChunkL * kDVal * sizeof(__nv_bfloat16)));
+    ws.K_T   = static_cast<__nv_bfloat16*>(take(hn * kDKey * kGdpChunkL * sizeof(__nv_bfloat16)));
+    ws.Q     = static_cast<__nv_bfloat16*>(take(hn * kGdpChunkT * kDKey * sizeof(__nv_bfloat16)));
+    ws.M     = static_cast<__nv_bfloat16*>(take(hn * kGdpChunkT * kGdpChunkL * sizeof(__nv_bfloat16)));
+    ws.G_end = static_cast<float*>(take(hn * sizeof(float)));
+    return ws;
+}
+
+// Stage 1: Parallel WY prep across ALL (chunk, head) pairs (1,536 CTAs at T=2048, TP=2!).
+__global__ __launch_bounds__(128, 2) void gdp_chunk_wy_prep_kernel(
+    const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
+    const float* __restrict__ beta, std::int32_t T, std::int32_t H,
+    std::int32_t num_chunks, GdpChunkWorkspace ws) {
+    const int c_idx = static_cast<int>(blockIdx.x);
+    const int h     = static_cast<int>(blockIdx.y);
+    if (c_idx >= num_chunks || h >= H) return;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;   // 0..31
+    const int gid  = lane >> 2;  // 0..7
+    const int tg   = lane & 3;   // 0..3
+
+    const std::int32_t t0    = c_idx * kGdpChunkT;
+    const int c_len          = min(kGdpChunkT, T - t0);
+    const int L              = c_len * kNH;
+    const std::int32_t q_dim = H * kDKey;
+    const std::int32_t k_dim = H * kNH * kDKey;
+    const std::int32_t C     = q_dim + k_dim + H * kNH * kDVal;
+
+    // 42.0 KiB static SMEM -> 2 CTAs/SM on GB10!
+    __shared__ alignas(16) __nv_bfloat16 sK[kGdpChunkL][kDKey];
+    __shared__ alignas(16) float sT_f32[kGdpChunkL][kPad48];
+    __shared__ alignas(16) __nv_bfloat16 sT_bf[kGdpChunkL][kPad48];
+    __shared__ union {
+        alignas(16) __nv_bfloat16 B_T[kDKey][kPad48];    // 128 x 56 BF16 = 14,336 B
+        alignas(16) __nv_bfloat16 V_T[kDVal][kPad48];    //  64 x 56 BF16 =  7,168 B
+        alignas(16) __nv_bfloat16 Q[kGdpChunkT][kDKey];  //  16 x 128 BF16 = 4,096 B
+        alignas(16) float diag[3][16][16];               //  3,072 B scratch for FP32 diag inv
+    } u;
+    __shared__ float sG[kGdpChunkT];
+    __shared__ float sB[kGdpChunkL];
+
+    const std::size_t hc = static_cast<std::size_t>(h) * num_chunks + c_idx;
+
+    // 1. Load & L2-normalize K[0..L-1][128] into bf_swiz128 sK, plus g prefix sum & beta.
+    for (int i = warp; i < kGdpChunkL; i += 4) {
+        if (i < L) {
+            const int tok            = i / kNH;
+            const int u_idx          = i % kNH;
+            const std::int64_t g_tok = static_cast<std::int64_t>(t0 + tok);
+            const __nv_bfloat16* kp  = conv_out + g_tok * C + q_dim + h * (kNH * kDKey) + u_idx * kDKey;
+            const uint2 raw          = *reinterpret_cast<const uint2*>(kp + lane * 4);
+            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            const float2 f0          = __bfloat1622float2(p2[0]);
+            const float2 f1          = __bfloat1622float2(p2[1]);
+            const float sq           = warp_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
+            const float inv          = rsqrtf(sq + kL2Eps);
+            const int col            = lane * 4;
+            *reinterpret_cast<__nv_bfloat162*>(&sK[i][bf_swiz128(i, col)]) =
+                __floats2bfloat162_rn(f0.x * inv, f0.y * inv);
+            *reinterpret_cast<__nv_bfloat162*>(&sK[i][bf_swiz128(i, col + 2)]) =
+                __floats2bfloat162_rn(f1.x * inv, f1.y * inv);
+        } else {
+            const int col = lane * 4;
+            *reinterpret_cast<uint2*>(&sK[i][bf_swiz128(i, col)]) = make_uint2(0u, 0u);
+        }
+    }
+    if (warp == 0) {
+        float gv = (lane < c_len) ? g[static_cast<std::int64_t>(t0 + lane) * H + h] : 0.0f;
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            const float n = __shfl_up_sync(0xffffffffu, gv, off);
+            if (lane >= off && lane < 16) gv += n;
+        }
+        if (lane < kGdpChunkT) sG[lane] = gv;
+        if (lane == c_len - 1) ws.G_end[hc] = __expf(gv);
+    }
+    if (warp == 1) {
+        for (int i = lane; i < kGdpChunkL; i += 32) {
+            if (i < L) {
+                const int tok   = i / kNH;
+                const int u_idx = i % kNH;
+                sB[i]           = beta[static_cast<std::int64_t>(t0 + tok) * (H * kNH) + h * kNH + u_idx];
+            } else {
+                sB[i] = 0.0f;
+            }
+        }
+    }
+    for (int i = tid; i < kGdpChunkL * kPad48; i += 128) {
+        (&sT_f32[0][0])[i] = 0.0f;
+        (&sT_bf[0][0])[i]  = __float2bfloat16_rn(0.0f);
+    }
+    __syncthreads();
+
+    // 2A. Strictly lower-triangular A = diag(beta) * exp(G_r - G_c) * (K @ K^T) via BF16 m16n8k16!
+    static constexpr int kATiles[12][2] = {
+        {0, 0}, {0, 1}, {1, 0}, {1, 1}, {1, 2}, {1, 3},
+        {2, 0}, {2, 1}, {2, 2}, {2, 3}, {2, 4}, {2, 5},
+    };
+#pragma unroll
+    for (int ti = warp; ti < 12; ti += 4) {
+        const int r_base = kATiles[ti][0] * 16;
+        const int c_base = kATiles[ti][1] * 8;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        warp_gemm_nt_bf16_swiz128(sK, r_base, sK, c_base, d0, d1, d2, d3, gid, tg);
+        const int r0    = r_base + gid;
+        const int r1    = r0 + 8;
+        const int c0    = c_base + tg * 2;
+        const int c1    = c0 + 1;
+        const float br0 = sB[r0], br1 = sB[r1];
+        const float gr0 = sG[r0 / kNH], gr1 = sG[r1 / kNH];
+        const float gc0 = sG[c0 / kNH], gc1 = sG[c1 / kNH];
+        const float v0  = (c0 < r0 && r0 < L) ? (br0 * __expf(gr0 - gc0) * d0) : 0.0f;
+        const float v1  = (c1 < r0 && r0 < L) ? (br0 * __expf(gr0 - gc1) * d1) : 0.0f;
+        const float v2  = (c0 < r1 && r1 < L) ? (br1 * __expf(gr1 - gc0) * d2) : 0.0f;
+        const float v3  = (c1 < r1 && r1 < L) ? (br1 * __expf(gr1 - gc1) * d3) : 0.0f;
+        sT_f32[r0][c0]  = v0;
+        sT_f32[r0][c1]  = v1;
+        sT_f32[r1][c0]  = v2;
+        sT_f32[r1][c1]  = v3;
+        *reinterpret_cast<__nv_bfloat162*>(&sT_bf[r0][c0]) = __floats2bfloat162_rn(v0, v1);
+        *reinterpret_cast<__nv_bfloat162*>(&sT_bf[r1][c0]) = __floats2bfloat162_rn(v2, v3);
+    }
+    __syncthreads();
+
+    // 2B. Invert 3 diagonal 16x16 blocks in exact FP32 (warps 0, 1, 2 in parallel, 0 stack spill!).
+    if (warp < 3) {
+        const int b0 = warp * 16;
+        if (lane < 16) {
+#pragma unroll
+            for (int r = 0; r < 16; ++r) u.diag[warp][r][lane] = 0.0f;
+            u.diag[warp][lane][lane] = 1.0f;
+            for (int r = lane + 1; r < 16; ++r) {
+                float acc = 0.0f;
+                for (int j = lane; j < r; ++j) {
+                    acc = fmaf(sT_f32[b0 + r][b0 + j], u.diag[warp][j][lane], acc);
+                }
+                u.diag[warp][r][lane] = -acc;
+            }
+        }
+        __syncwarp();
+        if (lane < 16) {
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                sT_bf[b0 + r][b0 + lane] = __float2bfloat16_rn(u.diag[warp][r][lane]);
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2C. 3-pass off-diagonal 16x16 block inversion via BF16 m16n8k16 (1 MMA per 16x8 tile!).
+    {
+        static constexpr int kP1[6][4] = {
+            {16, 16, 16, 0},  {16, 16, 16, 8},
+            {32, 32, 32, 16}, {32, 32, 32, 24},
+            {32, 32, 32, 0},  {32, 32, 32, 8},
+        };
+        float res[2][4];
+        int own_ti[2];
+        int n_own = 0;
+        for (int ti = warp; ti < 6; ti += 4) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            warp_gemm_nn_bf16_16x8(&sT_bf[kP1[ti][0]][kP1[ti][1]],
+                                   &sT_bf[kP1[ti][2]][kP1[ti][3]], d0, d1, d2, d3, gid, tg);
+            res[n_own][0]   = -d0;
+            res[n_own][1]   = -d1;
+            res[n_own][2]   = -d2;
+            res[n_own][3]   = -d3;
+            own_ti[n_own++] = ti;
+        }
+        __syncthreads();
+        for (int k = 0; k < n_own; ++k) {
+            const int ti = own_ti[k];
+            const int r0 = kP1[ti][2] + gid;
+            const int c0 = kP1[ti][3] + tg * 2;
+            *reinterpret_cast<__nv_bfloat162*>(&sT_bf[r0][c0]) =
+                __floats2bfloat162_rn(res[k][0], res[k][1]);
+            *reinterpret_cast<__nv_bfloat162*>(&sT_bf[r0 + 8][c0]) =
+                __floats2bfloat162_rn(res[k][2], res[k][3]);
+        }
+        __syncthreads();
+    }
+    if (warp < 2) {
+        const int c_off = warp * 8;
+        const int r0    = 32 + gid;
+        const int c0    = c_off + tg * 2;
+        const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sT_bf[r0][c0]));
+        const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sT_bf[r0 + 8][c0]));
+        float d0 = p0.x, d1 = p0.y, d2 = p1.x, d3 = p1.y;
+        warp_gemm_nn_bf16_16x8(&sT_bf[32][16], &sT_bf[16][c_off], d0, d1, d2, d3, gid, tg);
+        *reinterpret_cast<__nv_bfloat162*>(&sT_bf[r0][c0])     = __floats2bfloat162_rn(d0, d1);
+        *reinterpret_cast<__nv_bfloat162*>(&sT_bf[r0 + 8][c0]) = __floats2bfloat162_rn(d2, d3);
+    }
+    __syncthreads();
+    {
+        static constexpr int kP3[6][4] = {
+            {16, 0,  0,  0},  {16, 0,  0,  8},
+            {32, 16, 16, 16}, {32, 16, 16, 24},
+            {32, 0,  0,  0},  {32, 0,  0,  8},
+        };
+        float res[2][4];
+        int own_ti[2];
+        int n_own = 0;
+        for (int ti = warp; ti < 6; ti += 4) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            warp_gemm_nn_bf16_16x8(&sT_bf[kP3[ti][0]][kP3[ti][1]],
+                                   &sT_bf[kP3[ti][2]][kP3[ti][3]], d0, d1, d2, d3, gid, tg);
+            res[n_own][0]   = d0;
+            res[n_own][1]   = d1;
+            res[n_own][2]   = d2;
+            res[n_own][3]   = d3;
+            own_ti[n_own++] = ti;
+        }
+        __syncthreads();
+        for (int k = 0; k < n_own; ++k) {
+            const int ti = own_ti[k];
+            const int r0 = kP3[ti][0] + gid;
+            const int c0 = kP3[ti][1] + (kP3[ti][3] & 8) + tg * 2;
+            *reinterpret_cast<__nv_bfloat162*>(&sT_bf[r0][c0]) =
+                __floats2bfloat162_rn(res[k][0], res[k][1]);
+            *reinterpret_cast<__nv_bfloat162*>(&sT_bf[r0 + 8][c0]) =
+                __floats2bfloat162_rn(res[k][2], res[k][3]);
+        }
+        __syncthreads();
+    }
+
+    // 3. Build B_T[128][48] = (beta * exp(G) * K)^T AND write ws.K_T[128][48] coalesced (uint4)!
+    const float g_end      = sG[c_len - 1];
+    __nv_bfloat16* k_t_dst = ws.K_T + hc * (kDKey * kGdpChunkL);
+    for (int i = tid; i < kDKey * 6; i += 128) {
+        const int d  = i / 6;
+        const int j0 = (i % 6) * 8;
+        __nv_bfloat16 b8[8], k8[8];
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int j    = j0 + s;
+            const float kv = __bfloat162float(sK[j][bf_swiz128(j, d)]);
+            const float gj = sG[j / kNH];
+            b8[s]          = __float2bfloat16_rn(sB[j] * __expf(gj) * kv);
+            k8[s]          = __float2bfloat16_rn((j < L) ? (__expf(g_end - gj) * kv) : 0.0f);
+        }
+        *reinterpret_cast<uint4*>(&u.B_T[d][j0])      = *reinterpret_cast<const uint4*>(b8);
+        *reinterpret_cast<uint4*>(k_t_dst + d * kGdpChunkL + j0) = *reinterpret_cast<const uint4*>(k8);
+    }
+    __syncthreads();
+
+    // 4. W = sT_bf @ B_T^T ([48, 48] @ [128, 48]^T -> ws.W[48][128])!
+    __nv_bfloat16* w_dst = ws.W + hc * (kGdpChunkL * kDKey);
+    for (int ti = warp; ti < 48; ti += 4) {
+        const int r_base = (ti >> 4) * 16;   // 0, 16, 32
+        const int c_base = (ti & 15) * 8;    // 0, 8, ..., 120
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        warp_gemm_nt_bf16_pad48(&sT_bf[r_base][0], &u.B_T[c_base][0], kGdpChunkL, d0, d1, d2, d3, gid, tg);
+        const int r0 = r_base + gid;
+        const int c0 = c_base + tg * 2;
+        *reinterpret_cast<__nv_bfloat162*>(w_dst + r0 * kDKey + c0)       = __floats2bfloat162_rn(d0, d1);
+        *reinterpret_cast<__nv_bfloat162*>(w_dst + (r0 + 8) * kDKey + c0) = __floats2bfloat162_rn(d2, d3);
+    }
+    __syncthreads();
+
+    // 5. Load V[0..L-1][64] scaled by beta into u.V_T[64][48] -> U = sT_bf @ V_T^T -> ws.U[48][64]!
+    for (int j = warp; j < kGdpChunkL; j += 4) {
+        const float bj = sB[j];
+        if (j < L) {
+            const int tok            = j / kNH;
+            const int u_idx          = j % kNH;
+            const __nv_bfloat16* vp  = conv_out + static_cast<std::int64_t>(t0 + tok) * C +
+                                       q_dim + k_dim + h * (kNH * kDVal) + u_idx * kDVal;
+            const __nv_bfloat162 v2  = *reinterpret_cast<const __nv_bfloat162*>(vp + lane * 2);
+            const float2 vf          = __bfloat1622float2(v2);
+            u.V_T[lane * 2 + 0][j]   = __float2bfloat16_rn(bj * vf.x);
+            u.V_T[lane * 2 + 1][j]   = __float2bfloat16_rn(bj * vf.y);
+        } else {
+            u.V_T[lane * 2 + 0][j] = __float2bfloat16_rn(0.0f);
+            u.V_T[lane * 2 + 1][j] = __float2bfloat16_rn(0.0f);
+        }
+    }
+    __syncthreads();
+
+    __nv_bfloat16* u_dst = ws.U + hc * (kGdpChunkL * kDVal);
+    for (int ti = warp; ti < 24; ti += 4) {
+        const int r_base = (ti >> 3) * 16;  // 0, 16, 32
+        const int c_base = (ti & 7) * 8;    // 0, 8, ..., 56
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        warp_gemm_nt_bf16_pad48(&sT_bf[r_base][0], &u.V_T[c_base][0], kGdpChunkL, d0, d1, d2, d3, gid, tg);
+        const int r0 = r_base + gid;
+        const int c0 = c_base + tg * 2;
+        *reinterpret_cast<__nv_bfloat162*>(u_dst + r0 * kDVal + c0)       = __floats2bfloat162_rn(d0, d1);
+        *reinterpret_cast<__nv_bfloat162*>(u_dst + (r0 + 8) * kDVal + c0) = __floats2bfloat162_rn(d2, d3);
+    }
+    __syncthreads();
+
+    // 6. Load & L2-normalize Q[0..c_len-1][128] -> write pre-scaled ws.Q[16][128] AND M = causal_decay(Q @ K^T)!
+    __nv_bfloat16* q_dst = ws.Q + hc * (kGdpChunkT * kDKey);
+    for (int t = warp; t < kGdpChunkT; t += 4) {
+        if (t < c_len) {
+            const __nv_bfloat16* qp  = conv_out + static_cast<std::int64_t>(t0 + t) * C + h * kDKey;
+            const uint2 raw          = *reinterpret_cast<const uint2*>(qp + lane * 4);
+            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            const float2 f0          = __bfloat1622float2(p2[0]);
+            const float2 f1          = __bfloat1622float2(p2[1]);
+            const float sq           = warp_sum(f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y);
+            const float inv          = rsqrtf(sq + kL2Eps);
+            const float eg           = __expf(sG[t]);
+            const int col            = lane * 4;
+            *reinterpret_cast<__nv_bfloat162*>(&u.Q[t][bf_swiz128(t, col)]) =
+                __floats2bfloat162_rn(f0.x * inv, f0.y * inv);
+            *reinterpret_cast<__nv_bfloat162*>(&u.Q[t][bf_swiz128(t, col + 2)]) =
+                __floats2bfloat162_rn(f1.x * inv, f1.y * inv);
+            *reinterpret_cast<__nv_bfloat162*>(q_dst + t * kDKey + col) =
+                __floats2bfloat162_rn(f0.x * inv * eg, f0.y * inv * eg);
+            *reinterpret_cast<__nv_bfloat162*>(q_dst + t * kDKey + col + 2) =
+                __floats2bfloat162_rn(f1.x * inv * eg, f1.y * inv * eg);
+        } else {
+            const int col = lane * 4;
+            *reinterpret_cast<uint2*>(&u.Q[t][bf_swiz128(t, col)]) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(q_dst + t * kDKey + col)     = make_uint2(0u, 0u);
+        }
+    }
+    __syncthreads();
+
+    __nv_bfloat16* m_dst = ws.M + hc * (kGdpChunkT * kGdpChunkL);
+    for (int nb = warp; nb < 6; nb += 4) {
+        const int c_base = nb * 8;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        warp_gemm_nt_bf16_swiz128(u.Q, 0, sK, c_base, d0, d1, d2, d3, gid, tg);
+        const int ta    = gid;
+        const int tb    = gid + 8;
+        const int j0    = c_base + tg * 2;
+        const int j1    = j0 + 1;
+        const float ga  = sG[ta], gb = sG[tb];
+        const float gj0 = sG[j0 / kNH], gj1 = sG[j1 / kNH];
+        const float m0  = (j0 <= ta * kNH + 2 && ta < c_len) ? (__expf(ga - gj0) * d0) : 0.0f;
+        const float m1  = (j1 <= ta * kNH + 2 && ta < c_len) ? (__expf(ga - gj1) * d1) : 0.0f;
+        const float m2  = (j0 <= tb * kNH + 2 && tb < c_len) ? (__expf(gb - gj0) * d2) : 0.0f;
+        const float m3  = (j1 <= tb * kNH + 2 && tb < c_len) ? (__expf(gb - gj1) * d3) : 0.0f;
+        *reinterpret_cast<__nv_bfloat162*>(m_dst + ta * kGdpChunkL + j0) = __floats2bfloat162_rn(m0, m1);
+        *reinterpret_cast<__nv_bfloat162*>(m_dst + tb * kGdpChunkL + j0) = __floats2bfloat162_rn(m2, m3);
+    }
+}
+
+// Stage 2: Fast sequential chunk-to-chunk state scan (48 CTAs at TP=2 = 12 heads x 4 v-blocks).
+// FP32 state S[16][128] stays permanently in MMA registers `S_reg[4][4]` (16 floats/thread)!
+__global__ __launch_bounds__(128, 2) void gdp_chunk_state_scan_kernel(
+    const GdpChunkWorkspace ws, const float* state_in, float* state_out,
+    __nv_bfloat16* __restrict__ core_out, std::int32_t T, std::int32_t H,
+    std::int32_t num_chunks) {
+    const int hv     = static_cast<int>(blockIdx.x);
+    const int h      = hv >> 2;
+    const int v_blk  = hv & 3;
+    const int v_base = v_blk * 16;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;   // 0..31
+    const int gid  = lane >> 2;  // 0..7
+    const int tg   = lane & 3;   // 0..3
+
+    // 39.0 KiB static SMEM -> 2 CTAs/SM, 0 bank conflicts!
+    __shared__ alignas(16) __nv_bfloat16 sS[16][kDKey];
+    __shared__ alignas(16) __nv_bfloat16 sW[kGdpChunkL][kDKey];
+    __shared__ alignas(16) __nv_bfloat16 sK_T[kDKey][kPad48];
+    __shared__ alignas(16) __nv_bfloat16 sQ[kGdpChunkT][kDKey];
+    __shared__ alignas(16) __nv_bfloat16 sD_T[16][kPad48];
+    __shared__ alignas(16) __nv_bfloat16 sM[kGdpChunkT][kPad48];
+    __shared__ alignas(16) __nv_bfloat16 sU[kGdpChunkL][16];
+
+    // Load initial FP32 state directly into MMA accumulator registers S_reg[4][4]!
+    const std::size_t state_base =
+        static_cast<std::size_t>(h) * kDVal * kDKey + static_cast<std::size_t>(v_base) * kDKey;
+    float S_reg[4][4];
+    if (state_in != nullptr) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int k0  = warp * 32 + nt * 8 + tg * 2;
+            S_reg[nt][0]  = state_in[state_base + gid * kDKey + k0];
+            S_reg[nt][1]  = state_in[state_base + gid * kDKey + k0 + 1];
+            S_reg[nt][2]  = state_in[state_base + (gid + 8) * kDKey + k0];
+            S_reg[nt][3]  = state_in[state_base + (gid + 8) * kDKey + k0 + 1];
+        }
+    } else {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) S_reg[nt][c] = 0.0f;
+        }
+    }
+
+    auto issue_wu = [&](std::size_t hc_idx) {
+        const __nv_bfloat16* w_src = ws.W + hc_idx * (kGdpChunkL * kDKey);
+        const __nv_bfloat16* u_src = ws.U + hc_idx * (kGdpChunkL * kDVal) + v_base;
+#pragma unroll
+        for (int i = tid; i < kGdpChunkL * 16; i += 128) {
+            const int r = i >> 4;
+            const int c = (i & 15) * 8;
+            gdp_cp_async16(&sW[r][bf_swiz128(r, c)], w_src + r * kDKey + c);
+        }
+        if (tid < kGdpChunkL * 2) {
+            const int r = tid >> 1;
+            const int c = (tid & 1) * 8;
+            gdp_cp_async16(&sU[r][c], u_src + r * kDVal + c);
+        }
+        gdp_cp_async_commit();
+    };
+    auto issue_qm = [&](std::size_t hc_idx) {
+        const __nv_bfloat16* q_src = ws.Q + hc_idx * (kGdpChunkT * kDKey);
+        const __nv_bfloat16* m_src = ws.M + hc_idx * (kGdpChunkT * kGdpChunkL);
+#pragma unroll
+        for (int i = tid; i < kGdpChunkT * 16; i += 128) {
+            const int r = i >> 4;
+            const int c = (i & 15) * 8;
+            gdp_cp_async16(&sQ[r][bf_swiz128(r, c)], q_src + r * kDKey + c);
+        }
+        if (tid < kGdpChunkT * 6) {
+            const int r = tid / 6;
+            const int c = (tid % 6) * 8;
+            gdp_cp_async16(&sM[r][c], m_src + r * kGdpChunkL + c);
+        }
+        gdp_cp_async_commit();
+    };
+
+    // Prologue: pre-issue chunk 0 W, U, Q, M!
+    const std::size_t hc0 = static_cast<std::size_t>(h) * num_chunks;
+    issue_wu(hc0);
+    issue_qm(hc0);
+
+    for (int c_idx = 0; c_idx < num_chunks; ++c_idx) {
+        const std::size_t hc       = hc0 + c_idx;
+        const bool has_next        = (c_idx + 1 < num_chunks);
+        const std::int32_t t0      = c_idx * kGdpChunkT;
+        const int c_len            = min(kGdpChunkT, T - t0);
+        const __nv_bfloat16* k_src = ws.K_T + hc * (kDKey * kGdpChunkL);
+        const float decay_end      = ws.G_end[hc];
+
+        // 1. Materialize BF16 sS[16][128] from S_reg while chunk c_idx W/U/Q/M arrive!
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int k0 = warp * 32 + nt * 8 + tg * 2;
+            *reinterpret_cast<__nv_bfloat162*>(&sS[gid][bf_swiz128(gid, k0)]) =
+                __floats2bfloat162_rn(S_reg[nt][0], S_reg[nt][1]);
+            *reinterpret_cast<__nv_bfloat162*>(&sS[gid + 8][bf_swiz128(gid + 8, k0)]) =
+                __floats2bfloat162_rn(S_reg[nt][2], S_reg[nt][3]);
+        }
+        gdp_cp_async_wait<0>();
+        __syncthreads();
+
+        // 2. Overlap K_T cp.async behind D and O computation!
+#pragma unroll
+        for (int i = tid; i < kDKey * 6; i += 128) {
+            const int r = i / 6;
+            const int c = (i % 6) * 8;
+            gdp_cp_async16(&sK_T[r][c], k_src + r * kGdpChunkL + c);
+        }
+        gdp_cp_async_commit();
+
+        // 3. D = U - W @ S^T ([48, 128] @ [16, 128]^T -> store transposed in sD_T[16][48])!
+        for (int ti = warp; ti < 6; ti += 4) {
+            const int r_base = (ti >> 1) * 16;
+            const int c_base = (ti & 1) * 8;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            warp_gemm_nt_bf16_swiz128(sW, r_base, sS, c_base, d0, d1, d2, d3, gid, tg);
+            const int j0    = r_base + gid;
+            const int j1    = j0 + 8;
+            const int v0    = c_base + tg * 2;
+            const float2 u0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sU[j0][v0]));
+            const float2 u1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sU[j1][v0]));
+            sD_T[v0 + 0][j0] = __float2bfloat16_rn(u0.x - d0);
+            sD_T[v0 + 1][j0] = __float2bfloat16_rn(u0.y - d1);
+            sD_T[v0 + 0][j1] = __float2bfloat16_rn(u1.x - d2);
+            sD_T[v0 + 1][j1] = __float2bfloat16_rn(u1.y - d3);
+        }
+        __syncthreads();  // publishes sD_T AND retires all sW/sU readers!
+
+        // Pre-issue next chunk's sW (12 KiB) + sU (1.5 KiB) while O and S update run!
+        if (has_next) issue_wu(hc + 1);
+
+        // 4. O = (Q_scaled @ S^T + M @ D) * kQScale -> store BF16 core_out!
+        if (warp < 2) {
+            const int c_base = warp * 8;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            warp_gemm_nt_bf16_swiz128(sQ, 0, sS, c_base, d0, d1, d2, d3, gid, tg);
+            warp_gemm_nt_bf16_pad48(&sM[0][0], &sD_T[c_base][0], kGdpChunkL, d0, d1, d2, d3, gid, tg);
+            const int ta = gid;
+            const int tb = gid + 8;
+            const int v0 = v_base + c_base + tg * 2;
+            if (ta < c_len) {
+                const std::int64_t dst = static_cast<std::int64_t>(t0 + ta) * (H * kDVal) + h * kDVal + v0;
+                *reinterpret_cast<__nv_bfloat162*>(core_out + dst) =
+                    __floats2bfloat162_rn(d0 * kQScale, d1 * kQScale);
+            }
+            if (tb < c_len) {
+                const std::int64_t dst = static_cast<std::int64_t>(t0 + tb) * (H * kDVal) + h * kDVal + v0;
+                *reinterpret_cast<__nv_bfloat162*>(core_out + dst) =
+                    __floats2bfloat162_rn(d2 * kQScale, d3 * kQScale);
+            }
+        }
+
+        // 5. Wait ONLY for sK_T (leaving next-chunk sW/sU in flight!) and retire sQ/sM/sS readers!
+        if (has_next) gdp_cp_async_wait<1>();
+        else          gdp_cp_async_wait<0>();
+        __syncthreads();
+
+        // Pre-issue next chunk's sQ (4 KiB) + sM (1.5 KiB) while S_reg update runs!
+        if (has_next) issue_qm(hc + 1);
+
+        // 6. Update S_reg = decay_end * S_reg + sD_T @ sK_T^T IN REGISTERS!
+        //    (Does not touch sS, so next iter's step 1 can overwrite sS without another barrier!)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            S_reg[nt][0] *= decay_end;
+            S_reg[nt][1] *= decay_end;
+            S_reg[nt][2] *= decay_end;
+            S_reg[nt][3] *= decay_end;
+            warp_gemm_nt_bf16_pad48(&sD_T[0][0], &sK_T[warp * 32 + nt * 8][0], kGdpChunkL,
+                                    S_reg[nt][0], S_reg[nt][1], S_reg[nt][2], S_reg[nt][3], gid, tg);
+        }
+    }
+
+    if (state_out != nullptr) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int k0 = warp * 32 + nt * 8 + tg * 2;
+            state_out[state_base + gid * kDKey + k0]           = S_reg[nt][0];
+            state_out[state_base + gid * kDKey + k0 + 1]       = S_reg[nt][1];
+            state_out[state_base + (gid + 8) * kDKey + k0]     = S_reg[nt][2];
+            state_out[state_base + (gid + 8) * kDKey + k0 + 1] = S_reg[nt][3];
+        }
     }
 }
 
@@ -593,16 +1350,16 @@ __global__ __launch_bounds__(32) void gdp_fold_recurrent_kernel(
 #pragma unroll
         for (int j = 0; j < 32; ++j) S_reg[j] *= decay;
 
+        const float4* s_qk4 = reinterpret_cast<const float4*>(s_qk);
 #pragma unroll
         for (int u = 0; u < kNH; ++u) {
             load_norm_vec128_warp(k_p + u * kDKey, s_qk, lane);
             const float v_val = __bfloat162float(v_p[u * kDVal + v_row]);
-            const float4* kp4 = reinterpret_cast<const float4*>(s_qk + k_lane * 32);
             float4 kv[8];
             float dot = 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                kv[i] = kp4[i];
+                kv[i] = s_qk4[gdp_qk_vec_idx(k_lane * 8 + i)];
                 dot   = fmaf(S_reg[i * 4 + 0], kv[i].x, dot);
                 dot   = fmaf(S_reg[i * 4 + 1], kv[i].y, dot);
                 dot   = fmaf(S_reg[i * 4 + 2], kv[i].z, dot);
@@ -861,18 +1618,59 @@ void gdp_conv_prefill(const __nv_bfloat16* qkv_gate, const float* conv_w,
                       std::int32_t tp) {
     if (T <= 0) return;
     const std::int32_t C = gdp_dims::conv_channels(tp);
-    gdp_conv_prefill_kernel<<<div_up(C, 256), 256, 0, stream>>>(
-        qkv_gate, conv_w, state_in, state_out, conv_out, T, C, gdp_dims::qkv_gate_ld(tp));
+    const std::int32_t ld = gdp_dims::qkv_gate_ld(tp);
+    if (T > kConvTileT) {
+        const dim3 grid(static_cast<unsigned int>(div_up(C, 256)),
+                        static_cast<unsigned int>(div_up(T, kConvTileT)));
+        gdp_conv_prefill_2d_kernel<<<grid, 256, 0, stream>>>(
+            qkv_gate, conv_w, state_in, conv_out, T, C, ld);
+        if (state_out != nullptr) {
+            gdp_conv_save_state_kernel<<<div_up(C, 256), 256, 0, stream>>>(
+                qkv_gate, state_in, state_out, T, C, ld);
+        }
+    } else {
+        gdp_conv_prefill_kernel<<<div_up(C, 256), 256, 0, stream>>>(
+            qkv_gate, conv_w, state_in, state_out, conv_out, T, C, ld);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void gdp_recurrent_prefill(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                            const float* state_in, float* state_out, __nv_bfloat16* core_out,
-                           std::int32_t T, cudaStream_t stream, std::int32_t tp) {
+                           std::int32_t T, cudaStream_t stream, std::int32_t tp,
+                           void* workspace, std::size_t workspace_bytes) {
     if (T <= 0) return;
     const std::int32_t H = gdp_dims::heads(tp);
-    gdp_recurrent_prefill_kernel<<<static_cast<unsigned int>(H * kGdpVBlocks), 32, 0, stream>>>(
-        conv_out, g, beta, state_in, state_out, core_out, T, H);
+    // Panelize into <= 512-token L2-resident WY slabs (~13.3 MiB at TP=2, fitting inside GB10's
+    // 24 MiB L2 instead of spilling 53.3 MiB x 32 layers = 3.57 GB to DRAM!) while carrying FP32
+    // state_out strictly in sequence.
+#ifdef CHONKENGINE_GB10
+    constexpr std::int32_t kPanelT = 512;
+    const std::int32_t panel_t     = (state_out != nullptr && T > kPanelT) ? kPanelT : T;
+#else
+    const std::int32_t panel_t     = T;
+#endif
+    const std::size_t need         = gdp_chunk_workspace_bytes(panel_t, H);
+    if (T >= 32 && workspace != nullptr && workspace_bytes >= need) {
+        const std::int32_t C     = gdp_dims::conv_channels(tp);
+        const std::int32_t out_d = H * kDVal;
+        for (std::int32_t t_off = 0; t_off < T; t_off += panel_t) {
+            const std::int32_t cur_t = std::min(panel_t, T - t_off);
+            const std::int32_t nc    = div_up(cur_t, kGdpChunkT);
+            auto ws                  = make_gdp_chunk_workspace(workspace, cur_t, H);
+            const float* p_in        = (t_off == 0) ? state_in : state_out;
+            gdp_chunk_wy_prep_kernel<<<dim3(static_cast<unsigned int>(nc), static_cast<unsigned int>(H)),
+                                       128, 0, stream>>>(
+                conv_out + static_cast<std::int64_t>(t_off) * C,
+                g + static_cast<std::int64_t>(t_off) * H,
+                beta + static_cast<std::int64_t>(t_off) * (H * kNH), cur_t, H, nc, ws);
+            gdp_chunk_state_scan_kernel<<<static_cast<unsigned int>(H * kGdpChunkVBlks), 128, 0, stream>>>(
+                ws, p_in, state_out, core_out + static_cast<std::int64_t>(t_off) * out_d, cur_t, H, nc);
+        }
+    } else {
+        gdp_recurrent_prefill_kernel<<<static_cast<unsigned int>(H * kGdpVBlocks), 32, 0, stream>>>(
+            conv_out, g, beta, state_in, state_out, core_out, T, H);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -881,19 +1679,57 @@ void gdp_conv_prefill_packed(const __nv_bfloat16* qkv_gate, const float* conv_w,
                              const GdpPackedSeqTable& table, __nv_bfloat16* conv_out,
                              cudaStream_t stream) {
     if (table.num_seqs <= 0) return;
-    const std::int32_t C = gdp_dims::conv_channels(pool.tp);
-    const dim3 grid(div_up(C, 256), static_cast<unsigned int>(table.num_seqs));
-    gdp_conv_prefill_packed_kernel<<<grid, 256, 0, stream>>>(
-        qkv_gate, conv_w, pool.conv, layer, table, conv_out, C, gdp_dims::qkv_gate_ld(pool.tp));
+    const std::int32_t C  = gdp_dims::conv_channels(pool.tp);
+    const std::int32_t ld = gdp_dims::qkv_gate_ld(pool.tp);
+    std::int32_t max_len  = 0;
+    for (int i = 0; i < table.num_seqs; ++i) {
+        if (table.seqs[i].length > max_len) max_len = table.seqs[i].length;
+    }
+    if (max_len <= 0) return;
+    const dim3 grid(static_cast<unsigned int>(div_up(C, 256)),
+                    static_cast<unsigned int>(div_up(max_len, kConvTileT)),
+                    static_cast<unsigned int>(table.num_seqs));
+    gdp_conv_prefill_packed_2d_kernel<<<grid, 256, 0, stream>>>(
+        qkv_gate, conv_w, pool.conv, layer, table, conv_out, C, ld);
+    const dim3 sgrid(static_cast<unsigned int>(div_up(C, 256)),
+                     static_cast<unsigned int>(table.num_seqs));
+    gdp_conv_save_state_packed_kernel<<<sgrid, 256, 0, stream>>>(
+        qkv_gate, pool.conv, layer, table, C, ld);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void gdp_recurrent_prefill_packed(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                                   const GdpStatePool& pool, std::int32_t layer,
                                   const GdpPackedSeqTable& table, __nv_bfloat16* core_out,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, void* workspace,
+                                  std::size_t workspace_bytes) {
     if (table.num_seqs <= 0) return;
     const std::int32_t H = gdp_dims::heads(pool.tp);
+    const std::int32_t C = gdp_dims::conv_channels(pool.tp);
+    bool any_chunked     = false;
+    for (int i = 0; i < table.num_seqs; ++i) {
+        const auto& d = table.seqs[i];
+        if (d.length >= 32 && workspace != nullptr &&
+            workspace_bytes >= gdp_chunk_workspace_bytes(std::min<std::int32_t>(d.length, 512), H)) {
+            any_chunked = true;
+            break;
+        }
+    }
+    if (any_chunked) {
+        for (int i = 0; i < table.num_seqs; ++i) {
+            const auto& d = table.seqs[i];
+            if (d.length <= 0) continue;
+            float* st = gdp_recurrent_state(pool, d.active_slot, layer);
+            gdp_recurrent_prefill(
+                conv_out + static_cast<std::int64_t>(d.offset) * C,
+                g + static_cast<std::int64_t>(d.offset) * H,
+                beta + static_cast<std::int64_t>(d.offset) * (H * kNH),
+                d.cold_start ? nullptr : st, st,
+                core_out + static_cast<std::int64_t>(d.offset) * (H * kDVal),
+                d.length, stream, pool.tp, workspace, workspace_bytes);
+        }
+        return;
+    }
     const dim3 grid(static_cast<unsigned int>(H * kGdpVBlocks),
                     static_cast<unsigned int>(table.num_seqs));
     gdp_recurrent_prefill_packed_kernel<<<grid, 32, 0, stream>>>(
