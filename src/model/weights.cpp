@@ -154,7 +154,8 @@ struct Bump {
         return w;
     }
 
-    k::Mxfp4Experts alloc_experts(std::int32_t inter, bool sparse_w2 = false, bool w1_s2 = false) {
+    k::Mxfp4Experts alloc_experts(std::int32_t inter, bool sparse_w2 = false, bool w1_s2 = false,
+                                  bool w2_s2 = false) {
         k::Mxfp4Experts e;
         e.inter_dim = inter;
         e.w1        = alloc<std::uint8_t>(static_cast<std::size_t>(kExperts) * inter * (kExpertLatent / 2));
@@ -165,8 +166,13 @@ struct Bump {
         e.w2        = alloc<std::uint8_t>(static_cast<std::size_t>(kExperts) * kExpertLatent * (inter / 2));
         e.w2_scale  = alloc<std::uint8_t>(static_cast<std::size_t>(kExperts) * kExpertLatent * (inter / 32));
         if (sparse_w2) {
-            e.w2_col       = alloc<std::uint8_t>(static_cast<std::size_t>(kExperts) * inter * (kExpertLatent / 2));
-            e.w2_col_scale = alloc<std::uint8_t>(static_cast<std::size_t>(kExperts) * (inter / 32) * kExpertLatent);
+            e.w2_col = alloc<std::uint8_t>(static_cast<std::size_t>(kExperts) * inter * (kExpertLatent / 2));
+            if (w2_s2) {
+                e.w2_col_s2_base   = alloc<std::uint8_t>(static_cast<std::size_t>(kExperts) * kExpertLatent);
+                e.w2_col_s2_deltas = alloc<std::uint8_t>(static_cast<std::size_t>(kExperts) * (inter / 128) * kExpertLatent);
+            } else {
+                e.w2_col_scale = alloc<std::uint8_t>(static_cast<std::size_t>(kExperts) * (inter / 32) * kExpertLatent);
+            }
             e.w2_live_mask = alloc<std::uint32_t>(static_cast<std::size_t>(kExperts) * (inter / 32));
         }
         return e;
@@ -376,6 +382,11 @@ void load_mxfp4_experts(const SafetensorsModel& sf, const std::string& prefix,
                            const_cast<std::uint8_t*>(dst.w2_col),
                            const_cast<std::uint8_t*>(dst.w2_col_scale),
                            const_cast<std::uint32_t*>(dst.w2_live_mask), stream);
+        if (dst.w2_col_s2_base != nullptr) {
+            k::moe_pack_w2_col_s2(dst.w2_scale, inter,
+                                  const_cast<std::uint8_t*>(dst.w2_col_s2_base),
+                                  const_cast<std::uint8_t*>(dst.w2_col_s2_deltas), stream);
+        }
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 }
@@ -515,6 +526,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     const bool use_lbf12        = env_on("CHONKENGINE_LBF12", true);
     const bool use_sparse_w2    = env_on("CHONKENGINE_SPARSE_W2", true);
     const bool use_w1_scale_s2  = env_on("CHONKENGINE_W1_SCALE_S2", true);
+    const bool use_w2_scale_s2  = env_on("CHONKENGINE_W2_SCALE_S2", true);
     const bool has_mtp          = options.load_mtp && model.contains("mtp_linear.weight");
     // Draft-head rows per rank. BPE ids are ordered by merge rank, so the low ids are the common
     // tokens. A token outside the shortlist is never drafted, but verification can still emit it.
@@ -588,7 +600,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                     L.moe.shared_w1           = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled);
                     L.moe.shared_w2           = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled);
                     L.moe.experts             = be.alloc_experts(kExpertInter / tp, use_sparse_w2,
-                                                                  use_w1_scale_s2);
+                                                                  use_w1_scale_s2, use_w2_scale_s2);
                 }
             }
         }
@@ -616,7 +628,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_.moe.up_proj    = bd.alloc_bf16(kHidden, kExpertLatent / tp, use_lbf12);
             w.mtp_.moe.shared_w1  = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled, use_nvfp4_mtp);
             w.mtp_.moe.shared_w2  = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled, use_nvfp4_mtp);
-            w.mtp_.moe.experts    = be.alloc_experts(kExpertInter / tp, use_sparse_w2, use_w1_scale_s2);
+            w.mtp_.moe.experts    = be.alloc_experts(kExpertInter / tp, use_sparse_w2,
+                                                     use_w1_scale_s2, use_w2_scale_s2);
             w.mtp_.final_norm     = bd.alloc_f32(kHidden);
         }
     };

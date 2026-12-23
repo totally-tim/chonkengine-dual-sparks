@@ -1695,6 +1695,98 @@ void test_moe_w1_scale_s2(cudaStream_t stream) {
     }
     std::cout << "[PASS] test_moe_w1_scale_s2 (0.0f BIT-EXACT M=1,4 incl. span>3 fallback)" << std::endl;
 }
+void test_moe_w2_col_s2(cudaStream_t stream) {
+    // 2. s2_col_s2 0.0f BIT-EXACT parity incl. forced span>3 outliers
+    {
+        const int E = dims::kExperts, I = 2048, L = dims::kExpertLatent, M = 4, K = dims::kTopK;
+        const int KB = I / 32;
+        std::mt19937 rng(77);
+        std::vector<std::uint8_t> hw1(static_cast<std::size_t>(E) * I * (L / 2));
+        std::vector<std::uint8_t> hs1(static_cast<std::size_t>(E) * I * (L / 32));
+        std::vector<std::uint8_t> hw2(static_cast<std::size_t>(E) * L * (I / 2));
+        std::vector<std::uint8_t> hs2(static_cast<std::size_t>(E) * L * KB);
+        for (auto& b : hw1) b = static_cast<std::uint8_t>(rng() & 0xFFu);
+        for (auto& b : hs1) b = static_cast<std::uint8_t>(124 + (rng() % 3));
+        for (auto& b : hw2) b = static_cast<std::uint8_t>(rng() & 0xFFu);
+        for (int e = 0; e < E; ++e) {
+            for (int d = 0; d < L; ++d) {
+                const int base = 123 + (rng() % 5);
+                const bool outlier = ((e + d) % 97 == 0);
+                for (int kb = 0; kb < KB; ++kb) {
+                    hs2[(static_cast<std::size_t>(e) * L + d) * KB + kb] =
+                        static_cast<std::uint8_t>(base + (outlier ? (rng() % 7) : (rng() % 4)));
+                }
+            }
+        }
+        std::vector<__nv_bfloat16> hx(M * L);
+        for (auto& v : hx) v = __float2bfloat16(static_cast<float>((int)(rng() % 200) - 100) * 0.01f);
+        std::vector<std::int32_t> hidx(M * K);
+        std::vector<float> hwts(M * K, 0.316f);
+        for (int m = 0; m < M; ++m) for (int k = 0; k < K; ++k) hidx[m * K + k] = (k * 3 + (m < 2 ? 0 : 1)) % E;
+
+        DeviceBuffer dw1(hw1.size()), ds1(hs1.size()), dw2(hw2.size()), ds2(hs2.size());
+        DeviceBuffer dw2c(hw2.size()), ds2c(hs2.size()), dlive(static_cast<std::size_t>(E) * KB * 4);
+        DeviceBuffer ds2_base(static_cast<std::size_t>(E) * L), ds2_del(static_cast<std::size_t>(E) * (KB / 4) * L);
+        DeviceBuffer dx(hx.size() * 2), didx(hidx.size() * 4), dwts(hwts.size() * 4);
+        DeviceBuffer dy_ref(M * L * 2), dy_s2(M * L * 2);
+        DeviceBuffer dws(kernels::moe_decode_workspace_bytes(M, 2));
+        auto ws = kernels::make_moe_decode_workspace(dws.p, M, 2);
+
+        CUDA_CHECK(cudaMemcpy(dw1.p, hw1.data(), hw1.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ds1.p, hs1.data(), hs1.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dw2.p, hw2.data(), hw2.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ds2.p, hs2.data(), hs2.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(didx.p, hidx.data(), hidx.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dwts.p, hwts.data(), hwts.size() * 4, cudaMemcpyHostToDevice));
+
+        kernels::moe_pack_w2_col(static_cast<const std::uint8_t*>(dw2.p), static_cast<const std::uint8_t*>(ds2.p), I,
+                                 static_cast<std::uint8_t*>(dw2c.p), static_cast<std::uint8_t*>(ds2c.p),
+                                 static_cast<std::uint32_t*>(dlive.p), stream);
+        kernels::moe_pack_w2_col_s2(static_cast<const std::uint8_t*>(ds2.p), I,
+                                    static_cast<std::uint8_t*>(ds2_base.p), static_cast<std::uint8_t*>(ds2_del.p), stream);
+
+        kernels::Mxfp4Experts exp_ref{};
+        exp_ref.w1 = static_cast<const std::uint8_t*>(dw1.p);
+        exp_ref.w1_scale = static_cast<const std::uint8_t*>(ds1.p);
+        exp_ref.w2 = static_cast<const std::uint8_t*>(dw2.p);
+        exp_ref.w2_scale = static_cast<const std::uint8_t*>(ds2.p);
+        exp_ref.inter_dim = I;
+        exp_ref.w2_col = static_cast<const std::uint8_t*>(dw2c.p);
+        exp_ref.w2_col_scale = static_cast<const std::uint8_t*>(ds2c.p);
+        exp_ref.w2_live_mask = static_cast<const std::uint32_t*>(dlive.p);
+
+        kernels::Mxfp4Experts exp_s2 = exp_ref;
+        exp_s2.w2_col_scale = nullptr;
+        exp_s2.w2_col_s2_base = static_cast<const std::uint8_t*>(ds2_base.p);
+        exp_s2.w2_col_s2_deltas = static_cast<const std::uint8_t*>(ds2_del.p);
+
+        for (int m_test : {1, 4}) {
+            if (m_test > 1) kernels::moe_group_decode(static_cast<const std::int32_t*>(didx.p), m_test, ws, stream);
+            kernels::moe_up_decode(static_cast<const __nv_bfloat16*>(dx.p), m_test,
+                                   static_cast<const std::int32_t*>(didx.p), exp_ref, ws.act, stream, &ws);
+            kernels::moe_down_combine_decode(ws.act, m_test, static_cast<const std::int32_t*>(didx.p),
+                                             static_cast<const float*>(dwts.p), exp_ref,
+                                             static_cast<__nv_bfloat16*>(dy_ref.p), stream, &ws);
+            kernels::moe_down_combine_decode(ws.act, m_test, static_cast<const std::int32_t*>(didx.p),
+                                             static_cast<const float*>(dwts.p), exp_s2,
+                                             static_cast<__nv_bfloat16*>(dy_s2.p), stream, &ws);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<std::uint16_t> r0(m_test * L), r1(m_test * L);
+            CUDA_CHECK(cudaMemcpy(r0.data(), dy_ref.p, r0.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(r1.data(), dy_s2.p, r1.size() * 2, cudaMemcpyDeviceToHost));
+            int diffs = 0;
+            for (std::size_t i = 0; i < r0.size(); ++i) if (r0[i] != r1[i]) ++diffs;
+            if (diffs != 0) {
+                std::cerr << "[FAIL] test_moe_w2_col_s2 M=" << m_test << " diffs=" << diffs << std::endl;
+                std::exit(1);
+            }
+        }
+        std::cout << "[PASS] test_moe_w2_col_s2 (0.0f BIT-EXACT M=1,4 incl. span>3 outliers)" << std::endl;
+    }
+
+}
+
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
@@ -1720,6 +1812,7 @@ int main(int argc, char** argv) {
         test_moe_decode_large_m(stream);
         test_moe_sparse_w2(stream);
         test_moe_w1_scale_s2(stream);
+    test_moe_w2_col_s2(stream);
         test_gdp_parity(stream);
     }
     test_dsa_oracles(stream, mode != "--dsa-quick");
