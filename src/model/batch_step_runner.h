@@ -29,13 +29,15 @@ struct BatchDecodeEntry {
     int32_t forced_token = -1;  // >= 0 forces exact token output (e.g. thinking budget </THINK>)
     std::span<const int32_t> override_drafts;  // non-empty => prompt lookup / forced prefix drafts
     int32_t forced_count = 0;                  // prefix of override_drafts accepted unconditionally
-    int32_t max_valid_drafts = -1;             // -1 = all available MTP drafts; >= 0 caps them
+    int32_t max_valid_drafts = -1;             // Current verify cap. -1 accepts all cached drafts.
     kernels::SamplingConfig sampling{};
     uint64_t seed = 0;
-    bool enable_mtp = false;  // draft next 3 tokens with built-in MTP
+    bool enable_mtp = false;  // Maintain the MTP cache, including on temporarily forced rows.
     const uint32_t* local_logit_mask = nullptr;
     std::span<const uint32_t* const> local_logit_masks;  // per verify column when T > 1
     int32_t eos_token = dims::kTokEos;
+    int32_t next_mtp_drafts = -1;  // 0 appends cache only. -1 follows the caller's verify cap.
+    int32_t remaining_output_tokens = -1;  // Before this step, or -1 if unbounded.
 };
 
 struct BatchDecodeOutput {
@@ -46,6 +48,7 @@ struct BatchDecodeOutput {
     int32_t anchor         = -1;
     bool used_mtp          = false;
     bool used_override     = false;
+    bool allow_gen_end_checkpoint = true;
     double seconds         = 0.0;
 
     [[nodiscard]] std::span<const int32_t> tokens() const noexcept {
@@ -80,7 +83,7 @@ public:
     // Invalidate cached MTP drafts for `active_slot` (e.g. when constrained output changes state).
     void clear_slot_drafts(int32_t active_slot) noexcept;
 
-    // Notes `first_token` in penalty table and immediately runs initial 1..3-token MTP draft from
+    // Notes `first_token` in penalty table and immediately runs initial 0..3-token MTP draft from
     // `rt_.slot_last_hidden(active_slot)` so decode step 1 verifies at width 2..4.
     void draft_after_prefill(int32_t active_slot, int32_t first_token, int32_t prompt_len,
                              const kernels::SamplingConfig& sampling, uint64_t seed,
@@ -112,14 +115,15 @@ public:
     [[nodiscard]] bool has_mtp() const noexcept { return rt_.has_mtp(); }
 
 private:
-    using GraphKey         = std::tuple<int32_t, int32_t, int32_t>;           // (B_bucket, T_bucket, max_keys_bucket)
+    using GraphKey         = std::tuple<int32_t, int32_t, int32_t, bool>;     // (B, T, max_keys, compute_logits)
     using MtpGraphKey      = std::tuple<int32_t, int32_t, int32_t>;           // (commit_count, depth, max_keys_bucket)
     using MtpBatchGraphKey = std::tuple<int32_t, int32_t, int32_t, int32_t>;  // (B_bucket, nt_w, depth, max_keys_bucket)
 
     static int32_t select_batch_bucket(int32_t actual_b) noexcept;
     DecodeGraphExecutable& get_or_capture_graph(int32_t B_bucket, int32_t T_bucket,
-                                                int32_t max_keys);
-    void enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int32_t max_keys, cudaStream_t s);
+                                                int32_t max_keys, bool compute_logits = true);
+    void enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int32_t max_keys,
+                            bool compute_logits, cudaStream_t s);
     DecodeGraphExecutable& get_or_capture_mtp_graph(int32_t commit_count, int32_t depth,
                                                     int32_t max_keys);
     void enqueue_mtp_graph(int32_t commit_count, int32_t depth, int32_t max_keys, cudaStream_t s);
