@@ -607,6 +607,7 @@ std::uint64_t Scheduler::submit_request(RequestSpec spec) {
     pending.stop_tokens = std::move(spec.stop_tokens);
     pending.allow_prefix_reuse = spec.allow_prefix_reuse;
     pending.enable_dflash = spec.enable_dflash;
+    pending.enable_lookup = spec.enable_lookup;
     pending.rope_delta = spec.rope_delta;
     pending.has_vision = spec.has_vision || !pending.page_vision_hashes.empty();
 
@@ -783,6 +784,7 @@ void Scheduler::admit_waiting() {
         req.stop_tokens = std::move(pending.stop_tokens);
         req.allow_prefix_reuse = pending.allow_prefix_reuse;
         req.enable_dflash = pending.enable_dflash;
+        req.enable_lookup = pending.enable_lookup;
         req.rope_delta = pending.rope_delta;
         req.has_vision = pending.has_vision;
         req.prompt_tokens = std::move(pending.prompt_tokens);
@@ -959,6 +961,7 @@ void Scheduler::preempt_request(std::uint64_t victim_id, StepPlan* active_decode
     resumed.stop_tokens = std::move(req.stop_tokens);
     resumed.allow_prefix_reuse = req.allow_prefix_reuse;
     resumed.enable_dflash = req.enable_dflash;
+    resumed.enable_lookup = req.enable_lookup;
     resumed.rope_delta = req.rope_delta;
     resumed.has_vision = req.has_vision;
     resumed.generated_tokens = std::move(req.generated_tokens);
@@ -1170,7 +1173,7 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
                 StepPlan::CheckpointOp::Restore,
                 req.active_slot,
                 req.pending_restore_ckpt,
-                dflash_tips_.lookup(req.locked_node_id),
+                req.enable_dflash ? dflash_tips_.lookup(req.locked_node_id) : -1,
             });
             req.pending_restore_ckpt = -1;
         } else if (b.start_pos == 0 && !req.has_run_any_step) {
@@ -1417,7 +1420,7 @@ StepPlan Scheduler::build_decode_step() {
 
         // Clamp spec_width so we land cleanly on the next checkpoint_interval boundary when close
         // and never overshoot max_new_tokens or per-request cap (e.g., thinking budget / control).
-        int spec_width = req.enable_dflash ? batch_spec_width : 1;
+        int spec_width = (req.enable_dflash || req.enable_lookup) ? batch_spec_width : 1;
         if (req.max_spec_width_override > 0) {
             spec_width = std::min(spec_width, req.max_spec_width_override);
         }

@@ -161,6 +161,9 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
     __shared__ float cand_val[kernels::kSamplerCandidateCap];
     __shared__ int cand_idx[kernels::kSamplerCandidateCap];
     __shared__ float prob[kernels::kSamplerCandidateCap];
+    __shared__ int s_ids[kStepMaxTokens][kernels::kSamplerCandidateCap];
+    __shared__ float s_probs[kStepMaxTokens][kernels::kSamplerCandidateCap];
+    __shared__ int s_sup[kStepMaxTokens];
     __shared__ int s_stop;
 
     const kernels::SamplingConfig cfg = seq_cfgs[b];
@@ -205,6 +208,141 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
         const bool use_dists = (slot_draft_dists != nullptr && in->draft_kind[b] != 0);
         const kernels::DraftDistribution* dd_base =
             use_dists ? (slot_draft_dists + static_cast<std::size_t>(slot) * kMtpDrafts) : nullptr;
+        if (cfg.block_verify && !greedy && !cfg.replay_seed && (extent - forced_cnt) >= 2) {
+            // Block verification (Sun et al., arXiv:2403.10444, Algorithm 2): accepts at least as
+            // many drafts as the token-by-token rule and leaves the output distribution unchanged.
+            // It reads a uniform for every draft, including those after the accepted prefix, so
+            // the draws need the per-round counter: position keys alone would repeat next round.
+            if (lane == 0) {
+                for (int32_t col = 0; col < forced_cnt; ++col) {
+                    seq_licensed[col] = seq_drafts[col];
+                }
+            }
+            for (int32_t col = forced_cnt; col <= extent; ++col) {
+                const int n = warp_merge_topk_row(local_topk, peer_topk, row_base + col, K, cfg,
+                                                  lane, cand_val, cand_idx);
+                if (lane == 0) {
+                    const int support = (n > 1 && ::isfinite(cand_val[0]))
+                                            ? kernels::sampling_support(cfg, cand_val, n, prob)
+                                            : 1;
+                    if (support == 1) prob[0] = 1.0f;
+                    s_sup[col] = support;
+                    for (int j = 0; j < support; ++j) {
+                        s_ids[col][j]   = cand_idx[j];
+                        s_probs[col][j] = prob[j];
+                    }
+                }
+                __syncwarp();
+            }
+            if (lane == 0) {
+                const int32_t f         = forced_cnt;
+                const int32_t gamma     = extent - f;
+                const uint32_t rng_draw = in->seq_steps[b];
+                float p_arr[kStepMaxTokens];
+                p_arr[0]    = 1.0f;
+                int32_t tau = 0;
+
+                auto lookup_q = [&](int32_t c, int32_t tok) -> float {
+                    const kernels::DraftDistribution* dd =
+                        (dd_base && c < kMtpDrafts) ? &dd_base[c] : nullptr;
+                    if (dd != nullptr && dd->n > 0) {
+                        const int qn =
+                            dd->n < kernels::kDraftSupport ? dd->n : kernels::kDraftSupport;
+                        for (int j = 0; j < qn; ++j) {
+                            if (dd->ids[j] == tok) return dd->probs[j];
+                        }
+                        return 0.0f;
+                    }
+                    return (tok == seq_drafts[c]) ? 1.0f : 0.0f;
+                };
+
+                for (int32_t i = 1; i <= gamma; ++i) {
+                    const int32_t c_prev = f + i - 1;
+                    const int32_t d      = seq_drafts[c_prev];
+                    float p_d            = 0.0f;
+                    const int sup_prev   = s_sup[c_prev];
+                    for (int j = 0; j < sup_prev; ++j) {
+                        if (s_ids[c_prev][j] == d) {
+                            p_d = s_probs[c_prev][j];
+                            break;
+                        }
+                    }
+                    const float q_d = lookup_q(c_prev, d);
+                    float p_i       = 0.0f;
+                    if (p_arr[i - 1] > 0.0f && p_d > 0.0f && q_d > 0.0f) {
+                        const float r = p_arr[i - 1] * (p_d / q_d);
+                        p_i           = (r < 1.0f) ? r : 1.0f;
+                    }
+                    p_arr[i] = p_i;
+
+                    float h_i = 0.0f;
+                    if (i == gamma) {
+                        h_i = p_i;
+                    } else if (p_i > 0.0f) {
+                        const int32_t c_cur = f + i;
+                        const int sup_cur   = s_sup[c_cur];
+                        float S_i           = 0.0f;
+                        for (int j = 0; j < sup_cur; ++j) {
+                            const float diff =
+                                p_i * s_probs[c_cur][j] - lookup_q(c_cur, s_ids[c_cur][j]);
+                            if (diff > 0.0f) S_i += diff;
+                        }
+                        const float denom = S_i + (1.0f - p_i);
+                        if (S_i > 0.0f && denom > 0.0f) {
+                            h_i = S_i / denom;
+                        }
+                    }
+                    const float eta = kernels::sampling_uniform(
+                        cfg.seed, p0 + c_prev + 1, kernels::kSamplePurposeSpeculativeAccept,
+                        rng_draw);
+                    if (eta < h_i) {
+                        tau = i;
+                    }
+                }
+
+                for (int32_t i = 0; i < tau; ++i) {
+                    seq_licensed[f + i] = seq_drafts[f + i];
+                }
+                accepted             = f + tau;
+                const int32_t c_term = f + tau;
+                if (tau == gamma) {
+                    const float u_bonus = kernels::sampling_uniform(
+                        cfg.seed, p0 + extent + 1, kernels::kSamplePurposeSpeculativeBonus,
+                        rng_draw);
+                    terminal = kernels::sampling_pick_from_support(
+                        s_ids[extent], s_probs[extent], s_sup[extent], -1, u_bonus);
+                } else {
+                    const float u_corr = kernels::sampling_uniform(
+                        cfg.seed, p0 + c_term + 1, kernels::kSamplePurposeSpeculativeCorrection,
+                        rng_draw);
+                    const float p_scale = p_arr[tau];
+                    const int sup_term  = s_sup[c_term];
+                    float residual[kernels::kSamplerCandidateCap];
+                    float mass = 0.0f;
+                    for (int j = 0; j < sup_term; ++j) {
+                        const float diff =
+                            p_scale * s_probs[c_term][j] - lookup_q(c_term, s_ids[c_term][j]);
+                        residual[j] = (diff > 0.0f) ? diff : 0.0f;
+                        mass += residual[j];
+                    }
+                    if (mass <= 0.0f) {
+                        terminal = s_ids[c_term][0];
+                    } else {
+                        const float goal = u_corr * mass;
+                        float acc        = 0.0f;
+                        int picked       = s_ids[c_term][0];
+                        for (int j = 0; j < sup_term; ++j) {
+                            if (!(residual[j] > 0.0f)) continue;
+                            acc += residual[j];
+                            picked = s_ids[c_term][j];
+                            if (goal < acc) break;
+                        }
+                        terminal = picked;
+                    }
+                }
+            }
+            __syncwarp();
+        } else
         for (int32_t col = 0; col <= extent; ++col) {
             if (col < forced_cnt) {
                 if (lane == 0) {

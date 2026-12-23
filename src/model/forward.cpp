@@ -18,6 +18,9 @@ namespace {
 using namespace chonkengine::dims;
 namespace k = chonkengine::kernels;
 
+// The NVFP4 GEMV beats MXFP8 only while the row count is small.
+constexpr std::int32_t kNvfp4DraftMaxRows = 4;
+
 }  // namespace
 
 // Choose dedicated non-conflicting RDMA slot for AllReduce.
@@ -52,9 +55,15 @@ Forward::~Forward() {
 void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
                     const k::LinearEpilogueParams& ep, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
+    if (w.is_nvfp4() && T <= kNvfp4DraftMaxRows) {
+        k::linear_nvfp4(x, T, w.nvfp4, ep, s);
+        return;
+    }
     if (w.is_mxfp8()) {
+        ++paths_.dense_mxfp8;
         k::linear_mxfp8(x, T, w.mxfp8, ep, ws.linear_ws, ws.linear_ws_bytes, s, ctx_.mxfp8_path);
     } else {
+        ++paths_.dense_bf16;
         k::linear_bf16(x, T, w.bf16, ep, ctx_.cublas, ws.linear_ws, ws.linear_ws_bytes, s);
     }
 }
@@ -63,6 +72,7 @@ void Forward::dense_norm_a(std::int32_t T, const DenseWeight& w, const k::Linear
                            bool prequant_a, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
     if (prequant_a && w.is_mxfp8()) {
+        ++paths_.dense_mxfp8;
         k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.mxfp8, ep, s);
     } else {
         dense(ws.norm_a, T, w, ep, s);
@@ -173,9 +183,11 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
                                                               std::max<std::int32_t>(1, io.last_position + 1))
                                      : ctx_.state->capacity();
     const bool need_sparse     = (max_k > kIndexerTopK);
+    ++(need_sparse ? paths_.dsa_sparse : paths_.dsa_dense);
 
     // 1. QKV projection + KV cache append.
     if (prequant_a && x_in == ws.norm_a && w.qkv.is_mxfp8()) {
+        ++paths_.dense_mxfp8;
         k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.qkv.mxfp8,
                                      k::linear_store_bf16(ws.dsa_qkv), s);
     } else {
@@ -267,6 +279,7 @@ void Forward::run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* s
 
     const bool use_decode = (pass != Pass::Prefill) && (T <= k::kMoeDecodeMaxTokens);
     if (use_decode) {
+        ++paths_.moe_decode;
         k::moe_route(ws.router, w.router_biases.data, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
         if (T >= 2) k::moe_group_decode(ws.moe_decode.idx, T, ws.moe_decode, s);
         k::moe_up_decode(ws.h_lat, T, ws.moe_decode.idx, w.experts, ws.moe_decode.act, s,
@@ -274,6 +287,7 @@ void Forward::run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* s
         k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
                                    w.experts, lat_partial_dst, s, &ws.moe_decode);
     } else {
+        ++paths_.moe_prefill;
         k::moe_prefill(ws.h_lat, ws.router, w.router_biases.data, T, w.experts, lat_partial_dst,
                        ws.moe_prefill, s);
     }
@@ -297,6 +311,7 @@ void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
 
     auto run_shared_w1 = [&]() {
         if (prequant_a && ffn_in == ws.norm_a && w.shared_w1.is_mxfp8()) {
+            ++paths_.dense_mxfp8;
             k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.mxfp8,
                                          k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
         } else {
@@ -566,6 +581,17 @@ void Forward::lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* log
                       cudaStream_t s, const k::HeadTiles* tiles) {
     if (rows <= 0) return;
     dense(hidden, rows, ctx_.weights->lm_head(), k::linear_store_f32(logits, tiles), s);
+}
+
+void Forward::mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits,
+                          cudaStream_t s) {
+    if (rows <= 0) return;
+    const DenseWeight& head = ctx_.weights->mtp_lm_head();
+    if (head.valid() || (head.is_nvfp4() && rows <= kNvfp4DraftMaxRows)) {
+        dense(hidden, rows, head, k::linear_store_f32(logits), s);
+    } else {
+        lm_head(hidden, rows, logits, s);
+    }
 }
 
 void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev_hidden,

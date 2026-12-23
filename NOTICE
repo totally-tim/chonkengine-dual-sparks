@@ -25,6 +25,16 @@ https://github.com/satellitedown/ingine-batch
 https://github.com/satellitedown/inkling-2-mini-abliterated-ingine
 Distributed under the Apache License, Version 2.0.
 
+nemochonk-nano-95b-dgx-spark
+https://github.com/claidler/nemochonk-nano-95b-dgx-spark
+Distributed under the Apache License, Version 2.0. Source of the 4-bit draft head, draft shortlist,
+packed BF16, sparse expert down projection, scale packing, block verification and draft depth
+patches, which were changed when ported here.
+
+spark.cu
+https://github.com/andginja/spark.cu
+Distributed under the MIT License. Origin of the MXFP4 scale packing in those patches.
+
 Cinference
 https://github.com/satellitedown/cinference
 Distributed under the Apache License, Version 2.0.
