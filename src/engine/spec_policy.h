@@ -10,63 +10,6 @@
 
 namespace chonkengine::engine {
 
-// MTP drafts per round, 1 to 3, from the share of drafts accepted in the last 32 rounds.
-class DraftDepthPolicy {
-public:
-    static constexpr int kMaxDepth = 3;
-
-    explicit DraftDepthPolicy(int start = 2) noexcept : depth_(start) {}
-
-    [[nodiscard]] int depth() const noexcept { return depth_; }
-
-    // Estimated probability that a draft is accepted when all drafts before it were.
-    [[nodiscard]] double acceptance() const noexcept {
-        // Four rounds' worth of prior at the typical rate keep the first rounds from swinging it.
-        double hits = 0.6 * 4, trials = 4;
-        for (int i = 0; i < count_; ++i) {
-            hits += window_[i].accepted;
-            trials += std::min(window_[i].accepted + 1, window_[i].offered);
-        }
-        return hits / trials;
-    }
-
-    void observe(int accepted, int offered) noexcept {
-        if (offered <= 0) return;
-        window_[next_] = {accepted, offered};
-        next_          = (next_ + 1) % kWindow;
-        count_         = std::min(count_ + 1, kWindow);
-        if (++since_change_ < kMinRounds) return;
-
-        int sum_accepted = 0, sum_offered = 0;
-        for (int i = 0; i < count_; ++i) {
-            sum_accepted += window_[i].accepted;
-            sum_offered += window_[i].offered;
-        }
-        const double rate  = static_cast<double>(sum_accepted) / sum_offered;
-        const bool deepest = depth_ == kMaxDepth;
-        if (!deepest && rate >= 0.60) {
-            ++depth_;
-            since_change_ = 0;
-        } else if (depth_ > 1 && rate <= (deepest ? 0.35 : 0.25)) {
-            --depth_;
-            since_change_ = 0;
-        }
-    }
-
-private:
-    static constexpr int kWindow    = 32;
-    static constexpr int kMinRounds = 8;
-    struct Round {
-        int accepted = 0;
-        int offered  = 0;
-    };
-    std::array<Round, kWindow> window_{};
-    int depth_        = 2;
-    int next_         = 0;
-    int count_        = 0;
-    int since_change_ = 0;
-};
-
 // Single-user round costs in ms, measured on the Spark pair for widths 1 to 4 and 8 and
 // interpolated for 5 to 7. Only their ratios matter.
 inline constexpr std::array<double, 8> kVerifyMs{14.24, 15.4, 16.6, 17.73, 19.0, 20.3, 21.5, 22.8};
@@ -82,6 +25,66 @@ inline constexpr double kDraftMs = 2.0;  // each MTP pass; the first one also re
     for (int i = 0; i < n; ++i) tokens += reach *= p;
     return tokens;
 }
+
+// MTP drafts per round, 1 to 3: the depth with the best expected tokens per ms at the acceptance
+// seen in the last 32 rounds. Break-even is near 0.53 from one to two drafts and 0.69 from two to
+// three.
+class DraftDepthPolicy {
+public:
+    static constexpr int kMaxDepth = 3;
+
+    explicit DraftDepthPolicy(int start = 2) noexcept : depth_(start) {}
+
+    [[nodiscard]] int depth() const noexcept { return depth_; }
+
+    // Estimated probability that a draft is accepted when all drafts before it were. Drafts after
+    // the first rejection were never tested, so they do not count as failures.
+    [[nodiscard]] double acceptance() const noexcept {
+        // Four trials at the typical rate keep the first rounds from swinging it.
+        double hits = 0.6 * 4, trials = 4;
+        for (int i = 0; i < count_; ++i) {
+            hits += window_[i].accepted;
+            trials += std::min(window_[i].accepted + 1, window_[i].offered);
+        }
+        return hits / trials;
+    }
+
+    void observe(int accepted, int offered) noexcept {
+        if (offered <= 0) return;
+        window_[next_] = {accepted, offered};
+        next_          = (next_ + 1) % kWindow;
+        count_         = std::min(count_ + 1, kWindow);
+        if (++since_change_ < kMinRounds) return;
+
+        // Move one step, and only for a clear gain, so noise near break-even does not flip it.
+        const double p     = acceptance();
+        const double floor = 1.01 * tokens_per_ms(p, depth_);
+        if (depth_ < kMaxDepth && tokens_per_ms(p, depth_ + 1) > floor) {
+            ++depth_;
+            since_change_ = 0;
+        } else if (depth_ > 1 && tokens_per_ms(p, depth_ - 1) > floor) {
+            --depth_;
+            since_change_ = 0;
+        }
+    }
+
+private:
+    [[nodiscard]] static double tokens_per_ms(double p, int depth) noexcept {
+        return expected_tokens(p, depth) / round_ms(depth, depth);
+    }
+
+    static constexpr int kWindow    = 32;
+    static constexpr int kMinRounds = 8;
+    struct Round {
+        int accepted = 0;
+        int offered  = 0;
+    };
+    std::array<Round, kWindow> window_{};
+    int depth_        = 2;
+    int next_         = 0;
+    int count_        = 0;
+    int since_change_ = 0;
+};
 
 struct LookupChoice {
     int tokens     = 0;     // proposal tokens to verify; 0 keeps the MTP round

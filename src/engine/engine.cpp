@@ -1597,7 +1597,8 @@ private:
                 req.spec_stats.backend = SpeculativeBackend::Mtp;
                 req.spec_stats.rounds += 1;
                 req.spec_stats.mtp_rounds += 1;
-                req.draft_depth.observe(o.accepted, o.offered);
+                // Larger batches draft one token, which says nothing about deeper drafts.
+                if (B < 3) req.draft_depth.observe(o.accepted, o.offered);
                 req.spec_stats.drafted_tokens += static_cast<std::uint64_t>(o.offered);
                 req.spec_stats.accepted_tokens += static_cast<std::uint64_t>(o.accepted);
                 req.spec_stats.mtp_drafted += static_cast<std::uint64_t>(o.offered);
