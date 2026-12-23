@@ -199,7 +199,7 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
     auto& ws              = rt_.ws();
     auto& st              = rt_.state();
     auto& fwd             = rt_.forward();
-    const int32_t v_local = kVocab / rt_.tp_size();
+    const int32_t v_local = rt_.weights().mtp_vocab_local();
     const int32_t v_off   = rt_.tp_rank() * v_local;
 
     step_mtp_prep(mtp_in_mapped_, mtp_in_dev_, slot_token_counts_dev_, st.block_tables_dev(),
@@ -213,7 +213,7 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
                      /*cache_only=*/depth == 0, /*last_row_only=*/true);
     if (depth == 0) return;
     const __nv_bfloat16* last_h = ws.mtp_hid;
-    fwd.lm_head(last_h, 1, ws.logits, s);
+    fwd.mtp_lm_head(last_h, 1, ws.logits, s);
     if (depth > 1) {
         CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, last_h, kHidden * sizeof(__nv_bfloat16),
                                    cudaMemcpyDeviceToDevice, s));
@@ -238,7 +238,7 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
     for (int32_t d = 1; d < depth; ++d) {
         fwd.run_mtp_step(&mtp_drafts_dev_[d - 1], mtp_prev_h_dev_, &mtp_in_dev_->dpos[d], 1,
                          mtp_btable_dev_, max_keys, /*batched=*/false, 1, 1, nullptr, 0, s);
-        fwd.lm_head(ws.mtp_hid, 1, ws.logits, s);
+        fwd.mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
         if (d + 1 < depth) {
             CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, ws.mtp_hid, kHidden * sizeof(__nv_bfloat16),
                                        cudaMemcpyDeviceToDevice, s));
@@ -349,7 +349,7 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, in
     auto& st                = rt_.state();
     auto& fwd               = rt_.forward();
     const int32_t max_pages = st.max_pages_per_seq();
-    const int32_t v_local   = kVocab / rt_.tp_size();
+    const int32_t v_local   = rt_.weights().mtp_vocab_local();
     const int32_t v_off     = rt_.tp_rank() * v_local;
     const k::LocalTopKEntry* peer = (rt_.tp_size() == 2) ? mtp_peer_topk_dev_ : nullptr;
 
@@ -371,7 +371,7 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, in
     fwd.run_mtp_step(mtp_batch_in_dev_->term_toks, mtp_prev_h_dev_, mtp_batch_in_dev_->dpos[0],
                      B_bucket, nullptr, max_keys, /*batched=*/true, B_bucket, 1, mtp_btable_dev_,
                      max_pages, s);
-    fwd.lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
+    fwd.mtp_lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
     if (depth > 1) {
         CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, ws.mtp_hid,
                                    static_cast<std::size_t>(B_bucket) * kHidden * sizeof(__nv_bfloat16),
@@ -394,7 +394,7 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, in
         fwd.run_mtp_step(mtp_drafts_dev_ + static_cast<std::size_t>(d - 1) * B_bucket,
                          mtp_prev_h_dev_, mtp_batch_in_dev_->dpos[d], B_bucket, nullptr, max_keys,
                          /*batched=*/true, B_bucket, 1, mtp_btable_dev_, max_pages, s);
-        fwd.lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
+        fwd.mtp_lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
         if (d + 1 < depth) {
             CUDA_CHECK(cudaMemcpyAsync(
                 mtp_prev_h_dev_, ws.mtp_hid,
@@ -758,16 +758,15 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_graph(int32_t B_bucket, i
 void BatchStepRunner::warmup_graphs() {
     if (!use_graphs_) return;
     const int32_t dense_k = std::min(dims::kIndexerTopK, rt_.state().capacity());
-    // Capture hot single-user decode (1,1), MTP-2 (1,3), MTP-3 (1,4), and MTP draft graphs up front.
+    // Capture hot single-user decode (1,1), MTP verify (1,2..4), and MTP draft graphs up front.
     (void)get_or_capture_graph(1, 1, dense_k);
     if (rt_.has_mtp()) {
-        (void)get_or_capture_graph(1, 3, dense_k);
-        (void)get_or_capture_graph(1, kMtpDrafts + 1, dense_k);
-        for (int32_t c = 1; c <= 3; ++c) {
-            (void)get_or_capture_mtp_graph(c, 2, dense_k);
-        }
-        for (int32_t c = 1; c <= kMtpDrafts + 1; ++c) {
-            (void)get_or_capture_mtp_graph(c, kMtpDrafts, dense_k);
+        // The draft depth can change between rounds. A round commits at most depth + 1 tokens.
+        for (int32_t depth = 1; depth <= kMtpDrafts; ++depth) {
+            (void)get_or_capture_graph(1, depth + 1, dense_k);
+            for (int32_t c = 1; c <= depth + 1; ++c) {
+                (void)get_or_capture_mtp_graph(c, depth, dense_k);
+            }
         }
     }
     if (max_running_ >= 2) {

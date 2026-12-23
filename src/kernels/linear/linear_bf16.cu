@@ -42,7 +42,18 @@ void launch_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
                       ? dims::kExperts + dims::kExpertLatent
                       : w.n;
     const int blocks = div_up(n, RW * R);
+    // The packed form of the same weights. The fused gate/down kernel reads two matrices and stays raw.
+    constexpr bool kPackable = !std::is_same_v<Output, detail::Bf16GateDown>;
+    const bool packed = w.has_lbf12() && (w.k & 31) == 0 && ((w.k / KS) & 31) == 0;
     auto launch = [&]<int Tokens, bool Full>() {
+        if constexpr (kPackable) {
+            if (packed) {
+                CUDA_CHECK(pdl_launch(detail::lbf12_gemv_kernel<Tokens, R, RW, KS, Output, Full>,
+                                      dim3(blocks), dim3(RW * KS * 32), 0, stream, x, w.data,
+                                      w.lbf12_sm, w.lbf12_ec, w.lbf12_ebase, n, w.k, tokens, output));
+                return;
+            }
+        }
         CUDA_CHECK(pdl_launch(
             detail::bf16_gemv_kernel<Tokens, R, RW, KS, Output, Rows, false, Full, TwoPacks>,
             dim3(blocks), dim3(RW * KS * 32), 0, stream, x, w.data, n, w.k, tokens, output,

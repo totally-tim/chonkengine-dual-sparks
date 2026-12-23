@@ -61,10 +61,24 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
         comm_->barrier();
     }
 
+    WeightsOptions wopt{};
+    if (comm_) {
+        // Complete the exchange before validating, so both ranks stop with the same message.
+        WeightSwitches peer{};
+        if (options_.tp_rank == 0) comm_->send_control(&wopt.switches, sizeof(peer));
+        comm_->recv_control(&peer, sizeof(peer));
+        if (options_.tp_rank != 0) comm_->send_control(&wopt.switches, sizeof(peer));
+        if (peer != wopt.switches) {
+            throw std::runtime_error("CHONKENGINE_* weight switches differ between ranks. Rank " +
+                                     std::to_string(options_.tp_rank) + ": " +
+                                     wopt.switches.describe() + ". Peer: " + peer.describe());
+        }
+    }
+    spdlog::info("Weight switches: {}", wopt.switches.describe());
+
     config_ = ModelConfig::from_model_dir(options_.model_dir);
     SafetensorsModel sf(options_.model_dir);
 
-    WeightsOptions wopt{};
     wopt.fp8_gdp      = options_.fp8_gdp;
     wopt.fp8_lm_head  = options_.fp8_lm_head;
     wopt.dense_bf16   = options_.dense_bf16;

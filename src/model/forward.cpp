@@ -18,6 +18,9 @@ namespace {
 using namespace chonkengine::dims;
 namespace k = chonkengine::kernels;
 
+// The NVFP4 GEMV beats MXFP8 only while the row count is small.
+constexpr std::int32_t kNvfp4DraftMaxRows = 4;
+
 }  // namespace
 
 // Choose dedicated non-conflicting RDMA slot for AllReduce.
@@ -52,6 +55,10 @@ Forward::~Forward() {
 void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
                     const k::LinearEpilogueParams& ep, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
+    if (w.is_nvfp4() && T <= kNvfp4DraftMaxRows) {
+        k::linear_nvfp4(x, T, w.nvfp4, ep, s);
+        return;
+    }
     if (w.is_mxfp8()) {
         k::linear_mxfp8(x, T, w.mxfp8, ep, ws.linear_ws, ws.linear_ws_bytes, s, ctx_.mxfp8_path);
     } else {
@@ -566,6 +573,17 @@ void Forward::lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* log
                       cudaStream_t s, const k::HeadTiles* tiles) {
     if (rows <= 0) return;
     dense(hidden, rows, ctx_.weights->lm_head(), k::linear_store_f32(logits, tiles), s);
+}
+
+void Forward::mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits,
+                          cudaStream_t s) {
+    if (rows <= 0) return;
+    const DenseWeight& head = ctx_.weights->mtp_lm_head();
+    if (head.valid() || (head.is_nvfp4() && rows <= kNvfp4DraftMaxRows)) {
+        dense(hidden, rows, head, k::linear_store_f32(logits), s);
+    } else {
+        lm_head(hidden, rows, logits, s);
+    }
 }
 
 void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev_hidden,
