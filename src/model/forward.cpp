@@ -10,7 +10,6 @@
 #include "kernels/wide_res/wide_res.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <stdexcept>
 
 namespace chonkengine::model {
@@ -20,13 +19,7 @@ using namespace chonkengine::dims;
 namespace k = chonkengine::kernels;
 
 // The NVFP4 GEMV beats MXFP8 only while the row count is small.
-std::int32_t nvfp4_draft_max_rows() {
-    static const std::int32_t rows = [] {
-        const char* v = std::getenv("CHONKENGINE_NVFP4_DRAFT_MAX_ROWS");
-        return (v && *v) ? static_cast<std::int32_t>(std::atoi(v)) : 4;
-    }();
-    return rows;
-}
+constexpr std::int32_t kNvfp4DraftMaxRows = 4;
 
 }  // namespace
 
@@ -62,7 +55,7 @@ Forward::~Forward() {
 void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
                     const k::LinearEpilogueParams& ep, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
-    if (w.is_nvfp4() && T <= nvfp4_draft_max_rows()) {
+    if (w.is_nvfp4() && T <= kNvfp4DraftMaxRows) {
         k::linear_nvfp4(x, T, w.nvfp4, ep, s);
         return;
     }
@@ -586,7 +579,7 @@ void Forward::mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float*
                           cudaStream_t s) {
     if (rows <= 0) return;
     const DenseWeight& head = ctx_.weights->mtp_lm_head();
-    if (head.valid() || (head.is_nvfp4() && rows <= nvfp4_draft_max_rows())) {
+    if (head.valid() || (head.is_nvfp4() && rows <= kNvfp4DraftMaxRows)) {
         dense(hidden, rows, head, k::linear_store_f32(logits), s);
     } else {
         lm_head(hidden, rows, logits, s);

@@ -14,7 +14,6 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -929,14 +928,13 @@ __global__ __launch_bounds__(256) void moe_down_decode_grouped_kernel(
     const std::int32_t* __restrict__ group_off, const std::int32_t* __restrict__ group_cnt,
     const std::int32_t* __restrict__ group_pairs, const std::int32_t* __restrict__ num_unique,
     const std::uint8_t* __restrict__ w2, const std::uint8_t* __restrict__ w2_scale,
-    std::int32_t inter_dim, float* __restrict__ down_tmp, std::int32_t min_cnt) {
+    std::int32_t inter_dim, float* __restrict__ down_tmp) {
     pdl_wait();
     pdl_trigger();
 
     const int u = static_cast<int>(blockIdx.y);
     if (u >= *pdl_coherent(num_unique)) return;
     const int cnt = pdl_coherent(group_cnt)[u];
-    if (cnt < min_cnt) return;
     moe_down_grouped_tile(static_cast<int>(blockIdx.x), pdl_coherent(unique_e)[u],
                           pdl_coherent(group_off)[u], cnt,
                           pdl_coherent(group_pairs), pdl_coherent(act), w2, w2_scale, inter_dim,
@@ -1167,14 +1165,13 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_grouped_s2
     const std::int32_t* __restrict__ num_unique, const std::uint8_t* __restrict__ w2_col,
     const std::uint8_t* __restrict__ w2_scale, const std::uint8_t* __restrict__ s2_base,
     const std::uint8_t* __restrict__ s2_deltas, std::int32_t inter_dim,
-    float* __restrict__ down_tmp, std::int32_t max_cnt) {
+    float* __restrict__ down_tmp) {
     pdl_wait();
     pdl_trigger();
 
     const int u = static_cast<int>(blockIdx.y);
     if (u >= *pdl_coherent(num_unique)) return;
     const int cnt = pdl_coherent(group_cnt)[u];
-    if (cnt > max_cnt) return;
 
     const int e      = pdl_coherent(unique_e)[u];
     const int off    = pdl_coherent(group_off)[u];
@@ -1423,14 +1420,13 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_grouped_ke
     const std::int32_t* __restrict__ group_cnt, const std::int32_t* __restrict__ group_pairs,
     const std::int32_t* __restrict__ num_unique, const std::uint8_t* __restrict__ w2_col,
     const std::uint8_t* __restrict__ w2_col_scale, std::int32_t inter_dim,
-    float* __restrict__ down_tmp, std::int32_t max_cnt) {
+    float* __restrict__ down_tmp) {
     pdl_wait();
     pdl_trigger();
 
     const int u = static_cast<int>(blockIdx.y);
     if (u >= *pdl_coherent(num_unique)) return;
     const int cnt = pdl_coherent(group_cnt)[u];
-    if (cnt > max_cnt) return;
 
     const int e      = pdl_coherent(unique_e)[u];
     const int off    = pdl_coherent(group_off)[u];
@@ -1827,8 +1823,7 @@ void launch_sparse_m1(const __half* act, const std::uint32_t* act_mask, const st
 
 template <int DimsPerThread, int KWarps>
 void launch_sparse_grouped(const __half* act, const MoeDecodeWorkspace& ws,
-                           const Mxfp4Experts& experts, std::int32_t M, std::int32_t max_cnt,
-                           cudaStream_t stream) {
+                           const Mxfp4Experts& experts, std::int32_t M, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned int>(kLatent / (32 * DimsPerThread)),
                     static_cast<unsigned int>(M * kTopK < kE ? M * kTopK : kE));
     if (experts.w2_col_s2_base != nullptr) {
@@ -1836,13 +1831,13 @@ void launch_sparse_grouped(const __half* act, const MoeDecodeWorkspace& ws,
                               dim3(KWarps * 32), 0, stream, act, ws.act_mask, ws.unique_e, ws.group_off,
                               ws.group_cnt, ws.group_pairs, ws.num_unique, experts.w2_col,
                               experts.w2_scale, experts.w2_col_s2_base, experts.w2_col_s2_deltas,
-                              experts.inter_dim, ws.down_tmp, max_cnt));
+                              experts.inter_dim, ws.down_tmp));
         return;
     }
     CUDA_CHECK(pdl_launch(moe_down_decode_sparse_grouped_kernel<DimsPerThread, KWarps>, grid,
                           dim3(KWarps * 32), 0, stream, act, ws.act_mask, ws.unique_e, ws.group_off,
                           ws.group_cnt, ws.group_pairs, ws.num_unique, experts.w2_col,
-                          experts.w2_col_scale, experts.inter_dim, ws.down_tmp, max_cnt));
+                          experts.w2_col_scale, experts.inter_dim, ws.down_tmp));
 }
 }  // namespace
 
@@ -1852,20 +1847,8 @@ void moe_down_combine_decode(const __half* act, std::int32_t M, const std::int32
     if (M <= 0) return;
     if (experts.has_sparse_w2() && ws != nullptr && ws->down_tmp != nullptr &&
         ws->act_mask != nullptr) {
-        static const std::int32_t max_cnt = []() {
-            const char* v = std::getenv("CHONKENGINE_SPARSE_W2_MAX_CNT");
-            return (v && *v) ? std::atoi(v) : 32;
-        }();
         if (M >= 2 && ws->unique_e != nullptr) {
-            launch_sparse_grouped<8, 8>(act, *ws, experts, M, max_cnt, stream);
-            if (M > max_cnt) {
-                const dim3 grid_fb(static_cast<unsigned int>(kLatent / 8),
-                                   static_cast<unsigned int>(M * kTopK < kE ? M * kTopK : kE));
-                CUDA_CHECK(pdl_launch(moe_down_decode_grouped_kernel, grid_fb, dim3(256), 0, stream,
-                                      act, ws->unique_e, ws->group_off, ws->group_cnt,
-                                      ws->group_pairs, ws->num_unique, experts.w2, experts.w2_scale,
-                                      experts.inter_dim, ws->down_tmp, max_cnt + 1));
-            }
+            launch_sparse_grouped<8, 8>(act, *ws, experts, M, stream);
             CUDA_CHECK(pdl_launch(moe_combine_decode_kernel, dim3(static_cast<unsigned int>(M)),
                                   dim3(96), 0, stream, ws->down_tmp, wts, y_lat));
             return;
@@ -1881,7 +1864,7 @@ void moe_down_combine_decode(const __half* act, std::int32_t M, const std::int32
         CUDA_CHECK(pdl_launch(moe_down_decode_grouped_kernel, grid, dim3(256), 0, stream, act,
                               ws->unique_e, ws->group_off, ws->group_cnt, ws->group_pairs,
                               ws->num_unique, experts.w2, experts.w2_scale, experts.inter_dim,
-                              ws->down_tmp, 1));
+                              ws->down_tmp));
         CUDA_CHECK(pdl_launch(moe_combine_decode_kernel, dim3(static_cast<unsigned int>(M)),
                               dim3(96), 0, stream, ws->down_tmp, wts, y_lat));
         return;
