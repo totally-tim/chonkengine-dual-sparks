@@ -129,6 +129,13 @@ kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& s,
     cfg.replay_seed        = s.replay_seed;
     static const bool block_verify = env_on("CHONKENGINE_BLOCK_VERIFY");
     cfg.block_verify               = block_verify;
+    // Sharpen the MTP proposal. The draft sampler stores the sharpened distribution as q.
+    static const float draft_temp_scale = [] {
+        const char* v     = std::getenv("CHONKENGINE_MTP_DRAFT_TEMP_SCALE");
+        const float sharp = (v && *v) ? std::strtof(v, nullptr) : 1.5f;
+        return sharp > 0.0f ? 1.0f / sharp : 1.0f;
+    }();
+    std::fill(std::begin(cfg.draft_temp_scale), std::end(cfg.draft_temp_scale), draft_temp_scale);
     if (!filter.ids.empty() && filter.ids.size() <= 4) {
         cfg.target_filter.size    = static_cast<int>(filter.ids.size());
         cfg.target_filter.exclude = filter.exclude;
