@@ -4,6 +4,7 @@
 
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "text/json_depth.h"
 
 #if defined(__linux__)
 #    include <netinet/tcp.h>
@@ -11,6 +12,7 @@
 #endif
 
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace chonkengine::serve {
@@ -31,6 +33,10 @@ void set_socket_option(socket_t socket, int level, int option, const T& value) n
 } // namespace
 
 RequestJson parse_json_body(const httplib::Request& request) {
+    if (text::json_exceeds_depth(request.body)) {
+        bad_request("request body is nested deeper than " + std::to_string(text::kMaxJsonDepth) +
+                    " levels");
+    }
     try {
         return RequestJson::parse(request.body);
     } catch (const std::exception&) { bad_request("request body is not valid JSON"); }
