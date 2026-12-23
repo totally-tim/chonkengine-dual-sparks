@@ -3,6 +3,7 @@
 #include "comm/allreduce_kernels.cuh"
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/dsa/dsa.h"
 #include "kernels/dsa/dsa_plan.h"
 #include "kernels/gdp/gdp.h"
 #include "kernels/head/head.h"
@@ -205,11 +206,12 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
                   st.max_pages_per_seq(), slot_mtp_hidden_dev_, mtp_btable_dev_, mtp_commit_h_dev_,
                   mtp_cfg_dev_, s);
 
-    // Depth 0: refresh MTP KV for `commit_count` committed tokens, run attn+MoE ONLY on terminal
-    // row (last_row_only=true writes row T-1 into ws.mtp_hid[0]!) + produce draft[0].
+    // Suppressed rows still append every committed KV and index K. No logits,
+    // random draw or draft distribution are needed for a cache-only append.
     fwd.run_mtp_step(mtp_in_dev_->commit_toks, mtp_commit_h_dev_, mtp_in_dev_->pos0, commit_count,
                      mtp_btable_dev_, max_keys, /*batched=*/false, 1, commit_count, nullptr, 0, s,
-                     /*cache_only=*/false, /*last_row_only=*/true);
+                     /*cache_only=*/depth == 0, /*last_row_only=*/true);
+    if (depth == 0) return;
     const __nv_bfloat16* last_h = ws.mtp_hid;
     fwd.lm_head(last_h, 1, ws.logits, s);
     if (depth > 1) {
@@ -295,21 +297,21 @@ void BatchStepRunner::run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, in
         return;
     }
 
-    // Clamp depth both to requested_depth (1..3), context cap, AND allocated physical KV pages!
-    // Depth 0 (d0) is always on an allocated page (trunk just verified it), so MTP KV stays
-    // 100% contiguous across 64-token page boundaries with zero OOB page writes!
-    int32_t depth = std::clamp(requested_depth, 1, kMtpDrafts);
     const int32_t valid_pages = rt_.state().slot_valid_pages(slot);
-    const int32_t max_pos     = (valid_pages > 0) ? std::min(cap, valid_pages * 64) : cap;
+    const int32_t max_pos = valid_pages > 0 ? std::min(cap, valid_pages * k::kDsaPageTokens) : cap;
     if (d0 >= max_pos) {
         slot_mtp_count_[static_cast<std::size_t>(slot)] = 0;
         return;
     }
-    while (depth > 1 && (d0 + depth - 1) >= max_pos) --depth;
-
-    const int32_t max_keys = k::select_mtp_keys_bucket(d0 + depth, cap);
+    const int32_t depth = std::min(std::clamp(requested_depth, 0, kMtpDrafts), max_pos - d0);
+    // step_mtp_prep derives the page span from dpos.back(), including d0
+    // even when a suppressed append starts on the first token of a page.
+    const int32_t last_pos = d0 + std::max(0, depth - 1);
+    const int32_t max_keys = k::select_mtp_keys_bucket(last_pos + 1, cap);
+    // Consecutive cache-only calls must alternate TP=2 large slots. Capture
+    // would bake the same slot into every replay.
     DecodeGraphExecutable* g =
-        (use_graphs_ && commit_count <= kStepMaxTokens)
+        (use_graphs_ && depth > 0 && commit_count <= kStepMaxTokens)
             ? &get_or_capture_mtp_graph(commit_count, depth, max_keys)
             : nullptr;
 
@@ -320,9 +322,9 @@ void BatchStepRunner::run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, in
         mtp_in_host_->pos0[i]        = mtp_start_pos + i;
     }
     for (int32_t d = 0; d < kMtpDrafts; ++d) {
-        mtp_in_host_->dpos[d] = (d < depth) ? (d0 + d) : (d0 + depth - 1);
+        mtp_in_host_->dpos[d] = std::min(d0 + d, last_pos);
     }
-    mtp_in_host_->draw_ctr = rt_.next_seq();
+    mtp_in_host_->draw_ctr = depth > 0 ? rt_.next_seq() : 0;
     mtp_in_host_->cfg      = sampling;
     mtp_in_host_->cfg.seed = seed;
 
@@ -451,14 +453,12 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_mtp_batch_graph(int32_t B
 void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
     const int32_t K = static_cast<int32_t>(jobs.size());
     if (!rt_.has_mtp() || K <= 0) return;
-    if (K == 1) {
-        const auto& j = jobs[0];
+    auto run_one = [&](const MtpBatchJob& j, int32_t depth) {
         run_mtp_draft_slot(j.slot, j.mtp_start_pos, j.commit_count,
                            std::span<const int32_t>(j.commit_toks.data(),
                                                     static_cast<std::size_t>(j.commit_count)),
-                           j.sampling, j.seed, j.depth);
-        return;
-    }
+                           j.sampling, j.seed, depth);
+    };
 
     cudaStream_t s          = rt_.stream();
     auto& st                = rt_.state();
@@ -473,26 +473,25 @@ void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
         int32_t d0       = 0;
     };
     std::vector<ActiveJob> active;
-    active.reserve(static_cast<std::size_t>(K));
+    if (K > 1) active.reserve(static_cast<std::size_t>(K));
     int32_t max_depth       = 0;
     int32_t max_commit      = 0;
     int32_t max_pos_overall = 0;
 
     for (int32_t i = 0; i < K; ++i) {
-        const auto& j      = jobs[static_cast<std::size_t>(i)];
+        const auto& j = jobs[static_cast<std::size_t>(i)];
+        if (j.depth <= 0 || K == 1) {
+            run_one(j, j.depth);
+            continue;
+        }
         const int32_t d0   = j.mtp_start_pos + j.commit_count - 1;
         const int32_t vp   = st.slot_valid_pages(j.slot);
-        const int32_t mpos = (vp > 0) ? std::min(cap, vp * 64) : cap;
-        int32_t dep        = std::clamp(j.depth, 1, kMtpDrafts);
+        const int32_t mpos = (vp > 0) ? std::min(cap, vp * k::kDsaPageTokens) : cap;
         if (d0 >= mpos || d0 + 1 >= cap) {
-            dep = 0;
-        } else {
-            while (dep > 1 && (d0 + dep - 1) >= mpos) --dep;
-        }
-        if (dep <= 0) {
             slot_mtp_count_[static_cast<std::size_t>(j.slot)] = 0;
             continue;
         }
+        const int32_t dep = std::min({j.depth, kMtpDrafts, mpos - d0});
         active.push_back({i, dep, d0});
         max_depth       = std::max(max_depth, dep);
         max_commit      = std::max(max_commit, j.commit_count);
@@ -503,10 +502,7 @@ void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
     if (Ka <= 0 || max_depth <= 0) return;
     if (Ka == 1) {
         const auto& j = jobs[static_cast<std::size_t>(active[0].orig_idx)];
-        run_mtp_draft_slot(j.slot, j.mtp_start_pos, j.commit_count,
-                           std::span<const int32_t>(j.commit_toks.data(),
-                                                    static_cast<std::size_t>(j.commit_count)),
-                           j.sampling, j.seed, active[0].depth);
+        run_one(j, active[0].depth);
         return;
     }
 
@@ -527,7 +523,8 @@ void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
             const auto& aj   = active[static_cast<std::size_t>(b)];
             const auto& j    = jobs[static_cast<std::size_t>(aj.orig_idx)];
             const int32_t vp = st.slot_valid_pages(j.slot);
-            const int32_t needed_pages = (aj.d0 + aj.depth + 63) / 64;
+            const int32_t needed_pages =
+                (aj.d0 + aj.depth + k::kDsaPageTokens - 1) / k::kDsaPageTokens;
             in.slots[b]        = j.slot;
             in.commit_count[b] = j.commit_count;
             in.depth[b]        = aj.depth;
@@ -608,8 +605,7 @@ void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_tok
         rt_.slot_last_hidden(active_slot), kHidden * sizeof(__nv_bfloat16),
         cudaMemcpyDeviceToDevice, rt_.stream()));
     const int32_t toks[1] = {first_token};
-    const int32_t dep = (max_drafts > 0) ? std::min(max_drafts, kMtpDrafts) : kMtpDrafts;
-    run_mtp_draft_slot(active_slot, prompt_len - 1, 1, toks, sampling, seed, dep);
+    run_mtp_draft_slot(active_slot, prompt_len - 1, 1, toks, sampling, seed, max_drafts);
 }
 
 void BatchStepRunner::draft_after_prefill_batch(std::span<const PrefillDraftItem> items) {
@@ -644,7 +640,7 @@ void BatchStepRunner::draft_after_prefill_batch(std::span<const PrefillDraftItem
         job.commit_toks[0] = item.first_token;
         job.sampling       = item.sampling;
         job.seed           = item.seed;
-        job.depth          = (item.max_drafts > 0) ? std::min(item.max_drafts, kMtpDrafts) : kMtpDrafts;
+        job.depth          = item.max_drafts;
         jobs.push_back(job);
     }
     if (!jobs.empty()) {
@@ -659,7 +655,7 @@ void BatchStepRunner::reset_graphs() {
 }
 
 void BatchStepRunner::enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int32_t max_keys,
-                                         cudaStream_t s) {
+                                         bool compute_logits, cudaStream_t s) {
     auto& ws                  = rt_.ws();
     auto& st                  = rt_.state();
     auto& fwd                 = rt_.forward();
@@ -688,22 +684,24 @@ void BatchStepRunner::enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int
     io.active_slots      = in_dev_->active_slots;
     io.block_tables      = batch_block_tables_dev_;
     io.max_pages_per_seq = max_pages;
-    io.compute_logits    = true;
+    io.compute_logits    = compute_logits;
     io.last_row_only     = false;
     fwd.run_trunk(io, s, (rt_.tp_size() == 2) ? &in_dev_->head_tiles : nullptr);
 
     // 4. Local Top-K extraction + optional TP=2 dual-rail RoCEv2 Top-K exchange.
-    k::head_verify_topk(ws.logits, M, v_local, v_off, k::kDraftSupport, row_cfgs_dev_,
-                        ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
-                        T_bucket > 1 ? in_dev_->drafts : nullptr, T_bucket,
-                        static_cast<const uint32_t*>(mask_dev_.p), in_dev_->mask_row_idx);
     const k::LocalTopKEntry* peer = nullptr;
-    if (rt_.tp_size() == 2) {
-        comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), /*slot=*/126u,
-                                       reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
-                                       reinterpret_cast<comm::TopKPair*>(ws.peer_topk), M,
-                                       k::kDraftSupport);
-        peer = ws.peer_topk;
+    if (compute_logits) {
+        k::head_verify_topk(ws.logits, M, v_local, v_off, k::kDraftSupport, row_cfgs_dev_,
+                            ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
+                            T_bucket > 1 ? in_dev_->drafts : nullptr, T_bucket,
+                            static_cast<const uint32_t*>(mask_dev_.p), in_dev_->mask_row_idx);
+        if (rt_.tp_size() == 2) {
+            comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), /*slot=*/126u,
+                                           reinterpret_cast<const comm::TopKPair*>(ws.local_topk),
+                                           reinterpret_cast<comm::TopKPair*>(ws.peer_topk), M,
+                                           k::kDraftSupport);
+            peer = ws.peer_topk;
+        }
     }
 
     // 5. Batched exact greedy / lossless Leviathan speculative accept + token_counts update.
@@ -727,8 +725,8 @@ void BatchStepRunner::enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int
 }
 
 DecodeGraphExecutable& BatchStepRunner::get_or_capture_graph(int32_t B_bucket, int32_t T_bucket,
-                                                             int32_t max_keys) {
-    const GraphKey key{B_bucket, T_bucket, max_keys};
+                                                             int32_t max_keys, bool compute_logits) {
+    const GraphKey key{B_bucket, T_bucket, max_keys, compute_logits};
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return *it->second;
 
@@ -746,8 +744,9 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_graph(int32_t B_bucket, i
     in_host_->head_tiles.select(nullptr, 0);
 
     DecodeGraphDefinition def;
-    def.capture(rt_.stream(),
-                [&] { enqueue_step_graph(B_bucket, T_bucket, max_keys, rt_.stream()); });
+    def.capture(rt_.stream(), [&] {
+        enqueue_step_graph(B_bucket, T_bucket, max_keys, compute_logits, rt_.stream());
+    });
     auto exec = std::make_unique<DecodeGraphExecutable>();
     exec->instantiate(def);
     exec->upload(rt_.stream());
@@ -804,6 +803,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
     // Determine effective draft plan for each sequence and unified verify width T_bucket.
     struct PlanItem {
         std::array<int32_t, kStepMaxTokens> drafts{};
+        int32_t remaining   = 0;
         int32_t draft_count = 0;
         int32_t forced_cnt  = 0;
         bool use_mtp        = false;
@@ -815,6 +815,10 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
     for (int32_t b = 0; b < B; ++b) {
         const auto& e = entries[static_cast<std::size_t>(b)];
         auto& p       = plans[static_cast<std::size_t>(b)];
+        p.remaining = rt_.state().capacity() - e.pos0;
+        if (e.remaining_output_tokens >= 0) {
+            p.remaining = std::min(p.remaining, e.remaining_output_tokens);
+        }
         if (e.forced_token >= 0) continue;
 
         if (!e.override_drafts.empty()) {
@@ -834,9 +838,8 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
             p.draft_count = n;
             p.use_mtp     = (n > 0);
         }
-        // Respect context limit.
-        const int32_t room = std::max(0, rt_.state().capacity() - 1 - e.pos0);
-        p.draft_count      = std::min(p.draft_count, room);
+        // A verify round can license every draft plus a terminal.
+        p.draft_count      = std::min(p.draft_count, std::max(0, p.remaining - 1));
         p.forced_cnt       = std::min(p.forced_cnt, p.draft_count);
         if (p.draft_count == 0) {
             p.use_mtp      = false;
@@ -855,10 +858,15 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
     }
     const int32_t max_keys = k::select_mtp_keys_bucket(max_end_pos, rt_.state().capacity());
 
-    // Ensure the CUDA graph for (B_bucket, T_bucket, max_keys) is captured BEFORE populating
+    // A forced draft prefix still needs a sampled terminal. Only forced_tokens
+    // and inactive slots bypass all reads of TopK in batched_verify_accept.
+    const bool compute_logits = std::any_of(entries.begin(), entries.end(), [](const auto& e) {
+        return e.active_slot >= 0 && e.forced_token < 0;
+    });
+    // Ensure the CUDA graph is captured BEFORE populating
     // `in_host_`, because first-time capture seeds `in_host_` with safe dummy slots!
     DecodeGraphExecutable* graph_exec =
-        use_graphs_ ? &get_or_capture_graph(B_bucket, T_bucket, max_keys) : nullptr;
+        use_graphs_ ? &get_or_capture_graph(B_bucket, T_bucket, max_keys, compute_logits) : nullptr;
 
     // Populate zero-copy mapped host input struct.
     int32_t mask_count = 0;
@@ -951,7 +959,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
     if (graph_exec != nullptr) {
         graph_exec->launch(s);
     } else {
-        enqueue_step_graph(B_bucket, T_bucket, max_keys, s);
+        enqueue_step_graph(B_bucket, T_bucket, max_keys, compute_logits, s);
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
 
@@ -974,8 +982,21 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
             r.licensed[static_cast<std::size_t>(j)] = out_host_->licensed[b * T_bucket + j];
         }
 
-        const bool hit_eos = (cnt > 0 && r.licensed[static_cast<std::size_t>(cnt - 1)] == e.eos_token);
-        if (e.enable_mtp && rt_.has_mtp() && !hit_eos && cnt > 0) {
+        const int32_t remaining = p.remaining - cnt;
+        const bool hit_eos = cnt > 0 && r.licensed[static_cast<std::size_t>(cnt - 1)] == e.eos_token;
+        const bool refresh = e.enable_mtp && rt_.has_mtp() && !hit_eos && cnt > 0 && remaining > 0;
+        // Restore can bridge the last position from one saved hidden row.
+        // A skipped multi-token refresh would leave earlier MTP rows missing.
+        r.allow_gen_end_checkpoint = !rt_.has_mtp() || refresh || cnt == 1;
+        if (rt_.has_mtp() && r.allow_gen_end_checkpoint && cnt > 0 &&
+            (e.pos0 + cnt) % k::kDsaPageTokens == 0) {
+            const auto row = static_cast<std::size_t>(e.active_slot) * kStepMaxTokens + cnt - 1;
+            CUDA_CHECK(cudaMemcpyAsync(rt_.slot_last_hidden(e.active_slot),
+                                       slot_mtp_hidden_dev_ + row * kHidden,
+                                       kHidden * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s));
+        }
+
+        if (refresh) {
             MtpBatchJob job{};
             job.slot          = e.active_slot;
             job.mtp_start_pos = e.pos0;
@@ -983,7 +1004,9 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
             for (int32_t j = 0; j < cnt; ++j) job.commit_toks[static_cast<std::size_t>(j)] = r.licensed[static_cast<std::size_t>(j)];
             job.sampling = e.sampling;
             job.seed     = e.seed;
-            job.depth    = (e.max_valid_drafts > 0) ? std::min(e.max_valid_drafts, kMtpDrafts) : kMtpDrafts;
+            const int32_t requested = e.next_mtp_drafts >= 0 ? e.next_mtp_drafts
+                                                              : e.max_valid_drafts;
+            job.depth = std::min(requested >= 0 ? requested : kMtpDrafts, remaining - 1);
             mtp_jobs.push_back(job);
         } else if (e.active_slot >= 0 && e.active_slot < max_running_) {
             slot_mtp_count_[static_cast<std::size_t>(e.active_slot)] = 0;
