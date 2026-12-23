@@ -61,6 +61,69 @@ __device__ __forceinline__ std::uint32_t ld_nc_u32(const void* p) {
     return v;
 }
 
+__device__ __forceinline__ std::uint64_t ld_nc_u64(const void* p) {
+    unsigned long long v;
+    asm volatile("ld.global.nc.L1::no_allocate.u64 %0, [%1];" : "=l"(v) : "l"(p));
+    return static_cast<std::uint64_t>(v);
+}
+
+// Bit-exact MXFP4-S2 W1 scale packer: [512][inter_dim][24] -> [512][inter_dim] uint64_t.
+__global__ __launch_bounds__(256) void moe_pack_w1_scale_s2_kernel(
+    const std::uint8_t* __restrict__ w1_scale, std::int32_t inter_dim,
+    std::uint64_t* __restrict__ w1_scale_s2) {
+    const std::int64_t total_rows = static_cast<std::int64_t>(kE) * inter_dim;
+    const std::int64_t row        = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= total_rows) return;
+
+    const std::uint8_t* sr = w1_scale + row * 24;
+    std::uint8_t mn = sr[0];
+    std::uint8_t mx = mn;
+#pragma unroll
+    for (int b = 1; b < 24; ++b) {
+        const std::uint8_t v = sr[b];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    if (static_cast<std::uint32_t>(mx) - static_cast<std::uint32_t>(mn) > 3u) {
+        w1_scale_s2[row] = (1ULL << 56);
+        return;
+    }
+    std::uint64_t packed = static_cast<std::uint64_t>(mn);
+#pragma unroll
+    for (int b = 0; b < 24; ++b) {
+        packed |= static_cast<std::uint64_t>(sr[b] - mn) << (8 + (b << 1));
+    }
+    w1_scale_s2[row] = packed;
+}
+
+__device__ __forceinline__ std::uint64_t load_w1_s2_warp(
+    const std::uint64_t* __restrict__ w1_scale_s2, int e, int tile, int inter_dim, int tid) {
+    if (w1_scale_s2 == nullptr) return (1ULL << 56);
+    const int lane      = tid & 31;
+    const int warp      = tid >> 5;
+    const int warp_row0 = tile * 32 + warp * 4;
+    std::uint64_t s2w_l = (1ULL << 56);
+    if (lane < 4) {
+        const int r = warp_row0 + lane;
+        if (r < inter_dim) {
+            s2w_l = ld_nc_u64(w1_scale_s2 + static_cast<std::int64_t>(e) * inter_dim + r);
+        }
+    }
+    const unsigned lo = __shfl_sync(0xffffffffu, static_cast<unsigned>(s2w_l), lane >> 3);
+    const unsigned hi = __shfl_sync(0xffffffffu, static_cast<unsigned>(s2w_l >> 32), lane >> 3);
+    return static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32);
+}
+
+__device__ __forceinline__ std::uint32_t decode_w1_s2_byte(
+    std::uint64_t s2w, const std::uint8_t* __restrict__ s_row, int kb) {
+    if ((s2w & (1ULL << 56)) == 0ULL) {
+        return static_cast<std::uint32_t>((s2w & 0xFFu) + ((s2w >> (8 + (kb << 1))) & 3u));
+    }
+    std::uint32_t v;
+    asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(s_row + kb));
+    return v;
+}
+
 __device__ __forceinline__ __half2 f16x2_from_e2m1x2(std::uint8_t packed1b) {
     std::uint32_t out;
     const std::uint16_t b16 = packed1b;
@@ -403,6 +466,7 @@ __device__ __forceinline__ void stage_h_lat_to_fp16_smem(const __nv_bfloat16* hp
 __global__ __launch_bounds__(256, 4) void moe_up_decode_m1_kernel(
     const __nv_bfloat16* __restrict__ h_lat, const std::int32_t* __restrict__ idx,
     const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w1_scale,
+    const std::uint64_t* __restrict__ w1_scale_s2,
     std::int32_t inter_dim, __half* __restrict__ act_out,
     const std::uint32_t* __restrict__ w2_live_mask, std::uint32_t* __restrict__ act_mask) {
     pdl_wait();
@@ -412,10 +476,12 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_m1_kernel(
     const int tid    = static_cast<int>(threadIdx.x);
     const int row_in = tid >> 3;  // 0..31 (32 rows/CTA, 8 lanes/row)
     const int sub    = tid & 7;   // 0..7
-    const int row    = static_cast<int>(blockIdx.x) * 32 + row_in;
+    const int tile   = static_cast<int>(blockIdx.x);
+    const int row    = tile * 32 + row_in;
 
     const int e             = pdl_coherent(idx)[pair];
     const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    const std::uint64_t s2w = load_w1_s2_warp(w1_scale_s2, e, tile, inter_dim, tid);
     // Keep both streams in flight across the latent conversion and its two barriers.
     uint4 w_raw[3];
     std::uint32_t scale_bits[3];
@@ -425,9 +491,9 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_m1_kernel(
         const std::uint8_t* s_base = w1_scale + row_idx * 24;
 #pragma unroll
         for (int p = 0; p < 3; ++p) {
-            const int kb = p * 8 + sub;
-            w_raw[p]     = ld_stream_u4(w_base + kb * 16, pol);
-            asm volatile("ld.global.u8 %0, [%1];" : "=r"(scale_bits[p]) : "l"(s_base + kb));
+            const int kb  = p * 8 + sub;
+            w_raw[p]      = ld_stream_u4(w_base + kb * 16, pol);
+            scale_bits[p] = decode_w1_s2_byte(s2w, s_base, kb);
         }
     }
 
@@ -484,6 +550,7 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_m1_kernel(
 __device__ __forceinline__ void moe_up_grouped_tile(
     int tile, int e, int off, int cnt, const std::int32_t* gp, const __nv_bfloat16* h_p,
     const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w1_scale,
+    const std::uint64_t* __restrict__ w1_scale_s2,
     std::int32_t inter_dim, __half* __restrict__ act_out,
     const std::uint32_t* __restrict__ w2_live_mask, std::uint32_t* __restrict__ act_mask) {
     const int tid    = static_cast<int>(threadIdx.x);
@@ -493,8 +560,10 @@ __device__ __forceinline__ void moe_up_grouped_tile(
 
     // Both arrays use the same 32-element block index. Even TP=1 W1 fits in 32 bits.
     static_assert(std::int64_t{kE} * dims::kExpertInter * (kLatent / 2) <= std::numeric_limits<int>::max());
-    const int block         = (e * inter_dim + row) * 24 + sub;
-    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    const int block             = (e * inter_dim + row) * 24 + sub;
+    const std::uint8_t* s_row   = w1_scale + static_cast<std::int64_t>(e * inter_dim + row) * 24;
+    const std::uint64_t pol     = l2::policy<l2::Evict::first>();
+    const std::uint64_t s2w     = load_w1_s2_warp(w1_scale_s2, e, tile, inter_dim, tid);
 
     __shared__ uint4 s_x[2][3][4][8];
     __shared__ float s_wmax[3];
@@ -513,7 +582,7 @@ __device__ __forceinline__ void moe_up_grouped_tile(
             for (int p = 0; p < 3; ++p) {
                 const int kb  = block + p * 8;
                 w_raw[p]      = ld_stream_u4(w1 + kb * 16, pol);
-                scale_bits[p] = w1_scale[kb];
+                scale_bits[p] = decode_w1_s2_byte(s2w, s_row, p * 8 + sub);
             }
         }
         const int pair          = gp[off];
@@ -572,7 +641,7 @@ __device__ __forceinline__ void moe_up_grouped_tile(
             for (int p = 0; p < 3; ++p) {
                 const int kb             = block + p * 8;
                 const uint4 w_raw        = ld_stream_u4(w1 + kb * 16, pol);
-                const float sc           = mx::ue8m0_to_f32(w1_scale[kb]);
+                const float sc           = mx::ue8m0_to_f32(static_cast<std::uint8_t>(decode_w1_s2_byte(s2w, s_row, p * 8 + sub)));
                 const std::uint32_t w[4] = {w_raw.x, w_raw.y, w_raw.z, w_raw.w};
                 __half2 bh0              = __float2half2_rn(0.0f);
                 __half2 bh1              = __float2half2_rn(0.0f);
@@ -664,6 +733,7 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_grouped_kernel(
     const std::int32_t* __restrict__ group_off, const std::int32_t* __restrict__ group_cnt,
     const std::int32_t* __restrict__ group_pairs, const std::int32_t* __restrict__ num_unique,
     const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w1_scale,
+    const std::uint64_t* __restrict__ w1_scale_s2,
     std::int32_t inter_dim, __half* __restrict__ act_out,
     const std::uint32_t* __restrict__ w2_live_mask, std::uint32_t* __restrict__ act_mask) {
     pdl_wait();
@@ -673,8 +743,8 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_grouped_kernel(
     if (u >= *pdl_coherent(num_unique)) return;
     moe_up_grouped_tile(static_cast<int>(blockIdx.x), pdl_coherent(unique_e)[u],
                         pdl_coherent(group_off)[u], pdl_coherent(group_cnt)[u],
-                        pdl_coherent(group_pairs), pdl_coherent(h_lat), w1, w1_scale, inter_dim,
-                        act_out, w2_live_mask, act_mask);
+                        pdl_coherent(group_pairs), pdl_coherent(h_lat), w1, w1_scale, w1_scale_s2,
+                        inter_dim, act_out, w2_live_mask, act_mask);
 }
 
 // -----------------------------------------------------------------------------
@@ -1268,6 +1338,14 @@ __global__ __launch_bounds__(96) void moe_latent_rms_norm_kernel(
 
 }  // namespace
 
+void moe_pack_w1_scale_s2(const std::uint8_t* w1_scale, std::int32_t inter_dim,
+                          std::uint64_t* w1_scale_s2, cudaStream_t stream) {
+    const std::int64_t total_rows = static_cast<std::int64_t>(kE) * inter_dim;
+    const unsigned int blocks     = static_cast<unsigned int>((total_rows + 255) / 256);
+    moe_pack_w1_scale_s2_kernel<<<blocks, 256, 0, stream>>>(w1_scale, inter_dim, w1_scale_s2);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void moe_pack_w2_col(const std::uint8_t* w2, const std::uint8_t* w2_scale,
                      std::int32_t inter_dim, std::uint8_t* w2_col,
                      std::uint8_t* w2_col_scale, std::uint32_t* w2_live_mask,
@@ -1350,15 +1428,15 @@ void moe_up_decode(const __nv_bfloat16* h_lat, std::int32_t M, const std::int32_
                         static_cast<unsigned int>(M * kTopK));
         CUDA_CHECK(pdl_launch(moe_up_decode_grouped_kernel, grid, dim3(256), 0, stream, h_lat,
                               ws->unique_e, ws->group_off, ws->group_cnt, ws->group_pairs,
-                              ws->num_unique, experts.w1, experts.w1_scale, experts.inter_dim, act,
-                              live_mask, mask_out));
+                              ws->num_unique, experts.w1, experts.w1_scale, experts.w1_scale_s2,
+                              experts.inter_dim, act, live_mask, mask_out));
         return;
     }
     const dim3 grid(static_cast<unsigned int>(div_up(experts.inter_dim, 32)),
                     static_cast<unsigned int>(M * kTopK));
     CUDA_CHECK(pdl_launch(moe_up_decode_m1_kernel, grid, dim3(256), 0, stream, h_lat, idx,
-                          experts.w1, experts.w1_scale, experts.inter_dim, act, live_mask,
-                          mask_out));
+                          experts.w1, experts.w1_scale, experts.w1_scale_s2, experts.inter_dim,
+                          act, live_mask, mask_out));
 }
 
 namespace {
