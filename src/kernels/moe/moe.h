@@ -22,11 +22,18 @@
 namespace chonkengine::kernels {
 
 struct Mxfp4Experts {
-    const std::uint8_t* w1       = nullptr;  // [512][inter_dim][384]
-    const std::uint8_t* w1_scale = nullptr;  // [512][inter_dim][24]
-    const std::uint8_t* w2       = nullptr;  // [512][768][inter_dim/2]
-    const std::uint8_t* w2_scale = nullptr;  // [512][768][inter_dim/32]
-    std::int32_t inter_dim       = dims::kExpertInter;  // 4096 (TP=1) or 2048 (TP=2)
+    const std::uint8_t* w1            = nullptr;  // [512][inter_dim][384]
+    const std::uint8_t* w1_scale      = nullptr;  // [512][inter_dim][24]
+    const std::uint8_t* w2            = nullptr;  // [512][768][inter_dim/2]
+    const std::uint8_t* w2_scale      = nullptr;  // [512][768][inter_dim/32]
+    std::int32_t inter_dim            = dims::kExpertInter;  // 4096 (TP=1) or 2048 (TP=2)
+    // Optional column-major copy of W2 for activation-sparse decode:
+    const std::uint8_t* w2_col        = nullptr;  // [512][inter_dim][384] (E2M1x2 along latent d=0..767)
+    const std::uint8_t* w2_col_scale  = nullptr;  // [512][inter_dim/32][768] (UE8M0 scales)
+    const std::uint32_t* w2_live_mask = nullptr;  // [512][inter_dim/32] (1 bit/col: 0 iff exact-zero W2 col)
+    bool has_sparse_w2() const noexcept {
+        return w2_col != nullptr && w2_col_scale != nullptr;
+    }
 };
 
 inline constexpr std::int32_t kMoeDecodeMaxTokens = 24;
@@ -41,7 +48,15 @@ struct MoeDecodeWorkspace {
     std::int32_t* group_cnt    = nullptr;  // [max_m * 10]
     std::int32_t* group_pairs  = nullptr;  // [max_m * 10]
     std::int32_t* num_unique   = nullptr;  // [1]
+    std::uint32_t* act_mask    = nullptr;  // [max_m * 10][inter_dim / 32] (bit j = act!=0 && w2 col live)
 };
+
+// Bit-exact load-time transpose of row-major w2 [512][768][inter/2] + w2_scale [512][768][inter/32]
+// into column-major w2_col [512][inter][384] + w2_col_scale [512][inter/32][768] + w2_live_mask [512][inter/32].
+void moe_pack_w2_col(const std::uint8_t* w2, const std::uint8_t* w2_scale,
+                     std::int32_t inter_dim, std::uint8_t* w2_col,
+                     std::uint8_t* w2_col_scale, std::uint32_t* w2_live_mask,
+                     cudaStream_t stream);
 
 std::size_t moe_decode_workspace_bytes(std::int32_t max_m = kMoeDecodeMaxTokens,
                                        std::int32_t tp_size = 1);

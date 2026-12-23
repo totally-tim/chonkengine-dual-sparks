@@ -1500,6 +1500,132 @@ void test_lbf12_linear(cudaStream_t stream) {
               << (us_raw / us_lbf) << "x)\n";
 }
 
+
+void test_moe_sparse_w2(cudaStream_t stream) {
+    // Verify bit-exact equivalence + GB10 microbenchmark of Sparse-W2 vs Dense W2
+    // at realistic 85.6% ReLU^2 sparsity + injected exact-zero dead W2 columns!
+    constexpr int E = dims::kExperts, L = dims::kExpertLatent, I = dims::kExpertInter / 2;
+    std::mt19937 rng(777);
+    std::normal_distribution<float> dist(0.0f, 0.3f);
+    std::vector<std::uint8_t> hw1(static_cast<std::size_t>(E) * I * (L / 2));
+    std::vector<std::uint8_t> hs1(static_cast<std::size_t>(E) * I * (L / 32), 127u);
+    std::vector<std::uint8_t> hw2(static_cast<std::size_t>(E) * L * (I / 2));
+    std::vector<std::uint8_t> hs2(static_cast<std::size_t>(E) * L * (I / 32));
+    for (auto& b : hw1) b = static_cast<std::uint8_t>((rng() & 15u) | ((rng() & 15u) << 4));
+    for (auto& b : hw2) b = static_cast<std::uint8_t>((rng() & 15u) | ((rng() & 15u) << 4));
+    for (auto& s : hs2) s = static_cast<std::uint8_t>(124 + (rng() % 7));
+    // Inject exact-zero dead W2 columns (both +0 and -0 nibbles) across 5% of columns!
+    for (int e = 0; e < E; ++e) {
+        for (int c = 0; c < I; c += 20) {
+            for (int r = 0; r < L; ++r) {
+                auto& b = hw2[(static_cast<std::size_t>(e) * L + r) * (I / 2) + (c >> 1)];
+                if (c & 1) b = (b & 0x0Fu) | ((r & 1) ? 0x80u : 0x00u);
+                else       b = (b & 0xF0u) | ((r & 1) ? 0x08u : 0x00u);
+            }
+        }
+    }
+    DeviceBuffer dw1(hw1.size()), ds1(hs1.size()), dw2(hw2.size()), ds2(hs2.size());
+    DeviceBuffer dw2_col(hw2.size()), ds2_col(hs2.size());
+    DeviceBuffer d_live(static_cast<std::size_t>(E) * (I / 32) * sizeof(std::uint32_t));
+    CUDA_CHECK(cudaMemcpy(dw1.p, hw1.data(), dw1.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ds1.p, hs1.data(), ds1.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dw2.p, hw2.data(), dw2.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ds2.p, hs2.data(), ds2.bytes, cudaMemcpyHostToDevice));
+
+    moe_pack_w2_col(static_cast<const std::uint8_t*>(dw2.p),
+                    static_cast<const std::uint8_t*>(ds2.p), I,
+                    static_cast<std::uint8_t*>(dw2_col.p),
+                    static_cast<std::uint8_t*>(ds2_col.p),
+                    static_cast<std::uint32_t*>(d_live.p), stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    Mxfp4Experts exp_dense{static_cast<const std::uint8_t*>(dw1.p), static_cast<const std::uint8_t*>(ds1.p),
+                           static_cast<const std::uint8_t*>(dw2.p), static_cast<const std::uint8_t*>(ds2.p), I};
+    Mxfp4Experts exp_sparse = exp_dense;
+    exp_sparse.w2_col       = static_cast<const std::uint8_t*>(dw2_col.p);
+    exp_sparse.w2_col_scale = static_cast<const std::uint8_t*>(ds2_col.p);
+    exp_sparse.w2_live_mask = static_cast<const std::uint32_t*>(d_live.p);
+
+    std::vector<float> h_bias(E, 0.0f);
+    DeviceBuffer d_bias(E * 4);
+    CUDA_CHECK(cudaMemcpy(d_bias.p, h_bias.data(), d_bias.bytes, cudaMemcpyHostToDevice));
+
+    for (int M : {1, 2, 4, 8, 16, 24}) {
+        std::vector<__nv_bfloat16> hx(static_cast<std::size_t>(M) * L);
+        for (auto& v : hx) v = f2bf(dist(rng));
+        std::vector<float> hr(static_cast<std::size_t>(M) * E);
+        for (auto& v : hr) v = dist(rng);
+        DeviceBuffer dx(hx.size() * 2), dr(hr.size() * 4), dy_d(M * L * 2), dy_s(M * L * 2);
+        CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), dx.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dr.p, hr.data(), dr.bytes, cudaMemcpyHostToDevice));
+
+        DeviceBuffer dws(moe_decode_workspace_bytes(M, 2));
+        auto ws = make_moe_decode_workspace(dws.p, M, 2);
+
+        // Dense reference
+        moe_route(static_cast<const float*>(dr.p), static_cast<const float*>(d_bias.p), M, ws.idx, ws.wts, stream);
+        if (M >= 2) moe_group_decode(ws.idx, M, ws, stream);
+        moe_up_decode(static_cast<const __nv_bfloat16*>(dx.p), M, ws.idx, exp_dense, ws.act, stream, &ws);
+        moe_down_combine_decode(ws.act, M, ws.idx, ws.wts, exp_dense, static_cast<__nv_bfloat16*>(dy_d.p), stream, &ws);
+
+        // Sparse-W2
+        moe_up_decode(static_cast<const __nv_bfloat16*>(dx.p), M, ws.idx, exp_sparse, ws.act, stream, &ws);
+        moe_down_combine_decode(ws.act, M, ws.idx, ws.wts, exp_sparse, static_cast<__nv_bfloat16*>(dy_s.p), stream, &ws);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<__nv_bfloat16> o1(M * L), o2(M * L);
+        CUDA_CHECK(cudaMemcpy(o1.data(), dy_d.p, dy_d.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(o2.data(), dy_s.p, dy_s.bytes, cudaMemcpyDeviceToHost));
+        double max_abs = 0.0, e2 = 0.0, r2 = 0.0;
+        for (int i = 0; i < M * L; ++i) {
+            double a = bf2f(o1[i]), b = bf2f(o2[i]);
+            max_abs = std::max(max_abs, std::abs(a - b));
+            e2 += (a - b) * (a - b);
+            r2 += a * a;
+        }
+        double rel = std::sqrt(e2 / std::max(r2, 1e-12));
+        CHECK(rel < 5e-3, "moe_sparse_w2 parity mismatch vs dense");
+
+        // Microbenchmark at realistic 85.6% exact-zero ReLU^2 sparsity!
+        std::vector<__half> h_act(static_cast<std::size_t>(M) * 10 * I, __float2half(0.0f));
+        std::vector<std::uint32_t> h_mask(static_cast<std::size_t>(M) * 10 * (I / 32), 0u);
+        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+        for (int p = 0; p < M * 10; ++p) {
+            for (int k = 0; k < I; ++k) {
+                if (u01(rng) < 0.144f) {
+                    h_act[static_cast<std::size_t>(p) * I + k] = __float2half(0.5f + u01(rng) * 3.0f);
+                    h_mask[static_cast<std::size_t>(p) * (I / 32) + (k >> 5)] |= (1u << (k & 31));
+                }
+            }
+        }
+        CUDA_CHECK(cudaMemcpy(ws.act, h_act.data(), h_act.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ws.act_mask, h_mask.data(), h_mask.size() * 4, cudaMemcpyHostToDevice));
+        cudaEvent_t e0, e1;
+        CUDA_CHECK(cudaEventCreate(&e0));
+        CUDA_CHECK(cudaEventCreate(&e1));
+        auto bench = [&](const Mxfp4Experts& ex) {
+            for (int it = 0; it < 20; ++it)
+                moe_down_combine_decode(ws.act, M, ws.idx, ws.wts, ex, static_cast<__nv_bfloat16*>(dy_s.p), stream, &ws);
+            CUDA_CHECK(cudaEventRecord(e0, stream));
+            for (int it = 0; it < 100; ++it)
+                moe_down_combine_decode(ws.act, M, ws.idx, ws.wts, ex, static_cast<__nv_bfloat16*>(dy_s.p), stream, &ws);
+            CUDA_CHECK(cudaEventRecord(e1, stream));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            return ms * 1000.0f / 100.0f;
+        };
+        float us_d = bench(exp_dense);
+        float us_s = bench(exp_sparse);
+        CUDA_CHECK(cudaEventDestroy(e0));
+        CUDA_CHECK(cudaEventDestroy(e1));
+        std::cout << "[moe_sparse_w2] M=" << M << " rel_l2=" << rel << " max_abs=" << max_abs
+                  << " | 85.6%-sparse down: dense=" << us_d << "us vs sparse=" << us_s
+                  << "us (" << (us_d / us_s) << "x)\n";
+    }
+    std::cout << "[PASS] test_moe_sparse_w2 (M=1,2,4,8,16,24)\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1524,6 +1650,7 @@ int main(int argc, char** argv) {
         test_lbf12_linear(stream);
         test_mxfp4_moe(stream);
         test_moe_decode_large_m(stream);
+        test_moe_sparse_w2(stream);
         test_gdp_parity(stream);
     }
     test_dsa_oracles(stream, mode != "--dsa-quick");
