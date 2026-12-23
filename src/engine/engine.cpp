@@ -12,6 +12,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "engine/pool_sizing.h"
+#include "engine/spec_policy.h"
 #include "engine/speculation.h"
 #include "engine/vision_sideband.h"
 #include "model/batch_step_runner.h"
@@ -109,7 +110,7 @@ void apply_token_filter_to_mask(const TokenFilter& filter, std::uint32_t* mask,
 }
 
 // Switches for comparing one feature at a time. Rank 0 alone reads them: their effect reaches
-// rank 1 inside the sampling config of each command.
+// rank 1 inside the sampling config and draft counts of each command.
 bool env_on(const char* name) {
     const char* v = std::getenv(name);
     return v == nullptr || *v == '\0' || *v == '1';
@@ -350,6 +351,8 @@ struct RequestState {
     std::unique_ptr<text::OutputSession> output_session;
     text::StructuredOutputMatcher structured;
     std::unique_ptr<text::PromptLookup> lookup;
+    engine::DraftDepthPolicy draft_depth;
+    int32_t ready_drafts = 0;  // MTP drafts requested for the next verify round
     std::vector<TokenId> generated_tokens;
     std::uint32_t output_limit = 0;  // Generation capacity validated at admission.
     TokenId stop_eos = -1;  // Only a terminal EOS may suppress an MTP refresh.
@@ -699,6 +702,7 @@ public:
             options_.speculative.backend == SpeculativeBackend::Lookup) {
             st->lookup = std::make_unique<text::PromptLookup>();
         }
+        st->draft_depth = engine::DraftDepthPolicy(st->sampling.temperature > 0.0f ? 2 : 3);
 
         {
             std::lock_guard<std::mutex> lk(queue_mu_);
@@ -783,27 +787,31 @@ private:
 
     // Public option zero selects the default. Inside the runner a resolved
     // depth of zero always requests a cache-only append.
-    int32_t mtp_depth(std::size_t batch, float temperature) const noexcept {
+    int32_t mtp_depth(std::size_t batch, const RequestState& req) const {
         const auto& spec = options_.speculative;
         int32_t depth = model::kMtpDrafts;
         if (spec.max_mtp_drafts > 0) {
             depth = static_cast<int32_t>(std::min<std::uint32_t>(spec.max_mtp_drafts, depth));
         }
         if (spec.backend == SpeculativeBackend::Auto) {
-            depth = std::min(depth, batch >= 3 ? 1 : (temperature > 0.0f ? 2 : 3));
+            static const bool dynamic = env_on("CHONKENGINE_AUTO_DYNAMIC_MTP");
+            const int32_t solo = dynamic ? req.draft_depth.depth()
+                                         : (req.sampling.temperature > 0.0f ? 2 : 3);
+            depth = std::min(depth, batch >= 3 ? 1 : solo);
         }
         return depth;
     }
 
     model::BatchStepRunner::PrefillDraftItem prefill_draft(
-        const RequestState& req, int32_t slot, TokenId first, int32_t end_len,
+        RequestState& req, int32_t slot, TokenId first, int32_t end_len,
         const kernels::SamplingConfig& sampling, std::size_t batch, bool finished) const {
         const bool cache = rt_->has_mtp() && !finished && req.remaining_output_tokens() > 0;
         const int32_t room = req.remaining_model_tokens();
         const bool structured = req.structured.valid() && req.structured.is_active();
         const int32_t depth = cache && !structured && room > 1
-                                  ? std::min(mtp_depth(batch, sampling.temperature), room - 1)
+                                  ? std::min(mtp_depth(batch, req), room - 1)
                                   : 0;
+        req.ready_drafts = depth;
         return {slot, first, end_len, sampling, req.sampling.seed, cache, depth};
     }
 
@@ -1491,6 +1499,15 @@ private:
             const int32_t room = std::max(0, std::min(rt_->state().capacity() - e.pos0,
                                                       model_tokens) - 1);
             const int32_t max_sched_drafts = std::clamp(de.spec_width - 1, 0, room);
+            // A disabled batch policy suppresses new drafts but keeps KV warm.
+            const int32_t depth = e.enable_mtp && de.enable_dflash ? mtp_depth(B, req) : 0;
+            // A fully accepted round can enter forced control. Keep the MTP cache continuous even
+            // when no new draft fits.
+            const auto next_drafts = [&](int32_t verified) {
+                return model_tokens < e.remaining_output_tokens
+                           ? std::min(depth, std::max(0, model_tokens - verified - 2))
+                           : depth;
+            };
 
             if (req.lookup && max_sched_drafts > 0) {
                 const auto configured = options_.speculative.max_lookup_drafts;
@@ -1498,18 +1515,33 @@ private:
                                           ? static_cast<int32_t>(std::min<std::uint32_t>(
                                                 configured, model::kStepMaxTokens - 1))
                                           : model::kStepMaxTokens - 1;
-                // Auto needs four proposed tokens to displace MTP. Probe the
+                // The cost model covers single-user rounds. Batches keep the fixed bar: four
+                // proposed tokens and a confident match to displace MTP. Probe the
                 // continuation without expanding the scheduler's verify span.
+                static const bool gate_on = env_on("CHONKENGINE_LOOKUP_EV");
+                const bool gate = gate_on && B == 1 && e.enable_mtp;
                 constexpr int32_t kAutoLookupMin = 4;
-                const int32_t probe = e.enable_mtp ? std::max(kAutoLookupMin, max_sched_drafts)
-                                                   : max_sched_drafts;
+                const int32_t probe = e.enable_mtp && !gate
+                                          ? std::max(kAutoLookupMin, max_sched_drafts)
+                                          : max_sched_drafts;
                 const int32_t size = std::min({limit, room, probe});
                 const auto ctx = scheduler_->decode_context(de);
                 auto& proposal = lookup_drafts[b];
                 proposal.resize(static_cast<std::size_t>(size));
                 const auto found = ctx.empty() ? 0u : req.lookup->propose(ctx, proposal);
-                if (found > 0 && (!e.enable_mtp ||
-                                  (found >= kAutoLookupMin && req.lookup->confident()))) {
+                if (gate) {
+                    const auto choice = engine::choose_lookup(
+                        static_cast<int>(found), std::exp(req.lookup->log_probability()),
+                        std::min({req.ready_drafts, max_sched_drafts, depth}),
+                        req.draft_depth.acceptance(), depth);
+                    if (choice.tokens > 0) {
+                        proposal.resize(static_cast<std::size_t>(choice.tokens));
+                        e.override_drafts = proposal;
+                        if (choice.draft_mtp) e.next_mtp_drafts = next_drafts(choice.tokens);
+                        continue;
+                    }
+                } else if (found > 0 && (!e.enable_mtp ||
+                                         (found >= kAutoLookupMin && req.lookup->confident()))) {
                     proposal.resize(std::min<std::size_t>(found, max_sched_drafts));
                     e.override_drafts = proposal;
                     continue;
@@ -1517,17 +1549,8 @@ private:
             }
 
             // A width-one checkpoint boundary caps only the current verify.
-            // A disabled batch policy suppresses new drafts but keeps KV warm.
-            if (e.enable_mtp && de.enable_dflash) {
-                e.next_mtp_drafts = mtp_depth(B, e.sampling.temperature);
-                e.max_valid_drafts = std::min(max_sched_drafts, e.next_mtp_drafts);
-                if (model_tokens < e.remaining_output_tokens) {
-                    // A fully accepted round can enter forced control. Keep
-                    // the MTP cache continuous even when no new draft fits.
-                    const int32_t next_room = std::max(0, model_tokens - e.max_valid_drafts - 2);
-                    e.next_mtp_drafts = std::min(e.next_mtp_drafts, next_room);
-                }
-            }
+            e.max_valid_drafts = std::min(max_sched_drafts, depth);
+            e.next_mtp_drafts  = next_drafts(e.max_valid_drafts);
         }
 
         if (options_.tp_size == 2) {
@@ -1568,11 +1591,13 @@ private:
             auto& req      = *active_.at(de.request_id);
             const auto& o  = outs[b];
             req.decode_seconds += o.seconds;
+            req.ready_drafts = entries[b].next_mtp_drafts;
 
             if (o.used_mtp) {
                 req.spec_stats.backend = SpeculativeBackend::Mtp;
                 req.spec_stats.rounds += 1;
                 req.spec_stats.mtp_rounds += 1;
+                req.draft_depth.observe(o.accepted, o.offered);
                 req.spec_stats.drafted_tokens += static_cast<std::uint64_t>(o.offered);
                 req.spec_stats.accepted_tokens += static_cast<std::uint64_t>(o.accepted);
                 req.spec_stats.mtp_drafted += static_cast<std::uint64_t>(o.offered);

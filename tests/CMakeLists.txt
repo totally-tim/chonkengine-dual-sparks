@@ -19,6 +19,10 @@ if(TARGET chonkengine_cache)
   add_test(NAME radix_scheduler COMMAND test_radix_scheduler)
 endif()
 
+add_executable(test_spec_policy test_spec_policy.cpp)
+chonkengine_internal_includes(test_spec_policy)
+add_test(NAME spec_policy COMMAND test_spec_policy)
+
 if(NOT CHONKENGINE_CPU_ONLY)
   if(TARGET chonkengine_comm)
     add_executable(test_comm_cpu test_comm_cpu.cpp)
