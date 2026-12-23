@@ -8,6 +8,7 @@
 #include "cache/kv_allocator.h"
 #include "cache/radix_tree.h"
 #include "cache/scheduler.h"
+#include "comm/idle_heartbeat.h"
 #include "comm/rdma_transport.h"
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -134,7 +135,7 @@ kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& s,
 // Compact binary control channel framing for TP=2 Rank 0 -> Rank 1 lockstep!
 // -----------------------------------------------------------------------------
 enum class TpCmd : std::uint32_t {
-    Shutdown = 0,
+    Ping = 0,  // the all-zero frame IdleHeartbeat::tick sends
     CheckpointSave = 1,
     CheckpointRestore = 2,
     ClearSlot = 3,
@@ -146,6 +147,7 @@ enum class TpCmd : std::uint32_t {
     DraftAfterPrefill = 9,
     DecodeStep = 10,
     DraftAfterPrefillBatch = 11,
+    Shutdown = 12,
 };
 
 struct BinWriter {
@@ -577,6 +579,14 @@ public:
             std::lock_guard<std::mutex> lk(queue_mu_);
             queue_cv_.notify_all();
         }
+        if (options_.tp_size > 1 && options_.tp_rank > 0) {
+            // The worker blocks in recv until rank 0 answers with Shutdown or closes the socket.
+            try {
+                rt_->comm()->request_peer_stop();
+            } catch (const std::exception& e) {
+                spdlog::warn("Rank 0 did not take the stop request: {}", e.what());
+            }
+        }
         if (worker_.joinable()) worker_.join();
     }
 
@@ -664,6 +674,11 @@ public:
 
         {
             std::lock_guard<std::mutex> lk(queue_mu_);
+            // Checked again under the lock: fail_all_requests drains the queue once, on the way out.
+            if (!is_available()) {
+                throw RequestError(RequestErrorKind::Unavailable,
+                                   "engine is stopping or unavailable");
+            }
             if (pending_.size() >= options_.max_pending_requests) {
                 throw RequestError(RequestErrorKind::Overloaded,
                                    "engine pending queue is full");
@@ -932,6 +947,12 @@ private:
     // Main continuous-batching scheduler loop (Rank 0 / TP=1).
     void run_scheduler_loop() {
         while (!stopping_.load(std::memory_order_acquire)) {
+            if (options_.tp_size == 2 && peer_requested_stop()) {
+                spdlog::info("Rank 1 requested a stop");
+                stopping_.store(true, std::memory_order_release);
+                break;
+            }
+
             // 1. Drain newly submitted requests into Scheduler.
             {
                 std::unique_lock<std::mutex> lk(queue_mu_);
@@ -1036,11 +1057,26 @@ private:
             }
         }
 
+        fail_all_requests(std::make_exception_ptr(
+            RequestError(RequestErrorKind::Unavailable, "engine is shutting down")));
+
         // Cleanly notify TP=2 rank 1 to exit.
         if (options_.tp_size == 2) {
             BinWriter empty;
             send_frame(rt_->comm(), TpCmd::Shutdown, empty);
+            rt_->comm()->wait_for_worker_shutdown();
         }
+    }
+
+    // Throws when rank 1 is gone. A closed socket shows on the next poll; a silent peer (power or
+    // link loss) only through the ping timeout, and pings are only answered between commands.
+    bool peer_requested_stop() {
+        const auto now = Clock::now();
+        if (active_.empty() && now >= next_ping_) {
+            next_ping_ = now + comm::IdleHeartbeat::interval;
+            return rt_->comm()->tick_idle_heartbeat();
+        }
+        return rt_->comm()->poll_worker_stop();
     }
 
     void execute_prefill_chunk(const cache::StepPlan::PrefillChunkPlan& pf) {
@@ -1644,7 +1680,13 @@ private:
             BinReader rd{buf.data(), buf.size()};
 
             switch (cmd) {
+            case TpCmd::Ping:
+                rt_->comm()->reply_idle_heartbeat();
+                break;
+
             case TpCmd::Shutdown:
+                stopping_.store(true, std::memory_order_release);
+                rt_->comm()->acknowledge_shutdown();
                 return;
 
             case TpCmd::CheckpointSave: {
@@ -1858,6 +1900,7 @@ private:
     std::deque<std::shared_ptr<RequestState>> pending_;
     std::unordered_map<std::uint64_t, std::shared_ptr<RequestState>> active_;
     std::uint64_t next_req_id_ = 1;
+    Clock::time_point next_ping_{};
 
     mutable std::mutex stats_mu_;
     RuntimeStats stats_;

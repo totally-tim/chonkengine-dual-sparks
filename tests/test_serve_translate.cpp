@@ -1,12 +1,16 @@
-// Request translation and prompt rendering for tool_choice. tool_choice "none" must render the
+// Limits on untrusted JSON nesting, plus request translation and prompt rendering for tool_choice. tool_choice "none" must render the
 // same prompt as "auto" (so the KV prefix cache matches the earlier tool rounds) while returning
 // no tool calls.
 #include "core/model_dims.h"
+#include "serve/http_transport.h"
 #include "serve/openai_chat.h"
 #include "serve/serve_options.h"
 #include "serve/translate.h"
+#include "text/chat_template.h"
 #include "text/frontend.h"
+#include "text/json_depth.h"
 #include "text/tokenizer.h"
+#include "text/tool_call_parser.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -140,9 +144,46 @@ void test_tool_choice_none_rendering(const std::filesystem::path& tekken_path,
     REQUIRE(unparsed.content == R"([TOOL_CALLS]get_weather[ARGS]{"city": "Lyon"})");
 }
 
+std::string nested_arrays(std::size_t depth) {
+    return std::string(depth, '[') + std::string(depth, ']');
+}
+
+int body_status(const std::string& body) {
+    httplib::Request request;
+    request.body = body;
+    try {
+        (void)parse_json_body(request);
+        return 200;
+    } catch (const ApiException& e) { return e.error().status; }
+}
+
+void test_json_depth_limit() {
+    constexpr std::size_t kOverflow = 100'000; // enough to overflow the stack in dump()
+    REQUIRE(body_status(nested_arrays(text::kMaxJsonDepth)) == 200);
+    REQUIRE(body_status(nested_arrays(text::kMaxJsonDepth + 1)) == 400);
+    REQUIRE(body_status(R"({"tools":[{"function":{"parameters":)" + nested_arrays(kOverflow) + "}}]}") == 400);
+    // Brackets inside strings are text, also behind escaped quotes and backslashes.
+    REQUIRE(body_status(R"({"content":"\\\")" + std::string(kOverflow, '[') + R"("})") == 200);
+    REQUIRE(body_status(R"({"content":"\\","x":)" + nested_arrays(kOverflow) + "}") == 400);
+
+    // Arguments from the history arrive as a string; the template then keeps them verbatim.
+    const std::string deep_args = R"({"x":)" + nested_arrays(kOverflow) + "}";
+    bool rejected = false;
+    try {
+        (void)text::dump_python_json(deep_args);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    REQUIRE(rejected);
+
+    const std::string output = "[TOOL_CALLS]get_weather[ARGS]" + deep_args;
+    const auto parsed = text::parse_mistral_tool_call_output(output, 64, text::ToolCallOutputContract{});
+    REQUIRE(parsed.tool_calls.empty());
+    REQUIRE(parsed.content == output);
+}
+
 } // namespace
 
 int main() {
+    test_json_depth_limit();
     const Translated with_auto     = translate(final_round_body("auto"));
     const Translated with_none     = translate(final_round_body("none"));
     const Translated without_tools = translate(final_round_body(nullptr));

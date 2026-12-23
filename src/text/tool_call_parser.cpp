@@ -1,9 +1,12 @@
 #include "text/tool_call_parser.h"
 
+#include "text/json_depth.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cctype>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -158,6 +161,7 @@ ParsedToolCallOutput parse_mistral_tool_call_output(const std::string& text,
 
         const std::string_view raw_json = trim_ascii_ws(std::string_view(text).substr(pos, obj_end - pos));
         try {
+            if (json_exceeds_depth(raw_json)) throw std::invalid_argument("JSON nested too deeply");
             const Json parsed = Json::parse(raw_json);
             if (!parsed.is_object()) {
                 out.diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;

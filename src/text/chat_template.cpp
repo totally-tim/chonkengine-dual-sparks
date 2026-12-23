@@ -1,6 +1,7 @@
 #include "text/chat_template.h"
 
 #include "core/model_dims.h"
+#include "text/json_depth.h"
 
 #include <nlohmann/json.hpp>
 
@@ -163,6 +164,7 @@ void check_preparation_control(const PreparationControl& control, std::string_vi
 }
 
 std::string dump_python_json(std::string_view raw_json) {
+    if (json_exceeds_depth(raw_json)) throw std::invalid_argument("JSON nested too deeply");
     OrderedJson parsed = OrderedJson::parse(raw_json);
     return serialize_python_json(parsed);
 }

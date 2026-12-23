@@ -37,7 +37,7 @@ namespace chonkengine::comm {
 namespace {
 
 constexpr std::uint32_t kHandshakeMagic   = 0x51575450u; // "QWTP"
-constexpr std::uint32_t kHandshakeVersion = 4u;          // v4: packed 64-bit trailer_tag + TP=2 lockstep
+constexpr std::uint32_t kHandshakeVersion = 5u;          // v5: idle ping and acknowledged shutdown
 constexpr std::uint32_t kBarrierMagic     = 0x51574252u; // "QWBR"
 constexpr std::uint32_t kQpMaxSendWr      = 512u;
 constexpr std::uint32_t kQpMaxRecvWr      = 16u;
