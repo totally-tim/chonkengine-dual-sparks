@@ -115,8 +115,17 @@ struct Bump {
 
     F32Weight alloc_f32(std::int32_t count) { return {alloc<float>(count), count}; }
 
-    k::Bf16Weight alloc_bf16(std::int32_t n, std::int32_t col) {
-        return {alloc<__nv_bfloat16>(static_cast<std::size_t>(n) * col), n, col};
+    k::Bf16Weight alloc_bf16(std::int32_t n, std::int32_t col, bool lbf12 = false) {
+        k::Bf16Weight w{};
+        w.data = alloc<__nv_bfloat16>(static_cast<std::size_t>(n) * col);
+        w.n    = n;
+        w.k    = col;
+        if (lbf12 && (col & 31) == 0) {
+            w.lbf12_sm    = alloc<std::uint8_t>(static_cast<std::size_t>(n) * col);
+            w.lbf12_ec    = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (col >> 1));
+            w.lbf12_ebase = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (col >> 5));
+        }
+        return w;
     }
 
     DenseWeight alloc_dense(std::int32_t n, std::int32_t col, bool as_mxfp8, bool nvfp4_shadow = false) {
@@ -185,6 +194,11 @@ void upload_bf16_mat(const std::uint16_t* host, const k::Bf16Weight& dst, cudaSt
     const std::size_t bytes = static_cast<std::size_t>(dst.n) * dst.k * 2u;
     CUDA_CHECK(cudaMemcpyAsync(const_cast<__nv_bfloat16*>(dst.data), host, bytes,
                                cudaMemcpyHostToDevice, stream));
+    if (dst.has_lbf12()) {
+        k::pack_bf16_to_lbf12(dst.data, dst.n, dst.k, const_cast<std::uint8_t*>(dst.lbf12_sm),
+                              const_cast<std::uint8_t*>(dst.lbf12_ec),
+                              const_cast<std::uint8_t*>(dst.lbf12_ebase), stream);
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     stats.bytes_read += bytes;
     stats.h2d_bytes += bytes;
@@ -477,6 +491,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     };
     const bool use_nvfp4_draft  = use_mxfp8_head && env_on("CHONKENGINE_NVFP4_DRAFT_HEAD", true);
     const bool use_nvfp4_mtp    = use_mxfp8_scaled && env_on("CHONKENGINE_NVFP4_MTP_LAYER", true);
+    const bool use_lbf12        = env_on("CHONKENGINE_LBF12", true);
     const bool has_mtp          = options.load_mtp && model.contains("mtp_linear.weight");
     // Draft-head rows per rank. BPE ids are ordered by merge rank, so the low ids are the common
     // tokens. A token outside the shortlist is never drafted, but verification can still emit it.
@@ -542,11 +557,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 } else {
                     L.moe.shortcut_read_logit = bd.alloc_f32(kStreams);
                     L.moe.shortcut_norm       = bd.alloc_f32(kHidden);
-                    L.moe.gate                = bd.alloc_bf16(kExperts, kHidden);
+                    L.moe.gate                = bd.alloc_bf16(kExperts, kHidden, use_lbf12);
                     L.moe.router_biases       = bd.alloc_f32(kExperts);
-                    L.moe.down_proj           = bd.alloc_bf16(kExpertLatent, kHidden);
+                    L.moe.down_proj           = bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
                     L.moe.latent_norm         = bd.alloc_f32(kExpertLatent);
-                    L.moe.up_proj             = bd.alloc_bf16(kHidden, kExpertLatent / tp);
+                    L.moe.up_proj             = bd.alloc_bf16(kHidden, kExpertLatent / tp, use_lbf12);
                     L.moe.shared_w1           = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled);
                     L.moe.shared_w2           = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled);
                     L.moe.experts             = be.alloc_experts(kExpertInter / tp);
@@ -570,11 +585,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_.dsa.idx_k_norm_b = bd.alloc_f32(kIndexerHeadDim);
             w.mtp_.ffn_norm       = bd.alloc_f32(kHidden);
             w.mtp_.moe.shortcut_norm = bd.alloc_f32(kHidden);
-            w.mtp_.moe.gate       = bd.alloc_bf16(kExperts, kHidden);
+            w.mtp_.moe.gate       = bd.alloc_bf16(kExperts, kHidden, use_lbf12);
             w.mtp_.moe.router_biases = bd.alloc_f32(kExperts);
-            w.mtp_.moe.down_proj  = bd.alloc_bf16(kExpertLatent, kHidden);
+            w.mtp_.moe.down_proj  = bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
             w.mtp_.moe.latent_norm = bd.alloc_f32(kExpertLatent);
-            w.mtp_.moe.up_proj    = bd.alloc_bf16(kHidden, kExpertLatent / tp);
+            w.mtp_.moe.up_proj    = bd.alloc_bf16(kHidden, kExpertLatent / tp, use_lbf12);
             w.mtp_.moe.shared_w1  = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled, use_nvfp4_mtp);
             w.mtp_.moe.shared_w2  = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled, use_nvfp4_mtp);
             w.mtp_.moe.experts    = be.alloc_experts(kExpertInter / tp);

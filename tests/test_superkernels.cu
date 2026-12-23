@@ -1416,6 +1416,90 @@ void test_moe_decode_large_m(cudaStream_t stream) {
     std::cout << "[PASS] test_moe_decode_large_m (M=16,24)\n";
 }
 
+void test_lbf12_linear(cudaStream_t stream) {
+    constexpr int N = 768, K = 3072;
+    std::mt19937 rng(123);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+    std::vector<__nv_bfloat16> h_w(static_cast<std::size_t>(N) * K);
+    for (auto& v : h_w) v = f2bf(dist(rng));
+    // Inject exact +0.0, -0.0, subnormal, and tiny outlier to exercise both packed & fallback blocks!
+    h_w[0]   = __ushort_as_bfloat16(0x0000u);
+    h_w[1]   = __ushort_as_bfloat16(0x8000u);
+    h_w[33]  = __ushort_as_bfloat16(0x0003u);  // BF16 subnormal -> forces eb=255 fallback
+    h_w[65]  = f2bf(1e-7f);                    // >14 exp steps below normal -> forces eb=255 fallback
+    h_w[66]  = f2bf(1.5f);
+
+    DeviceBuffer d_w(h_w.size() * 2), d_sm(static_cast<std::size_t>(N) * K),
+        d_ec(static_cast<std::size_t>(N) * (K / 2)), d_eb(static_cast<std::size_t>(N) * (K / 32));
+    CUDA_CHECK(cudaMemcpy(d_w.p, h_w.data(), d_w.bytes, cudaMemcpyHostToDevice));
+    pack_bf16_to_lbf12(static_cast<const __nv_bfloat16*>(d_w.p), N, K,
+                       static_cast<std::uint8_t*>(d_sm.p), static_cast<std::uint8_t*>(d_ec.p),
+                       static_cast<std::uint8_t*>(d_eb.p), stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<std::uint8_t> h_eb(d_eb.bytes);
+    CUDA_CHECK(cudaMemcpy(h_eb.data(), d_eb.p, d_eb.bytes, cudaMemcpyDeviceToHost));
+    int fb_cnt = 0;
+    for (auto b : h_eb) fb_cnt += (b == 255u);
+    const double fb_pct = 100.0 * fb_cnt / static_cast<double>(h_eb.size());
+
+    Bf16Weight w_raw{static_cast<const __nv_bfloat16*>(d_w.p), N, K};
+    Bf16Weight w_lbf{static_cast<const __nv_bfloat16*>(d_w.p), N, K,
+                     static_cast<const std::uint8_t*>(d_sm.p),
+                     static_cast<const std::uint8_t*>(d_ec.p),
+                     static_cast<const std::uint8_t*>(d_eb.p)};
+
+    for (int T : {1, 2, 4, 8, 16}) {
+        std::vector<__nv_bfloat16> h_x(static_cast<std::size_t>(T) * K);
+        for (auto& v : h_x) v = f2bf(dist(rng));
+        DeviceBuffer d_x(h_x.size() * 2), d_ref(static_cast<std::size_t>(T) * N * 4),
+            d_got(static_cast<std::size_t>(T) * N * 4);
+        CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+        linear_bf16(static_cast<const __nv_bfloat16*>(d_x.p), T, w_raw,
+                    linear_store_f32(static_cast<float*>(d_ref.p)), nullptr, nullptr, 0, stream);
+        linear_bf16(static_cast<const __nv_bfloat16*>(d_x.p), T, w_lbf,
+                    linear_store_f32(static_cast<float*>(d_got.p)), nullptr, nullptr, 0, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> ref(static_cast<std::size_t>(T) * N), got(static_cast<std::size_t>(T) * N);
+        CUDA_CHECK(cudaMemcpy(ref.data(), d_ref.p, d_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got.data(), d_got.p, d_got.bytes, cudaMemcpyDeviceToHost));
+        float max_abs = 0.0f;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            max_abs = std::max(max_abs, std::fabs(ref[i] - got[i]));
+        }
+        if (max_abs != 0.0f) {
+            std::cerr << "[FAIL] test_lbf12_linear T=" << T << " max_abs=" << max_abs << "\n";
+            std::exit(1);
+        }
+    }
+    // Microbenchmark T=4 BF16 vs LBF12 GEMV
+    DeviceBuffer d_x(4 * K * 2), d_out(4 * N * 4);
+    cudaEvent_t e0, e1;
+    CUDA_CHECK(cudaEventCreate(&e0));
+    CUDA_CHECK(cudaEventCreate(&e1));
+    auto bench_us = [&](const Bf16Weight& w) {
+        for (int i = 0; i < 20; ++i)
+            linear_bf16(static_cast<const __nv_bfloat16*>(d_x.p), 4, w,
+                        linear_store_f32(static_cast<float*>(d_out.p)), nullptr, nullptr, 0, stream);
+        CUDA_CHECK(cudaEventRecord(e0, stream));
+        for (int i = 0; i < 200; ++i)
+            linear_bf16(static_cast<const __nv_bfloat16*>(d_x.p), 4, w,
+                        linear_store_f32(static_cast<float*>(d_out.p)), nullptr, nullptr, 0, stream);
+        CUDA_CHECK(cudaEventRecord(e1, stream));
+        CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+        return ms * 1000.0f / 200.0f;
+    };
+    const float us_raw = bench_us(w_raw);
+    const float us_lbf = bench_us(w_lbf);
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+    std::cout << "[PASS] test_lbf12_linear (0.0f BIT-EXACT T=1,2,4,8,16, fb=" << fb_pct
+              << "%, T=4: raw=" << us_raw << "us vs lbf12=" << us_lbf << "us, "
+              << (us_raw / us_lbf) << "x)\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1437,6 +1521,7 @@ int main(int argc, char** argv) {
         test_wide_res(stream);
         test_mxfp8_linear(stream);
         test_nvfp4_linear(stream);
+        test_lbf12_linear(stream);
         test_mxfp4_moe(stream);
         test_moe_decode_large_m(stream);
         test_gdp_parity(stream);

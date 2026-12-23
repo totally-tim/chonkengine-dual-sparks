@@ -40,6 +40,20 @@ void launch_gemv_tokens(const __nv_bfloat16* x, std::int32_t tokens, const Bf16W
     using Rows            = detail::Bf16IdentityRows;
     const int blocks      = div_up(w.n, RW * R);
     const auto output     = Traits::make(ep, w.n);
+    if (w.has_lbf12() && (w.k & 31) == 0 && ((w.k / KS) & 31) == 0) {
+        if (tokens == Tokens) {
+            CUDA_CHECK(pdl_launch(
+                detail::lbf12_gemv_kernel<Tokens, R, RW, KS, typename Traits::Output, true>,
+                dim3(blocks), dim3(RW * KS * 32), 0, stream, x, w.data, w.lbf12_sm, w.lbf12_ec,
+                w.lbf12_ebase, w.n, w.k, Tokens, output));
+        } else {
+            CUDA_CHECK(pdl_launch(
+                detail::lbf12_gemv_kernel<Tokens, R, RW, KS, typename Traits::Output, false>,
+                dim3(blocks), dim3(RW * KS * 32), 0, stream, x, w.data, w.lbf12_sm, w.lbf12_ec,
+                w.lbf12_ebase, w.n, w.k, tokens, output));
+        }
+        return;
+    }
     if (tokens == Tokens) {
         CUDA_CHECK(pdl_launch(
             detail::bf16_gemv_kernel<Tokens, R, RW, KS, typename Traits::Output, Rows, false, true>,

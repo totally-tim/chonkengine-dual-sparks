@@ -242,4 +242,70 @@ void quantize_bf16_to_nvfp4_auto(const __nv_bfloat16* src, std::int32_t n, std::
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ __launch_bounds__(256) void pack_bf16_to_lbf12_kernel(
+    const __nv_bfloat16* __restrict__ src, std::int32_t n, std::int32_t k,
+    std::uint8_t* __restrict__ sm_out, std::uint8_t* __restrict__ ec_out,
+    std::uint8_t* __restrict__ ebase_out) {
+    const std::int64_t blk   = static_cast<std::int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    const std::int64_t total = static_cast<std::int64_t>(n) * (k >> 5);
+    if (blk >= total) return;
+
+    const std::uint16_t* row_u =
+        reinterpret_cast<const std::uint16_t*>(src) + (blk << 5);
+    std::uint32_t e_max = 0u;
+    std::uint32_t e_min = 255u;
+    bool has_nonzero    = false;
+    bool fallback       = false;
+    std::uint16_t u[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        u[i] = row_u[i];
+        const std::uint32_t e = (u[i] >> 7) & 0xFFu;
+        const std::uint32_t m = u[i] & 0x7Fu;
+        if (e == 0u) {
+            if (m != 0u) fallback = true;  // subnormal -> raw BF16 fallback for 0-ULP parity
+        } else if (e == 255u) {
+            fallback = true;  // Inf / NaN -> raw BF16 fallback
+        } else {
+            has_nonzero = true;
+            if (e > e_max) e_max = e;
+            if (e < e_min) e_min = e;
+        }
+    }
+    if (!fallback && has_nonzero && (e_max - e_min) > 14u) fallback = true;
+
+    if (fallback) {
+        ebase_out[blk] = 255u;
+        return;
+    }
+
+    const std::uint32_t eb = has_nonzero ? e_max : 0u;
+    ebase_out[blk]         = static_cast<std::uint8_t>(eb);
+    std::uint8_t* sm_dst   = sm_out + (blk << 5);
+    std::uint8_t* ec_dst   = ec_out + (blk << 4);
+#pragma unroll
+    for (int i = 0; i < 32; i += 2) {
+        const std::uint16_t u0 = u[i];
+        const std::uint16_t u1 = u[i + 1];
+        const std::uint32_t e0 = (u0 >> 7) & 0xFFu;
+        const std::uint32_t e1 = (u1 >> 7) & 0xFFu;
+        sm_dst[i]              = static_cast<std::uint8_t>(((u0 >> 8) & 0x80u) | (u0 & 0x7Fu));
+        sm_dst[i + 1]          = static_cast<std::uint8_t>(((u1 >> 8) & 0x80u) | (u1 & 0x7Fu));
+        const std::uint32_t d0 = (e0 == 0u) ? 15u : (eb - e0);
+        const std::uint32_t d1 = (e1 == 0u) ? 15u : (eb - e1);
+        ec_dst[i >> 1]         = static_cast<std::uint8_t>((d0 & 0xFu) | ((d1 & 0xFu) << 4));
+    }
+}
+
+void pack_bf16_to_lbf12(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                        std::uint8_t* sm_out, std::uint8_t* ec_out, std::uint8_t* ebase_out,
+                        cudaStream_t stream) {
+    if (n <= 0 || k <= 0) return;
+    if ((k & 31) != 0) throw std::invalid_argument("pack_bf16_to_lbf12: k % 32 != 0");
+    const std::int64_t total_blocks = static_cast<std::int64_t>(n) * (k >> 5);
+    const auto grid = static_cast<unsigned int>((total_blocks + 255) / 256);
+    pack_bf16_to_lbf12_kernel<<<grid, 256, 0, stream>>>(src, n, k, sm_out, ec_out, ebase_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace chonkengine::kernels
