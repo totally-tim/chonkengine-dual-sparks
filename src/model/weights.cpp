@@ -478,6 +478,14 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     const bool use_nvfp4_draft  = use_mxfp8_head && env_on("CHONKENGINE_NVFP4_DRAFT_HEAD", true);
     const bool use_nvfp4_mtp    = use_mxfp8_scaled && env_on("CHONKENGINE_NVFP4_MTP_LAYER", true);
     const bool has_mtp          = options.load_mtp && model.contains("mtp_linear.weight");
+    // Draft-head rows per rank. BPE ids are ordered by merge rank, so the low ids are the common
+    // tokens. A token outside the shortlist is never drafted, but verification can still emit it.
+    const std::int32_t mtp_vocab_local = [&]() -> std::int32_t {
+        const char* v          = std::getenv("CHONKENGINE_MTP_SHORTLIST");
+        const std::int32_t req = (v && *v) ? std::atoi(v) : 65536;
+        const std::int32_t rows = req / (tp * 128) * 128;
+        return (has_mtp && rows > 0 && rows < kVocab / tp) ? rows : kVocab / tp;
+    }();
 
     ModelWeights w;
     w.tp_size_ = tp;
@@ -488,7 +496,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         w.readout_logit_ = bd.alloc_f32(kStreams);
         w.final_norm_    = bd.alloc_f32(kHidden);
         w.lm_head_       = bd.alloc_dense(kVocab / tp, kHidden, use_mxfp8_head);
-        if (has_mtp && use_nvfp4_draft) w.mtp_lm_head_.nvfp4 = bd.alloc_nvfp4(kVocab / tp, kHidden);
+        w.mtp_vocab_local_ = mtp_vocab_local;
+        if (mtp_vocab_local < kVocab / tp) {
+            w.mtp_lm_head_ = bd.alloc_dense(mtp_vocab_local, kHidden, use_mxfp8_head, use_nvfp4_draft);
+        } else if (has_mtp && use_nvfp4_draft) {
+            w.mtp_lm_head_.nvfp4 = bd.alloc_nvfp4(kVocab / tp, kHidden);
+        }
 
         for (int b = 0; b < kLayers; ++b) {
             BlockWeights& L = w.layers_[static_cast<std::size_t>(b)];
@@ -612,7 +625,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         stg.ensure(static_cast<std::size_t>(v_local) * kHidden);
         read_bf16_slice(model, "output.weight", r * v_local, v_local, 0, kHidden, stg.host_bf16.data());
         upload_dense_mat(stg.host_bf16.data(), nullptr, w.lm_head_, stg, stream, w.stats_);
-        if (w.mtp_lm_head_.is_nvfp4()) {
+        if (w.mtp_lm_head_.valid()) {
+            read_bf16_slice(model, "output.weight", r * mtp_vocab_local, mtp_vocab_local, 0, kHidden,
+                            stg.host_bf16.data());
+            upload_dense_mat(stg.host_bf16.data(), nullptr, w.mtp_lm_head_, stg, stream, w.stats_);
+        } else if (w.mtp_lm_head_.is_nvfp4()) {
             const auto& q = w.mtp_lm_head_.nvfp4;
             k::quantize_bf16_to_nvfp4_auto(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), q.n, q.k,
                                            const_cast<std::uint8_t*>(q.codes),

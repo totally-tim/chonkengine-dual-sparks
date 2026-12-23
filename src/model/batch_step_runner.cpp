@@ -199,7 +199,7 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
     auto& ws              = rt_.ws();
     auto& st              = rt_.state();
     auto& fwd             = rt_.forward();
-    const int32_t v_local = kVocab / rt_.tp_size();
+    const int32_t v_local = rt_.weights().mtp_vocab_local();
     const int32_t v_off   = rt_.tp_rank() * v_local;
 
     step_mtp_prep(mtp_in_mapped_, mtp_in_dev_, slot_token_counts_dev_, st.block_tables_dev(),
@@ -349,7 +349,7 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, in
     auto& st                = rt_.state();
     auto& fwd               = rt_.forward();
     const int32_t max_pages = st.max_pages_per_seq();
-    const int32_t v_local   = kVocab / rt_.tp_size();
+    const int32_t v_local   = rt_.weights().mtp_vocab_local();
     const int32_t v_off     = rt_.tp_rank() * v_local;
     const k::LocalTopKEntry* peer = (rt_.tp_size() == 2) ? mtp_peer_topk_dev_ : nullptr;
 

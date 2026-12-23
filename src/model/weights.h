@@ -153,6 +153,8 @@ public:
     [[nodiscard]] const DenseWeight& lm_head() const noexcept { return lm_head_; }
     // Draft-only head. Without a valid() base it falls back to lm_head() for wide batches.
     [[nodiscard]] const DenseWeight& mtp_lm_head() const noexcept { return mtp_lm_head_; }
+    // Draft-head rows on this rank, covering token ids [rank * n, (rank + 1) * n).
+    [[nodiscard]] std::int32_t mtp_vocab_local() const noexcept { return mtp_vocab_local_; }
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
     [[nodiscard]] const EmbeddingTable& embedding() const noexcept { return embedding_; }
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.loaded; }
@@ -177,6 +179,7 @@ private:
     F32Weight final_norm_;
     DenseWeight lm_head_;
     DenseWeight mtp_lm_head_{};
+    std::int32_t mtp_vocab_local_ = 0;
     MtpWeights mtp_;
     EmbeddingTable embedding_;
     int tp_size_ = 1;
