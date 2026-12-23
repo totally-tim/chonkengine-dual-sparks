@@ -126,4 +126,20 @@ void quantize_bf16_to_mxfp8_auto(const __nv_bfloat16* src, std::int32_t n, std::
                                  std::uint8_t* codes_out, std::uint8_t* scales_out,
                                  cudaStream_t stream);
 
+
+struct Nvfp4Weight {
+    const std::uint8_t* codes  = nullptr;  // [n][k/2] packed E2M1x2 (low nibble = even col)
+    const std::uint8_t* scales = nullptr;  // [n][k/16] FP8 E4M3FN block-16 scales
+    const float* row_scales    = nullptr;  // [n] FP32 per-row global scale
+    std::int32_t n             = 0;
+    std::int32_t k             = 0;
+};
+
+void linear_nvfp4(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight& weight,
+                  const LinearEpilogueParams& epilogue, cudaStream_t stream);
+
+void quantize_bf16_to_nvfp4_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                                 std::uint8_t* codes_out, std::uint8_t* scales_out,
+                                 float* row_scales_out, cudaStream_t stream);
+
 }  // namespace chonkengine::kernels

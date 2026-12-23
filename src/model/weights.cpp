@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -118,7 +119,7 @@ struct Bump {
         return {alloc<__nv_bfloat16>(static_cast<std::size_t>(n) * col), n, col};
     }
 
-    DenseWeight alloc_dense(std::int32_t n, std::int32_t col, bool as_mxfp8) {
+    DenseWeight alloc_dense(std::int32_t n, std::int32_t col, bool as_mxfp8, bool nvfp4_shadow = false) {
         DenseWeight w;
         w.n = n;
         w.k = col;
@@ -130,6 +131,17 @@ struct Bump {
         } else {
             w.bf16 = alloc_bf16(n, col);
         }
+        if (nvfp4_shadow && as_mxfp8) w.nvfp4 = alloc_nvfp4(n, col);
+        return w;
+    }
+
+    k::Nvfp4Weight alloc_nvfp4(std::int32_t n, std::int32_t k) {
+        k::Nvfp4Weight w{};
+        w.codes      = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 1));
+        w.scales     = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 4));
+        w.row_scales = alloc<float>(static_cast<std::size_t>(n));
+        w.n          = n;
+        w.k          = k;
         return w;
     }
 
@@ -205,6 +217,13 @@ void upload_dense_mat(const std::uint16_t* host_bf16, const float* host_qscale,
             static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), dst.n, dst.k,
             const_cast<std::uint8_t*>(dst.mxfp8.codes),
             const_cast<std::uint8_t*>(dst.mxfp8.scales), stream);
+    }
+    if (dst.is_nvfp4()) {
+        k::quantize_bf16_to_nvfp4_auto(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p),
+                                       dst.nvfp4.n, dst.nvfp4.k,
+                                       const_cast<std::uint8_t*>(dst.nvfp4.codes),
+                                       const_cast<std::uint8_t*>(dst.nvfp4.scales),
+                                       const_cast<float*>(dst.nvfp4.row_scales), stream);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
@@ -452,6 +471,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     const bool use_mxfp8_scaled = !options.dense_bf16;
     const bool use_mxfp8_gdp    = !options.dense_bf16 && options.fp8_gdp;
     const bool use_mxfp8_head   = !options.dense_bf16 && options.fp8_lm_head;
+    const auto env_on = [](const char* k, bool def) {
+        const char* v = std::getenv(k);
+        return (v && *v) ? (v[0] == '1') : def;
+    };
+    const bool use_nvfp4_draft  = use_mxfp8_head && env_on("CHONKENGINE_NVFP4_DRAFT_HEAD", true);
+    const bool use_nvfp4_mtp    = use_mxfp8_scaled && env_on("CHONKENGINE_NVFP4_MTP_LAYER", true);
     const bool has_mtp          = options.load_mtp && model.contains("mtp_linear.weight");
 
     ModelWeights w;
@@ -463,6 +488,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         w.readout_logit_ = bd.alloc_f32(kStreams);
         w.final_norm_    = bd.alloc_f32(kHidden);
         w.lm_head_       = bd.alloc_dense(kVocab / tp, kHidden, use_mxfp8_head);
+        if (has_mtp && use_nvfp4_draft) w.mtp_lm_head_.nvfp4 = bd.alloc_nvfp4(kVocab / tp, kHidden);
 
         for (int b = 0; b < kLayers; ++b) {
             BlockWeights& L = w.layers_[static_cast<std::size_t>(b)];
@@ -519,13 +545,13 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_.loaded         = true;
             w.mtp_.norm_e         = bd.alloc_f32(kHidden);
             w.mtp_.norm_h         = bd.alloc_f32(kHidden);
-            w.mtp_.mtp_linear     = bd.alloc_dense(kHidden, (2 * kHidden) / tp, use_mxfp8_scaled);
+            w.mtp_.mtp_linear     = bd.alloc_dense(kHidden, (2 * kHidden) / tp, use_mxfp8_scaled, use_nvfp4_mtp);
             w.mtp_.attn_norm      = bd.alloc_f32(kHidden);
-            w.mtp_.dsa.qkv        = bd.alloc_dense(kDsaAttnOut / tp + 2 * kDsaKvDim, kHidden, use_mxfp8_scaled);
-            w.mtp_.dsa.wo         = bd.alloc_dense(kHidden, kDsaAttnOut / tp, use_mxfp8_scaled);
+            w.mtp_.dsa.qkv        = bd.alloc_dense(kDsaAttnOut / tp + 2 * kDsaKvDim, kHidden, use_mxfp8_scaled, use_nvfp4_mtp);
+            w.mtp_.dsa.wo         = bd.alloc_dense(kHidden, kDsaAttnOut / tp, use_mxfp8_scaled, use_nvfp4_mtp);
             w.mtp_.dsa.idx_q_norm_w = bd.alloc_f32(kHidden);
             w.mtp_.dsa.idx_q_norm_b = bd.alloc_f32(kHidden);
-            w.mtp_.dsa.idx_wq_b   = bd.alloc_dense(kIndexerQRows, kHidden, use_mxfp8_scaled);
+            w.mtp_.dsa.idx_wq_b   = bd.alloc_dense(kIndexerQRows, kHidden, use_mxfp8_scaled, use_nvfp4_mtp);
             w.mtp_.dsa.idx_kw     = bd.alloc_bf16(kIndexerKwRows, kHidden);
             w.mtp_.dsa.idx_k_norm_w = bd.alloc_f32(kIndexerHeadDim);
             w.mtp_.dsa.idx_k_norm_b = bd.alloc_f32(kIndexerHeadDim);
@@ -536,8 +562,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_.moe.down_proj  = bd.alloc_bf16(kExpertLatent, kHidden);
             w.mtp_.moe.latent_norm = bd.alloc_f32(kExpertLatent);
             w.mtp_.moe.up_proj    = bd.alloc_bf16(kHidden, kExpertLatent / tp);
-            w.mtp_.moe.shared_w1  = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled);
-            w.mtp_.moe.shared_w2  = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled);
+            w.mtp_.moe.shared_w1  = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled, use_nvfp4_mtp);
+            w.mtp_.moe.shared_w2  = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled, use_nvfp4_mtp);
             w.mtp_.moe.experts    = be.alloc_experts(kExpertInter / tp);
             w.mtp_.final_norm     = bd.alloc_f32(kHidden);
         }
@@ -586,6 +612,14 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         stg.ensure(static_cast<std::size_t>(v_local) * kHidden);
         read_bf16_slice(model, "output.weight", r * v_local, v_local, 0, kHidden, stg.host_bf16.data());
         upload_dense_mat(stg.host_bf16.data(), nullptr, w.lm_head_, stg, stream, w.stats_);
+        if (w.mtp_lm_head_.is_nvfp4()) {
+            const auto& q = w.mtp_lm_head_.nvfp4;
+            k::quantize_bf16_to_nvfp4_auto(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), q.n, q.k,
+                                           const_cast<std::uint8_t*>(q.codes),
+                                           const_cast<std::uint8_t*>(q.scales),
+                                           const_cast<float*>(q.row_scales), stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
     }
 
     // All 40 decoder blocks.

@@ -90,6 +90,121 @@ __global__ __launch_bounds__(256) void quantize_auto_mxfp8_kernel(
     }
 }
 
+
+// 1 CTA (256 threads = 8 warps) per row: computes exact per-row FP32 global scale + block-16 FP8 E4M3 scales + E2M1 codes.
+__global__ __launch_bounds__(256) void quantize_auto_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ src, std::int32_t n, std::int32_t k,
+    std::uint8_t* __restrict__ codes_out, std::uint8_t* __restrict__ scales_out,
+    float* __restrict__ row_scales_out) {
+    const std::int32_t row = static_cast<std::int32_t>(blockIdx.x);
+    if (row >= n) return;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const __nv_bfloat16* row_ptr = src + static_cast<std::int64_t>(row) * k;
+
+    // Pass 1: exact row absmax across all K elements (vectorized uint4 = 8 BF16/load).
+    float rmax = 0.0f;
+    for (std::int32_t c = tid * 8; c < k; c += 256 * 8) {
+        const uint4 raw             = *reinterpret_cast<const uint4*>(row_ptr + c);
+        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __bfloat1622float2(pairs[i]);
+            rmax           = fmaxf(rmax, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, off));
+    }
+    __shared__ float s_wmax[8];
+    if (lane == 0) s_wmax[warp] = rmax;
+    __syncthreads();
+    if (tid == 0) {
+        float gmax = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) gmax = fmaxf(gmax, s_wmax[w]);
+        // Scale factor so max block scale (blk_amax / 6) / row_scale <= 448.0 (full E4M3 range!)
+        const float rscale = (gmax > 0.0f) ? (gmax / (448.0f * 6.0f)) : 1.0f;
+        s_wmax[0]           = rscale;
+        row_scales_out[row] = rscale;
+    }
+    __syncthreads();
+    const float row_scale = s_wmax[0];
+    const float inv_rscale = 1.0f / row_scale;
+
+    // Pass 2: block-16 quantization (2 adjacent threads = 1 block of 16 elements, 8 BF16 each).
+    const std::int32_t blocks_per_row = k >> 4;
+    const int sub                     = tid & 1;
+    std::uint8_t* row_codes           = codes_out + static_cast<std::int64_t>(row) * (k >> 1);
+    std::uint8_t* row_scales          = scales_out + static_cast<std::int64_t>(row) * blocks_per_row;
+
+    for (std::int32_t blk = (tid >> 1); blk < blocks_per_row; blk += 128) {
+        const std::int32_t c        = blk * 16 + sub * 8;
+        const uint4 raw             = *reinterpret_cast<const uint4*>(row_ptr + c);
+        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+
+        float vals[8];
+        float bmax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f  = __bfloat1622float2(pairs[i]);
+            vals[2 * i]     = f.x;
+            vals[2 * i + 1] = f.y;
+            bmax            = fmaxf(bmax, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
+
+        // MSE-optimal per-block-16 scale clipping (evaluates 7 shrink factors across the 16-elem block).
+        static constexpr float kAlphas[7] = {1.00f, 0.95f, 0.90f, 0.85f, 0.80f, 0.75f, 0.70f};
+        static constexpr float kE2M1Lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        std::uint8_t best_s8 = 0u;
+        float best_eff       = 0.0f;
+        float best_mse       = 1e30f;
+        if (bmax > 0.0f) {
+#pragma unroll
+            for (int ai = 0; ai < 7; ++ai) {
+                const float s_raw     = fminf((bmax * kAlphas[ai] * (1.0f / 6.0f)) * inv_rscale, 448.0f);
+                const std::uint8_t s8 = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(s_raw, __NV_SATFINITE, __NV_E4M3));
+                const std::uint32_t f2 = mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(s8));
+                const float s_dec      = __half22float2(*reinterpret_cast<const __half2*>(&f2)).x;
+                const float eff        = s_dec * row_scale;
+                const float inv_e      = (eff > 0.0f) ? (1.0f / eff) : 0.0f;
+                float mse = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const std::uint8_t nib = mx::f32_to_e2m1_nibble(vals[i] * inv_e);
+                    const float qv         = ((nib & 8u) ? -kE2M1Lut[nib & 7u] : kE2M1Lut[nib & 7u]) * eff;
+                    const float d          = vals[i] - qv;
+                    mse                    = fmaf(d, d, mse);
+                }
+                mse += __shfl_xor_sync(0xffffffffu, mse, 1);
+                if (mse < best_mse) {
+                    best_mse = mse;
+                    best_s8  = s8;
+                    best_eff = eff;
+                }
+            }
+        }
+        const std::uint8_t s8 = best_s8;
+        const float inv_eff   = (best_eff > 0.0f) ? (1.0f / best_eff) : 0.0f;
+
+        std::uint8_t packed4[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const std::uint8_t lo = mx::f32_to_e2m1_nibble(vals[2 * i] * inv_eff);
+            const std::uint8_t hi = mx::f32_to_e2m1_nibble(vals[2 * i + 1] * inv_eff);
+            packed4[i]            = static_cast<std::uint8_t>(lo | (hi << 4));
+        }
+        *reinterpret_cast<std::uint32_t*>(row_codes + (c >> 1)) =
+            *reinterpret_cast<const std::uint32_t*>(packed4);
+        if (sub == 0) {
+            row_scales[blk] = s8;
+        }
+    }
+}
+
 }  // namespace
 
 void quantize_bf16_with_qscale_to_mxfp8(const __nv_bfloat16* src, const float* qscale_f32,
@@ -113,6 +228,17 @@ void quantize_bf16_to_mxfp8_auto(const __nv_bfloat16* src, std::int32_t n, std::
     constexpr int kBlocksPerCta     = 256 / 4;
     const auto grid = static_cast<unsigned int>((total_blocks + kBlocksPerCta - 1) / kBlocksPerCta);
     quantize_auto_mxfp8_kernel<<<grid, 256, 0, stream>>>(src, n, k, codes_out, scales_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+
+void quantize_bf16_to_nvfp4_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                                 std::uint8_t* codes_out, std::uint8_t* scales_out,
+                                 float* row_scales_out, cudaStream_t stream) {
+    if (n <= 0 || k <= 0) return;
+    if ((k & 31) != 0) throw std::invalid_argument("quantize_bf16_to_nvfp4_auto: k % 32 != 0");
+    quantize_auto_nvfp4_kernel<<<static_cast<unsigned int>(n), 256, 0, stream>>>(
+        src, n, k, codes_out, scales_out, row_scales_out);
     CUDA_CHECK(cudaGetLastError());
 }
 

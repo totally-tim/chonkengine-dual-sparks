@@ -30,7 +30,10 @@ struct DenseWeight {
     std::int32_t n = 0;
     std::int32_t k = 0;
 
+    // 4-bit copy for draft-only weights (MTP layer and draft head). It never feeds a verified logit.
+    kernels::Nvfp4Weight nvfp4{};
     [[nodiscard]] bool is_mxfp8() const noexcept { return mxfp8.codes != nullptr; }
+    [[nodiscard]] bool is_nvfp4() const noexcept { return nvfp4.codes != nullptr; }
     [[nodiscard]] bool valid() const noexcept { return mxfp8.codes != nullptr || bf16.data != nullptr; }
 };
 
@@ -148,6 +151,8 @@ public:
     [[nodiscard]] const F32Weight& readout_logit() const noexcept { return readout_logit_; }
     [[nodiscard]] const F32Weight& final_norm() const noexcept { return final_norm_; }
     [[nodiscard]] const DenseWeight& lm_head() const noexcept { return lm_head_; }
+    // Draft-only head. Without a valid() base it falls back to lm_head() for wide batches.
+    [[nodiscard]] const DenseWeight& mtp_lm_head() const noexcept { return mtp_lm_head_; }
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
     [[nodiscard]] const EmbeddingTable& embedding() const noexcept { return embedding_; }
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.loaded; }
@@ -171,6 +176,7 @@ private:
     F32Weight readout_logit_;
     F32Weight final_norm_;
     DenseWeight lm_head_;
+    DenseWeight mtp_lm_head_{};
     MtpWeights mtp_;
     EmbeddingTable embedding_;
     int tp_size_ = 1;

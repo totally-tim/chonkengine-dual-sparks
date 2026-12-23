@@ -87,6 +87,7 @@ public:
     // Project `rows` BF16 hidden vectors [rows][3072] through lm_head -> FP32 logits [rows][V/tp].
     void lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits, cudaStream_t s,
                  const kernels::HeadTiles* tiles = nullptr);
+    void mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits, cudaStream_t s);
 
     // Run one built-in MTP step (mtp_layers.0):
     //   tokens [T] + prev_hidden [T][3072] at `positions` -> post-mtp_norm hidden in ws.mtp_hid.
