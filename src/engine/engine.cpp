@@ -551,6 +551,8 @@ public:
         rt_     = std::make_unique<model::ModelRuntime>(ropt, autosize_pools);
         runner_ = std::make_unique<model::BatchStepRunner>(*rt_, options_.use_cuda_graph);
         runner_->warmup_graphs();
+        // Rank 0 starts to time heartbeat replies as soon as its loop runs.
+        if (rt_->comm() != nullptr) rt_->comm()->barrier();
         std::size_t free = 0, total = 0;
         query_free_device_bytes(free, total);
         const auto reserve = engine::pool_headroom(total);
@@ -602,6 +604,7 @@ public:
                 failed_.store(true, std::memory_order_release);
                 fail_all_requests(std::current_exception());
             }
+            worker_done_.store(true, std::memory_order_release);
         });
     }
 
@@ -619,11 +622,18 @@ public:
         }
         if (options_.tp_size > 1 && options_.tp_rank > 0) {
             // The worker blocks in recv until rank 0 answers with Shutdown or closes the socket.
+            // Cut the connection when rank 0 does neither.
+            auto deadline = Clock::now() + comm::IdleHeartbeat::timeout;
             try {
                 rt_->comm()->request_peer_stop();
             } catch (const std::exception& e) {
                 spdlog::warn("Rank 0 did not take the stop request: {}", e.what());
+                deadline = Clock::now();
             }
+            while (!worker_done_.load(std::memory_order_acquire) && Clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (!worker_done_.load(std::memory_order_acquire)) rt_->comm()->abort_control();
         }
         if (worker_.joinable()) worker_.join();
     }
@@ -1934,6 +1944,7 @@ private:
 
     std::atomic<bool> stopping_{false};
     std::atomic<bool> failed_{false};
+    std::atomic<bool> worker_done_{false};
     std::thread worker_;
 };
 

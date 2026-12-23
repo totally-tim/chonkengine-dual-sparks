@@ -775,13 +775,13 @@ private:
                     throw std::invalid_argument("JSON schema properties must be an object");
                 for (const auto& [name, prop] : val.items()) {
                     if (prev.contains(name)) {
-                        prev[name] = combine(prev[name], prop);
+                        combine_into(prev[name], prop);
                     } else {
                         prev[name] = prop;
                     }
                 }
             } else if (key == "additionalProperties" || key == "items") {
-                prev = combine(prev, val);
+                combine_into(prev, val);
             } else if (key == "minimum" || key == "exclusiveMinimum" ||
                        key == "maximum" || key == "exclusiveMaximum") {
                 const auto cmp = CompiledSchema::NumberRange::compare(val, prev, key.c_str());
@@ -818,10 +818,22 @@ private:
         seen.insert(&schema);
     }
 
-    static OrderedJson combine(const OrderedJson& a, const OrderedJson& b) {
-        if (a.is_boolean()) return a.get<bool>() ? b : a;
-        if (b.is_boolean()) return b.get<bool>() ? a : b;
-        return OrderedJson{{"allOf", OrderedJson::array({a, b})}};
+    // Extends one flat allOf. Wrapping the previous result each time nests two levels per branch, and
+    // a shallow schema with thousands of branches then overflows the stack.
+    static void combine_into(OrderedJson& a, const OrderedJson& b) {
+        if (a.is_boolean()) {
+            if (a.get<bool>()) a = b;
+        } else if (b.is_boolean()) {
+            if (!b.get<bool>()) a = b;
+        } else if (a.is_object() && a.size() == 1 && a.contains("allOf") && a.at("allOf").is_array()) {
+            a.at("allOf").push_back(b);
+        } else {
+            OrderedJson branches = OrderedJson::array();
+            branches.push_back(std::move(a));
+            branches.push_back(b);
+            a = OrderedJson::object();
+            a["allOf"] = std::move(branches);
+        }
     }
 
     static bool is_constraint(std::string_view key) {
