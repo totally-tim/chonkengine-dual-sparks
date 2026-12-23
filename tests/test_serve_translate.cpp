@@ -9,6 +9,7 @@
 #include "text/chat_template.h"
 #include "text/frontend.h"
 #include "text/json_depth.h"
+#include "text/structured_output.h"
 #include "text/tokenizer.h"
 #include "text/tool_call_parser.h"
 
@@ -165,6 +166,14 @@ void test_json_depth_limit() {
     // Brackets inside strings are text, also behind escaped quotes and backslashes.
     REQUIRE(body_status(R"({"content":"\\\")" + std::string(kOverflow, '[') + R"("})") == 200);
     REQUIRE(body_status(R"({"content":"\\","x":)" + nested_arrays(kOverflow) + "}") == 400);
+
+    // Merging repeated constraints must not build a deep schema from a shallow one.
+    std::string branches = "{}";
+    for (int i = 1; i < 20'000; ++i) branches += R"(,{"items":{},"properties":{"p":{}}})";
+    ResponseFormat format;
+    format.type        = ResponseFormatType::JsonSchema;
+    format.schema_json = R"({"type":"object","allOf":[)" + branches + "]}";
+    text::CompiledSchema::validate_response_format(format);
 
     // Arguments from the history arrive as a string; the template then keeps them verbatim.
     const std::string deep_args = R"({"x":)" + nested_arrays(kOverflow) + "}";
