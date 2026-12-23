@@ -18,6 +18,8 @@
 #include "text/output_session.h"
 #include "text/tokenizer.h"
 
+#include "decode_score.h"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -48,6 +50,7 @@ int main(int argc, char** argv) {
     int max_ctx             = 8192;
     std::string eval_logits_path;
     std::string ref_logits_path;
+    score::Options score_opt;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -74,6 +77,23 @@ int main(int argc, char** argv) {
         else if (a == "--kv-bf16") bf16_kv = true;
         else if (a == "--eval-logits") eval_logits_path = next();
         else if (a == "--ref-logits") ref_logits_path = next();
+        else if (a == "--score-text") score_opt.texts.push_back(next());
+        else if (a == "--score-out") score_opt.out = next();
+        else if (a == "--score-prefill") score_opt.prefill = std::stoi(next());
+        else if (a == "--score-tokens") score_opt.max_tokens = std::stoi(next());
+        else if (a == "--score-widths") {
+            score_opt.widths.clear();
+            for (const auto& w : score::split_commas(next())) score_opt.widths.push_back(std::stoi(w));
+        }
+        else if (a == "--score-require") score_opt.require = score::split_commas(next());
+        else if (a == "--perturb") score_opt.perturb = next();
+        else throw std::invalid_argument("unknown argument " + a);
+        score_opt.command += (score_opt.command.empty() ? "" : " ") + a;
+        if (a != argv[i]) score_opt.command += std::string(" ") + argv[i];
+    }
+    if (score_opt.texts.empty() && (!score_opt.out.empty() || !score_opt.perturb.empty() ||
+                                    !score_opt.require.empty())) {
+        throw std::invalid_argument("--score-out, --score-require and --perturb need --score-text");
     }
 
     if (model_dir.empty()) {
@@ -156,6 +176,12 @@ int main(int argc, char** argv) {
     fctx.tp_size = tp_size;
     fctx.tp_rank = tp_rank;
     model::Forward fwd(fctx);
+
+    if (!score_opt.texts.empty()) {
+        const int rc = score::run(score_opt, weights, state, ws_buf.get(), fwd, frontend, stream);
+        CUDA_CHECK(cudaStreamDestroy(stream));
+        return rc;
+    }
 
     if (!eval_logits_path.empty() || !ref_logits_path.empty()) {
         // Teacher-forced exact logit fidelity, perplexity, KL divergence, and K=20 vs min_p=0.005 tail audit!

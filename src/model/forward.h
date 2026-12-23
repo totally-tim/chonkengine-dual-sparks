@@ -71,6 +71,19 @@ struct ForwardContext {
     cudaStream_t aux_stream              = nullptr;
 };
 
+// Kernel families the trunk dispatched to, counted at the dispatch site (host side, once per launch).
+struct PathCounts {
+    std::uint64_t dense_nvfp4 = 0;
+    std::uint64_t dense_q6    = 0;
+    std::uint64_t dense_mxfp8 = 0;
+    std::uint64_t dense_bf16  = 0;
+    std::uint64_t head_q2     = 0;
+    std::uint64_t moe_decode  = 0;
+    std::uint64_t moe_prefill = 0;
+    std::uint64_t dsa_sparse  = 0;
+    std::uint64_t dsa_dense   = 0;
+};
+
 class Forward {
 public:
     Forward() = default;
@@ -101,6 +114,8 @@ public:
                       const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
                       cudaStream_t s, bool cache_only = false, bool last_row_only = false);
 
+    [[nodiscard]] const PathCounts& path_counts() const noexcept { return paths_; }
+
 private:
     std::uint32_t pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept;
     void dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
@@ -126,6 +141,7 @@ private:
                         __nv_bfloat16* defer_ar_dst = nullptr);
 
     ForwardContext ctx_{};
+    PathCounts paths_{};
     cudaEvent_t fork_ev_           = nullptr;
     cudaEvent_t join_ev_           = nullptr;
     std::uint32_t large_ar_toggle_ = 0;
