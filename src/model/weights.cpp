@@ -506,6 +506,31 @@ void load_moe_weights(const SafetensorsModel& sf, const std::string& prefix, boo
 
 }  // namespace
 
+WeightSwitches WeightSwitches::from_env() {
+    const auto value = [](const char* name, std::int32_t fallback) {
+        const char* v = std::getenv(name);
+        return (v && *v) ? static_cast<std::int32_t>(std::atoi(v)) : fallback;
+    };
+    const auto on = [&](const char* name) { return static_cast<std::int32_t>(value(name, 1) != 0); };
+    return {.nvfp4_draft_head = on("CHONKENGINE_NVFP4_DRAFT_HEAD"),
+            .nvfp4_mtp_layer  = on("CHONKENGINE_NVFP4_MTP_LAYER"),
+            .mtp_shortlist    = std::max(0, value("CHONKENGINE_MTP_SHORTLIST", 65536)),
+            .lbf12            = on("CHONKENGINE_LBF12"),
+            .sparse_w2        = on("CHONKENGINE_SPARSE_W2"),
+            .w1_scale_s2      = on("CHONKENGINE_W1_SCALE_S2"),
+            .w2_scale_s2      = on("CHONKENGINE_W2_SCALE_S2")};
+}
+
+std::string WeightSwitches::describe() const {
+    const auto item = [](const char* name, std::int32_t v) {
+        return std::string(name) + "=" + std::to_string(v);
+    };
+    return item("NVFP4_DRAFT_HEAD", nvfp4_draft_head) + item(" NVFP4_MTP_LAYER", nvfp4_mtp_layer) +
+           item(" MTP_SHORTLIST", mtp_shortlist) + item(" LBF12", lbf12) +
+           item(" SPARSE_W2", sparse_w2) + item(" W1_SCALE_S2", w1_scale_s2) +
+           item(" W2_SCALE_S2", w2_scale_s2);
+}
+
 ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stream,
                                 const WeightsOptions& options) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -517,23 +542,18 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     const bool use_mxfp8_scaled = !options.dense_bf16;
     const bool use_mxfp8_gdp    = !options.dense_bf16 && options.fp8_gdp;
     const bool use_mxfp8_head   = !options.dense_bf16 && options.fp8_lm_head;
-    const auto env_on = [](const char* k, bool def) {
-        const char* v = std::getenv(k);
-        return (v && *v) ? (v[0] == '1') : def;
-    };
-    const bool use_nvfp4_draft  = use_mxfp8_head && env_on("CHONKENGINE_NVFP4_DRAFT_HEAD", true);
-    const bool use_nvfp4_mtp    = use_mxfp8_scaled && env_on("CHONKENGINE_NVFP4_MTP_LAYER", true);
-    const bool use_lbf12        = env_on("CHONKENGINE_LBF12", true);
-    const bool use_sparse_w2    = env_on("CHONKENGINE_SPARSE_W2", true);
-    const bool use_w1_scale_s2  = env_on("CHONKENGINE_W1_SCALE_S2", true);
-    const bool use_w2_scale_s2  = env_on("CHONKENGINE_W2_SCALE_S2", true);
+    const WeightSwitches& sw    = options.switches;
+    const bool use_nvfp4_draft  = use_mxfp8_head && sw.nvfp4_draft_head;
+    const bool use_nvfp4_mtp    = use_mxfp8_scaled && sw.nvfp4_mtp_layer;
+    const bool use_lbf12        = sw.lbf12;
+    const bool use_sparse_w2    = sw.sparse_w2;
+    const bool use_w1_scale_s2  = sw.w1_scale_s2;
+    const bool use_w2_scale_s2  = sw.w2_scale_s2;
     const bool has_mtp          = options.load_mtp && model.contains("mtp_linear.weight");
     // Draft-head rows per rank. BPE ids are ordered by merge rank, so the low ids are the common
     // tokens. A token outside the shortlist is never drafted, but verification can still emit it.
     const std::int32_t mtp_vocab_local = [&]() -> std::int32_t {
-        const char* v          = std::getenv("CHONKENGINE_MTP_SHORTLIST");
-        const std::int32_t req = (v && *v) ? std::atoi(v) : 65536;
-        const std::int32_t rows = req / (tp * 128) * 128;
+        const std::int32_t rows = sw.mtp_shortlist / (tp * 128) * 128;
         return (has_mtp && rows > 0 && rows < kVocab / tp) ? rows : kVocab / tp;
     }();
 

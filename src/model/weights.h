@@ -20,6 +20,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 
 namespace chonkengine::model {
 
@@ -119,6 +120,22 @@ struct EmbeddingTable {
     std::int32_t cols           = 0;
 };
 
+// Environment switches for comparing one weight format at a time. Both TP=2 ranks need equal
+// values: the shortlist sets token id offsets and the formats set memory use and rounding.
+struct WeightSwitches {
+    std::int32_t nvfp4_draft_head;  // CHONKENGINE_NVFP4_DRAFT_HEAD
+    std::int32_t nvfp4_mtp_layer;   // CHONKENGINE_NVFP4_MTP_LAYER
+    std::int32_t mtp_shortlist;     // CHONKENGINE_MTP_SHORTLIST, 0 = full vocabulary
+    std::int32_t lbf12;             // CHONKENGINE_LBF12
+    std::int32_t sparse_w2;         // CHONKENGINE_SPARSE_W2
+    std::int32_t w1_scale_s2;       // CHONKENGINE_W1_SCALE_S2
+    std::int32_t w2_scale_s2;       // CHONKENGINE_W2_SCALE_S2
+
+    static WeightSwitches from_env();
+    [[nodiscard]] std::string describe() const;
+    bool operator==(const WeightSwitches&) const = default;
+};
+
 struct WeightsOptions {
     bool fp8_gdp      = false;  // quantize unscaled BF16 GDP projections to OCP MXFP8
     bool fp8_lm_head  = false;  // quantize unscaled BF16 lm_head to OCP MXFP8
@@ -127,6 +144,7 @@ struct WeightsOptions {
     int read_threads  = 8;
     int tp_size       = 1;
     int tp_rank       = 0;
+    WeightSwitches switches = WeightSwitches::from_env();
 };
 
 struct WeightsLoadStats {
