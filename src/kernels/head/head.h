@@ -74,6 +74,8 @@ struct SamplingConfig {
     float repetition_penalty = 1.0f;
     bool replay_seed = false;
     bool resumes_decode = false;
+    // Verify sampled drafts as one block instead of token by token. Same output distribution.
+    bool block_verify = false;
     SamplingTokenFilter target_filter{};
     // drafter proposal shaping per draft slot (0 = first draft). The block drafters
     // sample slot j from softmax(score / (temperature * draft_temp_scale[j])) cut to the shortest

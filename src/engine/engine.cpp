@@ -108,6 +108,13 @@ void apply_token_filter_to_mask(const TokenFilter& filter, std::uint32_t* mask,
     }
 }
 
+// Switches for comparing one feature at a time. Rank 0 alone reads them: their effect reaches
+// rank 1 inside the sampling config of each command.
+bool env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v == nullptr || *v == '\0' || *v == '1';
+}
+
 kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& s,
                                            const TokenFilter& filter = {}) {
     kernels::SamplingConfig cfg{};
@@ -120,6 +127,8 @@ kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& s,
     cfg.repetition_penalty = s.repetition_penalty;
     cfg.seed               = s.seed;
     cfg.replay_seed        = s.replay_seed;
+    static const bool block_verify = env_on("CHONKENGINE_BLOCK_VERIFY");
+    cfg.block_verify               = block_verify;
     if (!filter.ids.empty() && filter.ids.size() <= 4) {
         cfg.target_filter.size    = static_cast<int>(filter.ids.size());
         cfg.target_filter.exclude = filter.exclude;
