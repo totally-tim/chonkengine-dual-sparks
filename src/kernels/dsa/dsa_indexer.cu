@@ -780,12 +780,17 @@ __device__ __forceinline__ void merge_topk_smem(
     for (int shift = 24; shift >= 0; shift -= 8) {
         ms.hist[tid] = 0;
         __syncthreads();
-        for (int i = tid; i < N; i += kRadixThreads) {
-            const DsaScorePos it = (i < na) ? a[i] : b[i - na];
-            const unsigned k     = float_to_sortable_u32(it.score);
-            if ((k & score_mask) == score_prefix) {
-                radix_add_256(ms.hist, static_cast<int>((k >> shift) & 0xFFu), lane);
+        for (int base = warp * 32; base < N; base += kRadixThreads) {
+            const int i = base + lane;
+            int digit   = -1;
+            if (i < N) {
+                const DsaScorePos it = (i < na) ? a[i] : b[i - na];
+                const unsigned k     = float_to_sortable_u32(it.score);
+                if ((k & score_mask) == score_prefix) {
+                    digit = static_cast<int>((k >> shift) & 0xFFu);
+                }
             }
+            radix_add_256(ms.hist, digit, lane);
         }
         const int3 ch = radix_choose_256<true>(ms, rank, tid);
         score_prefix |= static_cast<unsigned>(ch.x) << shift;
@@ -805,14 +810,19 @@ __device__ __forceinline__ void merge_topk_smem(
         for (int shift = 24; shift >= 0; shift -= 8) {
             ms.hist[tid] = 0;
             __syncthreads();
-            for (int i = tid; i < N; i += kRadixThreads) {
-                const DsaScorePos it = (i < na) ? a[i] : b[i - na];
-                if (float_to_sortable_u32(it.score) == score_prefix) {
-                    const unsigned p = static_cast<unsigned>(it.pos);
-                    if ((p & pos_mask) == pos_prefix) {
-                        radix_add_256(ms.hist, static_cast<int>((p >> shift) & 0xFFu), lane);
+            for (int base = warp * 32; base < N; base += kRadixThreads) {
+                const int i = base + lane;
+                int digit   = -1;
+                if (i < N) {
+                    const DsaScorePos it = (i < na) ? a[i] : b[i - na];
+                    if (float_to_sortable_u32(it.score) == score_prefix) {
+                        const unsigned p = static_cast<unsigned>(it.pos);
+                        if ((p & pos_mask) == pos_prefix) {
+                            digit = static_cast<int>((p >> shift) & 0xFFu);
+                        }
                     }
                 }
+                radix_add_256(ms.hist, digit, lane);
             }
             const int3 ch = radix_choose_256<false>(ms, tie_rank, tid);
             pos_prefix |= static_cast<unsigned>(ch.x) << shift;
