@@ -12,7 +12,7 @@ A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/throughput-dark.svg">
-  <img alt="Total output speed on two DGX Sparks: 117 tokens/s with 1 user, 147 with 2, 242 with 4 and 324 with 8" src="docs/throughput-light.svg" width="720">
+  <img alt="Total output speed on two DGX Sparks: 129 tokens/s with 1 user, 168 with 2, 235 with 4 and 336 with 8" src="docs/throughput-light.svg" width="720">
 </picture>
 
 | Users at once | Total tokens/s | Per user |
