@@ -49,6 +49,9 @@ struct StepIo {
     kernels::GdpPackedSeqTable gdp_packed{};
     kernels::DsaPackedSeqTable dsa_packed{};
 
+    // Speculative tree verify / parallel MTP branch descriptor (B == 1, device pointer):
+    const kernels::SpecTreeDesc* tree = nullptr;
+
     // Vision injection (optional, Prefill only):
     const __nv_bfloat16* vision_embeds  = nullptr;  // device [vision_count][3072]
     const std::int32_t* vision_chunk_pos = nullptr; // device [vision_count]
@@ -119,7 +122,8 @@ public:
                       bool batched, std::int32_t B, std::int32_t T_per_seq,
                       const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
                       cudaStream_t s, bool cache_only = false, bool last_row_only = false,
-                      bool reuse_selected_from_prev = false);
+                      bool reuse_selected_from_prev = false,
+                      const kernels::SpecTreeDesc* tree = nullptr);
 
     [[nodiscard]] const PathCounts& path_counts() const noexcept { return paths_; }
 
@@ -143,7 +147,8 @@ private:
                             const std::int32_t* block_table, bool batched, std::int32_t B,
                             std::int32_t T_per_seq, const std::int32_t* block_tables,
                             std::int32_t max_pages_per_seq, bool packed,
-                            const kernels::DsaPackedSeqTable& dsa_packed, cudaStream_t s);
+                            const kernels::DsaPackedSeqTable& dsa_packed, cudaStream_t s,
+                            const kernels::SpecTreeDesc* tree = nullptr);
     void run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t slot_id,
                  const __nv_bfloat16* x_in, __nv_bfloat16* out_buf, const StepIo& io,
                  cudaStream_t s, __nv_bfloat16* defer_ar_dst = nullptr, bool prequant_a = false,

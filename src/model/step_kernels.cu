@@ -646,7 +646,8 @@ __global__ void mtp_prep_kernel(const MtpStepInDev* __restrict__ in_mapped,
                                 const __nv_bfloat16* __restrict__ slot_hidden_pool,
                                 int32_t* __restrict__ mtp_btable_out,
                                 __nv_bfloat16* __restrict__ mtp_commit_h_out,
-                                kernels::SamplingConfig* __restrict__ mtp_cfg_out) {
+                                kernels::SamplingConfig* __restrict__ mtp_cfg_out,
+                                int32_t cfg_copies) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
         *in_dev                    = *in_mapped;
@@ -656,7 +657,8 @@ __global__ void mtp_prep_kernel(const MtpStepInDev* __restrict__ in_mapped,
             (slot >= 0 && cf.uses_token_counts() && slot_token_counts != nullptr)
                 ? (slot_token_counts + static_cast<std::size_t>(slot) * dims::kVocab)
                 : nullptr;
-        *mtp_cfg_out = cf;
+        const int32_t n_cfg = (cfg_copies > 0) ? cfg_copies : 1;
+        for (int32_t i = 0; i < n_cfg; ++i) mtp_cfg_out[i] = cf;
     }
     __syncthreads();
 
@@ -935,10 +937,10 @@ void step_mtp_prep(const MtpStepInDev* in_mapped, MtpStepInDev* in_dev, int32_t*
                    const int32_t* state_block_tables, int32_t max_pages_per_seq,
                    const __nv_bfloat16* slot_hidden_pool, int32_t* mtp_btable_out,
                    __nv_bfloat16* mtp_commit_h_out, kernels::SamplingConfig* mtp_cfg_out,
-                   cudaStream_t s) {
+                   cudaStream_t s, int32_t cfg_copies) {
     mtp_prep_kernel<<<1, 256, 0, s>>>(in_mapped, in_dev, slot_token_counts, state_block_tables,
                                       max_pages_per_seq, slot_hidden_pool, mtp_btable_out,
-                                      mtp_commit_h_out, mtp_cfg_out);
+                                      mtp_commit_h_out, mtp_cfg_out, cfg_copies);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -992,6 +994,557 @@ void step_mtp_batch_finish(const int32_t* drafts_dev, const kernels::DraftDistri
     if (B_bucket <= 0 || max_depth <= 0) return;
     mtp_batch_finish_kernel<<<B_bucket, 32, 0, s>>>(drafts_dev, tmp_dists, in_dev, B_bucket,
                                                     max_depth, slot_dists_pool, out_mapped);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+__global__ void copy_tree_in_kernel(TreeStepInDev* __restrict__ dst,
+                                    const TreeStepInDev* __restrict__ src) {
+    constexpr int kVecs = static_cast<int>(sizeof(TreeStepInDev) / sizeof(uint4));
+    const uint4* sv     = reinterpret_cast<const uint4*>(src);
+    uint4* dv           = reinterpret_cast<uint4*>(dst);
+    for (int i = static_cast<int>(threadIdx.x); i < kVecs; i += static_cast<int>(blockDim.x)) {
+        dv[i] = sv[i];
+    }
+}
+
+__global__ void tree_prep_kernel(const TreeStepInDev* __restrict__ in,
+                                 int32_t* __restrict__ slot_token_counts,
+                                 const int32_t* __restrict__ state_block_tables,
+                                 int32_t max_pages_per_seq,
+                                 kernels::SamplingConfig* __restrict__ seq_cfg_out,
+                                 int32_t* __restrict__ block_table_out) {
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int32_t slot = in->tree.active_slot;
+    if (tid == 0) {
+        kernels::SamplingConfig cfg = in->cfg;
+        cfg.token_counts =
+            (slot >= 0 && cfg.uses_token_counts() && slot_token_counts != nullptr)
+                ? (slot_token_counts + static_cast<std::size_t>(slot) * dims::kVocab)
+                : nullptr;
+        *seq_cfg_out = cfg;
+    }
+    if (slot < 0 || state_block_tables == nullptr || block_table_out == nullptr) return;
+    const int32_t p0 = in->tree.pos0;
+    const int32_t M  = in->tree.num_nodes;
+    if (p0 < 0 || M <= 0) return;
+    int32_t pages = (p0 + M + 63) / 64;
+    if (pages > max_pages_per_seq) pages = max_pages_per_seq;
+    const int32_t* src =
+        state_block_tables + static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
+    for (int i = tid; i < pages; i += static_cast<int>(blockDim.x)) {
+        block_table_out[i] = src[i];
+    }
+}
+
+__launch_bounds__(32) __global__ void tree_verify_accept_kernel(
+    const kernels::LocalTopKEntry* __restrict__ local_topk,
+    const kernels::LocalTopKEntry* __restrict__ peer_topk, int32_t M, int32_t K,
+    const TreeStepInDev* __restrict__ in, const kernels::SamplingConfig* __restrict__ seq_cfg,
+    const kernels::DraftDistribution* __restrict__ slot_tree_dists,
+    BatchStepOutDev* __restrict__ out, kernels::SpecTreeCommit* __restrict__ commit_out) {
+    const int lane     = static_cast<int>(threadIdx.x);
+    const int32_t slot = in->tree.active_slot;
+    int32_t num_nodes  = in->tree.num_nodes;
+    if (num_nodes > M) num_nodes = M;
+    if (num_nodes > kernels::kSpecTreeMaxNodes) num_nodes = kernels::kSpecTreeMaxNodes;
+
+    if (slot < 0 || num_nodes <= 0) {
+        if (lane == 0) {
+            out->licensed_count[0] = 0;
+            out->accepted[0]       = 0;
+            out->anchor[0]         = -1;
+            for (int i = 0; i < kStepMaxTokens; ++i) out->licensed[i] = 0;
+            commit_out->count       = 0;
+            commit_out->active_slot = -1;
+            commit_out->pos0        = -1;
+            for (int i = 0; i < kernels::kSpecTreeMaxDepth; ++i) commit_out->path[i] = 0;
+        }
+        return;
+    }
+
+    __shared__ float cand_val[kernels::kSamplerCandidateCap];
+    __shared__ int cand_idx[kernels::kSamplerCandidateCap];
+    __shared__ float prob[kernels::kSamplerCandidateCap];
+
+    const kernels::SamplingConfig cfg = *seq_cfg;
+    const bool greedy                 = !(cfg.temperature > 0.0f);
+    const int32_t p0                  = in->tree.pos0;
+    const int32_t eos_token           = in->eos_token;
+    const kernels::DraftDistribution* node_dists =
+        (slot_tree_dists != nullptr)
+            ? (slot_tree_dists + static_cast<std::size_t>(slot) * kernels::kSpecTreeMaxNodes)
+            : nullptr;
+
+    int32_t licensed[kStepMaxTokens]               = {};
+    int32_t path[kernels::kSpecTreeMaxDepth]       = {};
+    path[0]                                        = 0;
+    int32_t cur                                    = 0;
+    int32_t depth                                  = 0;
+    int32_t accepted                               = 0;
+    int32_t terminal                               = 0;
+    int stop                                       = 0;
+
+    while (!stop && depth < kernels::kSpecTreeMaxDepth) {
+        const int n =
+            warp_merge_topk_row(local_topk, peer_topk, cur, K, cfg, lane, cand_val, cand_idx);
+        if (lane == 0) {
+            int R = in->tree.num_children[cur];
+            if (R < 0) R = 0;
+            if (R > kernels::kSpecTreeMaxChildren) R = kernels::kSpecTreeMaxChildren;
+            if (depth + 1 >= kernels::kSpecTreeMaxDepth) R = 0;
+
+            if (greedy || cfg.replay_seed || n <= 1 || !::isfinite(cand_val[0])) {
+                const int target =
+                    plain_target_draw(cfg, p0 + depth, cand_val, cand_idx, n, prob);
+                int matched_ch = -1;
+                for (int ci = 0; ci < R; ++ci) {
+                    const int ch = in->tree.children[cur][ci];
+                    if (ch > cur && ch < num_nodes && in->tree.tokens[ch] == target) {
+                        matched_ch = ch;
+                        break;
+                    }
+                }
+                if (matched_ch >= 0) {
+                    licensed[depth] = target;
+                    path[depth + 1] = matched_ch;
+                    cur             = matched_ch;
+                    ++accepted;
+                    ++depth;
+                } else {
+                    terminal = target;
+                    stop     = 1;
+                }
+            } else {
+                // Exact SpecInfer / Sequoia without-replacement residual verification.
+                const int sup = kernels::sampling_support(cfg, cand_val, n, prob);
+                if (R == 0) {
+                    const float u_bonus = kernels::sampling_uniform(
+                        cfg.seed, p0 + depth + 1, kernels::kSamplePurposeSpeculativeBonus, 0u);
+                    terminal =
+                        kernels::sampling_pick_from_support(cand_idx, prob, sup, -1, u_bonus);
+                    stop = 1;
+                } else {
+                    float r[kernels::kSamplerCandidateCap];
+                    for (int j = 0; j < sup; ++j) r[j] = prob[j];
+                    float r_sum = 1.0f;
+
+                    int32_t q_ids[kernels::kDraftSupport];
+                    float q_probs[kernels::kDraftSupport];
+                    int q_n     = 0;
+                    float q_sum = 0.0f;
+                    const int dslot = static_cast<int>(in->tree.dist_slot[cur]);
+                    if (node_dists != nullptr && dslot >= 0 && dslot < kernels::kSpecTreeMaxNodes) {
+                        const auto& dd = node_dists[dslot];
+                        q_n            = dd.n;
+                        if (q_n < 0) q_n = 0;
+                        if (q_n > kernels::kDraftSupport) q_n = kernels::kDraftSupport;
+                        for (int j = 0; j < q_n; ++j) {
+                            q_ids[j]   = dd.ids[j];
+                            q_probs[j] = (dd.probs[j] > 0.0f) ? dd.probs[j] : 0.0f;
+                            q_sum += q_probs[j];
+                        }
+                    }
+
+                    int accepted_ch = -1;
+                    for (int ci = 0; ci < R; ++ci) {
+                        const int ch = in->tree.children[cur][ci];
+                        if (ch <= cur || ch >= num_nodes) continue;
+                        const int tok = in->tree.tokens[ch];
+
+                        float r_tok = 0.0f;
+                        if (r_sum > 0.0f) {
+                            for (int j = 0; j < sup; ++j) {
+                                if (cand_idx[j] == tok) {
+                                    r_tok = r[j];
+                                    break;
+                                }
+                            }
+                        }
+
+                        bool is_pm = (in->tree.child_is_point_mass[cur][ci] != 0u) || (q_n == 0) ||
+                                     !(q_sum > 0.0f);
+                        int q_hit       = -1;
+                        float q_tok_raw = 0.0f;
+                        if (!is_pm) {
+                            for (int j = 0; j < q_n; ++j) {
+                                if (q_ids[j] == tok) {
+                                    q_hit     = j;
+                                    q_tok_raw = q_probs[j];
+                                    break;
+                                }
+                            }
+                            if (!(q_tok_raw > 0.0f)) is_pm = true;
+                        }
+                        const float q_k = is_pm ? 1.0f : (q_tok_raw / q_sum);
+
+                        const float u_acc = kernels::sampling_uniform(
+                            cfg.seed, p0 + depth + 1, kernels::kSamplePurposeSpeculativeAccept,
+                            static_cast<unsigned int>(ci));
+                        if (r_sum > 0.0f && u_acc * q_k < r_tok) {
+                            accepted_ch = ch;
+                            break;
+                        }
+
+                        // Rejected child ci: update residual target r <- norm(max(0, r - q_k_dist))
+                        // and remove tok from q_rem without replacement.
+                        if (r_sum > 0.0f) {
+                            float new_sum = 0.0f;
+                            if (is_pm) {
+                                for (int j = 0; j < sup; ++j) {
+                                    if (cand_idx[j] == tok) r[j] = 0.0f;
+                                    new_sum += r[j];
+                                }
+                            } else {
+                                const float inv_q = 1.0f / q_sum;
+                                for (int j = 0; j < sup; ++j) {
+                                    float qj       = 0.0f;
+                                    const int id_j = cand_idx[j];
+                                    for (int t = 0; t < q_n; ++t) {
+                                        if (q_ids[t] == id_j) {
+                                            qj = q_probs[t] * inv_q;
+                                            break;
+                                        }
+                                    }
+                                    const float diff = r[j] - qj;
+                                    r[j]             = (diff > 0.0f) ? diff : 0.0f;
+                                    new_sum += r[j];
+                                }
+                            }
+                            r_sum = new_sum;
+                            if (r_sum > 0.0f) {
+                                const float inv_r = 1.0f / r_sum;
+                                for (int j = 0; j < sup; ++j) r[j] *= inv_r;
+                            }
+                        }
+                        if (!is_pm && q_hit >= 0) {
+                            q_probs[q_hit] = 0.0f;
+                            q_sum          = 0.0f;
+                            for (int t = 0; t < q_n; ++t) q_sum += q_probs[t];
+                        }
+                    }
+
+                    if (accepted_ch >= 0) {
+                        licensed[depth] = in->tree.tokens[accepted_ch];
+                        path[depth + 1] = accepted_ch;
+                        cur             = accepted_ch;
+                        ++accepted;
+                        ++depth;
+                    } else {
+                        const float u_corr = kernels::sampling_uniform(
+                            cfg.seed, p0 + depth + 1,
+                            kernels::kSamplePurposeSpeculativeCorrection, 0u);
+                        if (r_sum > 0.0f) {
+                            terminal =
+                                kernels::sampling_pick_from_support(cand_idx, r, sup, -1, u_corr);
+                        } else {
+                            terminal = cand_idx[0];
+                        }
+                        stop = 1;
+                    }
+                }
+            }
+        }
+        cur   = __shfl_sync(0xffffffffu, cur, 0);
+        depth = __shfl_sync(0xffffffffu, depth, 0);
+        stop  = __shfl_sync(0xffffffffu, stop, 0);
+    }
+
+    if (lane == 0) {
+        licensed[accepted] = terminal;
+        int32_t produced   = accepted + 1;
+        if (eos_token >= 0) {
+            for (int32_t i = 0; i < produced; ++i) {
+                if (licensed[i] == eos_token) {
+                    produced = i + 1;
+                    accepted = i;
+                    terminal = eos_token;
+                    break;
+                }
+            }
+        }
+        for (int32_t i = 0; i < kStepMaxTokens; ++i) {
+            out->licensed[i] = (i < produced) ? licensed[i] : 0;
+        }
+        out->licensed_count[0]  = produced;
+        out->accepted[0]        = accepted;
+        out->anchor[0]          = terminal;
+        commit_out->count       = produced;
+        commit_out->active_slot = slot;
+        commit_out->pos0        = p0;
+        commit_out->pad         = 0;
+        for (int32_t i = 0; i < kernels::kSpecTreeMaxDepth; ++i) {
+            commit_out->path[i] = (i < produced) ? path[i] : 0;
+        }
+        if (cfg.token_counts != nullptr) {
+            for (int32_t i = 0; i < produced; ++i) {
+                const int32_t tok = licensed[i];
+                if (tok >= 0 && tok < dims::kVocab) atomicAdd(&cfg.token_counts[tok], 1);
+            }
+        }
+    }
+}
+
+__global__ void save_committed_hidden_tree_kernel(
+    const __nv_bfloat16* __restrict__ trunk_hidden,
+    const kernels::SpecTreeCommit* __restrict__ commit,
+    __nv_bfloat16* __restrict__ slot_hidden_pool) {
+    const int k              = static_cast<int>(blockIdx.x);
+    const auto cm            = *commit;
+    if (cm.active_slot < 0 || k >= cm.count || k >= kStepMaxTokens) return;
+    const int32_t src_node = cm.path[k];
+    if (src_node < 0 || src_node >= kernels::kSpecTreeMaxNodes) return;
+
+    constexpr int kVecCols     = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
+    const std::int64_t dst_row = static_cast<std::int64_t>(cm.active_slot) * kStepMaxTokens + k;
+    const uint4* sv = reinterpret_cast<const uint4*>(
+        trunk_hidden + static_cast<std::int64_t>(src_node) * dims::kHidden);
+    uint4* dv = reinterpret_cast<uint4*>(slot_hidden_pool + dst_row * dims::kHidden);
+    for (int i = static_cast<int>(threadIdx.x); i < kVecCols; i += static_cast<int>(blockDim.x)) {
+        dv[i] = sv[i];
+    }
+}
+
+__launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_kernel(
+    const kernels::LocalTopKEntry* __restrict__ local_topk,
+    const kernels::LocalTopKEntry* __restrict__ peer_topk, int32_t K,
+    const kernels::SamplingConfig* __restrict__ seq_cfg, const int32_t* __restrict__ pos_dev,
+    const uint32_t* __restrict__ draw_ctr_dev, const MtpStepInDev* __restrict__ in_dev,
+    int32_t* __restrict__ out_a1_dev, kernels::DraftDistribution* __restrict__ out_dist_tmp_dev,
+    kernels::DraftDistribution* __restrict__ slot_linear_dists_pool,
+    kernels::DraftDistribution* __restrict__ slot_tree_dists_pool,
+    MtpPass0OutDev* __restrict__ out_mapped) {
+    const int lane                    = static_cast<int>(threadIdx.x);
+    const kernels::SamplingConfig cfg = seq_cfg ? *seq_cfg : kernels::SamplingConfig{};
+
+    __shared__ float cand_val[kernels::kSamplerCandidateCap];
+    __shared__ int cand_idx[kernels::kSamplerCandidateCap];
+    __shared__ float prob[kernels::kSamplerCandidateCap];
+
+    const int n = warp_merge_topk_row(local_topk, peer_topk, 0, K, cfg, lane, cand_val, cand_idx);
+    if (lane != 0) return;
+
+    const int32_t slot = in_dev ? in_dev->slot : -1;
+    const bool greedy  = !(cfg.temperature > 0.0f) || n <= 1 || !::isfinite(cand_val[0]);
+
+    int32_t a1      = cand_idx[0];
+    int32_t b1      = -1;
+    int32_t top1_id = cand_idx[0];
+    int32_t top2_id = -1;
+    float top1_prob = 1.0f;
+    float top2_prob = 0.0f;
+
+    kernels::DraftDistribution dd{};
+    if (greedy) {
+        if (n >= 2 && ::isfinite(cand_val[0])) {
+            const float m = cand_val[0];
+            float z       = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                prob[i] = ::isfinite(cand_val[i]) ? __expf(cand_val[i] - m) : 0.0f;
+                z += prob[i];
+            }
+            if (z > 0.0f) {
+                top1_prob = prob[0] / z;
+                top2_prob = prob[1] / z;
+            }
+            top2_id = cand_idx[1];
+            b1      = cand_idx[1];
+        }
+        dd.n = 0;
+    } else {
+        kernels::SamplingConfig dcfg = cfg;
+        dcfg.temperature             = cfg.temperature * cfg.draft_temp_scale[0];
+        const int support            = kernels::sampling_support(dcfg, cand_val, n, prob);
+
+        int kept        = support;
+        const float cut = cfg.draft_cut[0];
+        if (cut > 0.0f && cut < 1.0f && support > 1) {
+            float acc = 0.0f;
+            kept      = 0;
+            for (int i = 0; i < support; ++i) {
+                acc += prob[i];
+                ++kept;
+                if (acc >= cut) break;
+            }
+            const float inv = (acc > 0.0f) ? (1.0f / acc) : 1.0f;
+            for (int i = 0; i < kept; ++i) prob[i] *= inv;
+        }
+
+        top1_id   = cand_idx[0];
+        top1_prob = prob[0];
+        if (kept >= 2) {
+            top2_id   = cand_idx[1];
+            top2_prob = prob[1];
+        }
+
+        const int32_t pos   = pos_dev ? (*pos_dev + 1) : 1;
+        const uint32_t draw = draw_ctr_dev ? *draw_ctr_dev : 0u;
+        const float u0 =
+            kernels::sampling_uniform(cfg.seed, pos, kernels::kSamplePurposeDraft, draw);
+        a1 = kernels::sampling_pick_from_support(cand_idx, prob, kept, -1, u0);
+
+        // Draw b1 without replacement from q_0 \ {a1} whenever remaining support has positive mass.
+        float rem_mass = 0.0f;
+        for (int i = 0; i < kept; ++i) {
+            if (cand_idx[i] != a1) rem_mass += prob[i];
+        }
+        if (kept >= 2 && rem_mass > 0.0f) {
+            const float u1 = kernels::sampling_uniform(
+                cfg.seed, pos, kernels::kSamplePurposeDraft, draw ^ 0x9E3779B9u);
+            b1 = kernels::sampling_pick_from_support(cand_idx, prob, kept, a1, u1);
+            if (b1 == a1) b1 = -1;
+        }
+
+        dd.n = kept;
+        for (int i = 0; i < kept; ++i) {
+            dd.ids[i]   = cand_idx[i];
+            dd.probs[i] = prob[i];
+        }
+    }
+
+    if (out_a1_dev != nullptr) *out_a1_dev = (a1 >= 0) ? a1 : 0;
+    if (out_dist_tmp_dev != nullptr) *out_dist_tmp_dev = dd;
+    if (slot >= 0) {
+        if (slot_linear_dists_pool != nullptr) {
+            slot_linear_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + 0] = dd;
+        }
+        if (slot_tree_dists_pool != nullptr) {
+            slot_tree_dists_pool[static_cast<std::size_t>(slot) * kernels::kSpecTreeMaxNodes + 0] =
+                dd;
+        }
+    }
+    if (out_mapped != nullptr) {
+        out_mapped->a1        = a1;
+        out_mapped->b1        = b1;
+        out_mapped->top1_id   = top1_id;
+        out_mapped->top2_id   = top2_id;
+        out_mapped->top1_prob = top1_prob;
+        out_mapped->top2_prob = top2_prob;
+        out_mapped->pad[0]    = 0;
+        out_mapped->pad[1]    = 0;
+    }
+}
+
+__global__ void copy_mtp_tree_tail_in_kernel(MtpTreeTailInDev* __restrict__ dst,
+                                             const MtpTreeTailInDev* __restrict__ src,
+                                             int32_t* __restrict__ toks_pass1_out) {
+    constexpr int kVecs = static_cast<int>(sizeof(MtpTreeTailInDev) / sizeof(uint4));
+    const uint4* sv     = reinterpret_cast<const uint4*>(src);
+    uint4* dv           = reinterpret_cast<uint4*>(dst);
+    for (int i = static_cast<int>(threadIdx.x); i < kVecs; i += static_cast<int>(blockDim.x)) {
+        dv[i] = sv[i];
+    }
+    if (threadIdx.x == 0 && toks_pass1_out != nullptr) {
+        toks_pass1_out[0] = (src->a1 >= 0) ? src->a1 : 0;
+        toks_pass1_out[1] = (src->b1 >= 0) ? src->b1 : 0;
+    }
+}
+
+__global__ void mtp_tree_tail_finish_kernel(
+    const MtpTreeTailInDev* __restrict__ in_dev, const int32_t* __restrict__ pass1_toks,
+    const int32_t* __restrict__ pass2_toks,
+    const kernels::DraftDistribution* __restrict__ pass1_dists,
+    const kernels::DraftDistribution* __restrict__ pass2_dists,
+    kernels::DraftDistribution* __restrict__ slot_linear_dists_pool,
+    kernels::DraftDistribution* __restrict__ slot_tree_dists_pool,
+    MtpTreeTailOutDev* __restrict__ out_mapped) {
+    if (threadIdx.x != 0) return;
+    const int32_t slot = in_dev->slot;
+    const int32_t M    = in_dev->tree_nodes;
+
+    out_mapped->a2 = pass1_toks[0];
+    out_mapped->b2 = pass1_toks[1];
+    out_mapped->a3 = (M >= 6 && pass2_toks != nullptr) ? pass2_toks[0] : 0;
+    out_mapped->b3 = (M >= 7 && pass2_toks != nullptr) ? pass2_toks[1] : 0;
+
+    if (slot < 0) return;
+    if (slot_linear_dists_pool != nullptr && pass1_dists != nullptr) {
+        auto* lin = slot_linear_dists_pool + static_cast<std::size_t>(slot) * kMtpDrafts;
+        lin[1]    = pass1_dists[0];
+        if (M >= 6 && pass2_dists != nullptr) lin[2] = pass2_dists[0];
+    }
+    if (slot_tree_dists_pool != nullptr && pass1_dists != nullptr) {
+        auto* td = slot_tree_dists_pool + static_cast<std::size_t>(slot) * kernels::kSpecTreeMaxNodes;
+        if (M == 5) {
+            td[1] = pass1_dists[0];  // parent of a2
+            td[3] = pass1_dists[1];  // parent of b2
+        } else {
+            td[1] = pass1_dists[0];  // parent of a2
+            td[4] = pass1_dists[1];  // parent of b2
+            if (M >= 6 && pass2_dists != nullptr) td[2] = pass2_dists[0];  // parent of a3
+            if (M >= 7 && pass2_dists != nullptr) td[5] = pass2_dists[1];  // parent of b3
+        }
+    }
+}
+
+}  // namespace
+
+void step_copy_tree_in(TreeStepInDev* dst, const TreeStepInDev* src, cudaStream_t s) {
+    copy_tree_in_kernel<<<1, 128, 0, s>>>(dst, src);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_tree_prep(const TreeStepInDev* in, int32_t* slot_token_counts,
+                    const int32_t* state_block_tables, int32_t max_pages_per_seq,
+                    kernels::SamplingConfig* seq_cfg_out, int32_t* block_table_out,
+                    cudaStream_t s) {
+    tree_prep_kernel<<<1, 128, 0, s>>>(in, slot_token_counts, state_block_tables, max_pages_per_seq,
+                                       seq_cfg_out, block_table_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_tree_verify_accept(const kernels::LocalTopKEntry* local_topk,
+                             const kernels::LocalTopKEntry* peer_topk, int32_t M, int32_t K,
+                             const TreeStepInDev* in, const kernels::SamplingConfig* seq_cfg,
+                             const kernels::DraftDistribution* slot_tree_dists,
+                             BatchStepOutDev* out, kernels::SpecTreeCommit* commit_out,
+                             cudaStream_t s) {
+    if (M <= 0) return;
+    tree_verify_accept_kernel<<<1, 32, 0, s>>>(local_topk, peer_topk, M, K, in, seq_cfg,
+                                               slot_tree_dists, out, commit_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_save_committed_hidden_tree(const __nv_bfloat16* trunk_hidden,
+                                     const kernels::SpecTreeCommit* commit,
+                                     __nv_bfloat16* slot_hidden_pool, cudaStream_t s) {
+    save_committed_hidden_tree_kernel<<<kernels::kSpecTreeMaxDepth, 256, 0, s>>>(
+        trunk_hidden, commit, slot_hidden_pool);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_mtp_sample_top2_from_topk(const kernels::LocalTopKEntry* local_topk,
+                                    const kernels::LocalTopKEntry* peer_topk, int32_t K,
+                                    const kernels::SamplingConfig* seq_cfg, const int32_t* pos_dev,
+                                    const uint32_t* draw_ctr_dev, const MtpStepInDev* in_dev,
+                                    int32_t* out_a1_dev,
+                                    kernels::DraftDistribution* out_dist_tmp_dev,
+                                    kernels::DraftDistribution* slot_linear_dists_pool,
+                                    kernels::DraftDistribution* slot_tree_dists_pool,
+                                    MtpPass0OutDev* out_mapped, cudaStream_t s) {
+    mtp_sample_top2_from_topk_kernel<<<1, 32, 0, s>>>(
+        local_topk, peer_topk, K, seq_cfg, pos_dev, draw_ctr_dev, in_dev, out_a1_dev,
+        out_dist_tmp_dev, slot_linear_dists_pool, slot_tree_dists_pool, out_mapped);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_copy_mtp_tree_tail_in(MtpTreeTailInDev* dst, const MtpTreeTailInDev* src,
+                                int32_t* toks_pass1_out, cudaStream_t s) {
+    copy_mtp_tree_tail_in_kernel<<<1, 128, 0, s>>>(dst, src, toks_pass1_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_mtp_tree_tail_finish(const MtpTreeTailInDev* in_dev, const int32_t* pass1_toks,
+                               const int32_t* pass2_toks,
+                               const kernels::DraftDistribution* pass1_dists,
+                               const kernels::DraftDistribution* pass2_dists,
+                               kernels::DraftDistribution* slot_linear_dists_pool,
+                               kernels::DraftDistribution* slot_tree_dists_pool,
+                               MtpTreeTailOutDev* out_mapped, cudaStream_t s) {
+    mtp_tree_tail_finish_kernel<<<1, 32, 0, s>>>(
+        in_dev, pass1_toks, pass2_toks, pass1_dists, pass2_dists, slot_linear_dists_pool,
+        slot_tree_dists_pool, out_mapped);
     CUDA_CHECK(cudaGetLastError());
 }
 
