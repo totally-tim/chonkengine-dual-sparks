@@ -638,7 +638,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 
             if (!L.spec.is_dsa) {
                 L.gdp.wqkv_gate    = trunk(kGdpQkvGateRows / tp, kHidden, use_mxfp8_gdp, sw.trunk_gdp_qkv);
-                L.gdp.w_decay_beta = bd.alloc_bf16(kGdpDecayBetaRows / tp, kHidden);
+                L.gdp.w_decay_beta = bd.alloc_bf16(kGdpDecayBetaRows / tp, kHidden, use_lbf12);
                 L.gdp.conv         = bd.alloc_f32((kGdpConvChannels / tp) * kGdpConvWidth);
                 L.gdp.A_log        = bd.alloc_f32(kGdpValueHeads / tp);
                 L.gdp.dt_bias      = bd.alloc_f32(kGdpValueHeads / tp);
@@ -650,7 +650,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 L.dsa.idx_q_norm_w = bd.alloc_f32(kHidden);
                 L.dsa.idx_q_norm_b = bd.alloc_f32(kHidden);
                 L.dsa.idx_wq_b     = trunk(kIndexerQRows, kHidden, use_mxfp8_scaled, sw.trunk_dsa);
-                L.dsa.idx_kw       = bd.alloc_bf16(kIndexerKwRows, kHidden);
+                L.dsa.idx_kw       = bd.alloc_bf16(kIndexerKwRows, kHidden, use_lbf12);
                 L.dsa.idx_k_norm_w = bd.alloc_f32(kIndexerHeadDim);
                 L.dsa.idx_k_norm_b = bd.alloc_f32(kIndexerHeadDim);
             }
@@ -690,7 +690,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_.dsa.idx_q_norm_w = bd.alloc_f32(kHidden);
             w.mtp_.dsa.idx_q_norm_b = bd.alloc_f32(kHidden);
             w.mtp_.dsa.idx_wq_b   = bd.alloc_dense(kIndexerQRows, kHidden, use_mxfp8_scaled, mtp_format);
-            w.mtp_.dsa.idx_kw     = bd.alloc_bf16(kIndexerKwRows, kHidden);
+            w.mtp_.dsa.idx_kw     = bd.alloc_bf16(kIndexerKwRows, kHidden, use_lbf12);
             w.mtp_.dsa.idx_k_norm_w = bd.alloc_f32(kIndexerHeadDim);
             w.mtp_.dsa.idx_k_norm_b = bd.alloc_f32(kIndexerHeadDim);
             w.mtp_.ffn_norm       = bd.alloc_f32(kHidden);

@@ -41,6 +41,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <fstream>
 #include <sstream>
@@ -52,6 +53,7 @@
 #include <vector>
 
 namespace chonkengine {
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -344,6 +346,9 @@ struct RequestState {
     }
     std::string content_accum;
     std::string reasoning_accum;
+    bool single_tool_call     = false;
+    bool in_reasoning_scan    = false;
+    bool saw_tool_call_marker = false;
 
     model::EncodedVisionBatch encoded_vision;
     bool vision_encoded      = false;
@@ -525,25 +530,49 @@ public:
                     "Rank {} after graph warmup: {:.2f} GiB free (target >= {:.0f} GiB)",
                     ropt.tp_rank, double(free) / engine::kGiB, double(reserve) / engine::kGiB);
 
+        {
+            model::StateOptions unit{};
+            unit.max_context    = rt_->state().capacity();
+            unit.kv_format      = rt_->state().kv_format();
+            unit.has_mtp        = rt_->has_mtp();
+            unit.tp_size        = rt_->state().tp_size();
+            unit.max_running    = rt_->state().max_running();
+            unit.kv_pages       = 1;
+            unit.gdp_ckpt_slots = 0;
+            const std::size_t one = model::ModelState::device_bytes(unit);
+            unit.kv_pages         = 2;
+            const std::size_t page_bytes = model::ModelState::device_bytes(unit) - one;
+            unit.kv_pages       = 1;
+            unit.gdp_ckpt_slots = 1;
+            const std::size_t slot_bytes = model::ModelState::device_bytes(unit) - one;
+            kv_cache_bytes_  = page_bytes * static_cast<std::size_t>(rt_->state().kv_pages());
+            gdp_cache_bytes_ = slot_bytes * static_cast<std::size_t>(rt_->state().gdp_ckpt_slots());
+        }
+
         // Cache + scheduler live on rank 0 (and standalone TP=1).
         if (options_.tp_rank == 0) {
             kv_alloc_   = std::make_unique<cache::KvBlockAllocator>(rt_->state().kv_pages());
             gdp_pool_   = std::make_unique<cache::GdnCheckpointPool>(rt_->state().gdp_ckpt_slots());
             tip_cache_  = std::make_unique<cache::DFlashTipCache>(0);
             slot_pool_  = std::make_unique<cache::ActiveSlotPool>(rt_->state().max_running());
-            radix_tree_ = std::make_unique<cache::RadixTree>(*kv_alloc_, *gdp_pool_, tip_cache_.get());
+            radix_tree_ = std::make_unique<cache::RadixTree>(
+                *kv_alloc_, *gdp_pool_, tip_cache_.get(),
+                static_cast<std::uint32_t>(options_.checkpoint_interval));
 
             cache::SchedulerConfig scfg{};
-            scfg.max_running              = rt_->state().max_running();
-            scfg.max_pending              = static_cast<int>(options_.max_pending_requests);
-            scfg.prefill_chunk_size       = static_cast<int>(options_.prefill_chunk);
-            scfg.mixed_prefill_chunk_size = (scfg.prefill_chunk_size >= 2048) ? 1024 : 0;
-            scfg.checkpoint_interval      = static_cast<int>(options_.checkpoint_interval);
-            scfg.max_context         = static_cast<std::uint32_t>(rt_->state().capacity());
-            scfg.default_spec_width  = model::kStepMaxTokens;
-            scfg.high_batch_spec_width = model::kMtpDrafts + 1;
+            scfg.max_running               = rt_->state().max_running();
+            scfg.max_pending               = static_cast<int>(options_.max_pending_requests);
+            scfg.prefill_chunk_size        = static_cast<int>(options_.prefill_chunk);
+            scfg.mixed_prefill_chunk_size  = (scfg.prefill_chunk_size > 512) ? 512 : 0;
+            scfg.checkpoint_interval       = static_cast<int>(options_.checkpoint_interval);
+            scfg.decode_priority_ratio     = 2;
+            scfg.max_decode_priority_ratio = 6;
+            scfg.max_context               = static_cast<std::uint32_t>(rt_->state().capacity());
+            scfg.default_spec_width        = model::kStepMaxTokens;
+            scfg.high_batch_spec_width     = model::kMtpDrafts + 1;
             scheduler_ = std::make_unique<cache::Scheduler>(
                 scfg, *kv_alloc_, *slot_pool_, *gdp_pool_, *tip_cache_, *radix_tree_);
+            refresh_live_stats();
         }
 
         const auto& ws    = rt_->weights().stats();
@@ -573,7 +602,9 @@ public:
         });
     }
 
-    ~Impl() { request_stop(); }
+    ~Impl() {
+        request_stop();
+    }
 
     void request_stop() {
         bool expected = false;
@@ -688,6 +719,9 @@ public:
             st->lookup = std::make_unique<text::PromptLookup>();
         }
         st->draft_depth = engine::DraftDepthPolicy(st->sampling.temperature > 0.0f ? 2 : 3);
+        st->single_tool_call =
+            !st->options.output.allow_parallel_tool_calls && st->options.output.parse_tool_calls;
+        st->in_reasoning_scan = st->prompt_summary.starts_in_reasoning;
 
         {
             std::lock_guard<std::mutex> lk(queue_mu_);
@@ -777,17 +811,28 @@ private:
 
     // Public option zero selects the default. Inside the runner a resolved
     // depth of zero always requests a cache-only append.
-    int32_t mtp_depth(std::size_t batch, const RequestState& req) const {
+    int32_t mtp_depth(std::size_t batch, const RequestState& req, int32_t ctx_len = 0) const {
         const auto& spec = options_.speculative;
         int32_t depth = model::kMtpDrafts;
         if (spec.max_mtp_drafts > 0) {
             depth = static_cast<int32_t>(std::min<std::uint32_t>(spec.max_mtp_drafts, depth));
         }
+        if (batch > 0) {
+            const int32_t token_budget_depth =
+                std::max<int32_t>(1, model::kMaxBatchTokens / static_cast<int32_t>(batch) - 1);
+            depth = std::min(depth, token_budget_depth);
+        }
         if (spec.backend == SpeculativeBackend::Auto) {
             static const bool dynamic = env_on("CHONKENGINE_AUTO_DYNAMIC_MTP");
-            const int32_t solo = dynamic ? req.draft_depth.depth()
-                                         : (req.sampling.temperature > 0.0f ? 2 : 3);
-            depth = std::min(depth, batch >= 3 ? 1 : solo);
+            const int32_t ctx = ctx_len > 0
+                                    ? ctx_len
+                                    : static_cast<int32_t>(req.prompt.token_ids.size() +
+                                                           req.generated_tokens.size());
+            const int32_t chosen =
+                dynamic ? spec_policy_.choose_depth(static_cast<int>(std::max<std::size_t>(1, batch)),
+                                                    ctx, req.draft_depth, depth)
+                        : std::min<int32_t>(depth, req.sampling.temperature > 0.0f ? 2 : 3);
+            depth = std::min(depth, batch > 4 ? 1 : chosen);
         }
         return depth;
     }
@@ -797,11 +842,14 @@ private:
         const kernels::SamplingConfig& sampling, std::size_t batch, bool finished) const {
         const bool cache = rt_->has_mtp() && !finished && req.remaining_output_tokens() > 0;
         const int32_t room = req.remaining_model_tokens();
-        int32_t depth = cache && room > 1 ? std::min(mtp_depth(batch, req), room - 1) : 0;
+        int32_t depth = cache && room > 1 ? std::min(mtp_depth(batch, req, end_len), room - 1) : 0;
         if (depth > 0 && req.constraints().active()) {
             // The next round takes a longer forced run instead of these drafts.
             const auto run = engine::forced_run(req.constraints(), static_cast<std::size_t>(depth));
-            if (!constrained_spec() || run.size() == static_cast<std::size_t>(depth)) depth = 0;
+            if (!constrained_spec() || !engine::allow_constrained_spec(req.sampling) ||
+                run.size() == static_cast<std::size_t>(depth)) {
+                depth = 0;
+            }
         }
         req.ready_drafts = depth;
         return {slot, first, end_len, sampling, req.sampling.seed, cache, depth};
@@ -830,6 +878,7 @@ private:
     }
 
     void execute_checkpoint_ops(const std::vector<cache::StepPlan::CheckpointOp>& ops) {
+        std::uint64_t restores = 0;
         for (const auto& op : ops) {
             if (op.type == cache::StepPlan::CheckpointOp::Save) {
                 if (options_.tp_size == 2) {
@@ -847,9 +896,14 @@ private:
                     send_frame(rt_->comm(), TpCmd::CheckpointRestore, w);
                 }
                 rt_->restore_checkpoint(op.ckpt_slot, op.active_slot);
+                ++restores;
             }
         }
         if (!ops.empty()) CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
+        if (restores > 0) {
+            std::lock_guard<std::mutex> lk(stats_mu_);
+            stats_.snapshot_restores += restores;
+        }
     }
 
     void broadcast_upload_block_table(int32_t slot, std::span<const int32_t> pages,
@@ -868,11 +922,12 @@ private:
     }
 
     void broadcast_reset_slot(int32_t slot, std::span<const int32_t> prompt, bool clear_state,
-                              std::span<const int32_t> generated = {}) {
+                              std::span<const int32_t> generated = {}, bool uses_penalties = true) {
         if (options_.tp_size == 2) {
             BinWriter w;
             w.put(slot);
             w.put(static_cast<std::uint8_t>(clear_state ? 1 : 0));
+            w.put(static_cast<std::uint8_t>(uses_penalties ? 1 : 0));
             const std::uint32_t n = static_cast<std::uint32_t>(prompt.size());
             w.put(n);
             w.put_bytes(prompt.data(), prompt.size() * sizeof(int32_t));
@@ -882,7 +937,22 @@ private:
             send_frame(rt_->comm(), TpCmd::ResetSlot, w);
         }
         if (clear_state) rt_->clear_active_slot(slot);
-        runner_->reset_slot(slot, prompt, generated);
+        runner_->reset_slot(slot, prompt, generated, uses_penalties);
+    }
+
+    void reset_slot_for_request(int32_t active_slot, const RequestState& req, bool clear_state) {
+        // Skip uploading the full prompt (e.g. ~860 KiB at 215K ctx) over TCP to Rank 1 and
+        // scanning token counts on both ranks when sampling penalties are disabled.
+        const bool need_counts = to_sampling_config(req.sampling).uses_token_counts();
+        const bool need_prompt = req.sampling.repetition_penalty != 1.0F;
+        broadcast_reset_slot(
+            active_slot,
+            need_prompt ? std::span<const int32_t>(req.prompt.token_ids)
+                        : std::span<const int32_t>{},
+            clear_state,
+            need_counts ? std::span<const int32_t>(req.generated_tokens)
+                        : std::span<const int32_t>{},
+            need_counts);
     }
 
     text::OutputDecision handle_emitted_tokens(RequestState& req, std::span<const TokenId> new_toks) {
@@ -893,8 +963,65 @@ private:
                                : FinishReason::OutputLimit;
         const bool in_control = !req.output_session->pending_control_tokens().empty();
         text::PublishedOutput published;
-        auto dec = engine::publish_round(*req.output_session, req.control_cursor, new_toks,
-                                         remaining, limit, published);
+        text::OutputDecision dec{};
+
+        std::optional<std::size_t> second_tool_cut;
+        if (req.single_tool_call && !in_control) {
+            bool in_r   = req.in_reasoning_scan;
+            bool saw_tc = req.saw_tool_call_marker;
+            for (std::size_t i = 0; i < new_toks.size(); ++i) {
+                const TokenId tok = new_toks[i];
+                if (tok == dims::kTokBeginThink) {
+                    in_r = true;
+                } else if (tok == dims::kTokEndThink) {
+                    in_r = false;
+                } else if (!in_r && tok == dims::kTokToolCalls) {
+                    if (!saw_tc) {
+                        saw_tc = true;
+                    } else {
+                        second_tool_cut = i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (second_tool_cut.has_value()) {
+            const std::size_t cut = *second_tool_cut;
+            if (req.stop_eos >= 0) {
+                std::vector<TokenId> synth;
+                synth.reserve(cut + 1u);
+                synth.insert(synth.end(), new_toks.begin(),
+                             new_toks.begin() + static_cast<std::ptrdiff_t>(cut));
+                synth.push_back(req.stop_eos);
+                dec = engine::publish_round(*req.output_session, req.control_cursor, synth,
+                                            remaining, limit, published);
+                dec.accepted_tokens =
+                    std::min<std::uint32_t>(static_cast<std::uint32_t>(cut), dec.accepted_tokens);
+                if (!dec.finished()) dec.finish_reason = FinishReason::StopToken;
+            } else {
+                if (cut > 0) {
+                    dec = engine::publish_round(*req.output_session, req.control_cursor,
+                                                new_toks.first(cut), remaining, limit, published);
+                }
+                if (!dec.finished()) {
+                    (void)req.output_session->preview_terminal(FinishReason::OutputLimit);
+                    auto term_pub = req.output_session->commit_preview();
+                    for (auto& d : term_pub) {
+                        if (d.text.empty()) continue;
+                        if (!published.empty() && published.back().channel == d.channel) {
+                            published.back().text += d.text;
+                        } else if (published.size() < 2u) {
+                            published.push_back(std::move(d));
+                        }
+                    }
+                    dec.finish_reason = FinishReason::StopToken;
+                }
+            }
+        } else {
+            dec = engine::publish_round(*req.output_session, req.control_cursor, new_toks,
+                                        remaining, limit, published);
+        }
 
         const std::uint32_t kept = dec.accepted_tokens;
 
@@ -902,6 +1029,13 @@ private:
             const TokenId tok = new_toks[i];
             req.generated_tokens.push_back(tok);
             if (req.structured.valid()) req.structured.advance_token(tok);
+            if (tok == dims::kTokBeginThink) {
+                req.in_reasoning_scan = true;
+            } else if (tok == dims::kTokEndThink) {
+                req.in_reasoning_scan = false;
+            } else if (!req.in_reasoning_scan && tok == dims::kTokToolCalls) {
+                req.saw_tool_call_marker = true;
+            }
         }
         if (req.lookup && kept > 0) req.lookup->observe(new_toks.first(kept));
 
@@ -982,6 +1116,33 @@ private:
         if (reason == FinishReason::Cancelled) stats_.cancelled_requests += 1;
     }
 
+    void refresh_live_stats() {
+        const auto rm = radix_tree_->metrics();
+        const auto sm = scheduler_->metrics();
+        std::uint64_t max_active_ctx = 0;
+        for (const auto& [rid, st] : active_) {
+            const std::uint64_t ctx =
+                static_cast<std::uint64_t>(st->prompt_summary.prompt_tokens) +
+                static_cast<std::uint64_t>(st->generated_tokens.size());
+            max_active_ctx = std::max(max_active_ctx, ctx);
+        }
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        stats_.running_requests              = static_cast<std::uint32_t>(scheduler_->running_count());
+        stats_.waiting_requests              = static_cast<std::uint32_t>(scheduler_->waiting_count());
+        stats_.active_request                = !active_.empty();
+        stats_.max_running_requests          = static_cast<std::uint32_t>(rt_->state().max_running());
+        stats_.used_kv_tokens                = kv_alloc_->used_pages() * cache::kPageSize;
+        stats_.max_kv_tokens                 = kv_alloc_->capacity_pages() * cache::kPageSize;
+        stats_.evicted_tokens_total          = rm.evicted_tokens_total;
+        stats_.preemptions_total             = sm.preemptions_total;
+        stats_.used_gdp_slots                = gdp_pool_->used_slots();
+        stats_.max_gdp_slots                 = gdp_pool_->capacity();
+        stats_.kv_cache_memory_gb            = static_cast<double>(kv_cache_bytes_) / 1e9;
+        stats_.gdp_cache_memory_gb           = static_cast<double>(gdp_cache_bytes_) / 1e9;
+        stats_.prefill_chunks_total          = sm.prefill_steps;
+        stats_.max_active_context_tokens     = max_active_ctx;
+    }
+
     // Main continuous-batching scheduler loop (Rank 0 / TP=1).
     void run_scheduler_loop() {
         while (!stopping_.load(std::memory_order_acquire)) {
@@ -1047,6 +1208,7 @@ private:
             if (active_.empty()) continue;
 
             // 2. Check cancellations for active requests.
+            bool any_cancelled = false;
             for (auto it = active_.begin(); it != active_.end();) {
                 if (it->second->cancelled.load(std::memory_order_acquire)) {
                     const std::uint64_t rid = it->first;
@@ -1054,11 +1216,19 @@ private:
                     it                      = active_.erase(it);
                     (void)scheduler_->cancel_request(rid);
                     complete_request(*req, FinishReason::Cancelled);
+                    any_cancelled = true;
                 } else {
                     ++it;
                 }
             }
-            if (active_.empty()) continue;
+            if (active_.empty()) {
+                if (any_cancelled) {
+                    (void)scheduler_->next_step();
+                    (void)scheduler_->take_completed();
+                    refresh_live_stats();
+                }
+                continue;
+            }
 
             // 3. Plan next step!
             cache::StepPlan plan = scheduler_->next_step();
@@ -1077,18 +1247,7 @@ private:
             (void)scheduler_->take_completed();
 
             // Update live stats snapshot.
-            {
-                std::lock_guard<std::mutex> lk(stats_mu_);
-                stats_.running_requests     = static_cast<std::uint32_t>(scheduler_->running_count());
-                stats_.waiting_requests     = static_cast<std::uint32_t>(scheduler_->waiting_count());
-                stats_.active_request       = !active_.empty();
-                stats_.max_running_requests = static_cast<std::uint32_t>(rt_->state().max_running());
-                stats_.used_kv_tokens       = kv_alloc_->used_pages() * cache::kPageSize;
-                stats_.max_kv_tokens        = kv_alloc_->capacity_pages() * cache::kPageSize;
-                stats_.used_gdp_slots       = gdp_pool_->used_slots();
-                stats_.max_gdp_slots        = gdp_pool_->capacity();
-                stats_.kv_cache_memory_gb   = static_cast<double>(rt_->state().bytes()) / 1e9;
-            }
+            refresh_live_stats();
         }
 
         fail_all_requests(std::make_exception_ptr(
@@ -1130,16 +1289,14 @@ private:
                 ev.start.reused_prompt_tokens = req.reused_prompt_tokens;
                 req.push_event(std::move(ev));
             }
-            broadcast_reset_slot(pf.active_slot, req.prompt.token_ids, pf.start_pos == 0,
-                                 req.generated_tokens);
+            reset_slot_for_request(pf.active_slot, req, pf.start_pos == 0);
             req.last_active_slot = pf.active_slot;
             std::lock_guard<std::mutex> lk(stats_mu_);
             stats_.total_prompt_tokens += req.prompt_summary.prompt_tokens;
             stats_.reused_prompt_tokens += req.reused_prompt_tokens;
         } else if (pf.block_table_offset == 0 || req.last_active_slot != pf.active_slot) {
             // Re-admission uploads the whole table, even if a slot was reused.
-            broadcast_reset_slot(pf.active_slot, req.prompt.token_ids, pf.start_pos == 0,
-                                 req.generated_tokens);
+            reset_slot_for_request(pf.active_slot, req, pf.start_pos == 0);
             req.last_active_slot = pf.active_slot;
             req.vision_encoded   = false;
         }
@@ -1331,15 +1488,13 @@ private:
                     ev.start.reused_prompt_tokens = req.reused_prompt_tokens;
                     req.push_event(std::move(ev));
                 }
-                broadcast_reset_slot(item.active_slot, req.prompt.token_ids, item.start_pos == 0,
-                                     req.generated_tokens);
+                reset_slot_for_request(item.active_slot, req, item.start_pos == 0);
                 req.last_active_slot = item.active_slot;
                 std::lock_guard<std::mutex> lk(stats_mu_);
                 stats_.total_prompt_tokens += req.prompt_summary.prompt_tokens;
                 stats_.reused_prompt_tokens += req.reused_prompt_tokens;
             } else if (item.block_table_offset == 0 || req.last_active_slot != item.active_slot) {
-                broadcast_reset_slot(item.active_slot, req.prompt.token_ids, item.start_pos == 0,
-                                     req.generated_tokens);
+                reset_slot_for_request(item.active_slot, req, item.start_pos == 0);
                 req.last_active_slot = item.active_slot;
                 req.vision_encoded   = false;
             }
@@ -1461,6 +1616,23 @@ private:
         std::vector<engine::RoundConstraints> rounds(B);
         std::vector<std::vector<const std::uint32_t*>> mask_ptrs(B);
         std::vector<PlainCause> plain_cause(B, PlainCause::Width);
+        struct SlotMatchMeta {
+            bool can_expand_verify   = false;
+            bool can_expand_next_mtp = false;
+            int32_t max_sched_drafts = 0;
+            int32_t model_tokens     = 0;
+            int32_t max_allowed_mtp  = 0;
+        };
+        std::vector<SlotMatchMeta> match_meta(B);
+        const int32_t batch_max_mtp_cap = [&]() {
+            int32_t d = model::kMtpDrafts;
+            if (options_.speculative.max_mtp_drafts > 0) {
+                d = static_cast<int32_t>(std::min<std::uint32_t>(options_.speculative.max_mtp_drafts, d));
+            }
+            const int32_t token_budget_depth =
+                std::max<int32_t>(1, model::kMaxBatchTokens / static_cast<int32_t>(B) - 1);
+            return std::min(d, token_budget_depth);
+        }();
 
         for (std::size_t b = 0; b < B; ++b) {
             const auto& de = decode_entries[b];
@@ -1482,7 +1654,9 @@ private:
 
             const auto constraints = req.constraints();
             const auto control     = constraints.control();
-            const bool may_draft   = constrained_spec() || !constraints.active();
+            const bool may_draft =
+                (constrained_spec() && engine::allow_constrained_spec(req.sampling)) ||
+                !constraints.active();
             const int32_t model_tokens = req.remaining_model_tokens();
             const int32_t budget = control.empty() ? model_tokens : e.remaining_output_tokens;
             const int32_t room =
@@ -1491,7 +1665,7 @@ private:
                 may_draft ? std::clamp(de.spec_width - 1, 0, room) : 0;
             // A disabled batch policy suppresses new drafts but keeps KV warm.
             const int32_t depth =
-                e.enable_mtp && de.enable_dflash && may_draft ? mtp_depth(B, req) : 0;
+                e.enable_mtp && de.enable_dflash && may_draft ? mtp_depth(B, req, e.pos0) : 0;
             // A fully accepted round can enter forced control. Keep the MTP cache continuous even
             // when no new draft fits.
             const auto next_drafts = [&](int32_t verified) {
@@ -1553,11 +1727,10 @@ private:
                                           ? static_cast<int32_t>(std::min<std::uint32_t>(
                                                 configured, model::kStepMaxTokens - 1))
                                           : model::kStepMaxTokens - 1;
-                // The cost model covers single-user rounds. Batches keep the fixed bar: four
-                // proposed tokens and a confident match to displace MTP. Probe the
-                // continuation without expanding the scheduler's verify span.
+                // Use the choose_lookup EV gate across all B >= 1 when MTP is enabled; keep
+                // MTP drafts warm across lookup rounds so the slot doesn't stall when lookup ends.
                 static const bool gate_on = env_on("CHONKENGINE_LOOKUP_EV");
-                const bool gate = gate_on && B == 1 && e.enable_mtp;
+                const bool gate = gate_on && e.enable_mtp;
                 constexpr int32_t kAutoLookupMin = 4;
                 const int32_t probe = e.enable_mtp && !gate
                                           ? std::max(kAutoLookupMin, max_sched_drafts)
@@ -1567,25 +1740,42 @@ private:
                 auto& proposal = lookup_drafts[b];
                 proposal.resize(static_cast<std::size_t>(size));
                 const auto found = ctx.empty() ? 0u : req.lookup->propose(ctx, proposal);
+                const bool sampled_req = req.sampling.temperature > 0.0f;
                 if (gate) {
-                    const auto choice = engine::choose_lookup(
-                        static_cast<int>(found), std::exp(req.lookup->log_probability()),
+                    const auto choice = spec_policy_.choose_lookup_for_batch(
+                        static_cast<int>(B), e.pos0, static_cast<int>(found),
+                        req.lookup->expected_accept_rate(),
                         std::min({req.ready_drafts, max_sched_drafts, depth}),
-                        req.draft_depth.acceptance(), depth);
+                        req.draft_depth.acceptance(), depth, /*other_drafts=*/-1,
+                        static_cast<int>(req.lookup->proposal_match_length()), sampled_req);
                     if (choice.tokens > 0) {
                         proposal.resize(static_cast<std::size_t>(choice.tokens));
                         proposal.resize(static_cast<std::size_t>(constrain(proposal, 0)));
                         e.override_drafts = proposal;
-                        if (choice.draft_mtp) e.next_mtp_drafts = next_drafts(choice.tokens);
+                        if (choice.draft_mtp && depth > 0) {
+                            e.next_mtp_drafts = next_drafts(static_cast<int32_t>(proposal.size()));
+                        }
+                        match_meta[b].can_expand_next_mtp =
+                            e.enable_mtp && de.enable_dflash && may_draft && batch_max_mtp_cap > 0;
+                        match_meta[b].model_tokens    = model_tokens;
+                        match_meta[b].max_allowed_mtp = batch_max_mtp_cap;
                         plain_cause[b] = PlainCause::Constraint;
                         continue;
                     }
                 } else if (found > 0 && (!e.enable_mtp ||
-                                         (found >= kAutoLookupMin && req.lookup->confident()))) {
+                                         (found >= kAutoLookupMin &&
+                                          req.lookup->confident(sampled_req)))) {
                     proposal.resize(std::min<std::size_t>(found, max_sched_drafts));
                     proposal.resize(static_cast<std::size_t>(constrain(proposal, 0)));
                     e.override_drafts = proposal;
-                    plain_cause[b]    = PlainCause::Constraint;
+                    if (e.enable_mtp && depth > 0) {
+                        e.next_mtp_drafts = next_drafts(static_cast<int32_t>(proposal.size()));
+                    }
+                    match_meta[b].can_expand_next_mtp =
+                        e.enable_mtp && de.enable_dflash && may_draft && batch_max_mtp_cap > 0;
+                    match_meta[b].model_tokens    = model_tokens;
+                    match_meta[b].max_allowed_mtp = batch_max_mtp_cap;
+                    plain_cause[b] = PlainCause::Constraint;
                     continue;
                 }
             }
@@ -1593,10 +1783,68 @@ private:
             // A width-one checkpoint boundary caps only the current verify.
             e.max_valid_drafts = constrain(ready, 0);
             e.next_mtp_drafts  = next_drafts(e.max_valid_drafts);
+            match_meta[b].can_expand_verify =
+                e.enable_mtp && de.enable_dflash && may_draft && max_sched_drafts > 0;
+            match_meta[b].can_expand_next_mtp =
+                e.enable_mtp && de.enable_dflash && may_draft && batch_max_mtp_cap > 0;
+            match_meta[b].max_sched_drafts = max_sched_drafts;
+            match_meta[b].model_tokens     = model_tokens;
+            match_meta[b].max_allowed_mtp  = batch_max_mtp_cap;
             plain_cause[b]     = !ready.empty()         ? PlainCause::Constraint
                                  : depth == 0           ? PlainCause::Off
                                  : max_sched_drafts > 0 ? PlainCause::NoDraft
                                                         : PlainCause::Width;
+        }
+
+        // Intra-batch verify & MTP width matching: when B > 1, the trunk already runs every slot
+        // at T_bucket = 1 + max_b(drafts_b) and batched MTP runs up to max_b(next_mtp_drafts_b),
+        // so lower-depth slots get extra verify/draft columns up to the batch width for free.
+        if (B > 1) {
+            int32_t batch_max_verify = 0;
+            int32_t batch_max_next   = 0;
+            for (std::size_t b = 0; b < B; ++b) {
+                const int32_t v = !entries[b].override_drafts.empty()
+                                      ? static_cast<int32_t>(entries[b].override_drafts.size())
+                                      : std::max<int32_t>(0, entries[b].max_valid_drafts);
+                batch_max_verify = std::max(batch_max_verify, v);
+                batch_max_next   = std::max(batch_max_next, entries[b].next_mtp_drafts);
+            }
+            for (std::size_t b = 0; b < B; ++b) {
+                const auto& meta = match_meta[b];
+                if (meta.can_expand_verify && batch_max_verify > entries[b].max_valid_drafts) {
+                    const auto cached = runner_->peek_slot_drafts(decode_entries[b].active_slot);
+                    const int32_t target = std::min({batch_max_verify, meta.max_sched_drafts,
+                                                     static_cast<int32_t>(cached.size()),
+                                                     meta.max_allowed_mtp});
+                    if (target > entries[b].max_valid_drafts) {
+                        auto& req = *active_.at(decode_entries[b].request_id);
+                        mask_ptrs[b].clear();
+                        rounds[b] = engine::constrain_round(
+                            req.constraints(), cached.first(static_cast<std::size_t>(target)), 0,
+                            req.sampling);
+                        entries[b].sampling = to_sampling_config(req.sampling, rounds[b].filter);
+                        for (const auto& mask : rounds[b].masks) {
+                            mask_ptrs[b].push_back(mask.empty() ? nullptr : mask.data());
+                        }
+                        entries[b].local_logit_masks = mask_ptrs[b];
+                        entries[b].max_valid_drafts  = static_cast<int32_t>(rounds[b].drafts);
+                        plain_cause[b]               = PlainCause::Constraint;
+                    }
+                }
+                if (meta.can_expand_next_mtp && batch_max_next > entries[b].next_mtp_drafts) {
+                    const int32_t verified = !entries[b].override_drafts.empty()
+                                                 ? static_cast<int32_t>(entries[b].override_drafts.size())
+                                                 : std::max<int32_t>(0, entries[b].max_valid_drafts);
+                    int32_t boosted = std::min(batch_max_next, meta.max_allowed_mtp);
+                    if (meta.model_tokens < entries[b].remaining_output_tokens) {
+                        boosted = std::min(boosted,
+                                           std::max<int32_t>(0, meta.model_tokens - verified - 2));
+                    }
+                    if (boosted > entries[b].next_mtp_drafts) {
+                        entries[b].next_mtp_drafts = boosted;
+                    }
+                }
+            }
         }
 
         if (options_.tp_size == 2) {
@@ -1627,6 +1875,11 @@ private:
         }
 
         auto outs = runner_->step(entries);
+        if (!outs.empty()) {
+            spec_policy_.observe_timing(static_cast<int>(B), outs[0].max_keys_bucket,
+                                        outs[0].verify_ms, outs[0].draft_ms,
+                                        outs[0].drafted_depth, outs[0].verified_drafts);
+        }
 
         std::vector<cache::DecodeStepResult> commits(B);
         std::vector<std::pair<std::uint64_t, FinishReason>> to_finish;
@@ -1652,8 +1905,8 @@ private:
             if (o.used_mtp) {
                 req.spec_stats.backend = SpeculativeBackend::Mtp;
                 req.spec_stats.mtp_rounds += 1;
-                // Larger batches draft one token, which says nothing about deeper drafts.
-                if (B < 3 && offered > 0) {
+                // Larger batches (B > 4) cap drafts to 1, which says nothing about deeper drafts.
+                if (B <= 4 && offered > 0) {
                     req.draft_depth.observe(static_cast<int>(accepted), static_cast<int>(offered));
                 }
                 req.spec_stats.mtp_drafted += offered;
@@ -1755,16 +2008,17 @@ private:
                 break;
             }
             case TpCmd::ResetSlot: {
-                const auto slot  = rd.get<int32_t>();
-                const auto clear = rd.get<std::uint8_t>() != 0;
-                const auto n     = rd.get<std::uint32_t>();
+                const auto slot           = rd.get<int32_t>();
+                const auto clear          = rd.get<std::uint8_t>() != 0;
+                const auto uses_penalties = rd.get<std::uint8_t>() != 0;
+                const auto n              = rd.get<std::uint32_t>();
                 std::vector<int32_t> prompt(n);
                 rd.get_bytes(prompt.data(), prompt.size() * sizeof(int32_t));
                 const auto ng = rd.get<std::uint32_t>();
                 std::vector<int32_t> generated(ng);
                 if (ng > 0) rd.get_bytes(generated.data(), generated.size() * sizeof(int32_t));
                 if (clear) rt_->clear_active_slot(slot);
-                runner_->reset_slot(slot, prompt, generated);
+                runner_->reset_slot(slot, prompt, generated, uses_penalties);
                 break;
             }
             case TpCmd::UploadBlockTable: {
@@ -1934,6 +2188,8 @@ private:
     EngineOptions options_;
     std::size_t device_total_bytes_   = 0;
     std::size_t device_free_at_start_ = 0;
+    std::size_t kv_cache_bytes_       = 0;
+    std::size_t gdp_cache_bytes_      = 0;
     std::size_t v_local_              = 0;
     std::size_t mask_words_           = 0;
     LoadSummary load_summary_;
@@ -1948,6 +2204,7 @@ private:
     std::unique_ptr<cache::ActiveSlotPool> slot_pool_;
     std::unique_ptr<cache::RadixTree> radix_tree_;
     std::unique_ptr<cache::Scheduler> scheduler_;
+    engine::SpecPolicy spec_policy_;
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;

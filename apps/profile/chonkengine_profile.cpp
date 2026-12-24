@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <iomanip>
@@ -246,7 +247,7 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 k::wide_res_write_read_norm(ws.X, T, aw, fr, {}, s);
             });
 
-            const uint32_t fslot = static_cast<uint32_t>((b * 3 + 2) & 127);
+            const uint32_t fslot = static_cast<uint32_t>((b * 3 + 1) & 127);
             __nv_bfloat16* ftx =
                 (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(fslot) : ws.out_a;
 
@@ -491,26 +492,31 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     }
 }
 
-void seed_sparse_cache_from_first_chunk(model::ModelRuntime& rt, int32_t target_pos0) {
+void seed_sparse_cache_from_first_chunk(model::ModelRuntime& rt, int32_t target_pos0,
+                                        int32_t seed_T = 2048, int32_t max_chunk_T = 2048) {
     if (target_pos0 <= 0) return;
     cudaStream_t s = rt.stream();
     auto& st       = rt.state();
-    const int32_t seed_pages  = 32;  // 2048 tokens from chunk 0
-    const int32_t total_pages = (target_pos0 + 2048 + 63) / 64;
+    const int32_t seed_pages  = std::max<int32_t>(1, seed_T / 64);
+    const int32_t total_pages = (target_pos0 + max_chunk_T + 63) / 64;
     std::vector<int32_t> btable(static_cast<std::size_t>(total_pages));
     for (int32_t p = 0; p < total_pages; ++p) btable[static_cast<std::size_t>(p)] = p;
     st.upload_block_table(0, btable, 0, s);
 
-    // Replicate the first 32 real populated pages into distinct physical pages 32..total_pages-1
-    // so sparse indexer scoring & attention read realistic non-zero FP8 data from distinct DRAM pages.
-    for (int32_t c = 0; c < dims::kDsaLayers; ++c) {
+    // Replicate the first `seed_pages` real populated pages into distinct physical pages
+    // `seed_pages..total_pages-1` so sparse indexer scoring & attention read realistic non-zero
+    // data from distinct DRAM pages across 41K / 215K / 512K contexts.
+    const int32_t num_caches = rt.has_mtp() ? model::kDsaCaches : dims::kDsaLayers;
+    const std::size_t tot_toks  = static_cast<std::size_t>(total_pages) * 64u;
+    const std::size_t slab_toks = static_cast<std::size_t>(seed_pages) * 64u;
+    std::vector<float> h_ks(tot_toks);
+
+    for (int32_t c = 0; c < num_caches; ++c) {
         const auto& ds = st.dsa(c);
-        const std::size_t kv_chunk_toks = static_cast<std::size_t>(seed_pages) * 64u;
         for (int32_t p0 = seed_pages; p0 < total_pages; p0 += seed_pages) {
             const int32_t cnt = std::min(seed_pages, total_pages - p0);
             const std::size_t dst_tok0 = static_cast<std::size_t>(p0) * 64u;
             const std::size_t cnt_toks = static_cast<std::size_t>(cnt) * 64u;
-            (void)kv_chunk_toks;
             if (ds.kv.format == kernels::DsaKvFormat::Fp8) {
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(ds.kv.k) + dst_tok0 * 256u,
                                            ds.kv.k, cnt_toks * 256u, cudaMemcpyDeviceToDevice, s));
@@ -535,6 +541,18 @@ void seed_sparse_cache_from_first_chunk(model::ModelRuntime& rt, int32_t target_
                                        ds.indexer.k_scale, cnt_toks * sizeof(float),
                                        cudaMemcpyDeviceToDevice, s));
         }
+        // Perturb replicated slab k_scales slightly (0.85..1.15) with 251 distinct multipliers
+        // so sparse 41K/215K/512K profiling avoids artificial duplicate score plateaus in radix top-K!
+        CUDA_CHECK(cudaMemcpyAsync(h_ks.data(), ds.indexer.k_scale, tot_toks * sizeof(float),
+                                   cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        for (std::size_t sl = 1; sl * slab_toks < tot_toks; ++sl) {
+            const float mul = 0.85f + 0.30f * (static_cast<float>((sl * 37u) % 251u) / 250.0f);
+            const std::size_t lim = std::min(tot_toks, (sl + 1u) * slab_toks);
+            for (std::size_t i = sl * slab_toks; i < lim; ++i) h_ks[i] *= mul;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(ds.indexer.k_scale, h_ks.data(), tot_toks * sizeof(float),
+                                   cudaMemcpyHostToDevice, s));
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
 }
@@ -576,7 +594,7 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
         if (elems * sizeof(__nv_bfloat16) <= comm::kSmallSlotBytes) {
             return static_cast<uint32_t>(base_id & 127);
         }
-        return 128u + (large_toggle++ & 1u);
+        return comm ? comm->alloc_large_ar_slot() : (128u + (large_toggle++ & 1u));
     };
     auto ar = [&](uint32_t slot, const __nv_bfloat16* in, __nv_bfloat16* out, std::size_t elems) {
         if (tp > 1) comm::launch_tp2_allreduce_bf16(s, comm->device_handle(), slot, in, out, elems);
@@ -758,7 +776,7 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 k::wide_res_write_read_norm(ws.X, T, aw, fr, {}, s);
             });
 
-            const uint32_t fslot = pick_slot(b * 3 + 2, mel);
+            const uint32_t fslot = pick_slot(b * 3 + 1, mel);
             __nv_bfloat16* ftx =
                 (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(fslot) : ws.out_a;
 
@@ -836,6 +854,9 @@ int main(int argc, char** argv) {
     opts.max_running   = 8;
     opts.prefill_chunk = 2048;
     int prefill_len    = 512;
+    bool prefill_len_set = false;
+    int ctx_override   = 0;
+    int pos0_override  = -1;
     int decode_steps   = 32;
     int batch_size     = 1;
     int mtp_drafts     = 3;
@@ -861,7 +882,9 @@ int main(int argc, char** argv) {
         else if (a == "--fp8-lm-head" || a == "--fp8-head") opts.fp8_lm_head = true;
         else if (a == "--dense-bf16") opts.dense_bf16 = true;
         else if (a == "--no-mtp") opts.mtp = false;
-        else if (a == "--prefill-len") prefill_len = std::stoi(next());
+        else if (a == "--prefill-len") { prefill_len = std::stoi(next()); prefill_len_set = true; }
+        else if (a == "--ctx") ctx_override = std::stoi(next());
+        else if (a == "--pos0") pos0_override = std::stoi(next());
         else if (a == "--steps") decode_steps = std::stoi(next());
         else if (a == "--batch") batch_size = std::stoi(next());
         else if (a == "--mtp-drafts") mtp_drafts = std::stoi(next());
@@ -872,23 +895,64 @@ int main(int argc, char** argv) {
 
     if (opts.model_dir.empty()) {
         std::cerr << "usage: chonkengine-profile --model-dir PATH [--tp-size 1|2 --tp-rank 0|1] "
-                     "[--fp8-gdp] [--fp8-lm-head] [--no-mtp] [--prefill-len 512] [--steps 32] "
-                     "[--batch 1] [--breakdown] [--prefill-breakdown]\n";
+                     "[--fp8-gdp] [--fp8-lm-head] [--no-mtp] [--prefill-len 512] [--ctx N] "
+                     "[--pos0 N] [--steps 32] [--batch 1] [--breakdown] [--prefill-breakdown]\n";
         return 1;
     }
 
+    if (ctx_override > 0) {
+        opts.max_context = ctx_override;
+    }
     if (prefill_breakdown) {
-        opts.max_context = 49152;
-        opts.max_running = 2;
+        const int32_t max_chunk = prefill_len_set ? std::max<int32_t>(prefill_len, 2048) : 2048;
+        const int32_t target_p0 = (pos0_override >= 0) ? pos0_override : 40960;
+        const int32_t min_ctx   = ((std::max<int32_t>(49152, target_p0 + max_chunk + 2048) + 63) / 64) * 64;
+        opts.prefill_chunk      = std::max<int32_t>(opts.prefill_chunk, max_chunk);
+        opts.max_context        = std::max<int32_t>(opts.max_context, min_ctx);
+        opts.max_running        = 2;
+    } else {
+        const int32_t max_pos_need = std::max<int32_t>(prefill_len, std::max<int32_t>(0, pos0_override));
+        const int32_t min_ctx      = ((max_pos_need + decode_steps * 4 + 2048 + 63) / 64) * 64;
+        opts.max_context           = std::max<int32_t>(opts.max_context, min_ctx);
+        opts.prefill_chunk         = std::max<int32_t>(opts.prefill_chunk, prefill_len);
     }
 
     opts.enable_vision = false;
     model::ModelRuntime rt(opts);
 
     if (prefill_breakdown) {
-        run_prefill_breakdown(rt, 2048, 0);
-        seed_sparse_cache_from_first_chunk(rt, 40960);
-        run_prefill_breakdown(rt, 2048, 40960);
+        if (pos0_override >= 0) {
+            std::vector<int32_t> chunks;
+            if (prefill_len_set) {
+                chunks.push_back(prefill_len);
+            } else {
+                chunks = {512, 1024, 2048};
+            }
+            int32_t max_chunk_T = 0;
+            for (int32_t c : chunks) max_chunk_T = std::max(max_chunk_T, c);
+            if (pos0_override > 0) {
+                const int32_t seed_T = std::min<int32_t>(opts.prefill_chunk, 2048);
+                std::vector<int32_t> seed_prompt(static_cast<std::size_t>(seed_T));
+                for (int32_t i = 0; i < seed_T; ++i) {
+                    seed_prompt[static_cast<std::size_t>(i)] = 1000 + ((i * 17) % 8192);
+                }
+                const int32_t seed_pages = (seed_T + 63) / 64;
+                std::vector<int32_t> btable(static_cast<std::size_t>(seed_pages));
+                for (int32_t p = 0; p < seed_pages; ++p) btable[static_cast<std::size_t>(p)] = p;
+                rt.state().clear_active_slot(0, rt.stream());
+                rt.prefill_paged_chunk(0, seed_prompt, 0, btable, /*compute_last_logits=*/false,
+                                       nullptr, 42, nullptr, nullptr, /*cold_start=*/true);
+                seed_sparse_cache_from_first_chunk(rt, pos0_override, seed_T, max_chunk_T);
+            }
+            for (int32_t chunk_T : chunks) {
+                run_prefill_breakdown(rt, chunk_T, pos0_override);
+            }
+        } else {
+            const int32_t chunk_T = prefill_len_set ? prefill_len : 2048;
+            run_prefill_breakdown(rt, chunk_T, 0);
+            seed_sparse_cache_from_first_chunk(rt, 40960, chunk_T, chunk_T);
+            run_prefill_breakdown(rt, chunk_T, 40960);
+        }
         return 0;
     }
 
@@ -921,10 +985,15 @@ int main(int argc, char** argv) {
     const double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
 
     if (breakdown) {
-        run_stage_breakdown(rt, 1, prefill_len);
-        run_stage_breakdown(rt, 4, prefill_len);
-        run_stage_breakdown(rt, 16, prefill_len);
-        run_mtp_breakdown(rt, prefill_len);
+        const int32_t bd_pos0 = (pos0_override >= 0) ? pos0_override : prefill_len;
+        if (bd_pos0 > prefill_len) {
+            seed_sparse_cache_from_first_chunk(rt, bd_pos0, std::min<int32_t>(prefill_len, opts.prefill_chunk), 64);
+        }
+        run_stage_breakdown(rt, 1, bd_pos0);
+        run_stage_breakdown(rt, 3, bd_pos0);
+        run_stage_breakdown(rt, 4, bd_pos0);
+        run_stage_breakdown(rt, 16, bd_pos0);
+        run_mtp_breakdown(rt, bd_pos0);
         return 0;
     }
 

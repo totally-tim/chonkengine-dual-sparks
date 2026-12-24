@@ -198,6 +198,8 @@ struct WideResWriteSpec {
 //   - When y_lat_out != nullptr: packed [T * 3072 mixer | T * 768 y_lat] = T * 3840 BF16 elements,
 //     writing the reduced [T * 768] BF16 vector into y_lat_out!
 // Zero-copy TX when partial_in == handle.tx_buf(slot).
+// Uses PDL-enabled fused low-latency wait for T <= 32 (up to kSmallSlotBytes) and 4-stripe
+// row-pipelined prefill AllReduce + WideRes for T >= 512 (T % 4 == 0, large slots, no y_lat).
 // 100% CUDA-Graph-native. Supports both TP=2 and world_size <= 1.
 void launch_tp2_allreduce_wide_res(cudaStream_t stream,
                                    const DeviceCommHandle& handle,

@@ -14,7 +14,7 @@
 namespace chonkengine::text {
 namespace {
 
-using Json = nlohmann::json;
+using Json = nlohmann::ordered_json;
 
 constexpr std::string_view kToolCallsMarker = "[TOOL_CALLS]";
 constexpr std::string_view kCallIdMarker    = "[CALL_ID]";

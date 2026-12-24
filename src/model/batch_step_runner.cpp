@@ -144,32 +144,35 @@ int32_t BatchStepRunner::select_batch_bucket(int32_t actual_b) noexcept {
 }
 
 void BatchStepRunner::reset_slot(int32_t active_slot, std::span<const int32_t> prompt,
-                                 std::span<const int32_t> generated) {
+                                 std::span<const int32_t> generated, bool uses_penalties) {
     if (active_slot < 0 || active_slot >= max_running_) {
         throw std::out_of_range("BatchStepRunner::reset_slot: active_slot out of range");
     }
+    slot_mtp_count_[static_cast<std::size_t>(active_slot)] = 0;
+    if (!uses_penalties) return;
+
     int32_t* counts = slot_token_counts_dev_ + static_cast<std::size_t>(active_slot) * kVocab;
     if (prompt.empty() && generated.empty()) {
         CUDA_CHECK(cudaMemsetAsync(counts, 0, static_cast<std::size_t>(kVocab) * sizeof(int32_t),
                                    rt_.stream()));
-    } else {
-        std::vector<int32_t> h_counts(static_cast<std::size_t>(kVocab), 0);
-        for (int32_t id : prompt) {
-            if (id >= 0 && id < kVocab) h_counts[static_cast<std::size_t>(id)] = k::kPromptSeen;
-        }
-        for (int32_t id : generated) {
-            if (id >= 0 && id < kVocab) {
-                const int32_t prev = h_counts[static_cast<std::size_t>(id)];
-                const int32_t seen = prev & k::kPromptSeen;
-                const int32_t gen  = (prev & ~k::kPromptSeen) + 1;
-                h_counts[static_cast<std::size_t>(id)] = seen | gen;
-            }
-        }
-        CUDA_CHECK(cudaMemcpyAsync(counts, h_counts.data(),
-                                   static_cast<std::size_t>(kVocab) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, rt_.stream()));
+        return;
     }
-    slot_mtp_count_[static_cast<std::size_t>(active_slot)] = 0;
+
+    std::vector<int32_t> h_counts(static_cast<std::size_t>(kVocab), 0);
+    for (int32_t id : prompt) {
+        if (id >= 0 && id < kVocab) h_counts[static_cast<std::size_t>(id)] = k::kPromptSeen;
+    }
+    for (int32_t id : generated) {
+        if (id >= 0 && id < kVocab) {
+            const int32_t prev = h_counts[static_cast<std::size_t>(id)];
+            const int32_t seen = prev & k::kPromptSeen;
+            const int32_t gen  = (prev & ~k::kPromptSeen) + 1;
+            h_counts[static_cast<std::size_t>(id)] = seen | gen;
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(counts, h_counts.data(),
+                               static_cast<std::size_t>(kVocab) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, rt_.stream()));
 }
 
 void BatchStepRunner::note_slot_tokens(int32_t active_slot, std::span<const int32_t> tokens) {
@@ -235,9 +238,13 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
                               &mtp_drafts_dev_[0], &mtp_tmp_dists_dev_[0], s);
 
     // Depths 1..depth-1: fast 1-token autoregressive MTP steps inside the SAME CUDA graph!
+    // Reuse d=0's sparse DSA top-2048 selection (patching newest local positions) to skip
+    // redundant long-context indexer scans on autoregressive draft tokens.
     for (int32_t d = 1; d < depth; ++d) {
         fwd.run_mtp_step(&mtp_drafts_dev_[d - 1], mtp_prev_h_dev_, &mtp_in_dev_->dpos[d], 1,
-                         mtp_btable_dev_, max_keys, /*batched=*/false, 1, 1, nullptr, 0, s);
+                         mtp_btable_dev_, max_keys, /*batched=*/false, 1, 1, nullptr, 0, s,
+                         /*cache_only=*/false, /*last_row_only=*/false,
+                         /*reuse_selected_from_prev=*/true);
         fwd.mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
         if (d + 1 < depth) {
             CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, ws.mtp_hid, kHidden * sizeof(__nv_bfloat16),
@@ -263,8 +270,7 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
 DecodeGraphExecutable& BatchStepRunner::get_or_capture_mtp_graph(int32_t commit_count, int32_t depth,
                                                                  int32_t max_keys) {
     const MtpGraphKey key{commit_count, depth, max_keys};
-    auto it = mtp_graphs_.find(key);
-    if (it != mtp_graphs_.end()) return *it->second;
+    if (auto* hit = mtp_graphs_.find(key); hit != nullptr) return *hit;
 
     std::memset(mtp_in_host_, 0, sizeof(MtpStepInDev));
     mtp_in_host_->slot         = -1;
@@ -272,14 +278,17 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_mtp_graph(int32_t commit_
     for (int32_t i = 0; i < kStepMaxTokens; ++i) mtp_in_host_->pos0[i] = -1;
     for (int32_t d = 0; d < kMtpDrafts; ++d) mtp_in_host_->dpos[d] = -1;
 
+    if (mtp_graphs_.needs_eviction()) {
+        CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+        mtp_graphs_.evict_lru();
+    }
+
     DecodeGraphDefinition def;
     def.capture(rt_.stream(), [&] { enqueue_mtp_graph(commit_count, depth, max_keys, rt_.stream()); });
     auto exec = std::make_unique<DecodeGraphExecutable>();
     exec->instantiate(def);
     exec->upload(rt_.stream());
-    auto& ref = *exec;
-    mtp_graphs_.emplace(key, std::move(exec));
-    return ref;
+    return mtp_graphs_.insert(key, std::move(exec));
 }
 
 void BatchStepRunner::run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, int32_t commit_count,
@@ -390,10 +399,13 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, in
                               mtp_batch_in_dev_->draw_ctr, mtp_drafts_dev_, mtp_tmp_dists_dev_, s);
 
     // Depths 1..depth-1: ONE batched mtp_layers.0 + ONE batched lm_head per depth inside the graph!
+    // Reuse d=0's sparse DSA top-2048 selection per slot (patching newest local positions).
     for (int32_t d = 1; d < depth; ++d) {
         fwd.run_mtp_step(mtp_drafts_dev_ + static_cast<std::size_t>(d - 1) * B_bucket,
                          mtp_prev_h_dev_, mtp_batch_in_dev_->dpos[d], B_bucket, nullptr, max_keys,
-                         /*batched=*/true, B_bucket, 1, mtp_btable_dev_, max_pages, s);
+                         /*batched=*/true, B_bucket, 1, mtp_btable_dev_, max_pages, s,
+                         /*cache_only=*/false, /*last_row_only=*/false,
+                         /*reuse_selected_from_prev=*/true);
         fwd.mtp_lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
         if (d + 1 < depth) {
             CUDA_CHECK(cudaMemcpyAsync(
@@ -424,8 +436,7 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_mtp_batch_graph(int32_t B
                                                                        int32_t nt_w, int32_t depth,
                                                                        int32_t max_keys) {
     const MtpBatchGraphKey key{B_bucket, nt_w, depth, max_keys};
-    auto it = mtp_batch_graphs_.find(key);
-    if (it != mtp_batch_graphs_.end()) return *it->second;
+    if (auto* hit = mtp_batch_graphs_.find(key); hit != nullptr) return *hit;
 
     std::memset(mtp_batch_in_host_, 0, sizeof(MtpBatchInDev));
     mtp_batch_in_host_->nt_w      = nt_w;
@@ -438,6 +449,11 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_mtp_batch_graph(int32_t B
         mtp_batch_in_host_->nt_pos[i] = -1;
     }
 
+    if (mtp_batch_graphs_.needs_eviction()) {
+        CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+        mtp_batch_graphs_.evict_lru();
+    }
+
     DecodeGraphDefinition def;
     def.capture(rt_.stream(), [&] {
         enqueue_mtp_batch_graph(B_bucket, nt_w, depth, max_keys, rt_.stream());
@@ -445,14 +461,12 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_mtp_batch_graph(int32_t B
     auto exec = std::make_unique<DecodeGraphExecutable>();
     exec->instantiate(def);
     exec->upload(rt_.stream());
-    auto& ref = *exec;
-    mtp_batch_graphs_.emplace(key, std::move(exec));
-    return ref;
+    return mtp_batch_graphs_.insert(key, std::move(exec));
 }
 
-void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
+int32_t BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
     const int32_t K = static_cast<int32_t>(jobs.size());
-    if (!rt_.has_mtp() || K <= 0) return;
+    if (!rt_.has_mtp() || K <= 0) return 0;
     auto run_one = [&](const MtpBatchJob& j, int32_t depth) {
         run_mtp_draft_slot(j.slot, j.mtp_start_pos, j.commit_count,
                            std::span<const int32_t>(j.commit_toks.data(),
@@ -477,11 +491,16 @@ void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
     int32_t max_depth       = 0;
     int32_t max_commit      = 0;
     int32_t max_pos_overall = 0;
+    int32_t executed_depth  = 0;
 
     for (int32_t i = 0; i < K; ++i) {
         const auto& j = jobs[static_cast<std::size_t>(i)];
         if (j.depth <= 0 || K == 1) {
             run_one(j, j.depth);
+            if (j.slot >= 0 && j.slot < max_running_) {
+                executed_depth = std::max(executed_depth,
+                                          slot_mtp_count_[static_cast<std::size_t>(j.slot)]);
+            }
             continue;
         }
         const int32_t d0   = j.mtp_start_pos + j.commit_count - 1;
@@ -499,11 +518,14 @@ void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
     }
 
     const int32_t Ka = static_cast<int32_t>(active.size());
-    if (Ka <= 0 || max_depth <= 0) return;
+    if (Ka <= 0 || max_depth <= 0) return executed_depth;
     if (Ka == 1) {
         const auto& j = jobs[static_cast<std::size_t>(active[0].orig_idx)];
         run_one(j, active[0].depth);
-        return;
+        if (j.slot >= 0 && j.slot < max_running_) {
+            return std::max(executed_depth, slot_mtp_count_[static_cast<std::size_t>(j.slot)]);
+        }
+        return executed_depth;
     }
 
     const int32_t B_bucket = select_batch_bucket(Ka);
@@ -584,6 +606,7 @@ void BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) {
         }
         slot_mtp_count_[static_cast<std::size_t>(slot)] = aj.depth;
     }
+    return std::max(executed_depth, max_depth);
 }
 
 void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_token,
@@ -727,8 +750,7 @@ void BatchStepRunner::enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int
 DecodeGraphExecutable& BatchStepRunner::get_or_capture_graph(int32_t B_bucket, int32_t T_bucket,
                                                              int32_t max_keys, bool compute_logits) {
     const GraphKey key{B_bucket, T_bucket, max_keys, compute_logits};
-    auto it = graphs_.find(key);
-    if (it != graphs_.end()) return *it->second;
+    if (auto* hit = graphs_.find(key); hit != nullptr) return *hit;
 
     // Seed benign dummy inputs so capture kernels run safely without OOB reads.
     std::memset(in_host_, 0, sizeof(BatchStepInDev));
@@ -743,6 +765,11 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_graph(int32_t B_bucket, i
     }
     in_host_->head_tiles.select(nullptr, 0);
 
+    if (graphs_.needs_eviction()) {
+        CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+        graphs_.evict_lru();
+    }
+
     DecodeGraphDefinition def;
     def.capture(rt_.stream(), [&] {
         enqueue_step_graph(B_bucket, T_bucket, max_keys, compute_logits, rt_.stream());
@@ -750,15 +777,68 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_graph(int32_t B_bucket, i
     auto exec = std::make_unique<DecodeGraphExecutable>();
     exec->instantiate(def);
     exec->upload(rt_.stream());
-    auto& ref = *exec;
-    graphs_.emplace(key, std::move(exec));
-    return ref;
+    return graphs_.insert(key, std::move(exec));
 }
 
 void BatchStepRunner::warmup_graphs() {
     if (!use_graphs_) return;
-    const int32_t dense_k = std::min(dims::kIndexerTopK, rt_.state().capacity());
-    // Capture hot single-user decode (1,1), MTP verify (1,2..4), and MTP draft graphs up front.
+    const int32_t cap     = rt_.state().capacity();
+    const int32_t dense_k = k::select_mtp_keys_bucket(dims::kIndexerTopK, cap);
+
+    // Collect deduplicated long-context buckets in {65536, 131072, 262144, 524288} within capacity.
+    std::vector<int32_t> long_buckets;
+    for (int32_t target : {65536, 131072, 262144, 524288}) {
+        const int32_t bucket = k::select_mtp_keys_bucket(target, cap);
+        if (bucket != dense_k &&
+            std::find(long_buckets.begin(), long_buckets.end(), bucket) == long_buckets.end()) {
+            long_buckets.push_back(bucket);
+        }
+    }
+
+    // Warm long-context buckets first so dense_k stays at the MRU front of each 64-entry LRU cache.
+    // Total warmed graphs per cache remain strictly <= kMaxCachedGraphs (44 trunk, 56 solo MTP,
+    // 42 batched MTP at full 512K capacity) so nothing is evicted during warmup.
+    for (int32_t max_keys : long_buckets) {
+        (void)get_or_capture_graph(1, 1, max_keys);
+        if (rt_.has_mtp()) {
+            for (int32_t depth : {3, 4, 5}) {
+                if (depth > kMtpDrafts) continue;
+                (void)get_or_capture_graph(1, depth + 1, max_keys);
+            }
+            (void)get_or_capture_mtp_graph(1, 3, max_keys);
+            (void)get_or_capture_mtp_graph(2, 3, max_keys);
+            (void)get_or_capture_mtp_graph(4, 3, max_keys);
+            if constexpr (kMtpDrafts >= 4) {
+                (void)get_or_capture_mtp_graph(1, 4, max_keys);
+                (void)get_or_capture_mtp_graph(3, 4, max_keys);
+                (void)get_or_capture_mtp_graph(5, 4, max_keys);
+            }
+            if constexpr (kMtpDrafts >= 5) {
+                (void)get_or_capture_mtp_graph(1, 5, max_keys);
+                (void)get_or_capture_mtp_graph(4, 5, max_keys);
+                (void)get_or_capture_mtp_graph(6, 5, max_keys);
+            }
+        }
+        if (max_running_ >= 2 && rt_.has_mtp()) {
+            (void)get_or_capture_graph(2, 3, max_keys);
+            (void)get_or_capture_graph(2, 4, max_keys);
+            for (int32_t depth : {2, 3}) {
+                (void)get_or_capture_mtp_batch_graph(2, 0, depth, max_keys);
+                (void)get_or_capture_mtp_batch_graph(2, 1, depth, max_keys);
+            }
+        }
+        if (max_running_ >= 4 && rt_.has_mtp()) {
+            (void)get_or_capture_graph(4, 2, max_keys);
+            (void)get_or_capture_graph(4, 3, max_keys);
+            for (int32_t depth : {1, 2}) {
+                (void)get_or_capture_mtp_batch_graph(4, 0, depth, max_keys);
+                (void)get_or_capture_mtp_batch_graph(4, 1, depth, max_keys);
+            }
+        }
+    }
+
+    // Capture hot single-user decode (1,1), MTP verify (1,2..kMtpDrafts+1), and MTP draft graphs
+    // at dense_k (2048).
     (void)get_or_capture_graph(1, 1, dense_k);
     if (rt_.has_mtp()) {
         // The draft depth can change between rounds. A round commits at most depth + 1 tokens.
@@ -773,14 +853,20 @@ void BatchStepRunner::warmup_graphs() {
         (void)get_or_capture_graph(2, 1, dense_k);
         if (rt_.has_mtp()) {
             (void)get_or_capture_graph(2, 3, dense_k);
-            (void)get_or_capture_mtp_batch_graph(2, 0, 2, dense_k);
-            (void)get_or_capture_mtp_batch_graph(2, 1, 2, dense_k);
+            (void)get_or_capture_graph(2, 4, dense_k);
+            for (int32_t depth : {2, 3}) {
+                (void)get_or_capture_mtp_batch_graph(2, 0, depth, dense_k);
+                (void)get_or_capture_mtp_batch_graph(2, 1, depth, dense_k);
+            }
         }
     }
     if (max_running_ >= 4 && rt_.has_mtp()) {
         (void)get_or_capture_graph(4, 2, dense_k);
-        (void)get_or_capture_mtp_batch_graph(4, 0, 1, dense_k);
-        (void)get_or_capture_mtp_batch_graph(4, 1, 1, dense_k);
+        (void)get_or_capture_graph(4, 3, dense_k);
+        for (int32_t depth : {1, 2}) {
+            (void)get_or_capture_mtp_batch_graph(4, 0, depth, dense_k);
+            (void)get_or_capture_mtp_batch_graph(4, 1, depth, dense_k);
+        }
     }
     if (max_running_ >= 8 && rt_.has_mtp()) {
         (void)get_or_capture_graph(8, 2, dense_k);
@@ -819,13 +905,21 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
             p.remaining = std::min(p.remaining, e.remaining_output_tokens);
         }
         if (e.forced_token >= 0) continue;
+        if (e.forced_count < 0) {
+            throw std::invalid_argument("BatchStepRunner::step: negative forced_count");
+        }
+        if (e.forced_count > 0 && e.override_drafts.empty() && e.max_valid_drafts >= 0 &&
+            e.forced_count > e.max_valid_drafts) {
+            throw std::invalid_argument(
+                "BatchStepRunner::step: forced_count exceeds max_valid_drafts");
+        }
 
         if (!e.override_drafts.empty()) {
             const int32_t n = std::min<int32_t>(static_cast<int32_t>(e.override_drafts.size()),
                                                 kStepMaxTokens - 1);
             for (int32_t j = 0; j < n; ++j) p.drafts[static_cast<std::size_t>(j)] = e.override_drafts[static_cast<std::size_t>(j)];
             p.draft_count  = n;
-            p.forced_cnt   = std::clamp(e.forced_count, 0, n);
+            p.forced_cnt   = e.forced_count;
             p.use_override = true;
         } else if (e.enable_mtp && rt_.has_mtp() && e.active_slot >= 0 &&
                    slot_mtp_count_[static_cast<std::size_t>(e.active_slot)] > 0) {
@@ -835,12 +929,16 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
             const auto& cached = slot_mtp_drafts_[static_cast<std::size_t>(e.active_slot)];
             for (int32_t j = 0; j < n; ++j) p.drafts[static_cast<std::size_t>(j)] = cached[static_cast<std::size_t>(j)];
             p.draft_count = n;
-            p.forced_cnt  = std::clamp(e.forced_count, 0, n);
+            p.forced_cnt  = e.forced_count;
             p.use_mtp     = (n > 0);
         }
         // A verify round can license every draft plus a terminal.
-        p.draft_count      = std::min(p.draft_count, std::max(0, p.remaining - 1));
-        p.forced_cnt       = std::min(p.forced_cnt, p.draft_count);
+        p.draft_count = std::min(p.draft_count, std::max(0, p.remaining - 1));
+        if (e.forced_count > p.draft_count) {
+            throw std::invalid_argument(
+                "BatchStepRunner::step: forced_count exceeds verified draft count");
+        }
+        p.forced_cnt = e.forced_count;
         if (p.draft_count == 0) {
             p.use_mtp      = false;
             p.use_override = false;
@@ -959,8 +1057,11 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
         enqueue_step_graph(B_bucket, T_bucket, max_keys, compute_logits, s);
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
+    const auto t_after_verify = std::chrono::steady_clock::now();
+    const double verify_ms =
+        std::chrono::duration<double, std::milli>(t_after_verify - t0).count();
 
-    // Read verified outputs and batch 1..3-token MTP drafting across all active MTP slots!
+    // Read verified outputs and batch multi-token MTP drafting across all active MTP slots!
     std::vector<BatchDecodeOutput> results(static_cast<std::size_t>(B));
     std::vector<MtpBatchJob> mtp_jobs;
     mtp_jobs.reserve(static_cast<std::size_t>(B));
@@ -1010,12 +1111,24 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
             slot_mtp_count_[static_cast<std::size_t>(e.active_slot)] = 0;
         }
     }
+    const auto t_draft0       = std::chrono::steady_clock::now();
+    int32_t batch_draft_depth = 0;
     if (!mtp_jobs.empty()) {
-        run_mtp_draft_batch(mtp_jobs);
+        batch_draft_depth = run_mtp_draft_batch(mtp_jobs);
     }
-
-    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    for (auto& r : results) r.seconds = secs;
+    const auto t_end      = std::chrono::steady_clock::now();
+    const double draft_ms = mtp_jobs.empty()
+                                ? 0.0
+                                : std::chrono::duration<double, std::milli>(t_end - t_draft0).count();
+    const double secs     = std::chrono::duration<double>(t_end - t0).count();
+    for (auto& r : results) {
+        r.seconds         = secs;
+        r.verify_ms       = verify_ms;
+        r.draft_ms        = draft_ms;
+        r.verified_drafts = T_bucket - 1;
+        r.drafted_depth   = batch_draft_depth;
+        r.max_keys_bucket = max_keys;
+    }
     return results;
 }
 

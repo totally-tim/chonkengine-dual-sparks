@@ -3,6 +3,7 @@
 #include "comm/allreduce_kernels.cuh"
 #include "core/device.h"
 #include "kernels/dsa/dsa.h"
+#include "kernels/dsa/dsa_plan.h"
 #include "kernels/gdp/gdp.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
@@ -10,7 +11,11 @@
 #include "kernels/wide_res/wide_res.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace chonkengine::model {
 namespace {
@@ -18,9 +23,33 @@ namespace {
 using namespace chonkengine::dims;
 namespace k = chonkengine::kernels;
 
+static_assert(sizeof(k::DsaScorePos) == sizeof(comm::TopKPair));
+static_assert(alignof(k::DsaScorePos) == alignof(comm::TopKPair));
+static_assert(offsetof(k::DsaScorePos, score) == offsetof(comm::TopKPair, logit));
+static_assert(offsetof(k::DsaScorePos, pos) == offsetof(comm::TopKPair, token_id));
+
 // Whether `w` can take norm_a as MXFP8 activations. Its low-bit copy needs them in BF16.
 bool reads_prequantized(const DenseWeight& w, std::int32_t T) noexcept {
     return w.is_mxfp8() && !w.reads_lowbit(T);
+}
+
+bool parse_env_bool(const char* name, bool default_val) noexcept {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) return default_val;
+    const std::string_view v(raw);
+    if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF") return false;
+    if (v == "1" || v == "true" || v == "TRUE" || v == "on" || v == "ON") return true;
+    return default_val;
+}
+
+// Dedicated small RDMA slots (<= 1 MiB) for TP=2 sharded DSA top-2048 exchanges:
+//   - Trunk DSA layers 0..7 -> slots 2, 5, 8, 11, 14, 17, 20, 23 (% 3 == 2 and < 110,
+//     strictly disjoint from trunk b*3 / b*3+1, trailers 110/113/116/119, MTP 120..124, TopK 126..127).
+//   - MTP layer (kMtpCache = 8) -> slot 125 (strictly disjoint from all other collectives).
+constexpr std::int32_t dsa_exchange_small_slot(std::int32_t cache_idx) noexcept {
+    return static_cast<std::int32_t>(
+        comm::dsa_exchange_small_slot(static_cast<std::uint32_t>(cache_idx),
+                                      static_cast<std::uint32_t>(kMtpCache)));
 }
 
 }  // namespace
@@ -29,9 +58,16 @@ bool reads_prequantized(const DenseWeight& w, std::int32_t T) noexcept {
 // Small slots 0..127 hold up to 1 MiB. Large slots 128..129 hold up to 16 MiB and strictly
 // alternate on EVERY large collective so consecutive large ops never reuse a live slot!
 std::uint32_t Forward::pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept {
-    const std::size_t bytes = elems * sizeof(__nv_bfloat16);
-    if (bytes <= comm::kSmallSlotBytes) {
-        return static_cast<std::uint32_t>(slot_id & 127);
+    return pick_exchange_slot(slot_id, elems * sizeof(__nv_bfloat16));
+}
+
+std::uint32_t Forward::pick_exchange_slot(std::int32_t small_slot, std::size_t bytes,
+                                          bool force_large) noexcept {
+    if (!force_large && bytes <= comm::kSmallSlotBytes) {
+        return static_cast<std::uint32_t>(small_slot & 127);
+    }
+    if (ctx_.comm != nullptr) {
+        return ctx_.comm->alloc_large_ar_slot();
     }
     return 128u + (large_ar_toggle_++ & 1u);
 }
@@ -46,6 +82,20 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
     if (ctx_.aux_stream != nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming));
+    }
+    dsa_tp_shard_ = parse_env_bool("CHONKENGINE_DSA_TP_SHARD", true);
+    if (ctx_.tp_size > 1 && ctx_.comm != nullptr) {
+        const std::uint8_t local = dsa_tp_shard_ ? 1u : 0u;
+        std::uint8_t peer        = local;
+        if (ctx_.tp_rank == 0) ctx_.comm->send_control(&local, sizeof(local));
+        ctx_.comm->recv_control(&peer, sizeof(peer));
+        if (ctx_.tp_rank != 0) ctx_.comm->send_control(&local, sizeof(local));
+        if (peer != local) {
+            throw std::runtime_error(
+                "CHONKENGINE_DSA_TP_SHARD differs between TP ranks (rank " +
+                std::to_string(ctx_.tp_rank) + "=" + std::to_string(local) +
+                ", peer=" + std::to_string(peer) + ")");
+        }
     }
 }
 
@@ -175,11 +225,148 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
     allreduce_bf16(ar_slot, proj_dst, ws.out_a, static_cast<std::size_t>(T) * kHidden, s);
 }
 
+void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCache& idx_cache,
+                                 const std::int32_t* positions, std::int32_t T, std::int32_t max_k,
+                                 const std::int32_t* block_table, bool batched, std::int32_t B,
+                                 std::int32_t T_per_seq, const std::int32_t* block_tables,
+                                 std::int32_t max_pages_per_seq, bool packed,
+                                 const k::DsaPackedSeqTable& dsa_packed, cudaStream_t s) {
+    Workspace& ws              = *ctx_.ws;
+    const std::int32_t tp      = ctx_.tp_size;
+    const std::int32_t tp_rank = ctx_.tp_rank;
+    const std::int32_t small_slot = dsa_exchange_small_slot(cache_idx);
+    constexpr std::size_t kRowPairBytes =
+        static_cast<std::size_t>(kIndexerTopK) * sizeof(k::DsaScorePos);
+    constexpr std::int32_t kLargeChunkRows = k::kSlabMaxQChunk;  // 256 rows = 4 MiB <= 16 MiB large slot
+    static_assert(static_cast<std::size_t>(kLargeChunkRows) * kRowPairBytes <= comm::kLargeSlotBytes);
+
+    auto run_sharded_single = [&](const std::uint8_t* q_fp8, const float* w_eff,
+                                  const std::int32_t* pos_ptr, std::int32_t rows,
+                                  std::int32_t seq_max_k, const std::int32_t* bt,
+                                  std::int32_t* sel_out, std::int32_t* cnt_out,
+                                  bool force_large = false) {
+        const auto handle       = ctx_.comm->device_handle();
+        const bool multi_chunk  = force_large || (rows > kLargeChunkRows);
+        for (std::int32_t base = 0; base < rows;) {
+            const std::int32_t chunk = std::min<std::int32_t>(rows - base, kLargeChunkRows);
+            const std::size_t bytes  = static_cast<std::size_t>(chunk) * kRowPairBytes;
+            const std::uint32_t slot = pick_exchange_slot(small_slot, bytes, multi_chunk);
+            auto* tx_pairs           = handle.tx_buf_as<k::DsaScorePos>(slot);
+            auto* rx_pairs           = handle.rx_buf_as<k::DsaScorePos>(slot);
+
+            k::dsa_indexer_score_topk_sharded(
+                q_fp8 + static_cast<std::int64_t>(base) * kIndexerQRows,
+                w_eff + static_cast<std::int64_t>(base) * kIndexerHeads, idx_cache,
+                pos_ptr + base, chunk, seq_max_k, tp_rank, ws.score_ws, ws.score_ws_bytes,
+                tx_pairs, s, bt);
+            comm::launch_tp2_exchange_bytes(s, handle, slot, tx_pairs, rx_pairs, bytes);
+
+            const k::DsaScorePos* even_pairs = (tp_rank == 0) ? tx_pairs : rx_pairs;
+            const k::DsaScorePos* odd_pairs  = (tp_rank == 0) ? rx_pairs : tx_pairs;
+            k::dsa_indexer_merge_topk_pairs(even_pairs, odd_pairs, pos_ptr + base, chunk,
+                                            sel_out + static_cast<std::int64_t>(base) * kIndexerTopK,
+                                            cnt_out + base, s);
+            base += chunk;
+        }
+    };
+
+    if (packed) {
+        if (!k::dsa_use_tp2_shard(tp, max_k, dsa_tp_shard_)) {
+            k::dsa_indexer_score_topk_packed(ws.idx_q_fp8, ws.idx_w_eff, idx_cache, positions,
+                                             dsa_packed, max_k, ws.score_ws, ws.score_ws_bytes,
+                                             ws.dsa_selected, ws.dsa_counts, s);
+            return;
+        }
+        // Back-to-back sharded exchanges across >1 packed sequences have no intervening AllReduce,
+        // so force alternating large slots (128/129) even for short <=64-row tails.
+        int sharded_seqs = 0;
+        for (int i = 0; i < dsa_packed.num_seqs; ++i) {
+            const k::DsaPackedSeqDesc& d = dsa_packed.seqs[i];
+            if (d.length > 0 &&
+                k::dsa_use_tp2_shard(tp, std::min(max_k, d.start_pos + d.length), dsa_tp_shard_)) {
+                ++sharded_seqs;
+            }
+        }
+        const bool packed_force_large = (sharded_seqs > 1);
+        for (int i = 0; i < dsa_packed.num_seqs; ++i) {
+            const k::DsaPackedSeqDesc& d = dsa_packed.seqs[i];
+            if (d.length <= 0) continue;
+            const std::int32_t seq_max = std::min(max_k, d.start_pos + d.length);
+            const auto* q_ptr  = ws.idx_q_fp8 + static_cast<std::int64_t>(d.offset) * kIndexerQRows;
+            const auto* w_ptr  = ws.idx_w_eff + static_cast<std::int64_t>(d.offset) * kIndexerHeads;
+            auto* sel_ptr      = ws.dsa_selected + static_cast<std::int64_t>(d.offset) * kIndexerTopK;
+            auto* cnt_ptr      = ws.dsa_counts + d.offset;
+            if (k::dsa_use_tp2_shard(tp, seq_max, dsa_tp_shard_)) {
+                run_sharded_single(q_ptr, w_ptr, positions + d.offset, d.length, seq_max,
+                                   d.block_table, sel_ptr, cnt_ptr, packed_force_large);
+            } else {
+                k::dsa_indexer_score_topk(q_ptr, w_ptr, idx_cache, positions + d.offset, d.length,
+                                          seq_max, ws.score_ws, ws.score_ws_bytes, sel_ptr, cnt_ptr,
+                                          s, d.block_table);
+            }
+        }
+        return;
+    }
+
+    if (batched) {
+        constexpr std::int32_t kMaxLargeRows =
+            static_cast<std::int32_t>(comm::kLargeSlotBytes / kRowPairBytes);
+        if (!k::dsa_use_tp2_shard(tp, max_k, dsa_tp_shard_) || T_per_seq > kMaxLargeRows) {
+            k::dsa_indexer_score_topk_batched(ws.idx_q_fp8, ws.idx_w_eff, idx_cache, positions,
+                                              block_tables, max_pages_per_seq, B, T_per_seq, max_k,
+                                              ws.score_ws, ws.score_ws_bytes, ws.dsa_selected,
+                                              ws.dsa_counts, s);
+            return;
+        }
+        const auto handle       = ctx_.comm->device_handle();
+        const std::int32_t max_b = std::max<std::int32_t>(1, kLargeChunkRows / T_per_seq);
+        const bool batch_multi  = (B > max_b);
+        for (std::int32_t b0 = 0; b0 < B;) {
+            const std::int32_t b_cnt = std::min<std::int32_t>(B - b0, max_b);
+            const std::int32_t row0  = b0 * T_per_seq;
+            const std::int32_t rows  = b_cnt * T_per_seq;
+            const std::size_t bytes  = static_cast<std::size_t>(rows) * kRowPairBytes;
+            const std::uint32_t slot = pick_exchange_slot(small_slot, bytes, batch_multi);
+            auto* tx_pairs           = handle.tx_buf_as<k::DsaScorePos>(slot);
+            auto* rx_pairs           = handle.rx_buf_as<k::DsaScorePos>(slot);
+
+            k::dsa_indexer_score_topk_sharded_batched(
+                ws.idx_q_fp8 + static_cast<std::int64_t>(row0) * kIndexerQRows,
+                ws.idx_w_eff + static_cast<std::int64_t>(row0) * kIndexerHeads, idx_cache,
+                positions + row0,
+                block_tables + static_cast<std::int64_t>(b0) * max_pages_per_seq,
+                max_pages_per_seq, b_cnt, T_per_seq, max_k, tp_rank, ws.score_ws,
+                ws.score_ws_bytes, tx_pairs, s);
+            comm::launch_tp2_exchange_bytes(s, handle, slot, tx_pairs, rx_pairs, bytes);
+
+            const k::DsaScorePos* even_pairs = (tp_rank == 0) ? tx_pairs : rx_pairs;
+            const k::DsaScorePos* odd_pairs  = (tp_rank == 0) ? rx_pairs : tx_pairs;
+            k::dsa_indexer_merge_topk_pairs(
+                even_pairs, odd_pairs, positions + row0, rows,
+                ws.dsa_selected + static_cast<std::int64_t>(row0) * kIndexerTopK,
+                ws.dsa_counts + row0, s);
+            b0 += b_cnt;
+        }
+        return;
+    }
+
+    if (k::dsa_use_tp2_shard(tp, max_k, dsa_tp_shard_)) {
+        run_sharded_single(ws.idx_q_fp8, ws.idx_w_eff, positions, T, max_k, block_table,
+                           ws.dsa_selected, ws.dsa_counts);
+    } else {
+        k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, idx_cache, positions, T, max_k,
+                                  ws.score_ws, ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts, s,
+                                  block_table);
+    }
+}
+
 void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t slot_id,
                       const __nv_bfloat16* x_in, __nv_bfloat16* out_buf, const StepIo& io,
-                      cudaStream_t s, __nv_bfloat16* defer_ar_dst, bool prequant_a) {
-    Workspace& ws       = *ctx_.ws;
-    const auto& st      = ctx_.state->dsa(cache_idx);
+                      cudaStream_t s, __nv_bfloat16* defer_ar_dst, bool prequant_a,
+                      bool reuse_selected_from_prev, std::uint32_t* defer_ar_slot_out,
+                      std::size_t defer_ar_elems) {
+    Workspace& ws              = *ctx_.ws;
+    const auto& st             = ctx_.state->dsa(cache_idx);
     const std::int32_t T       = io.T;
     const std::int32_t tp      = ctx_.tp_size;
     const std::int32_t q_heads = kDsaHeads / tp;
@@ -189,6 +376,7 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
                                                               std::max<std::int32_t>(1, io.last_position + 1))
                                      : ctx_.state->capacity();
     const bool need_sparse     = (max_k > kIndexerTopK);
+    const bool run_indexer     = need_sparse && !reuse_selected_from_prev;
     ++(need_sparse ? paths_.dsa_sparse : paths_.dsa_dense);
 
     // 1. QKV projection + KV cache append.
@@ -209,46 +397,39 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
     }
 
     // 2. Lightning indexer: always project & append K to paged indexer cache so future >2048
-    //    sparse queries have every earlier key. When max_k <= 2048 (dense history), completely
-    //    skip q_input_norm, wq_b, scoring, and radix top-K (eliminates 524K empty CTAs at 1M ctx!).
+    //    sparse queries have every earlier key. When max_k <= 2048 (dense history) or when
+    //    reusing prior MTP depth indices (reuse_selected_from_prev), skip q_input_norm, wq_b,
+    //    scoring, and radix top-K.
     dense_bf16(x_in, T, w.idx_kw, k::linear_store_bf16(ws.idx_kw), s);
-    if (need_sparse) {
+    if (run_indexer) {
         k::dsa_layernorm_3072(x_in, w.idx_q_norm_w.data, w.idx_q_norm_b.data, T, ws.idx_q_in, s);
         dense(ws.idx_q_in, T, w.idx_wq_b, k::linear_store_bf16(ws.idx_q), s);
     }
 
-    const __nv_bfloat16* idx_q_ptr = need_sparse ? ws.idx_q : nullptr;
-    std::uint8_t* idx_qfp8_ptr     = need_sparse ? ws.idx_q_fp8 : nullptr;
-    float* idx_weff_ptr            = need_sparse ? ws.idx_w_eff : nullptr;
+    const __nv_bfloat16* idx_q_ptr = run_indexer ? ws.idx_q : nullptr;
+    std::uint8_t* idx_qfp8_ptr     = run_indexer ? ws.idx_q_fp8 : nullptr;
+    float* idx_weff_ptr            = run_indexer ? ws.idx_w_eff : nullptr;
 
     if (io.packed) {
         k::dsa_indexer_prepare_packed(idx_q_ptr, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
                                       io.positions, io.dsa_packed, st.indexer, idx_qfp8_ptr,
                                       idx_weff_ptr, s);
-        if (need_sparse) {
-            k::dsa_indexer_score_topk_packed(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions,
-                                             io.dsa_packed, max_k, ws.score_ws, ws.score_ws_bytes,
-                                             ws.dsa_selected, ws.dsa_counts, s);
-        }
     } else if (io.batched) {
         k::dsa_indexer_prepare_batched(idx_q_ptr, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
                                        io.positions, io.block_tables, io.max_pages_per_seq, io.B,
                                        io.T_per_seq, st.indexer, idx_qfp8_ptr, idx_weff_ptr, s);
-        if (need_sparse) {
-            k::dsa_indexer_score_topk_batched(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions,
-                                              io.block_tables, io.max_pages_per_seq, io.B, io.T_per_seq,
-                                              max_k, ws.score_ws, ws.score_ws_bytes, ws.dsa_selected,
-                                              ws.dsa_counts, s);
-        }
     } else {
         k::dsa_indexer_prepare(idx_q_ptr, ws.idx_kw, w.idx_k_norm_w.data, w.idx_k_norm_b.data,
                                io.positions, T, st.indexer, idx_qfp8_ptr, idx_weff_ptr, s,
                                io.block_table);
-        if (need_sparse) {
-            k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, io.positions, T, max_k,
-                                      ws.score_ws, ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts, s,
-                                      io.block_table);
-        }
+    }
+
+    if (run_indexer) {
+        run_dsa_score_topk(cache_idx, st.indexer, io.positions, T, max_k, io.block_table,
+                           io.batched, io.B, io.T_per_seq, io.block_tables, io.max_pages_per_seq,
+                           io.packed, io.dsa_packed, s);
+    } else if (need_sparse && reuse_selected_from_prev) {
+        k::dsa_indexer_reuse_update(io.positions, T, ws.dsa_selected, ws.dsa_counts, s);
     }
 
     // 3. Sparse MQA Attention + output projection + TP=2 AllReduce.
@@ -265,6 +446,15 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
                          T, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s, io.block_table);
     }
 
+    if (defer_ar_slot_out != nullptr && tp > 1) {
+        // Allocate the mixer AllReduce slot AFTER any TP=2 sharded DSA top-K exchanges so
+        // large-slot alternation (128/129) strictly matches GPU stream execution order!
+        const std::uint32_t ar_slot = pick_ar_slot(slot_id, defer_ar_elems);
+        *defer_ar_slot_out          = ar_slot;
+        __nv_bfloat16* proj_dst     = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ar_slot);
+        dense(ws.dsa_attn_out, T, w.wo, k::linear_store_bf16(proj_dst), s);
+        return;
+    }
     if (defer_ar_dst != nullptr) {
         dense(ws.dsa_attn_out, T, w.wo, k::linear_store_bf16(defer_ar_dst), s);
         return;
@@ -283,7 +473,8 @@ void Forward::run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* s
     dense_bf16(shortcut_in, T, w.gate, k::linear_store_f32(ws.router), s);
     dense_bf16(shortcut_in, T, w.down_proj, k::linear_store_bf16(ws.h_lat), s);
 
-    const bool use_decode = (pass != Pass::Prefill) && (T <= k::kMoeDecodeMaxTokens);
+    (void)pass;
+    const bool use_decode = (T <= k::kMoeDecodeMaxTokens);
     if (use_decode) {
         ++paths_.moe_decode;
         k::moe_route(ws.router, w.router_biases.data, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
@@ -439,20 +630,28 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
         }
 
         if (tp > 1) {
-            const auto& handle             = ctx_.comm->device_handle();
-            const std::uint32_t mixer_slot = pick_ar_slot(b * 3, ar_elems);
-            __nv_bfloat16* tx              = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
+            const auto& handle = ctx_.comm->device_handle();
+            const std::int32_t mixer_small_slot =
+                static_cast<std::int32_t>(comm::trunk_mixer_slot(static_cast<std::uint32_t>(b)));
             const comm::WideResWriteSpec attn_ws{L.attn_conn.write_logit.data,
                                                  L.attn_conn.retention_logit.data,
                                                  kWideResMaxForget};
             if (can_overlap) {
+                static_assert(
+                    static_cast<std::size_t>(k::kLinearBf16GemvMaxTokens) *
+                            (kHidden + kExpertLatent) * sizeof(__nv_bfloat16) <=
+                        comm::kSmallSlotBytes,
+                    "can_overlap early slot allocation must always fit a small slot");
+                const std::uint32_t mixer_slot = pick_ar_slot(mixer_small_slot, ar_elems);
+                __nv_bfloat16* tx              = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
                 CUDA_CHECK(cudaEventRecord(fork_ev_, s));
                 CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
                 run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass,
                                        ctx_.aux_stream);
                 CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
                 if (L.spec.is_dsa) {
-                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx, prequant_a);
+                    run_dsa(L.dsa, L.spec.dsa_idx, mixer_small_slot, ws.norm_a, ws.out_a, io, s, tx,
+                            prequant_a);
                 } else {
                     run_gdp(b, io, s, tx, prequant_a);
                 }
@@ -460,47 +659,52 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                 comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
                                                     to_comm_read(post_mixer_r1),
                                                     to_comm_read(post_mixer_r2), ws.y_lat);
-            } else if (is_moe && mixer_slot >= comm::kSmallSlots) {
-                // Early mixer publish (R1): transmit the ready [T][3072] mixer prefix over dual-rail
-                // RoCEv2 WHILE routed MoE prefill executes (~4.8 ms), then publish only the [T][768]
-                // latent suffix and consume both disjoint ranges in one fused WideRes reduction!
-                // Trailer slots 110/113 (slot 128) and 116/119 (slot 129) are % 3 == 2 and < 120,
-                // strictly disjoint from all trunk (b*3+0,+1), MTP (120..124), and TopK (126..127) slots.
-                const std::uint32_t mixer_bytes =
-                    static_cast<std::uint32_t>(mixer_elems * sizeof(__nv_bfloat16));
-                const std::uint32_t lat_bytes =
-                    static_cast<std::uint32_t>(static_cast<std::size_t>(T) * kExpertLatent * sizeof(__nv_bfloat16));
-                const std::uint32_t tr_mix = (mixer_slot == comm::kSmallSlots) ? 110u : 116u;
-                const std::uint32_t tr_lat = tr_mix + 3u;
-
-                if (L.spec.is_dsa) {
-                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx, prequant_a);
-                } else {
-                    run_gdp(b, io, s, tx, prequant_a);
-                }
-                comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, 0u, 1u, mixer_bytes,
-                                                      mixer_bytes, tr_mix);
-                run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
-                comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, mixer_bytes, 1u,
-                                                      lat_bytes, lat_bytes, tr_lat);
-                comm::launch_tp2_wait_stripe(s, handle, tr_mix, 1u, mixer_bytes);
-                comm::launch_tp2_wait_stripe(s, handle, tr_lat, 0u, lat_bytes);
-                comm::launch_tp2_wide_res_reduce_ready(s, handle, mixer_slot, ws.X, T, attn_ws,
-                                                       to_comm_read(post_mixer_r1),
-                                                       to_comm_read(post_mixer_r2), ws.y_lat);
             } else {
+                // Allocate mixer_slot in exact stream execution order: for DSA layers, run_dsa
+                // finishes all sharded top-K exchanges FIRST, then allocates mixer_slot and writes
+                // w.wo directly into tx so consecutive large ops strictly alternate 128 <-> 129.
+                std::uint32_t mixer_slot = 0u;
+                __nv_bfloat16* tx        = nullptr;
                 if (L.spec.is_dsa) {
-                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx, prequant_a);
+                    run_dsa(L.dsa, L.spec.dsa_idx, mixer_small_slot, ws.norm_a, ws.out_a, io, s,
+                            nullptr, prequant_a, false, &mixer_slot, ar_elems);
+                    tx = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
                 } else {
+                    mixer_slot = pick_ar_slot(mixer_small_slot, ar_elems);
+                    tx         = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
                     run_gdp(b, io, s, tx, prequant_a);
                 }
-                if (is_moe) {
+
+                if (is_moe && mixer_slot >= comm::kSmallSlots) {
+                    // Early mixer publish (R1): transmit the ready [T][3072] mixer prefix over
+                    // dual-rail RoCEv2 WHILE routed MoE prefill executes, then publish the
+                    // [T][768] latent suffix and consume both ranges in one fused WideRes kernel.
+                    const std::uint32_t mixer_bytes =
+                        static_cast<std::uint32_t>(mixer_elems * sizeof(__nv_bfloat16));
+                    const std::uint32_t lat_bytes = static_cast<std::uint32_t>(
+                        static_cast<std::size_t>(T) * kExpertLatent * sizeof(__nv_bfloat16));
+                    const std::uint32_t tr_mix = comm::r1_trailer_mixer(mixer_slot);
+                    const std::uint32_t tr_lat = comm::r1_trailer_latent(mixer_slot);
+
+                    comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, 0u, 1u,
+                                                          mixer_bytes, mixer_bytes, tr_mix);
                     run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
+                    comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, mixer_bytes, 1u,
+                                                          lat_bytes, lat_bytes, tr_lat);
+                    comm::launch_tp2_wait_stripe(s, handle, tr_mix, 1u, mixer_bytes);
+                    comm::launch_tp2_wait_stripe(s, handle, tr_lat, 0u, lat_bytes);
+                    comm::launch_tp2_wide_res_reduce_ready(s, handle, mixer_slot, ws.X, T, attn_ws,
+                                                           to_comm_read(post_mixer_r1),
+                                                           to_comm_read(post_mixer_r2), ws.y_lat);
+                } else {
+                    if (is_moe) {
+                        run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
+                    }
+                    comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
+                                                        to_comm_read(post_mixer_r1),
+                                                        to_comm_read(post_mixer_r2),
+                                                        is_moe ? ws.y_lat : nullptr);
                 }
-                comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
-                                                    to_comm_read(post_mixer_r1),
-                                                    to_comm_read(post_mixer_r2),
-                                                    is_moe ? ws.y_lat : nullptr);
             }
         } else {
             if (can_overlap) {
@@ -542,7 +746,9 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
 
         // FFN (Dense or Shortcut Latent MoE) + fused TP=2 AllReduce & WideRes write+read+norm!
         if (tp > 1) {
-            const std::uint32_t ffn_slot = pick_ar_slot(b * 3 + 1, mixer_elems);
+            const std::uint32_t ffn_slot = pick_ar_slot(
+                static_cast<std::int32_t>(comm::trunk_ffn_slot(static_cast<std::uint32_t>(b))),
+                mixer_elems);
             __nv_bfloat16* tx = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ffn_slot);
             if (L.spec.ffn_kind == FfnKind::Dense) {
                 dense_norm_a(T, L.dense_ffn.w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max),
@@ -605,7 +811,8 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
                            const std::int32_t* block_table, std::int32_t max_keys, bool batched,
                            std::int32_t B, std::int32_t T_per_seq,
                            const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
-                           cudaStream_t s, bool cache_only, bool last_row_only) {
+                           cudaStream_t s, bool cache_only, bool last_row_only,
+                           bool reuse_selected_from_prev) {
     if (T <= 0 || !ctx_.weights->has_mtp()) return;
     Workspace& ws           = *ctx_.ws;
     const auto& mw          = ctx_.weights->mtp();
@@ -674,16 +881,21 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
     auto* residual = ws.mtp_res + (lin_elems - mixer_elems);
     if (do_last_only) k::mtp_rms_norm(residual, mw.moe.shortcut_norm.data, 1, ws.norm_b, s);
 
-    const auto pass  = rows > k::kMoeDecodeMaxTokens ? Pass::Prefill : Pass::Decode;
-    const auto pslot = tp > 1 ? pick_ar_slot(122, packed_elems) : 0u;
-    auto* attn_dst   = tp > 1 ? handle.tx_buf_as<__nv_bfloat16>(pslot) : ws.out_a;
-    auto* lat_dst    = tp > 1 ? attn_dst + mixer_elems : ws.y_lat;
-
+    const auto pass    = rows > k::kMoeDecodeMaxTokens ? Pass::Prefill : Pass::Decode;
     // Gate and down_proj are workspace-free BF16 GEMVs here. Only DSA can
     // use linear_ws, and routed experts use their own moe_decode allocation.
     const bool overlap = ctx_.aux_stream && fork_ev_ && join_ev_ && pass != Pass::Prefill &&
                          rows <= k::kLinearBf16GemvMaxTokens;
+
+    std::uint32_t pslot      = 0u;
+    __nv_bfloat16* attn_dst  = ws.out_a;
+    __nv_bfloat16* lat_dst   = ws.y_lat;
     if (overlap) {
+        if (tp > 1) {
+            pslot    = pick_ar_slot(static_cast<std::int32_t>(comm::kMtpPackedSlot), packed_elems);
+            attn_dst = handle.tx_buf_as<__nv_bfloat16>(pslot);
+            lat_dst  = attn_dst + mixer_elems;
+        }
         CUDA_CHECK(cudaEventRecord(fork_ev_, s));
         CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
         run_moe_routed_partial(mw.moe, ws.norm_b, lat_dst, rows, pass, ctx_.aux_stream);
@@ -703,19 +915,27 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
         const std::int32_t max_k = std::min<std::int32_t>(
             ctx_.state->capacity(), std::max<std::int32_t>(1, max_keys));
         if (max_k > kIndexerTopK) {
-            k::dsa_layernorm_3072(x_last, mw.dsa.idx_q_norm_w.data, mw.dsa.idx_q_norm_b.data, 1,
-                                  ws.idx_q_in, s);
-            dense(ws.idx_q_in, 1, mw.dsa.idx_wq_b, k::linear_store_bf16(ws.idx_q), s);
-            k::dsa_indexer_prepare(ws.idx_q, kw_last, mw.dsa.idx_k_norm_w.data,
-                                   mw.dsa.idx_k_norm_b.data, pos_last, 1, st.indexer, ws.idx_q_fp8,
-                                   ws.idx_w_eff, s, block_table);
-            k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, st.indexer, pos_last, 1, max_k,
-                                      ws.score_ws, ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts,
-                                      s, block_table);
+            if (reuse_selected_from_prev) {
+                k::dsa_indexer_reuse_update(pos_last, 1, ws.dsa_selected, ws.dsa_counts, s);
+            } else {
+                k::dsa_layernorm_3072(x_last, mw.dsa.idx_q_norm_w.data, mw.dsa.idx_q_norm_b.data, 1,
+                                      ws.idx_q_in, s);
+                dense(ws.idx_q_in, 1, mw.dsa.idx_wq_b, k::linear_store_bf16(ws.idx_q), s);
+                k::dsa_indexer_prepare(ws.idx_q, kw_last, mw.dsa.idx_k_norm_w.data,
+                                       mw.dsa.idx_k_norm_b.data, pos_last, 1, st.indexer, ws.idx_q_fp8,
+                                       ws.idx_w_eff, s, block_table);
+                run_dsa_score_topk(kMtpCache, st.indexer, pos_last, 1, max_k, block_table, false,
+                                   1, 1, nullptr, 0, false, {}, s);
+            }
         }
 
         k::dsa_attention(st.kv, qkv_last, q_heads, pos_last, ws.dsa_selected, ws.dsa_counts, 1,
                          ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s, block_table);
+        if (!overlap && tp > 1) {
+            pslot    = pick_ar_slot(static_cast<std::int32_t>(comm::kMtpPackedSlot), packed_elems);
+            attn_dst = handle.tx_buf_as<__nv_bfloat16>(pslot);
+            lat_dst  = attn_dst + mixer_elems;
+        }
         dense(ws.dsa_attn_out, 1, mw.dsa.wo, k::linear_store_bf16(attn_dst), s);
     } else {
         StepIo dsa_io{};
@@ -729,7 +949,16 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
         dsa_io.T_per_seq         = T_per_seq;
         dsa_io.block_tables      = block_tables;
         dsa_io.max_pages_per_seq = max_pages_per_seq;
-        run_dsa(mw.dsa, kMtpCache, 122, ws.norm_a, ws.out_a, dsa_io, s, attn_dst);
+        if (!overlap && tp > 1) {
+            run_dsa(mw.dsa, kMtpCache, static_cast<std::int32_t>(comm::kMtpPackedSlot), ws.norm_a,
+                    ws.out_a, dsa_io, s, nullptr, false, reuse_selected_from_prev, &pslot,
+                    packed_elems);
+            attn_dst = handle.tx_buf_as<__nv_bfloat16>(pslot);
+            lat_dst  = attn_dst + mixer_elems;
+        } else {
+            run_dsa(mw.dsa, kMtpCache, static_cast<std::int32_t>(comm::kMtpPackedSlot), ws.norm_a,
+                    ws.out_a, dsa_io, s, attn_dst, false, reuse_selected_from_prev);
+        }
     }
 
     if (overlap) {

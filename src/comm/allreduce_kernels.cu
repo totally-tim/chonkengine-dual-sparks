@@ -1,5 +1,6 @@
 #include "comm/allreduce_kernels.cuh"
 #include "core/model_dims.h"
+#include "kernels/common/pdl.cuh"
 
 #include <cuda_fp8.h>
 
@@ -14,6 +15,12 @@ namespace {
 constexpr int kFusedThreads  = 512;
 constexpr int kBulkThreads   = 256;
 constexpr int kMaxBulkBlocks = 512;
+
+inline void check_comm_launch(cudaError_t err, const char* name) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(name) + " launch failed: " + cudaGetErrorString(err));
+    }
+}
 
 __device__ __forceinline__ void st_release_sys_u64(std::uint64_t* ptr, std::uint64_t val) {
     const unsigned long long v = static_cast<unsigned long long>(val);
@@ -347,7 +354,8 @@ __global__ void tp2_signal_stripes_range_kernel(DeviceCommHandle handle,
                                                 std::uint32_t num_stripes,
                                                 std::uint32_t stripe_bytes,
                                                 std::uint32_t last_stripe_bytes,
-                                                std::uint32_t trailer_slot_base) {
+                                                std::uint32_t trailer_slot_base,
+                                                std::uint32_t trailer_stride = 1u) {
     if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
 
     const std::uint64_t base_seq = handle.d_seq->ar_seq;
@@ -367,7 +375,7 @@ __global__ void tp2_signal_stripes_range_kernel(DeviceCommHandle handle,
         cmd->bytes              = bytes;
         cmd->flags              = flags;
         cmd->byte_offset        = base_byte_offset + i * stripe_bytes;
-        cmd->trailer_slot       = trailer_slot_base + i;
+        cmd->trailer_slot       = trailer_slot_base + i * trailer_stride;
         cmd->trailer_tag        = make_trailer_tag(seq, bytes, split.use_dual_rail);
 
         st_release_sys_u64(&cmd->seq, seq);
@@ -670,7 +678,10 @@ struct GrResidual8 {
 // publication node fixes ar_seq for every block in the consumer grid.
 __global__ void tp2_publish_gr_kernel(DeviceCommHandle handle, std::uint32_t slot,
                                       std::uint32_t bytes) {
-    (void)publish_collective<true>(handle, slot, bytes);
+    kernels::pdl_wait();
+    handle.d_seq = kernels::pdl_coherent(handle.d_seq);
+    (void)publish_collective<false>(handle, slot, bytes);
+    kernels::pdl_trigger();
 }
 
 __global__ void tp2_decode_gr_kernel(const uint4* __restrict__ tx, const uint4* __restrict__ rx,
@@ -1123,7 +1134,7 @@ constexpr int kWrThreads                 = 384;  // 12 warps; 3072 / 384 = 8 BF1
 constexpr int kWrWarps                   = kWrThreads / 32;  // 12
 constexpr std::size_t kWrVecsPerRow      = kWrHidden / 8;    // 384
 constexpr int kWrLatVecsPerRow           = static_cast<int>(kWrLatent / 8);  // 96
-constexpr std::int32_t kWrLowLatencyMaxT = 8;
+constexpr std::int32_t kWrLowLatencyMaxT = 32;
 
 static_assert(kWrHidden == 3072 && kWrStreams == 3 && kWrLatent == 768);
 static_assert(kWrHidden % kWrThreads == 0 && kWrHidden / kWrThreads == 8);
@@ -1562,6 +1573,11 @@ __global__ __launch_bounds__(kWrThreads, 1) void tp2_allreduce_wide_res_t1_kerne
     bool direct_tx) {
     static_assert(!DoRead2 || DoRead1, "DoRead2 requires DoRead1");
 
+    kernels::pdl_wait();
+    partial_in   = kernels::pdl_coherent(partial_in);
+    X            = kernels::pdl_coherent(X);
+    handle.d_seq = kernels::pdl_coherent(handle.d_seq);
+
     const int tid      = static_cast<int>(threadIdx.x);
     const int lane     = tid & 31;
     const int warp     = tid >> 5;
@@ -1570,8 +1586,8 @@ __global__ __launch_bounds__(kWrThreads, 1) void tp2_allreduce_wide_res_t1_kerne
     __shared__ float smem1[DoRead1 ? kWrWarps : 1];
     __shared__ float smem2[DoRead2 ? kWrWarps : 1];
 
-    auto* tx = handle.tx_buf_as<__nv_bfloat16>(slot);
-    auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot);
+    auto* tx = kernels::pdl_coherent(handle.tx_buf_as<__nv_bfloat16>(slot));
+    auto* rx = kernels::pdl_coherent(handle.rx_buf_as<const __nv_bfloat16>(slot));
 
     constexpr std::size_t kTotalElems = HasYLat ? (kWrHidden + kWrLatent) : kWrHidden;
     constexpr std::uint32_t kBytes =
@@ -1594,11 +1610,16 @@ __global__ __launch_bounds__(kWrThreads, 1) void tp2_allreduce_wide_res_t1_kerne
         __syncthreads();
     }
 
-    // Publish RDMA doorbell first so NIC transfer overlaps with all local preloads.
+    // Publish RDMA doorbell first, then trigger programmatic dependent launch BEFORE spinning
+    // on the RDMA trailer so the 47 idle SMs immediately launch next-layer GEMV CTAs and stream
+    // immutable weights from LPDDR5X during the RoCEv2 RTT.
+    // Use system-scope fence inside publish_collective<false> so direct_tx writes from a
+    // PDL-overlapped predecessor grid are flushed to NIC/CPU coherence before cmd->seq is visible.
     std::uint64_t expected_tag = 0ull;
     if (tid == 0) {
-        expected_tag = publish_collective<true>(handle, slot, kBytes);
+        expected_tag = publish_collective<false>(handle, slot, kBytes);
     }
+    kernels::pdl_trigger();
 
     WrPreloaded<DoRead1, DoRead2, HasYLat> pre;
     pre.preload(tx, X, 0u, 1u, tid, col_base, write_spec, r1, r2);
@@ -1615,7 +1636,7 @@ __global__ __launch_bounds__(kWrThreads, 1) void tp2_allreduce_wide_res_t1_kerne
 }
 
 // Multi-CTA (1 CTA per token, 384 threads/CTA) WideRes AllReduce consumer:
-// - FuseWait=true  (Tp2=true, 2 <= T <= 8 direct_tx): preloads X[t][0..2], tx, logits, norm_w
+// - FuseWait=true  (Tp2=true, 2 <= T <= 32 direct_tx): preloads X[t][0..2], tx, logits, norm_w
 //   while RDMA is in flight, then waits for completion trailer(s) in thread 0 (deadlock-free
 //   because RDMA was already published in a preceding 1-thread kernel).
 // - FuseWait=false (Tp2=true bulk prefill, or Tp2=false world_size <= 1): streams one X stream at
@@ -1636,6 +1657,15 @@ __global__ __launch_bounds__(kWrThreads) void tp2_wide_res_reduce_kernel(
     std::uint32_t wait_bytes            = 0u) {
     static_assert(!FuseWait || Tp2, "FuseWait requires Tp2");
     static_assert(!DoRead2 || DoRead1, "DoRead2 requires DoRead1");
+
+    kernels::pdl_wait();
+    tx = kernels::pdl_coherent(tx);
+    rx = kernels::pdl_coherent(rx);
+    X  = kernels::pdl_coherent(X);
+    if constexpr (FuseWait) {
+        wait_state = kernels::pdl_coherent(wait_state);
+    }
+    kernels::pdl_trigger();
 
     const std::size_t t    = static_cast<std::size_t>(blockIdx.x);
     const std::size_t T_sz = static_cast<std::size_t>(T);
@@ -1769,9 +1799,15 @@ void dispatch_wide_res_impl(cudaStream_t stream,
                             const WideResReadSpec& r2,
                             __nv_bfloat16* y_lat_out) {
     if (handle.world_size <= 1) {
-        tp2_wide_res_reduce_kernel<false, false, DoRead1, DoRead2, HasYLat>
-            <<<static_cast<unsigned int>(T), kWrThreads, 0, stream>>>(
-                partial_in, nullptr, X, T, write_spec, r1, r2, y_lat_out);
+        check_comm_launch(
+            kernels::pdl_launch(
+                tp2_wide_res_reduce_kernel<false, false, DoRead1, DoRead2, HasYLat>,
+                dim3(static_cast<unsigned int>(T)), dim3(kWrThreads), 0, stream,
+                partial_in, static_cast<const __nv_bfloat16*>(nullptr), X, T, write_spec, r1, r2,
+                y_lat_out, static_cast<const std::uint64_t*>(nullptr),
+                static_cast<const std::uint64_t*>(nullptr),
+                static_cast<DeviceSeqState*>(nullptr), 0u),
+            "tp2_wide_res_reduce_kernel(tp1)");
         return;
     }
 
@@ -1783,20 +1819,73 @@ void dispatch_wide_res_impl(cudaStream_t stream,
     auto* rx             = handle.rx_buf_as<const __nv_bfloat16>(slot);
 
     if (T == 1 && bytes <= kFusedSingleCtaMaxBytes) {
-        tp2_allreduce_wide_res_t1_kernel<DoRead1, DoRead2, HasYLat>
-            <<<1, kWrThreads, 0, stream>>>(
-                handle, slot, partial_in, X, write_spec, r1, r2, y_lat_out, direct_tx);
-    } else if (T <= kWrLowLatencyMaxT && direct_tx && bytes <= kFusedSingleCtaMaxBytes) {
+        check_comm_launch(
+            kernels::pdl_launch(
+                tp2_allreduce_wide_res_t1_kernel<DoRead1, DoRead2, HasYLat>,
+                dim3(1), dim3(kWrThreads), 0, stream,
+                handle, slot, partial_in, X, write_spec, r1, r2, y_lat_out, direct_tx),
+            "tp2_allreduce_wide_res_t1_kernel");
+    } else if (T <= kWrLowLatencyMaxT && direct_tx && bytes <= kSmallSlotBytes) {
         const auto size           = static_cast<std::uint32_t>(bytes);
         const DualRailSplit split = compute_dual_rail_split(
             size, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
-        tp2_publish_gr_kernel<<<1, 1, 0, stream>>>(handle, slot, size);
-        tp2_wide_res_reduce_kernel<true, true, DoRead1, DoRead2, HasYLat>
-            <<<static_cast<unsigned int>(T), kWrThreads, 0, stream>>>(
+        check_comm_launch(
+            kernels::pdl_launch(tp2_publish_gr_kernel, dim3(1), dim3(1), 0, stream, handle, slot,
+                                size),
+            "tp2_publish_gr_kernel");
+        check_comm_launch(
+            kernels::pdl_launch(
+                tp2_wide_res_reduce_kernel<true, true, DoRead1, DoRead2, HasYLat>,
+                dim3(static_cast<unsigned int>(T)), dim3(kWrThreads), 0, stream,
                 tx, rx, X, T, write_spec, r1, r2, y_lat_out,
                 &handle.d_rx_trailer_a[slot].seq,
                 split.use_dual_rail ? &handle.d_rx_trailer_b[slot].seq : nullptr,
-                handle.d_seq, size);
+                handle.d_seq, size),
+            "tp2_wide_res_reduce_kernel(lowlat)");
+    } else if (!HasYLat && direct_tx && slot >= kSmallSlots && T >= 512 && (T % 4 == 0)) {
+        // R2: 4-stripe row-pipelined AllReduce + WideRes (4 x T/4 rows, e.g. 4 x 768 KiB at T=512
+        // up to 4 x 3 MiB at T=2048): overlaps stripes 1..3 RoCEv2 wire transfers (75% of all 44
+        // non-MoE-mixer prefill collectives) behind WideRes DRAM write + dual read + RMSNorm + MXFP8.
+        // Strided trailer windows (stride 3, all % 3 == 2 and < 110):
+        //   slot 128 -> {86, 89, 92, 95}, slot 129 -> {98, 101, 104, 107}
+        // Pairwise disjoint from trunk (b*3, b*3+1 in 0..118), R1 (110/113/116/119),
+        // MTP (120..124), TopK (126..127), and large slots (128..129).
+        constexpr std::uint32_t kStripes  = kR2TrailerStripes;
+        constexpr std::uint32_t kTrStride = kR2TrailerStride;
+        const std::int32_t T_s            = T / static_cast<std::int32_t>(kStripes);
+        const std::uint32_t stripe_bytes =
+            static_cast<std::uint32_t>(static_cast<std::size_t>(T_s) * kWrHidden * sizeof(__nv_bfloat16));
+        const std::uint32_t tr_base = r2_trailer_base(slot);
+        auto offset_read = [](const WideResReadSpec& rs, std::size_t row_off) -> WideResReadSpec {
+            WideResReadSpec out = rs;
+            if (out.out_bf16 != nullptr) out.out_bf16 += row_off * kWrHidden;
+            if (out.out_q != nullptr)    out.out_q    += row_off * kWrHidden;
+            if (out.out_s != nullptr)    out.out_s    += row_off * (kWrHidden / 32u);
+            return out;
+        };
+        tp2_signal_stripes_range_kernel<<<1, 32, 0, stream>>>(
+            handle, slot, 0u, kStripes, stripe_bytes, stripe_bytes, tr_base, kTrStride);
+        for (std::uint32_t i = 0; i < kStripes; ++i) {
+            const std::size_t row_off = static_cast<std::size_t>(i) * static_cast<std::size_t>(T_s);
+            tp2_wait_stripe_kernel<<<1, 32, 0, stream>>>(
+                handle, tr_base + i * kTrStride, kStripes - 1u - i, stripe_bytes);
+            check_comm_launch(
+                kernels::pdl_launch(
+                    tp2_wide_res_reduce_kernel<true, false, DoRead1, DoRead2, false>,
+                    dim3(static_cast<unsigned int>(T_s)), dim3(kWrThreads), 0, stream,
+                    tx + row_off * kWrHidden,
+                    rx + row_off * kWrHidden,
+                    X + row_off * kWrStreams * kWrHidden,
+                    T_s, write_spec,
+                    offset_read(r1, row_off),
+                    offset_read(r2, row_off),
+                    static_cast<__nv_bfloat16*>(nullptr),
+                    static_cast<const std::uint64_t*>(nullptr),
+                    static_cast<const std::uint64_t*>(nullptr),
+                    static_cast<DeviceSeqState*>(nullptr),
+                    0u),
+                "tp2_wide_res_reduce_kernel(r2)");
+        }
     } else {
         if (!direct_tx) {
             const int copy_grid = bulk_grid_size((total_elems + 7u) >> 3);
@@ -1805,9 +1894,15 @@ void dispatch_wide_res_impl(cudaStream_t stream,
         }
         tp2_signal_and_wait_kernel<<<1, 1, 0, stream>>>(
             handle, slot, static_cast<std::uint32_t>(bytes));
-        tp2_wide_res_reduce_kernel<true, false, DoRead1, DoRead2, HasYLat>
-            <<<static_cast<unsigned int>(T), kWrThreads, 0, stream>>>(
-                tx, rx, X, T, write_spec, r1, r2, y_lat_out);
+        check_comm_launch(
+            kernels::pdl_launch(
+                tp2_wide_res_reduce_kernel<true, false, DoRead1, DoRead2, HasYLat>,
+                dim3(static_cast<unsigned int>(T)), dim3(kWrThreads), 0, stream,
+                tx, rx, X, T, write_spec, r1, r2, y_lat_out,
+                static_cast<const std::uint64_t*>(nullptr),
+                static_cast<const std::uint64_t*>(nullptr),
+                static_cast<DeviceSeqState*>(nullptr), 0u),
+            "tp2_wide_res_reduce_kernel(bulk)");
     }
 }
 
@@ -1842,10 +1937,17 @@ __global__ __launch_bounds__(kWrThreads) void tp2_mtp_norm_kernel(
     const std::size_t y        = t * kWrLatVecsPerRow + tid;
     const std::size_t packed_y = gridDim.x * kWrVecsPerRow + y;
 
+    kernels::pdl_wait();
+    p.tx         = kernels::pdl_coherent(p.tx);
+    p.rx         = kernels::pdl_coherent(p.rx);
+    p.residual   = kernels::pdl_coherent(p.residual);
+    handle.d_seq = kernels::pdl_coherent(handle.d_seq);
+
     std::uint64_t tag = 0;
     if constexpr (Publish) {
-        if (tid == 0) tag = publish_collective<true>(handle, slot, bytes);
+        if (tid == 0) tag = publish_collective<false>(handle, slot, bytes);
     }
+    kernels::pdl_trigger();
 
     const uint4 local = ld_cs_u4(p.tx + m);
     uint4 local_y{}, prev{};
@@ -1973,12 +2075,21 @@ void dispatch_mtp_norm(cudaStream_t stream, const DeviceCommHandle& handle, std:
 
     const auto size = static_cast<std::uint32_t>(bytes);
     const auto grid = static_cast<unsigned>(T);
-    if (direct_tx && T <= kWrLowLatencyMaxT && bytes <= kFusedSingleCtaMaxBytes) {
+    if (direct_tx && T <= kWrLowLatencyMaxT && bytes <= kSmallSlotBytes) {
         if (T == 1) {
-            tp2_mtp_norm_kernel<Op, true, true><<<1, kWrThreads, 0, stream>>>(handle, slot, size, p);
+            check_comm_launch(
+                kernels::pdl_launch(tp2_mtp_norm_kernel<Op, true, true>, dim3(1),
+                                    dim3(kWrThreads), 0, stream, handle, slot, size, p),
+                "tp2_mtp_norm_kernel(t1)");
         } else {
-            tp2_publish_gr_kernel<<<1, 1, 0, stream>>>(handle, slot, size);
-            tp2_mtp_norm_kernel<Op, true><<<grid, kWrThreads, 0, stream>>>(handle, slot, size, p);
+            check_comm_launch(
+                kernels::pdl_launch(tp2_publish_gr_kernel, dim3(1), dim3(1), 0, stream, handle,
+                                    slot, size),
+                "tp2_publish_gr_kernel(mtp)");
+            check_comm_launch(
+                kernels::pdl_launch(tp2_mtp_norm_kernel<Op, true, false>, dim3(grid),
+                                    dim3(kWrThreads), 0, stream, handle, slot, size, p),
+                "tp2_mtp_norm_kernel(lowlat)");
         }
     } else {
         if (!direct_tx) {
@@ -1987,7 +2098,10 @@ void dispatch_mtp_norm(cudaStream_t stream, const DeviceCommHandle& handle, std:
                 partial_in, tx, elems);
         }
         tp2_signal_and_wait_kernel<<<1, 1, 0, stream>>>(handle, slot, size);
-        tp2_mtp_norm_kernel<Op, false><<<grid, kWrThreads, 0, stream>>>(handle, slot, size, p);
+        check_comm_launch(
+            kernels::pdl_launch(tp2_mtp_norm_kernel<Op, false, false>, dim3(grid),
+                                dim3(kWrThreads), 0, stream, handle, slot, size, p),
+            "tp2_mtp_norm_kernel(bulk)");
     }
 }
 
@@ -2681,9 +2795,15 @@ void launch_tp2_wide_res_reduce_ready(cudaStream_t stream,
     const auto* rx = handle.rx_buf_as<const __nv_bfloat16>(slot);
 
     auto run = [&]<bool R1, bool R2, bool YLat>() {
-        tp2_wide_res_reduce_kernel<true, false, R1, R2, YLat>
-            <<<static_cast<unsigned int>(T), kWrThreads, 0, stream>>>(
-                tx, rx, X, T, write_spec, eff_r1, eff_r2, y_lat_out);
+        check_comm_launch(
+            kernels::pdl_launch(
+                tp2_wide_res_reduce_kernel<true, false, R1, R2, YLat>,
+                dim3(static_cast<unsigned int>(T)), dim3(kWrThreads), 0, stream,
+                tx, rx, X, T, write_spec, eff_r1, eff_r2, y_lat_out,
+                static_cast<const std::uint64_t*>(nullptr),
+                static_cast<const std::uint64_t*>(nullptr),
+                static_cast<DeviceSeqState*>(nullptr), 0u),
+            "tp2_wide_res_reduce_kernel(ready)");
     };
     if (has_y_lat) {
         if (do_r1 && do_r2) run.template operator()<true, true, true>();

@@ -157,7 +157,7 @@ void test_tp_config_defaults_and_validation() {
     require(cfg.rail_b_dev == "roceP2p1s0f0", "default rail_b_dev");
     require(cfg.gid_index == 3, "default gid_index");
     require(cfg.proxy_cpu == 5, "default proxy_cpu");
-    require(cfg.dual_rail_threshold_bytes == 8192, "default dual_rail_threshold_bytes");
+    require(cfg.dual_rail_threshold_bytes == 65536, "default dual_rail_threshold_bytes");
     require(cfg.allow_single_rail_fallback == true, "default allow_single_rail_fallback");
     require(!cfg.is_distributed(), "world_size=1 not distributed");
     require(cfg.peer_rank() == 0, "world_size=1 peer_rank == 0");

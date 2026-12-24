@@ -9,8 +9,10 @@
 
 #if defined(__CUDACC__)
 #define CHONKENGINE_COMM_HD __host__ __device__ __forceinline__
+#define CHONKENGINE_COMM_CONSTEXPR __host__ __device__ constexpr
 #else
 #define CHONKENGINE_COMM_HD constexpr
+#define CHONKENGINE_COMM_CONSTEXPR constexpr
 #endif
 
 namespace chonkengine::comm {
@@ -26,6 +28,66 @@ inline constexpr std::size_t kSmallSlotBytes        = 1024ULL * 1024ULL;
 inline constexpr std::uint32_t kLargeSlots          = 2;
 inline constexpr std::size_t kLargeSlotBytes        = 16ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint32_t kTotalSlots          = kSmallSlots + kLargeSlots;
+
+// Canonical RDMA slot map (130 slots total, 0..129), shared by Forward, AllReduce, and
+// compile-time disjointness checks so no call site can drift into a slot collision.
+inline constexpr std::uint32_t kR2TrailerStripes    = 4u;
+inline constexpr std::uint32_t kR2TrailerStride     = 3u;
+inline constexpr std::uint32_t kMtpCacheOnlySlot    = 120u;
+inline constexpr std::uint32_t kMtpLinearSlot       = 121u;
+inline constexpr std::uint32_t kMtpPackedSlot       = 122u;
+inline constexpr std::uint32_t kMtpFfnSlot          = 124u;
+inline constexpr std::uint32_t kMtpDsaExchangeSlot  = 125u;
+inline constexpr std::uint32_t kTopKVerifySlot      = 126u;
+inline constexpr std::uint32_t kTopKMtpSlot         = 127u;
+
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t trunk_mixer_slot(std::uint32_t block_idx) noexcept {
+    return block_idx * 3u;
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t trunk_ffn_slot(std::uint32_t block_idx) noexcept {
+    return block_idx * 3u + 1u;
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t dsa_exchange_small_slot(std::uint32_t cache_idx,
+                                                                 std::uint32_t mtp_cache_idx = 8u) noexcept {
+    return (cache_idx == mtp_cache_idx) ? kMtpDsaExchangeSlot : (2u + cache_idx * 3u);
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t r2_trailer_base(std::uint32_t large_slot) noexcept {
+    return (large_slot == kSmallSlots) ? 86u : 98u;
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t r1_trailer_mixer(std::uint32_t large_slot) noexcept {
+    return (large_slot == kSmallSlots) ? 110u : 116u;
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t r1_trailer_latent(std::uint32_t large_slot) noexcept {
+    return r1_trailer_mixer(large_slot) + 3u;
+}
+
+inline constexpr bool verify_rdma_slot_map_disjoint() noexcept {
+    bool used[kTotalSlots]{};
+    auto claim = [&](std::uint32_t slot) noexcept -> bool {
+        if (slot >= kTotalSlots || used[slot]) return false;
+        used[slot] = true;
+        return true;
+    };
+    for (std::uint32_t b = 0; b < 40; ++b) {
+        if (!claim(trunk_mixer_slot(b)) || !claim(trunk_ffn_slot(b))) return false;
+    }
+    for (std::uint32_t d = 0; d < 8; ++d) {
+        if (!claim(dsa_exchange_small_slot(d))) return false;
+    }
+    for (std::uint32_t ls = kSmallSlots; ls < kTotalSlots; ++ls) {
+        if (!claim(ls)) return false;
+        for (std::uint32_t j = 0; j < kR2TrailerStripes; ++j) {
+            if (!claim(r2_trailer_base(ls) + j * kR2TrailerStride)) return false;
+        }
+        if (!claim(r1_trailer_mixer(ls)) || !claim(r1_trailer_latent(ls))) return false;
+    }
+    for (std::uint32_t s : {kMtpCacheOnlySlot, kMtpLinearSlot, kMtpPackedSlot, 123u, kMtpFfnSlot,
+                            kMtpDsaExchangeSlot, kTopKVerifySlot, kTopKMtpSlot}) {
+        if (!claim(s)) return false;
+    }
+    return true;
+}
+static_assert(verify_rdma_slot_map_disjoint(), "RDMA slot assignments must be pairwise disjoint");
 
 // Lock-free GPU -> CPU proxy command ring. Power-of-two size strictly greater than kTotalSlots.
 inline constexpr std::uint32_t kRingSize            = 256;

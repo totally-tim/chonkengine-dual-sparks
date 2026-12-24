@@ -87,6 +87,7 @@ struct PreparedRequest {
     int prompt_tokens    = 0;
     int image_tokens     = 0;
     bool require_tool_call = false;
+    bool parallel_tool_calls = true;
     bool enable_thinking = true;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<chonkengine::ReasoningEffort> reasoning_effort;

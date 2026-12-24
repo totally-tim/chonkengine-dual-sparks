@@ -2,6 +2,7 @@
 // chonkengine changes: no media acquisition or context-cache hints; FIFO of 1 active + max_pending.
 #include "serve/generation_service.h"
 
+#include "serve/request_json.h"
 #include "serve/translate.h"
 
 #include <algorithm>
@@ -92,6 +93,22 @@ private:
     const StreamSink* sink_ = nullptr;
 };
 
+bool resolve_parallel_tool_calls(const GenerationRequest& request,
+                                 const ResolvedPromptSemantics& semantics) noexcept {
+    if (!request.uses_tools() || semantics.chat_template_kwargs_json.empty()) {
+        return true;
+    }
+    try {
+        const RequestJson kwargs = RequestJson::parse(semantics.chat_template_kwargs_json);
+        if (kwargs.is_object() && kwargs.contains("parallel_tool_calls") &&
+            kwargs.at("parallel_tool_calls").is_boolean()) {
+            return kwargs.at("parallel_tool_calls").get<bool>();
+        }
+    } catch (...) {
+    }
+    return true;
+}
+
 } // namespace
 
 GenerationService::GenerationService(ServeOptions options) : options_(std::move(options)) {
@@ -180,8 +197,10 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     PreparedRequest prepared;
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     chonkengine::RequestOptions request_options  = to_request_options(request, options_, semantics);
-    prepared.require_tool_call = request_options.output.require_tool_call;
-    prepared.thinking_budget   = request_options.execution.thinking.budget;
+    prepared.require_tool_call                         = request_options.output.require_tool_call;
+    prepared.parallel_tool_calls                       = resolve_parallel_tool_calls(request, semantics);
+    request_options.output.allow_parallel_tool_calls   = prepared.parallel_tool_calls;
+    prepared.thinking_budget     = request_options.execution.thinking.budget;
     prepared.reasoning_effort  = semantics.reasoning_effort;
     prepared.preserve_thinking = semantics.preserve_thinking;
     prepared.lifetime          = acquire_request_lifetime(deadline_policy);
@@ -259,6 +278,9 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     try {
         result = prepared.generation.wait(output_sink.get(), cancellation);
     } catch (const chonkengine::RequestError& exception) { throw_request_error(exception); }
+    if (!prepared.parallel_tool_calls && result.tool_calls.size() > 1u) {
+        result.tool_calls.resize(1u);
+    }
     if (prepared.require_tool_call && result.tool_calls.empty() &&
         result.finish_reason == FinishReason::StopToken) {
         throw ApiException({.status = 500, .type = "server_error",

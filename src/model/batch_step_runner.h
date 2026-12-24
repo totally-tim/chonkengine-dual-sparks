@@ -4,7 +4,7 @@
 // Runs bucketed CUDA graphs over (B_bucket, T_bucket) with zero-copy mapped host I/O,
 // TP=1 & TP=2 col-parallel Top-K exchange, lossless Leviathan speculative verification,
 // batched GDP fold, per-slot penalty counts, StructuredOutputMatcher logit masking,
-// and built-in 3-token MTP drafting.
+// and built-in multi-token (up to kMtpDrafts = 5) MTP drafting.
 #include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/host_memory.h"
@@ -13,11 +13,14 @@
 #include "model/step_kernels.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <list>
 #include <map>
 #include <memory>
 #include <span>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace chonkengine::model {
@@ -50,6 +53,11 @@ struct BatchDecodeOutput {
     bool used_override     = false;
     bool allow_gen_end_checkpoint = true;
     double seconds         = 0.0;
+    double verify_ms       = 0.0;  // trunk verify/decode wall time in ms
+    double draft_ms        = 0.0;  // MTP drafting wall time in ms (0 if no MTP draft ran)
+    int32_t verified_drafts = 0;   // unified batch verify width - 1 (T_bucket - 1)
+    int32_t drafted_depth   = 0;   // max MTP depth drafted after this step (0 if cache-only/none)
+    int32_t max_keys_bucket = 0;   // DSA context bucket (max_keys) used for this step
 
     [[nodiscard]] std::span<const int32_t> tokens() const noexcept {
         return {licensed.data(), static_cast<std::size_t>(licensed_count)};
@@ -58,15 +66,18 @@ struct BatchDecodeOutput {
 
 class BatchStepRunner {
 public:
+    static constexpr std::size_t kMaxCachedGraphs = 64;
+
     explicit BatchStepRunner(ModelRuntime& rt, bool use_graphs = true);
     ~BatchStepRunner();
     BatchStepRunner(const BatchStepRunner&)            = delete;
     BatchStepRunner& operator=(const BatchStepRunner&) = delete;
 
     // Resets per-slot penalty counts (marking prompt membership and optional resumed generated
-    // history) and clears cached MTP drafts/state.
+    // history) and clears cached MTP drafts/state. When `uses_penalties` is false, skips
+    // allocating the 512 KiB pageable host counts buffer and H2D transfer completely.
     void reset_slot(int32_t active_slot, std::span<const int32_t> prompt = {},
-                    std::span<const int32_t> generated = {});
+                    std::span<const int32_t> generated = {}, bool uses_penalties = true);
 
     // Device pointer to per-slot [kVocab] token counts (for prefill first-token penalties).
     [[nodiscard]] int32_t* slot_token_counts_dev(int32_t active_slot) noexcept {
@@ -77,14 +88,14 @@ public:
     // Notes newly emitted tokens into a slot's penalty table (after prefill or restore).
     void note_slot_tokens(int32_t active_slot, std::span<const int32_t> tokens);
 
-    // Peek currently cached MTP drafts for `active_slot` (0..3 tokens).
+    // Peek currently cached MTP drafts for `active_slot` (0..kMtpDrafts tokens).
     [[nodiscard]] std::span<const int32_t> peek_slot_drafts(int32_t active_slot) const noexcept;
 
     // Invalidate cached MTP drafts for `active_slot` (e.g. when constrained output changes state).
     void clear_slot_drafts(int32_t active_slot) noexcept;
 
-    // Notes `first_token` in penalty table and immediately runs initial 0..3-token MTP draft from
-    // `rt_.slot_last_hidden(active_slot)` so decode step 1 verifies at width 2..4.
+    // Notes `first_token` in penalty table and immediately runs initial 0..kMtpDrafts MTP draft
+    // from `rt_.slot_last_hidden(active_slot)` so decode step 1 verifies immediately.
     void draft_after_prefill(int32_t active_slot, int32_t first_token, int32_t prompt_len,
                              const kernels::SamplingConfig& sampling, uint64_t seed,
                              bool enable_mtp, int32_t max_drafts = kMtpDrafts);
@@ -102,17 +113,23 @@ public:
     void draft_after_prefill_batch(std::span<const PrefillDraftItem> items);
 
     // Runs one continuous-batching decode/verify step across `entries` (1..max_running),
-    // commits GDP state, saves committed trunk hidden states, and refreshes 3-token MTP drafts
+    // commits GDP state, saves committed trunk hidden states, and refreshes multi-token MTP drafts
     // for all MTP-enabled slots.
     std::vector<BatchDecodeOutput> step(std::span<const BatchDecodeEntry> entries);
 
     // Drops all captured CUDA graphs.
     void reset_graphs();
 
-    // Pre-captures hot (B, T) CUDA graphs so the first request pays zero capture overhead.
+    // Pre-captures hot (B, T, max_keys) CUDA graphs across short and long context buckets so
+    // first requests pay minimal capture overhead without exceeding the LRU graph cache cap.
     void warmup_graphs();
 
     [[nodiscard]] bool has_mtp() const noexcept { return rt_.has_mtp(); }
+    [[nodiscard]] std::size_t cached_step_graphs() const noexcept { return graphs_.size(); }
+    [[nodiscard]] std::size_t cached_mtp_graphs() const noexcept { return mtp_graphs_.size(); }
+    [[nodiscard]] std::size_t cached_mtp_batch_graphs() const noexcept {
+        return mtp_batch_graphs_.size();
+    }
 
 private:
     using GraphKey         = std::tuple<int32_t, int32_t, int32_t, bool>;     // (B, T, max_keys, compute_logits)
@@ -132,7 +149,7 @@ private:
     void enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, int32_t depth, int32_t max_keys,
                                  cudaStream_t s);
 
-    // Runs 1..3-token MTP drafting for a single active slot using its committed hidden states
+    // Runs 1..kMtpDrafts MTP drafting for a single active slot using its committed hidden states
     // (`commit_count` rows at `slot_mtp_hidden_dev_[slot]`) and committed tokens `commit_toks`.
     void run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, int32_t commit_count,
                             std::span<const int32_t> commit_toks,
@@ -149,9 +166,61 @@ private:
         int32_t depth = kMtpDrafts;
     };
 
-    // Batched 1..3-token MTP drafting for K >= 2 concurrent slots: reads lm_head & mtp_layers.0
-    // ONCE per depth across all K slots (3x-8x faster than serial drafting at B=2..16!).
-    void run_mtp_draft_batch(std::span<const MtpBatchJob> jobs);
+    // Batched 1..kMtpDrafts MTP drafting for K >= 2 concurrent slots: reads lm_head & mtp_layers.0
+    // ONCE per depth across all K slots. Returns the max MTP depth executed (0 if cache-only).
+    int32_t run_mtp_draft_batch(std::span<const MtpBatchJob> jobs);
+
+    // Bounded LRU cache for instantiated CUDA graphs so long server uptime never leaks graph
+    // allocations into GB10 memory headroom.
+    template <typename Key>
+    class LruGraphCache {
+    public:
+        explicit LruGraphCache(std::size_t cap = kMaxCachedGraphs) noexcept : cap_(cap) {}
+
+        DecodeGraphExecutable* find(const Key& key) {
+            auto it = index_.find(key);
+            if (it == index_.end()) return nullptr;
+            order_.splice(order_.begin(), order_, it->second);
+            return it->second->second.get();
+        }
+
+        [[nodiscard]] bool needs_eviction() const noexcept {
+            return cap_ > 0 && order_.size() >= cap_;
+        }
+
+        void evict_lru() {
+            if (order_.empty()) return;
+            index_.erase(order_.back().first);
+            order_.pop_back();
+        }
+
+        DecodeGraphExecutable& insert(const Key& key,
+                                      std::unique_ptr<DecodeGraphExecutable> exec) {
+            auto it = index_.find(key);
+            if (it != index_.end()) {
+                it->second->second = std::move(exec);
+                order_.splice(order_.begin(), order_, it->second);
+                return *it->second->second;
+            }
+            while (cap_ > 0 && order_.size() >= cap_) evict_lru();
+            order_.emplace_front(key, std::move(exec));
+            index_.emplace(order_.front().first, order_.begin());
+            return *order_.front().second;
+        }
+
+        void clear() noexcept {
+            index_.clear();
+            order_.clear();
+        }
+
+        [[nodiscard]] std::size_t size() const noexcept { return order_.size(); }
+
+    private:
+        using Entry = std::pair<Key, std::unique_ptr<DecodeGraphExecutable>>;
+        std::size_t cap_ = kMaxCachedGraphs;
+        std::list<Entry> order_;
+        std::map<Key, typename std::list<Entry>::iterator> index_;
+    };
 
     ModelRuntime& rt_;
     bool use_graphs_     = true;
@@ -206,9 +275,9 @@ private:
     std::vector<std::array<int32_t, kMtpDrafts>> slot_mtp_drafts_;
     std::vector<int32_t> slot_mtp_count_;
 
-    std::map<GraphKey, std::unique_ptr<DecodeGraphExecutable>> graphs_;
-    std::map<MtpGraphKey, std::unique_ptr<DecodeGraphExecutable>> mtp_graphs_;
-    std::map<MtpBatchGraphKey, std::unique_ptr<DecodeGraphExecutable>> mtp_batch_graphs_;
+    LruGraphCache<GraphKey> graphs_{kMaxCachedGraphs};
+    LruGraphCache<MtpGraphKey> mtp_graphs_{kMaxCachedGraphs};
+    LruGraphCache<MtpBatchGraphKey> mtp_batch_graphs_{kMaxCachedGraphs};
 };
 
 }  // namespace chonkengine::model

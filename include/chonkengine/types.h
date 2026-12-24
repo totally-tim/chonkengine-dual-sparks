@@ -102,7 +102,7 @@ struct EngineOptions {
 
     // Continuous batching, paged KV cache, and GDP state checkpointing.
     std::uint32_t max_running_requests = 32;
-    std::uint32_t checkpoint_interval  = 2048;
+    std::uint32_t checkpoint_interval  = 4096;
     // 0 = auto-size from free memory leaving headroom.
     std::uint32_t kv_cache_pages       = 0;
     // 0 = auto-size.
@@ -229,6 +229,8 @@ struct OutputOptions {
     bool require_tool_call             = false;
     // false: emitted tool-call tokens stay text and no tool call is returned (tool_choice "none").
     bool parse_tool_calls              = true;
+    // false: stop after the first complete tool call (parallel_tool_calls=false).
+    bool allow_parallel_tool_calls     = true;
     std::string forced_tool_name;
     std::uint32_t tool_name_max_length = 128;
 };
@@ -576,10 +578,13 @@ struct RuntimeStats {
     std::uint64_t used_kv_tokens         = 0;
     std::uint64_t max_kv_tokens          = 0;
     std::uint64_t evicted_tokens_total   = 0;
-    std::uint64_t used_gdp_slots         = 0;
-    std::uint64_t max_gdp_slots          = 0;
-    double kv_cache_memory_gb            = 0.0;
-    double cache_hit_rate                = 0.0;
+    std::uint64_t used_gdp_slots           = 0;
+    std::uint64_t max_gdp_slots            = 0;
+    double kv_cache_memory_gb              = 0.0;
+    double gdp_cache_memory_gb             = 0.0;
+    std::uint64_t prefill_chunks_total     = 0;
+    std::uint64_t max_active_context_tokens = 0;
+    double cache_hit_rate                  = 0.0;
     std::uint64_t preemptions_total      = 0;
     std::uint64_t cancelled_requests     = 0;
     std::uint64_t total_prompt_tokens    = 0;
