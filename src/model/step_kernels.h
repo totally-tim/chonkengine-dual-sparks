@@ -51,12 +51,22 @@ struct alignas(16) BatchStepOutDev {
     int32_t anchor[kMaxBatchSeqs];             // [B], -1 for padded seqs
 };
 
+// Nanosecond GPU timestamps recorded inside a fused verify+MTP CUDA graph (zero event overhead).
+struct alignas(16) FusedStepTimingDev {
+    uint64_t t_start_ns;
+    uint64_t t_mid_ns;
+    uint64_t t_end_ns;
+    uint64_t pad;
+};
+
 static_assert(sizeof(BatchStepInDev) % 16 == 0, "BatchStepInDev must be 16B-aligned");
 static_assert(sizeof(BatchStepOutDev) % 16 == 0, "BatchStepOutDev must be 16B-aligned");
+static_assert(sizeof(FusedStepTimingDev) % 16 == 0, "FusedStepTimingDev must be 16B-aligned");
 
 // Compact copies between device-mapped host memory and device memory.
 void step_copy_batch_in(BatchStepInDev* dst, const BatchStepInDev* src, int32_t B,
-                        int32_t T_per_seq, cudaStream_t s);
+                        int32_t T_per_seq, cudaStream_t s,
+                        FusedStepTimingDev* timing_mapped = nullptr);
 void step_copy_batch_out(BatchStepOutDev* dst, const BatchStepOutDev* src, int32_t B,
                          int32_t T_per_seq, cudaStream_t s);
 
@@ -132,7 +142,22 @@ void step_mtp_prep(const MtpStepInDev* in_mapped, MtpStepInDev* in_dev,
 
 void step_mtp_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
                      const MtpStepInDev* in_dev, kernels::DraftDistribution* slot_dists_pool,
-                     MtpStepOutDev* out_mapped, cudaStream_t s);
+                     MtpStepOutDev* out_mapped, cudaStream_t s,
+                     FusedStepTimingDev* timing_mapped = nullptr);
+
+// Single-CTA GPU bridge from B=1 trunk verify-accept output directly into MTP draft inputs
+// inside a unified CUDA graph (eliminating the inter-graph host sync and CPU round-trip).
+// Populates `mtp_in_dev`, `mtp_btable_out`, right-aligned `mtp_commit_h_out` [W][kHidden]
+// (left padding slots [0..W-cnt) get pos0=-1 and zeroed hidden so dsa_kv_append /
+// dsa_indexer_prepare skip them and row W-1 always holds the terminal committed token),
+// and `mtp_cfg_out`. Optionally records `timing_mapped->t_mid_ns`.
+void step_verify_to_mtp_bridge(
+    const BatchStepInDev* batch_in_dev, const BatchStepOutDev* batch_out_dev,
+    const kernels::SamplingConfig* seq_cfgs, const __nv_bfloat16* trunk_hidden,
+    const int32_t* state_block_tables, int32_t max_pages_per_seq, int32_t W, int32_t depth,
+    const uint32_t* draw_ctr_mapped, MtpStepInDev* mtp_in_dev, int32_t* mtp_btable_out,
+    __nv_bfloat16* mtp_commit_h_out, kernels::SamplingConfig* mtp_cfg_out,
+    FusedStepTimingDev* timing_mapped, cudaStream_t s);
 
 // -----------------------------------------------------------------------------
 // CUDA-graphed batched MTP drafting device I/O (captures B in {2,4,8,16,32}!).
