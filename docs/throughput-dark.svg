@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="720" height="236" viewBox="0 0 720 236" role="img" aria-label="Total output speed: 117 tokens per second with 1 user, 147 with 2, 242 with 4, 324 with 8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="236" viewBox="0 0 720 236" role="img" aria-label="Total output speed: 129 tokens per second with 1 user, 168 with 2, 235 with 4, 336 with 8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
 <rect width="720" height="236" rx="8" fill="#191919"/>
 <text x="20" y="32" font-size="16" font-weight="600" fill="#efefef">Total output speed on two DGX Sparks</text>
 <text x="20" y="52" font-size="13" fill="#9c9c9c">Tokens per second, all users together</text>
-<text x="70" y="87" font-size="13" text-anchor="end" fill="#9c9c9c">1 user</text><path d="M78 72h183.2a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-183.2z" fill="#338ced"/><text x="273.2" y="88" font-size="14" font-weight="600" fill="#efefef">117</text>
-<text x="70" y="125" font-size="13" text-anchor="end" fill="#9c9c9c">2 users</text><path d="M78 110h231.2a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-231.2z" fill="#338ced"/><text x="321.2" y="126" font-size="14" font-weight="600" fill="#efefef">147</text>
-<text x="70" y="163" font-size="13" text-anchor="end" fill="#9c9c9c">4 users</text><path d="M78 148h383.2a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-383.2z" fill="#338ced"/><text x="473.2" y="164" font-size="14" font-weight="600" fill="#efefef">242</text>
-<text x="70" y="201" font-size="13" text-anchor="end" fill="#9c9c9c">8 users</text><path d="M78 186h514.4a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-514.4z" fill="#338ced"/><text x="604.4" y="202" font-size="14" font-weight="600" fill="#efefef">324</text>
+<text x="70" y="87" font-size="13" text-anchor="end" fill="#9c9c9c">1 user</text><path d="M78 72h202.4a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-202.4z" fill="#338ced"/><text x="292.4" y="88" font-size="14" font-weight="600" fill="#efefef">129</text>
+<text x="70" y="125" font-size="13" text-anchor="end" fill="#9c9c9c">2 users</text><path d="M78 110h264.8a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-264.8z" fill="#338ced"/><text x="354.8" y="126" font-size="14" font-weight="600" fill="#efefef">168</text>
+<text x="70" y="163" font-size="13" text-anchor="end" fill="#9c9c9c">4 users</text><path d="M78 148h372.0a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-372.0z" fill="#338ced"/><text x="462.0" y="164" font-size="14" font-weight="600" fill="#efefef">235</text>
+<text x="70" y="201" font-size="13" text-anchor="end" fill="#9c9c9c">8 users</text><path d="M78 186h533.6a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-533.6z" fill="#338ced"/><text x="623.6" y="202" font-size="14" font-weight="600" fill="#efefef">336</text>
 <path d="M78 66V216" stroke="#3a3a3a"/>
 </svg>
