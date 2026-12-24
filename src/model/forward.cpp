@@ -97,88 +97,11 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
                 ", peer=" + std::to_string(peer) + ")");
         }
     }
-    init_l2_pin();
 }
 
 Forward::~Forward() {
-    teardown_l2_pin();
     if (fork_ev_) cudaEventDestroy(fork_ev_);
     if (join_ev_) cudaEventDestroy(join_ev_);
-}
-
-void Forward::init_l2_pin() {
-    const void* hot_base       = ctx_.weights->hot_l2_base();
-    const std::size_t hot_size = ctx_.weights->hot_l2_bytes();
-    if (hot_base == nullptr || hot_size == 0u) return;
-
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return;
-    cudaDeviceProp props{};
-    if (cudaGetDeviceProperties(&props, dev) != cudaSuccess) return;
-
-    const std::size_t max_persist = static_cast<std::size_t>(props.persistingL2CacheMaxSize);
-    const std::size_t max_window =
-        static_cast<std::size_t>(std::max<int>(0, props.accessPolicyMaxWindowSize));
-    if (max_persist == 0u || max_window == 0u) return;
-
-    // Default ON on GPUs with >= 16 MiB persisting L2 (GB10 has 18 MiB); overrideable via CHONKENGINE_L2_PIN.
-    const bool default_on = (max_persist >= (std::size_t{16} << 20));
-    if (!parse_env_bool("CHONKENGINE_L2_PIN", default_on)) return;
-
-    const std::size_t pin_bytes = std::min({hot_size, max_persist, max_window});
-    if (pin_bytes == 0u) return;
-
-    if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, pin_bytes) != cudaSuccess) {
-        return;
-    }
-
-    l2_pin_.enabled = true;
-    l2_pin_.base    = hot_base;
-    l2_pin_.bytes   = pin_bytes;
-
-    // Pin the runtime's primary and aux streams before any CUDA graph warmup capture runs.
-    ensure_l2_pin(ctx_.weights->load_stream());
-    ensure_l2_pin(ctx_.aux_stream);
-}
-
-void Forward::ensure_l2_pin(cudaStream_t s) noexcept {
-    if (!l2_pin_.enabled || s == nullptr) return;
-    for (int i = 0; i < l2_pin_.num_streams; ++i) {
-        if (l2_pin_.streams[i] == s) return;
-    }
-    if (l2_pin_.num_streams >= 8) return;
-
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-        return;
-    }
-
-    cudaStreamAttrValue attr{};
-    attr.accessPolicyWindow.base_ptr  = const_cast<void*>(l2_pin_.base);
-    attr.accessPolicyWindow.num_bytes = l2_pin_.bytes;
-    attr.accessPolicyWindow.hitRatio  = 1.0f;
-    attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
-    attr.accessPolicyWindow.missProp  = cudaAccessPropertyNormal;
-    if (cudaStreamSetAttribute(s, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
-        l2_pin_.streams[l2_pin_.num_streams++] = s;
-    }
-}
-
-void Forward::teardown_l2_pin() noexcept {
-    if (!l2_pin_.enabled) return;
-    cudaStreamAttrValue reset{};
-    reset.accessPolicyWindow.base_ptr  = nullptr;
-    reset.accessPolicyWindow.num_bytes = 0u;
-    reset.accessPolicyWindow.hitRatio  = 0.0f;
-    reset.accessPolicyWindow.hitProp   = cudaAccessPropertyNormal;
-    reset.accessPolicyWindow.missProp  = cudaAccessPropertyNormal;
-    for (int i = 0; i < l2_pin_.num_streams; ++i) {
-        (void)cudaStreamSetAttribute(l2_pin_.streams[i], cudaStreamAttributeAccessPolicyWindow,
-                                     &reset);
-    }
-    (void)cudaCtxResetPersistingL2Cache();
-    (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0u);
-    l2_pin_ = {};
 }
 
 void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
@@ -629,7 +552,6 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
     const std::int32_t T  = io.T;
     const std::int32_t tp = ctx_.tp_size;
     if (T <= 0) return;
-    ensure_l2_pin(s);
 
     // 1. Token embeddings -> 3-stream BF16 X[T][3][3072] (+ Pixtral vision scatter).
     k::wide_res_embed_gather(ctx_.weights->embedding().device, io.tokens, T, ws.X, nullptr, s);
@@ -876,10 +798,9 @@ void Forward::lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* log
                       cudaStream_t s, const k::HeadTiles* tiles, bool allow_screened,
                       const std::int32_t* force_exact_dev) {
     if (rows <= 0) return;
-    ensure_l2_pin(s);
     const DenseWeight& head = ctx_.weights->lm_head();
     if (allow_screened && ctx_.weights->screened_head() && head.is_q6_split() &&
-        rows <= std::min<std::int32_t>(8, head.lowbit_max_t)) {
+        rows <= std::min<std::int32_t>(4, head.lowbit_max_t)) {
         ++paths_.head_screened;
         Workspace& ws = *ctx_.ws;
         k::linear_q6_split_screened(hidden, rows, head.q6_split, logits, tiles, ws.linear_ws,
@@ -893,7 +814,6 @@ void Forward::lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* log
 void Forward::mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits,
                           cudaStream_t s) {
     if (rows <= 0) return;
-    ensure_l2_pin(s);
     const DenseWeight& head = ctx_.weights->mtp_lm_head();
     if (head.valid() || head.reads_lowbit(rows)) {
         dense(hidden, rows, head, k::linear_store_f32(logits), s);
@@ -910,7 +830,6 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
                            cudaStream_t s, bool cache_only, bool last_row_only,
                            bool reuse_selected_from_prev) {
     if (T <= 0 || !ctx_.weights->has_mtp()) return;
-    ensure_l2_pin(s);
     Workspace& ws           = *ctx_.ws;
     const auto& mw          = ctx_.weights->mtp();
     const std::int32_t tp   = ctx_.tp_size;

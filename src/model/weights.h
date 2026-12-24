@@ -202,9 +202,6 @@ public:
     [[nodiscard]] const EmbeddingTable& embedding() const noexcept { return embedding_; }
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.loaded; }
     [[nodiscard]] bool screened_head() const noexcept { return screened_head_; }
-    [[nodiscard]] const void* hot_l2_base() const noexcept { return dense_.p; }
-    [[nodiscard]] std::size_t hot_l2_bytes() const noexcept { return hot_l2_bytes_; }
-    [[nodiscard]] cudaStream_t load_stream() const noexcept { return load_stream_; }
     [[nodiscard]] int tp_size() const noexcept { return tp_size_; }
     [[nodiscard]] int tp_rank() const noexcept { return tp_rank_; }
 
@@ -231,9 +228,7 @@ private:
     EmbeddingTable embedding_;
     int tp_size_ = 1;
     int tp_rank_ = 0;
-    bool screened_head_       = false;
-    std::size_t hot_l2_bytes_ = 0;
-    cudaStream_t load_stream_ = nullptr;
+    bool screened_head_ = false;
     WeightsLoadStats stats_;
 };
 

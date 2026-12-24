@@ -122,22 +122,8 @@ public:
                       bool reuse_selected_from_prev = false);
 
     [[nodiscard]] const PathCounts& path_counts() const noexcept { return paths_; }
-    [[nodiscard]] std::size_t l2_pinned_bytes() const noexcept {
-        return l2_pin_.enabled ? l2_pin_.bytes : 0u;
-    }
 
 private:
-    struct L2PinState {
-        bool enabled      = false;
-        const void* base  = nullptr;
-        std::size_t bytes = 0;
-        cudaStream_t streams[8]{};
-        int num_streams   = 0;
-    };
-
-    void init_l2_pin();
-    void ensure_l2_pin(cudaStream_t s) noexcept;
-    void teardown_l2_pin() noexcept;
     std::uint32_t pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept;
     std::uint32_t pick_exchange_slot(std::int32_t small_slot, std::size_t bytes,
                                      bool force_large = false) noexcept;
@@ -177,7 +163,6 @@ private:
     cudaEvent_t join_ev_           = nullptr;
     std::uint32_t large_ar_toggle_ = 0;
     bool dsa_tp_shard_             = true;
-    L2PinState l2_pin_{};
 };
 
 }  // namespace chonkengine::model

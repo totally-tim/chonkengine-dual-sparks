@@ -1177,16 +1177,15 @@ __device__ __forceinline__ std::uint32_t ld_evict_first_u1(const void* p, std::u
 //   hi3 = 5: [-11..-4]  (coarse -7.5)
 //   hi3 = 6: [-19..-12] (coarse -15.5)
 //   hi3 = 7: [-27..-20] (coarse -23.5)
-__device__ __forceinline__ int q6_split_hi3_base(std::uint32_t h3) {
-    if (h3 == 0u) return -3;
-    if (h3 <= 4u) return static_cast<int>(h3) * 8 - 4;
-    return (4 - static_cast<int>(h3)) * 8 - 3;
+__device__ __forceinline__ std::uint32_t q6_split_hi3_base_u32(std::uint32_t h3) {
+    // Returns (base + 32) in [5..60] so adding l3 in [0..7] stays in [5..67] for mantissa-OR FP32.
+    return (h3 == 0u) ? 29u : ((h3 <= 4u) ? (h3 * 8u + 28u) : (61u - h3 * 8u));
 }
 
-__device__ __forceinline__ float q6_split_hi3_coarse(std::uint32_t h3) {
-    if (h3 == 0u) return 0.0f;
-    if (h3 <= 4u) return static_cast<float>(h3) * 8.0f - 0.5f;
-    return static_cast<float>(4 - static_cast<int>(h3)) * 8.0f + 0.5f;
+__device__ __forceinline__ float q6_split_hi3_coarse_2x(std::uint32_t h3) {
+    // Returns 2.0f * coarse_val in {-47, -31, -15, 0, +15, +31, +47, +63} with zero I2F/branches.
+    const std::uint32_t c = (h3 == 0u) ? 64u : ((h3 <= 4u) ? (h3 * 16u + 63u) : (129u - h3 * 16u));
+    return __uint_as_float(0x4B000000u | c) - 8388672.0f;  // 2^23 + 64
 }
 
 // Full exact 6-bit split-plane format (reads both hi3 and lo3).
@@ -1226,7 +1225,8 @@ struct Q6SplitFormat {
         const auto value = [&](int i) {
             const std::uint32_t h3 = ((h_lo2 >> (i * 2)) & 3u) | (((h_b2 >> i) & 1u) << 2);
             const std::uint32_t l3 = ((l_lo2 >> (i * 2)) & 3u) | (((l_b2 >> i) & 1u) << 2);
-            return static_cast<float>(q6_split_hi3_base(h3) + static_cast<int>(l3));
+            const std::uint32_t u  = q6_split_hi3_base_u32(h3) + l3;
+            return __uint_as_float(0x4B000000u | u) - 8388640.0f;
         };
 #pragma unroll
         for (int j = 0; j < 4; ++j) out[j] = make_float2(value(2 * j), value(2 * j + 1));
@@ -1253,12 +1253,12 @@ struct Q6SplitCoarseFormat {
                                                     std::int32_t kb) {
         return Q6SplitFormat::scales(w, row, kb);
     }
-    __device__ __forceinline__ static void decode8(const Block& b, int g, float2 (&out)[4]) {
+    __device__ __forceinline__ static void decode8_2x(const Block& b, int g, float2 (&out)[4]) {
         const std::uint32_t h_lo2 = ((g < 2 ? b.hi_lo2.x : b.hi_lo2.y) >> ((g & 1) * 16));
         const std::uint32_t h_b2  = b.hi_b2 >> (g * 8);
         const auto value = [&](int i) {
             const std::uint32_t h3 = ((h_lo2 >> (i * 2)) & 3u) | (((h_b2 >> i) & 1u) << 2);
-            return q6_split_hi3_coarse(h3);
+            return q6_split_hi3_coarse_2x(h3);
         };
 #pragma unroll
         for (int j = 0; j < 4; ++j) out[j] = make_float2(value(2 * j), value(2 * j + 1));
@@ -1589,6 +1589,7 @@ __global__ __launch_bounds__(RowWarps * 32) void q6_split_screen_stage1_kernel(
     }
 
     // Fast unconstrained Stage 1: coarse 3-bit deadzone plane only (zero lo3 DRAM traffic!).
+    // Single scale per 32-element block -> single dot[r][t] accumulator + branchless mantissa-OR!
     float acc[RowsPerWarp][Tokens];
 #pragma unroll
     for (int r = 0; r < RowsPerWarp; ++r) {
@@ -1600,18 +1601,18 @@ __global__ __launch_bounds__(RowWarps * 32) void q6_split_screen_stage1_kernel(
         CoarseRowBlocks next;
         if (kb + 32 < k_blocks) next = load_coarse(kb + 32);
 
-        float dot[RowsPerWarp][2][Tokens];
+        float dot[RowsPerWarp][Tokens];
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) {
 #pragma unroll
-            for (int t = 0; t < Tokens; ++t) dot[r][0][t] = dot[r][1][t] = 0.0f;
+            for (int t = 0; t < Tokens; ++t) dot[r][t] = 0.0f;
         }
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             float2 wf[RowsPerWarp][4];
 #pragma unroll
             for (int r = 0; r < RowsPerWarp; ++r) {
-                Q6SplitCoarseFormat::decode8(cur.codes[r], g, wf[r]);
+                Q6SplitCoarseFormat::decode8_2x(cur.codes[r], g, wf[r]);
             }
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
@@ -1624,8 +1625,7 @@ __global__ __launch_bounds__(RowWarps * 32) void q6_split_screen_stage1_kernel(
                         const float2 xf = __bfloat1622float2(x2[j]);
 #pragma unroll
                         for (int r = 0; r < RowsPerWarp; ++r) {
-                            float& d = dot[r][g >> 1][t];
-                            d        = fmaf(xf.x, wf[r][j].x, fmaf(xf.y, wf[r][j].y, d));
+                            dot[r][t] = fmaf(xf.x, wf[r][j].x, fmaf(xf.y, wf[r][j].y, dot[r][t]));
                         }
                     }
                 }
@@ -1633,11 +1633,11 @@ __global__ __launch_bounds__(RowWarps * 32) void q6_split_screen_stage1_kernel(
         }
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) {
-            const float2 sc = cur.scales[r];
+            const float sc = cur.scales[r].x * 0.5f;
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
                 if (FullTokens || t < live_tokens) {
-                    acc[r][t] = fmaf(dot[r][1][t], sc.y, fmaf(dot[r][0][t], sc.x, acc[r][t]));
+                    acc[r][t] = fmaf(dot[r][t], sc, acc[r][t]);
                 }
             }
         }
@@ -2014,8 +2014,8 @@ void launch_q6_split_screened_t(const __nv_bfloat16* x, std::int32_t tokens,
                                 const Q6SplitWeight& w, float* logits, const HeadTiles* tiles,
                                 const std::int32_t* force_exact_dev, const Q6ScreenWorkspace& sw,
                                 std::int32_t k_cand, cudaStream_t stream) {
-    constexpr int kRowWarps    = 4;
-    constexpr int kRowsPerWarp = 2;
+    constexpr int kRowsPerWarp = (Tokens >= 8) ? 1 : 2;
+    constexpr int kRowWarps    = (Tokens >= 8) ? 8 : 4;
     const dim3 grid1(div_up(w.n, kRowWarps * kRowsPerWarp));
     const dim3 block1(kRowWarps * 32);
     if (tiles != nullptr) {

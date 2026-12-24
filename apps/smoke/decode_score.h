@@ -188,14 +188,17 @@ inline void run_step(model::Forward& fwd, model::Workspace& ws, const std::vecto
     CUDA_CHECK(cudaMemcpyAsync(ws.positions, pos.data(), static_cast<std::size_t>(T) * 4,
                                cudaMemcpyHostToDevice, stream));
     model::StepIo io{};
-    io.pass           = pass;
-    io.T              = T;
-    io.tokens         = ws.tokens;
-    io.positions      = ws.positions;
-    io.cold_start     = (begin == 0);
-    io.last_position  = begin + T - 1;
-    io.compute_logits = (pass != model::Pass::Prefill);
-    io.last_row_only  = false;
+    io.pass                = pass;
+    io.T                   = T;
+    io.tokens              = ws.tokens;
+    io.positions           = ws.positions;
+    io.cold_start          = (begin == 0);
+    io.last_position       = begin + T - 1;
+    io.compute_logits      = (pass != model::Pass::Prefill);
+    io.last_row_only       = false;
+    // Full-vocab NLL + tail_logprob require dense logits across all 262K vocab rows; screened
+    // top-2048 logits overwrite pruned rows with -1e30f (top-64 parity is checked separately).
+    io.allow_screened_head = false;
     fwd.run_trunk(io, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }

@@ -223,14 +223,15 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpyAsync(ws.tokens, toks.data(), N * 4, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(ws.positions, pos_v.data(), N * 4, cudaMemcpyHostToDevice, stream));
         model::StepIo eio{};
-        eio.pass           = model::Pass::Prefill;
-        eio.T              = N;
-        eio.tokens         = ws.tokens;
-        eio.positions      = ws.positions;
-        eio.cold_start     = true;
-        eio.last_position  = N - 1;
-        eio.compute_logits = true;
-        eio.last_row_only  = false;
+        eio.pass                = model::Pass::Prefill;
+        eio.T                   = N;
+        eio.tokens              = ws.tokens;
+        eio.positions           = ws.positions;
+        eio.cold_start          = true;
+        eio.last_position       = N - 1;
+        eio.compute_logits      = true;
+        eio.last_row_only       = false;
+        eio.allow_screened_head = false;
         fwd.run_trunk(eio, stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
 

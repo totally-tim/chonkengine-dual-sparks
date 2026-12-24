@@ -656,12 +656,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     w.tp_size_       = tp;
     w.tp_rank_       = r;
     w.screened_head_ = use_screened_head;
-    w.load_stream_   = stream;
 
     // Two-pass layout over dense_ and experts_ DeviceBuffers.
     // Phase 1 groups all compact per-step-hot weights contiguously at the front of dense_
-    // (~17.7 MiB on TP=2 with LBF12) so GB10's 18 MiB Persisting L2 window pins them cleanly
-    // in one accessPolicyWindow with zero extra VRAM.
+    // for cache locality with zero extra VRAM.
     auto layout = [&](Bump& bd, Bump& be) {
         const auto trunk = [&](std::int32_t n, std::int32_t k, bool mxfp8, WeightFormat f,
                                bool split_q6 = false) {
@@ -722,9 +720,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_.final_norm        = bd.alloc_f32(kHidden);
         }
 
-        // Priority 2: Compact decode-hot small projections (32x GDP w_decay_beta ~6.9 MiB LBF12,
-        // 8x DSA idx_kw ~4.7 MiB LBF12) placed right after norms so the full ~17.7 MiB hot set
-        // stays resident inside GB10's 18 MiB persisting L2 window.
+        // Priority 2: Compact decode-hot small projections (32x GDP w_decay_beta, 8x DSA idx_kw)
+        // placed right after norms for contiguous cache locality at the front of the dense arena.
         for (int b = 0; b < kLayers; ++b) {
             BlockWeights& L = w.layers_[static_cast<std::size_t>(b)];
             if (!L.spec.is_dsa) {
@@ -737,7 +734,6 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 bd.alloc_bf16_hot(L.dsa.idx_kw, kIndexerKwRows, kHidden, use_lbf12);
             }
         }
-        w.hot_l2_bytes_ = align256(bd.offset);
 
         // ---- Phase 2: Streaming large dense weights & cold raw fallback slices ----
         w.lm_head_ = trunk(kVocab / tp, kHidden, use_mxfp8_head, sw.trunk_head, use_screened_head);
