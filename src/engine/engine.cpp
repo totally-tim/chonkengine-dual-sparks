@@ -1874,7 +1874,12 @@ private:
             send_frame(rt_->comm(), TpCmd::DecodeStep, w);
         }
 
-        auto outs = runner_->step(entries);
+        std::vector<model::BatchDecodeOutput> outs;
+        if (B == 1) {
+            outs.push_back(runner_->run_single_verify_and_mtp_draft(entries[0]));
+        } else {
+            outs = runner_->step(entries);
+        }
         if (!outs.empty()) {
             spec_policy_.observe_timing(static_cast<int>(B), outs[0].max_keys_bucket,
                                         outs[0].verify_ms, outs[0].draft_ms,
@@ -2178,7 +2183,11 @@ private:
                     }
                     e.local_logit_masks = mask_ptrs[b];
                 }
-                (void)runner_->step(entries);
+                if (B == 1) {
+                    (void)runner_->run_single_verify_and_mtp_draft(entries[0]);
+                } else {
+                    (void)runner_->step(entries);
+                }
                 break;
             }
             }
