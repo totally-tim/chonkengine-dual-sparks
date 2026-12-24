@@ -56,6 +56,8 @@ std::vector<TokenId> forced_run(const ConstraintState& state, std::size_t max_to
 RoundConstraints constrain_round(const ConstraintState& state, std::span<const TokenId> drafts,
                                  std::size_t forced, const ResolvedSamplingParameters& sampling,
                                  bool allow_filter) {
+    (void)check_forced_draft_invariant(forced, drafts.size());
+
     RoundConstraints out;
     out.drafts = drafts.size();
     const auto set_mask = [&](std::size_t col, std::vector<std::uint32_t> mask) {
@@ -77,6 +79,7 @@ RoundConstraints constrain_round(const ConstraintState& state, std::span<const T
         out.drafts = state.matcher.prepare_verification(
             drafts, forced, sampling, mask,
             [&](std::size_t col, const text::StructuredOutputMatcher&) { set_mask(col, mask); });
+        (void)check_forced_draft_invariant(forced, out.drafts);
         return out;
     }
 
@@ -86,6 +89,9 @@ RoundConstraints constrain_round(const ConstraintState& state, std::span<const T
     // verification still needs it, because the correction draws from (p - q)+.
     const bool residual = sampling.temperature > 0.0f && !sampling.replay_seed;
     out.drafts          = std::min(drafts.size(), filters.size() - 1 + (residual ? 1 : 0));
+    // Under replay_seed (residual == false), never allow filter trimming to drop forced tokens
+    // whose columns have no logit mask.
+    (void)check_forced_draft_invariant(forced, out.drafts);
 
     const auto& first = filters.front();
     if (allow_filter && first.exclude && first.ids.size() <= kInlineFilterIds &&

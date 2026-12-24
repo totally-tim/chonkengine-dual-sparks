@@ -208,7 +208,8 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
         const bool use_dists = (slot_draft_dists != nullptr && in->draft_kind[b] != 0);
         const kernels::DraftDistribution* dd_base =
             use_dists ? (slot_draft_dists + static_cast<std::size_t>(slot) * kMtpDrafts) : nullptr;
-        if (cfg.block_verify && !greedy && !cfg.replay_seed && (extent - forced_cnt) >= 2) {
+        if (cfg.block_verify && !greedy && allow_constrained_spec(cfg) &&
+            (extent - forced_cnt) >= 2) {
             // Block verification (Sun et al., arXiv:2403.10444, Algorithm 2): accepts at least as
             // many drafts as the token-by-token rule and leaves the output distribution unchanged.
             // It reads a uniform for every draft, including those after the accepted prefix, so
@@ -650,7 +651,7 @@ __global__ void mtp_prep_kernel(const MtpStepInDev* __restrict__ in_mapped,
     const int32_t cnt  = in_dev->commit_count;
     if (slot < 0) return;
 
-    // Copy physical KV block table for this slot up to dpos[2].
+    // Copy physical KV block table for this slot up to dpos[kMtpDrafts - 1].
     if (state_block_tables != nullptr && mtp_btable_out != nullptr) {
         int32_t pages = (in_dev->dpos[kMtpDrafts - 1] + 64) / 64;
         if (pages > max_pages_per_seq) pages = max_pages_per_seq;

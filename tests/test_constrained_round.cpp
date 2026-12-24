@@ -219,6 +219,25 @@ private:
 }  // namespace
 
 int main() {
+    // Unconditional checks (do not require tekken.json): seeded constrained-spec gate and
+    // forced_count <= max_valid_drafts invariant.
+    {
+        ResolvedSamplingParameters greedy_seeded{.temperature = 0.0f, .replay_seed = true};
+        ResolvedSamplingParameters sampled_unseeded{.temperature = 1.0f, .replay_seed = false};
+        ResolvedSamplingParameters sampled_seeded{.temperature = 1.0f, .replay_seed = true};
+        CHECK(engine::allow_constrained_spec(greedy_seeded));
+        CHECK(engine::allow_constrained_spec(sampled_unseeded));
+        CHECK(!engine::allow_constrained_spec(sampled_seeded));
+        CHECK(engine::check_forced_draft_invariant(2, 2) == 2);
+        bool threw = false;
+        try {
+            (void)engine::check_forced_draft_invariant(3, 2);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
     const char* path = std::getenv("CHONKENGINE_TEST_TEKKEN");
     if (path == nullptr || !std::filesystem::exists(path)) {
         std::puts("SKIP: set CHONKENGINE_TEST_TEKKEN to the model's tekken.json");
@@ -344,10 +363,42 @@ int main() {
         CHECK(plan.filter.ids.empty() && plan.masks.size() == 2);
         CHECK(!allowed(plan.masks[0], dims::kTokEos) && allowed(plan.masks[0], dims::kTokEndThink));
         CHECK(allowed(plan.masks[1], dims::kTokToolCalls) && !allowed(plan.masks[1], dims::kTokEos));
-        // Sampled verification keeps the rejected draft, greedy drops it.
+        // Sampled verification keeps the rejected draft, greedy and replay_seed drop it.
         CHECK(plan.drafts == 2);
+        s.replay_seed = true;
+        CHECK(!engine::allow_constrained_spec(s));
+        CHECK(engine::constrain_round(r.state(), join({close, text("Hello there")}), 0, s).drafts == 1);
+        s.replay_seed = false;
         s.temperature = 0.0f;
         CHECK(engine::constrain_round(r.state(), join({close, text("Hello there")}), 0, s).drafts == 1);
+    }
+
+    // Seeded replay_seed forced-prefix invariant: trimming ready drafts under replay_seed must
+    // never truncate below forced_count, and invalid forced prefixes throw immediately.
+    {
+        auto r = harness.start(cases[10]);  // named forced tool call: get_weather
+        const auto run = engine::forced_run(r.state(), 6);
+        CHECK(run.size() >= 2);
+        ResolvedSamplingParameters seeded;
+        seeded.temperature = 1.0f;
+        seeded.replay_seed = true;
+        CHECK(!engine::allow_constrained_spec(seeded));
+
+        auto ready = run;
+        ready.push_back(dims::kTokEos);
+        const auto plan = engine::constrain_round(r.state(), ready, run.size(), seeded);
+        CHECK(plan.drafts >= run.size());
+
+        // Passing a forced prefix that violates the filter throws instead of silently truncating.
+        std::vector<TokenId> bad_forced = run;
+        bad_forced[0]                   = dims::kTokEos;
+        bool threw                      = false;
+        try {
+            (void)engine::constrain_round(r.state(), bad_forced, bad_forced.size(), seeded);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CHECK(threw);
     }
     std::puts("PASS: constrained rounds match one-token decoding");
     return 0;

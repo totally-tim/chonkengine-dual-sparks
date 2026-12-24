@@ -11,12 +11,44 @@
 #include "text/output_session.h"
 #include "text/structured_output.h"
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace chonkengine::engine {
+
+// Constrained speculation is disabled under seeded stochastic replay (replay_seed && temperature >
+// 0), matching block_verify in step_kernels.cu so seeded forced tool calls and structured outputs
+// remain bit-exact with one-token decode while keeping full speed on unseeded and greedy runs.
+[[nodiscard]] constexpr bool allow_constrained_spec(
+    const ResolvedSamplingParameters& sampling) noexcept {
+    return !(sampling.replay_seed && sampling.temperature > 0.0f);
+}
+
+// Overload accepting kernels::SamplingConfig (or any sampling struct exposing replay_seed and
+// temperature) without pulling CUDA headers into CPU targets.
+template <typename SamplingLike>
+requires requires(const SamplingLike& s) {
+    { s.replay_seed } -> std::convertible_to<bool>;
+    { s.temperature } -> std::convertible_to<float>;
+} && (!std::same_as<std::remove_cvref_t<SamplingLike>, ResolvedSamplingParameters>)
+[[nodiscard]] constexpr bool allow_constrained_spec(const SamplingLike& sampling) noexcept {
+    return !(sampling.replay_seed && sampling.temperature > 0.0f);
+}
+
+// Enforces the core constrained-round invariant: verified drafts may never be truncated below the
+// unconditional forced prefix (whose columns carry no logit mask).
+[[nodiscard]] inline std::size_t check_forced_draft_invariant(std::size_t forced_count,
+                                                              std::size_t max_valid_drafts) {
+    if (forced_count > max_valid_drafts) {
+        throw std::logic_error("constrained_round: forced_count exceeds max_valid_drafts");
+    }
+    return max_valid_drafts;
+}
 
 struct ConstraintState {
     const text::OutputSession& session;
@@ -41,6 +73,8 @@ inline constexpr std::size_t kInlineFilterIds = 4;
 
 // Constraints for verifying `drafts`, of which the first `forced` come from forced_run().
 // allow_filter = false returns masks only.
+// Throws std::logic_error if `forced > drafts.size()` or if constraint trimming would truncate
+// verified drafts below `forced`.
 [[nodiscard]] RoundConstraints constrain_round(const ConstraintState& state,
                                                std::span<const TokenId> drafts, std::size_t forced,
                                                const ResolvedSamplingParameters& sampling,

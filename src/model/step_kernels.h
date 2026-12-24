@@ -1,6 +1,6 @@
 #pragma once
 
-// Device-side glue kernels for Mistral 5 Nano continuous-batching decode, verify, and 3-token MTP.
+// Device-side glue kernels for Mistral 5 Nano continuous-batching decode, verify, and multi-token MTP.
 #include "core/model_dims.h"
 #include "kernels/head/head.h"
 #include "kernels/head/head_tiles.h"
@@ -13,9 +13,19 @@
 namespace chonkengine::model {
 
 inline constexpr int32_t kStepMaxTokens  = dims::kMaxStepTokens;  // 8
-inline constexpr int32_t kMtpDrafts      = dims::kMtpDepth;       // 3
+inline constexpr int32_t kMtpDrafts      = 5;  // up to 5 autoregressive MTP drafts (<= kStepMaxTokens - 1)
 inline constexpr int32_t kMaxBatchSeqs   = 32;
 inline constexpr int32_t kMaxBatchTokens = kMaxBatchSeqs * kStepMaxTokens;  // 256
+
+static_assert(kMtpDrafts >= dims::kMtpDepth && kMtpDrafts < kStepMaxTokens,
+              "kMtpDrafts must fit verify width");
+
+// Matches block_verify gating in batched_verify_accept_kernel: disable constrained speculation
+// under seeded stochastic replay (replay_seed && temperature > 0) for bit-exact determinism.
+__host__ __device__ inline constexpr bool allow_constrained_spec(
+    const kernels::SamplingConfig& cfg) noexcept {
+    return !(cfg.replay_seed && cfg.temperature > 0.0f);
+}
 
 struct alignas(16) BatchStepInDev {
     int32_t tokens[kMaxBatchTokens];        // [B * T], 0 for padded seqs
@@ -29,7 +39,7 @@ struct alignas(16) BatchStepInDev {
     int32_t forced_count[kMaxBatchSeqs];    // [B], 0..T-1 deterministic fast-forward drafts
     int32_t draft_counts[kMaxBatchSeqs];    // [B], 0..T-1
     int32_t draft_kind[kMaxBatchSeqs];      // [B], 0 = one-hot (lookup/greedy), 1 = MTP DraftDistribution
-    int32_t enable_mtp[kMaxBatchSeqs];      // [B], 1 if slot drafts next 3 MTP tokens
+    int32_t enable_mtp[kMaxBatchSeqs];      // [B], 1 if slot drafts next 1..kMtpDrafts MTP tokens
     uint32_t seq_steps[kMaxBatchSeqs];      // [B], RNG counter
     kernels::SamplingConfig cfgs[kMaxBatchSeqs];  // [B]
 };
@@ -70,7 +80,7 @@ void step_batched_verify_accept(const kernels::LocalTopKEntry* local_topk,
 
 // Samples one MTP draft per row (B rows) from local (+ optional TP=2 peer) Top-K entries,
 // writing `out_tokens[b]` and `out_dists[b]` (n=0 for greedy, truncated q for sampled),
-// using per-sequence SamplingConfig + draft slot index `draft_idx` (0..2) + step counter.
+// using per-sequence SamplingConfig + draft slot index `draft_idx` (0..kMtpDrafts-1) + step counter.
 void step_mtp_sample_from_topk(const kernels::LocalTopKEntry* local_topk,
                                const kernels::LocalTopKEntry* peer_topk, int32_t B, int32_t K,
                                const kernels::SamplingConfig* seq_cfgs,
@@ -94,7 +104,7 @@ void step_save_committed_hidden(const __nv_bfloat16* trunk_hidden, int32_t B, in
                                 __nv_bfloat16* slot_hidden_pool, cudaStream_t s);
 
 // -----------------------------------------------------------------------------
-// CUDA-graphed 3-token MTP drafting device I/O (captures all 3 depths in 1 graph!).
+// CUDA-graphed multi-token MTP drafting device I/O (captures up to kMtpDrafts in 1 graph!).
 // -----------------------------------------------------------------------------
 struct alignas(16) MtpStepInDev {
     int32_t slot;
@@ -108,7 +118,7 @@ struct alignas(16) MtpStepInDev {
 
 struct alignas(16) MtpStepOutDev {
     int32_t drafts[kMtpDrafts];
-    int32_t pad;
+    int32_t pad[3];
 };
 
 static_assert(sizeof(MtpStepInDev) % 16 == 0, "MtpStepInDev must be 16B-aligned");
