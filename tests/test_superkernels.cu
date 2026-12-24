@@ -1269,92 +1269,6 @@ void bench_dsa(cudaStream_t stream) {
     bench_dsa_shape(stream, dims::kMaxPos, 1, 4);
 }
 
-
-void test_nvfp4_linear(cudaStream_t stream) {
-    constexpr int N = 1024, K = 3072;
-    std::mt19937 rng(42);
-    std::normal_distribution<float> dist(0.0f, 0.5f);
-    std::vector<__nv_bfloat16> h_w(static_cast<std::size_t>(N) * K);
-    for (auto& v : h_w) v = f2bf(dist(rng));
-
-    DeviceBuffer d_w(h_w.size() * 2), d_codes(static_cast<std::size_t>(N) * (K / 2)),
-        d_scales(static_cast<std::size_t>(N) * (K / 16)), d_rscales(static_cast<std::size_t>(N) * 4);
-    CUDA_CHECK(cudaMemcpy(d_w.p, h_w.data(), d_w.bytes, cudaMemcpyHostToDevice));
-    quantize_bf16_to_nvfp4_auto(static_cast<const __nv_bfloat16*>(d_w.p), N, K,
-                                static_cast<std::uint8_t*>(d_codes.p),
-                                static_cast<std::uint8_t*>(d_scales.p),
-                                static_cast<float*>(d_rscales.p), stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    std::vector<std::uint8_t> h_codes(d_codes.bytes), h_scales(d_scales.bytes);
-    std::vector<float> h_rscales(N);
-    CUDA_CHECK(cudaMemcpy(h_codes.data(), d_codes.p, d_codes.bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_scales.data(), d_scales.p, d_scales.bytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_rscales.data(), d_rscales.p, d_rscales.bytes, cudaMemcpyDeviceToHost));
-
-    // Exact host dequantization of NVFP4 to verify GEMV kernel matches dequant bit-closely.
-    static constexpr float kE2M1[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
-                                        -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
-    auto e4m3_to_f32 = [](std::uint8_t b) -> float {
-        const int s = (b >> 7) & 1;
-        const int e = (b >> 3) & 15;
-        const int m = b & 7;
-        float v = (e == 0) ? std::ldexp(static_cast<float>(m), -9)
-                           : std::ldexp(1.0f + m / 8.0f, e - 7);
-        return s ? -v : v;
-    };
-    std::vector<float> h_w_deq(static_cast<std::size_t>(N) * K);
-    for (int n = 0; n < N; ++n) {
-        for (int c = 0; c < K; ++c) {
-            const std::uint8_t byte = h_codes[static_cast<std::size_t>(n) * (K / 2) + (c >> 1)];
-            const std::uint8_t nib  = (c & 1) ? (byte >> 4) : (byte & 0xF);
-            const float bs          = e4m3_to_f32(h_scales[static_cast<std::size_t>(n) * (K / 16) + (c >> 4)]);
-            h_w_deq[static_cast<std::size_t>(n) * K + c] = kE2M1[nib] * bs * h_rscales[n];
-        }
-    }
-
-    Nvfp4Weight w{static_cast<const std::uint8_t*>(d_codes.p),
-                  static_cast<const std::uint8_t*>(d_scales.p),
-                  static_cast<const float*>(d_rscales.p), N, K};
-
-    for (int T : {1, 2, 4, 8}) {
-        std::vector<__nv_bfloat16> h_x(static_cast<std::size_t>(T) * K);
-        for (auto& v : h_x) v = f2bf(dist(rng));
-        DeviceBuffer d_x(h_x.size() * 2), d_out(static_cast<std::size_t>(T) * N * 4);
-        CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
-        linear_nvfp4(static_cast<const __nv_bfloat16*>(d_x.p), T, w,
-                     linear_store_f32(static_cast<float*>(d_out.p)), stream);
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        std::vector<float> got(static_cast<std::size_t>(T) * N);
-        CUDA_CHECK(cudaMemcpy(got.data(), d_out.p, d_out.bytes, cudaMemcpyDeviceToHost));
-
-        double err2 = 0.0, ref2 = 0.0, deq_err2 = 0.0;
-        for (int t = 0; t < T; ++t) {
-            for (int n = 0; n < N; ++n) {
-                double ref = 0.0, ref_deq = 0.0;
-                for (int c = 0; c < K; ++c) {
-                    const double xv = static_cast<double>(bf2f(h_x[t * K + c]));
-                    ref     += xv * static_cast<double>(bf2f(h_w[n * K + c]));
-                    ref_deq += xv * static_cast<double>(h_w_deq[n * K + c]);
-                }
-                double diff = static_cast<double>(got[t * N + n]) - ref;
-                double ddiff = static_cast<double>(got[t * N + n]) - ref_deq;
-                err2 += diff * diff;
-                deq_err2 += ddiff * ddiff;
-                ref2 += ref * ref;
-            }
-        }
-        const double rel_l2 = std::sqrt(err2 / ref2);
-        const double deq_rel = std::sqrt(deq_err2 / ref2);
-        std::cout << "[nvfp4_linear] T=" << T << " quant_rel_l2=" << rel_l2
-                  << " kernel_vs_deq=" << deq_rel << "\n";
-        CHECK(deq_rel < (T <= 2 ? 1e-4 : 2e-3), "NVFP4 kernel mismatch vs exact dequant!");
-        CHECK(rel_l2 < 0.11, "NVFP4 quant rel_l2 too high");
-    }
-    std::cout << "[PASS] test_nvfp4_linear\n";
-}
-
-
-
 void test_moe_decode_large_m(cudaStream_t stream) {
     // Verify moe_group_decode + moe_up/down_decode_grouped up to kMoeDecodeMaxTokens
     constexpr int E = dims::kExperts, L = dims::kExpertLatent, I = dims::kExpertInter / 2;
@@ -1806,7 +1720,6 @@ int main(int argc, char** argv) {
         test_native_mx_mma(stream);
         test_wide_res(stream);
         test_mxfp8_linear(stream);
-        test_nvfp4_linear(stream);
         test_lbf12_linear(stream);
         test_mxfp4_moe(stream);
         test_moe_decode_large_m(stream);

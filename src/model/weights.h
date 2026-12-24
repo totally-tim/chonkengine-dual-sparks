@@ -24,6 +24,12 @@
 
 namespace chonkengine::model {
 
+// Format a projection is read in on narrow decode steps. Fp8 means no copy beside the base weight.
+enum class WeightFormat : std::int32_t { Fp8, Q6, Nvfp4 };
+
+// Widest step for which the 4-bit GEMV of the draft head and MTP layer beats MXFP8.
+inline constexpr std::int32_t kDraftLowbitMaxT = 4;
+
 // A dense projection stored either in OCP MXFP8 (mxfp8.codes != nullptr) or BF16 (bf16.data != nullptr).
 struct DenseWeight {
     kernels::Mxfp8Weight mxfp8{};
@@ -31,10 +37,16 @@ struct DenseWeight {
     std::int32_t n = 0;
     std::int32_t k = 0;
 
-    // 4-bit copy for draft-only weights (MTP layer and draft head). It never feeds a verified logit.
+    // Optional low-bit copy, at most one of the two, read instead of the base for T <= lowbit_max_t.
     kernels::Nvfp4Weight nvfp4{};
+    kernels::Q6Weight q6{};
+    std::int32_t lowbit_max_t = 0;
     [[nodiscard]] bool is_mxfp8() const noexcept { return mxfp8.codes != nullptr; }
     [[nodiscard]] bool is_nvfp4() const noexcept { return nvfp4.codes != nullptr; }
+    [[nodiscard]] bool is_q6() const noexcept { return q6.lo4 != nullptr; }
+    [[nodiscard]] bool reads_lowbit(std::int32_t T) const noexcept {
+        return (is_nvfp4() || is_q6()) && T <= lowbit_max_t;
+    }
     [[nodiscard]] bool valid() const noexcept { return mxfp8.codes != nullptr || bf16.data != nullptr; }
 };
 
@@ -130,6 +142,16 @@ struct WeightSwitches {
     std::int32_t sparse_w2;         // CHONKENGINE_SPARSE_W2
     std::int32_t w1_scale_s2;       // CHONKENGINE_W1_SCALE_S2
     std::int32_t w2_scale_s2;       // CHONKENGINE_W2_SCALE_S2
+
+    // Trunk weights read by decode: fp8 (default), q6 or nvfp4. Each adds a copy beside the MXFP8
+    // weight, which prefill still needs.
+    WeightFormat trunk_gdp_qkv;     // CHONKENGINE_TRUNK_GDP_QKV
+    WeightFormat trunk_gdp_wo;      // CHONKENGINE_TRUNK_GDP_WO
+    WeightFormat trunk_shared;      // CHONKENGINE_TRUNK_SHARED, shared experts w1 and w2
+    WeightFormat trunk_dense;       // CHONKENGINE_TRUNK_DENSE, dense FFN w1 and w2
+    WeightFormat trunk_dsa;         // CHONKENGINE_TRUNK_DSA, qkv, wo and the indexer query
+    WeightFormat trunk_head;        // CHONKENGINE_TRUNK_HEAD, fp8 or q6
+    std::int32_t trunk_lowbit_max_t;  // CHONKENGINE_TRUNK_LOWBIT_MAX_T, 1..32, widest step reading them
 
     static WeightSwitches from_env();
     [[nodiscard]] std::string describe() const;

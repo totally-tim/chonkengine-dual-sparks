@@ -50,6 +50,13 @@ if(NOT CHONKENGINE_CPU_ONLY)
     add_test(NAME superkernels COMMAND test_superkernels)
   endif()
 
+  if(TARGET chonkengine_kernels_linear)
+    add_executable(test_lowbit test_lowbit.cu)
+    chonkengine_internal_includes(test_lowbit)
+    target_link_libraries(test_lowbit PRIVATE chonkengine_kernels_linear chonkengine_core CUDA::cudart)
+    add_test(NAME lowbit COMMAND test_lowbit)
+  endif()
+
   if(TARGET chonkengine_model)
     add_executable(test_block_verify test_block_verify.cu)
     chonkengine_internal_includes(test_block_verify)
