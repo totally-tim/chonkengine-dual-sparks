@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="236" viewBox="0 0 720 236" role="img" aria-label="Total output speed: 117 tokens per second with 1 user, 147 with 2, 242 with 4, 324 with 8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<rect width="720" height="236" rx="8" fill="#ffffff"/>
+<text x="20" y="32" font-size="16" font-weight="600" fill="#191919">Total output speed on two DGX Sparks</text>
+<text x="20" y="52" font-size="13" fill="#666666">Tokens per second, all users together</text>
+<text x="70" y="87" font-size="13" text-anchor="end" fill="#666666">1 user</text><path d="M78 72h183.2a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-183.2z" fill="#257de0"/><text x="273.2" y="88" font-size="14" font-weight="600" fill="#191919">117</text>
+<text x="70" y="125" font-size="13" text-anchor="end" fill="#666666">2 users</text><path d="M78 110h231.2a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-231.2z" fill="#257de0"/><text x="321.2" y="126" font-size="14" font-weight="600" fill="#191919">147</text>
+<text x="70" y="163" font-size="13" text-anchor="end" fill="#666666">4 users</text><path d="M78 148h383.2a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-383.2z" fill="#257de0"/><text x="473.2" y="164" font-size="14" font-weight="600" fill="#191919">242</text>
+<text x="70" y="201" font-size="13" text-anchor="end" fill="#666666">8 users</text><path d="M78 186h514.4a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-514.4z" fill="#257de0"/><text x="604.4" y="202" font-size="14" font-weight="600" fill="#191919">324</text>
+<path d="M78 66V216" stroke="#d9d9d9"/>
+</svg>
