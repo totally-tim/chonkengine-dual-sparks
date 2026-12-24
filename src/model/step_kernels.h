@@ -2,6 +2,7 @@
 
 // Device-side glue kernels for Mistral 5 Nano continuous-batching decode, verify, and multi-token MTP.
 #include "core/model_dims.h"
+#include "kernels/common/spec_tree.h"
 #include "kernels/head/head.h"
 #include "kernels/head/head_tiles.h"
 
@@ -138,7 +139,8 @@ void step_mtp_prep(const MtpStepInDev* in_mapped, MtpStepInDev* in_dev,
                    int32_t* slot_token_counts, const int32_t* state_block_tables,
                    int32_t max_pages_per_seq, const __nv_bfloat16* slot_hidden_pool,
                    int32_t* mtp_btable_out, __nv_bfloat16* mtp_commit_h_out,
-                   kernels::SamplingConfig* mtp_cfg_out, cudaStream_t s);
+                   kernels::SamplingConfig* mtp_cfg_out, cudaStream_t s,
+                   int32_t cfg_copies = 1);
 
 void step_mtp_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
                      const MtpStepInDev* in_dev, kernels::DraftDistribution* slot_dists_pool,
@@ -197,5 +199,98 @@ void step_mtp_batch_finish(const int32_t* drafts_dev, const kernels::DraftDistri
                            const MtpBatchInDev* in_dev, int32_t B_bucket, int32_t max_depth,
                            kernels::DraftDistribution* slot_dists_pool, MtpBatchOutDev* out_mapped,
                            cudaStream_t s);
+
+// -----------------------------------------------------------------------------
+// Lossless B=1 Speculative Tree Verification & Parallel T=2 MTP Tree Drafting.
+// -----------------------------------------------------------------------------
+struct alignas(16) TreeStepInDev {
+    kernels::SpecTreeDesc tree;
+    int32_t positions[kernels::kSpecTreeMaxNodes];
+    kernels::SamplingConfig cfg;
+    uint32_t seq_step;
+    int32_t eos_token;
+    int32_t pad[2];
+};
+static_assert(sizeof(TreeStepInDev) % 16 == 0, "TreeStepInDev must be 16B-aligned");
+
+struct alignas(16) MtpPass0OutDev {
+    int32_t a1;
+    int32_t b1;
+    int32_t top1_id;
+    int32_t top2_id;
+    float top1_prob;
+    float top2_prob;
+    int32_t pad[2];
+};
+static_assert(sizeof(MtpPass0OutDev) % 16 == 0, "MtpPass0OutDev must be 16B-aligned");
+
+struct alignas(16) MtpTreeTailInDev {
+    int32_t slot;
+    int32_t tree_nodes;  // M in {5, 6, 7}
+    int32_t a1;
+    int32_t b1;
+    int32_t pos_pass1[2];
+    int32_t pos_pass2[2];
+    uint32_t draw_ctr_1[2];
+    uint32_t draw_ctr_2[2];
+    kernels::SpecTreeDesc tree_pass1;
+    kernels::SpecTreeDesc tree_pass2;
+};
+static_assert(sizeof(MtpTreeTailInDev) % 16 == 0, "MtpTreeTailInDev must be 16B-aligned");
+
+struct alignas(16) MtpTreeTailOutDev {
+    int32_t a2;
+    int32_t b2;
+    int32_t a3;
+    int32_t b3;
+};
+static_assert(sizeof(MtpTreeTailOutDev) % 16 == 0, "MtpTreeTailOutDev must be 16B-aligned");
+
+void step_copy_tree_in(TreeStepInDev* dst, const TreeStepInDev* src, cudaStream_t s);
+
+void step_tree_prep(const TreeStepInDev* in, int32_t* slot_token_counts,
+                    const int32_t* state_block_tables, int32_t max_pages_per_seq,
+                    kernels::SamplingConfig* seq_cfg_out, int32_t* block_table_out,
+                    cudaStream_t s);
+
+// 100% lossless B=1 tree verify-accept (greedy, replay_seed, and exact SpecInfer/Sequoia
+// without-replacement residual verification). Emits BatchStepOutDev (slot 0) and SpecTreeCommit.
+// Works for both TP=1 (peer_topk == nullptr) and TP=2 (peer_topk != nullptr).
+void step_tree_verify_accept(const kernels::LocalTopKEntry* local_topk,
+                             const kernels::LocalTopKEntry* peer_topk, int32_t M, int32_t K,
+                             const TreeStepInDev* in, const kernels::SamplingConfig* seq_cfg,
+                             const kernels::DraftDistribution* slot_tree_dists,
+                             BatchStepOutDev* out, kernels::SpecTreeCommit* commit_out,
+                             cudaStream_t s);
+
+// Gather winning-path trunk hidden states `trunk_hidden[commit->path[k]]` into
+// `slot_hidden_pool[commit->active_slot * kStepMaxTokens + k]` for k = 0..commit->count - 1.
+void step_save_committed_hidden_tree(const __nv_bfloat16* trunk_hidden,
+                                     const kernels::SpecTreeCommit* commit,
+                                     __nv_bfloat16* slot_hidden_pool, cudaStream_t s);
+
+// Pass 0 top-2 MTP sampler: draws `a1` from q_0 and without-replacement `b1` from q_0 \ {a1}
+// (or top-1 / top-2 with calibrated softmax(temp=1) confidence on greedy), saves q_0 to both
+// linear and tree distribution pools, and writes MtpPass0OutDev to mapped host memory.
+void step_mtp_sample_top2_from_topk(const kernels::LocalTopKEntry* local_topk,
+                                    const kernels::LocalTopKEntry* peer_topk, int32_t K,
+                                    const kernels::SamplingConfig* seq_cfg,
+                                    const int32_t* pos_dev, const uint32_t* draw_ctr_dev,
+                                    const MtpStepInDev* in_dev, int32_t* out_a1_dev,
+                                    kernels::DraftDistribution* out_dist_tmp_dev,
+                                    kernels::DraftDistribution* slot_linear_dists_pool,
+                                    kernels::DraftDistribution* slot_tree_dists_pool,
+                                    MtpPass0OutDev* out_mapped, cudaStream_t s);
+
+void step_copy_mtp_tree_tail_in(MtpTreeTailInDev* dst, const MtpTreeTailInDev* src,
+                                int32_t* toks_pass1_out, cudaStream_t s);
+
+void step_mtp_tree_tail_finish(const MtpTreeTailInDev* in_dev, const int32_t* pass1_toks,
+                               const int32_t* pass2_toks,
+                               const kernels::DraftDistribution* pass1_dists,
+                               const kernels::DraftDistribution* pass2_dists,
+                               kernels::DraftDistribution* slot_linear_dists_pool,
+                               kernels::DraftDistribution* slot_tree_dists_pool,
+                               MtpTreeTailOutDev* out_mapped, cudaStream_t s);
 
 }  // namespace chonkengine::model

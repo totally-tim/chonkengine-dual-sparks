@@ -134,18 +134,27 @@ public:
     [[nodiscard]] bool has_mtp() const noexcept { return rt_.has_mtp(); }
     [[nodiscard]] bool fused_verify_draft_enabled() const noexcept { return fused_verify_draft_; }
     void set_fused_verify_draft(bool enabled) noexcept { fused_verify_draft_ = enabled; }
+    [[nodiscard]] kernels::SpecTreeMode spec_tree_mode() const noexcept { return spec_tree_mode_; }
+    void set_spec_tree_mode(kernels::SpecTreeMode mode) noexcept { spec_tree_mode_ = mode; }
     [[nodiscard]] std::size_t cached_step_graphs() const noexcept { return graphs_.size(); }
     [[nodiscard]] std::size_t cached_mtp_graphs() const noexcept { return mtp_graphs_.size(); }
     [[nodiscard]] std::size_t cached_mtp_batch_graphs() const noexcept {
         return mtp_batch_graphs_.size();
     }
     [[nodiscard]] std::size_t cached_fused_graphs() const noexcept { return fused_graphs_.size(); }
+    [[nodiscard]] std::size_t cached_tree_graphs() const noexcept { return tree_graphs_.size(); }
 
 private:
-    using GraphKey         = std::tuple<int32_t, int32_t, int32_t, bool>;     // (B, T, max_keys, compute_logits)
-    using MtpGraphKey      = std::tuple<int32_t, int32_t, int32_t>;           // (commit_count, depth, max_keys_bucket)
-    using MtpBatchGraphKey = std::tuple<int32_t, int32_t, int32_t, int32_t>;  // (B_bucket, nt_w, depth, max_keys_bucket)
-    using FusedGraphKey    = std::tuple<int32_t, int32_t, int32_t>;           // (verify_width, depth, max_keys_bucket)
+    static constexpr std::size_t kMaxCachedTreeGraphs = 32;
+
+    using GraphKey            = std::tuple<int32_t, int32_t, int32_t, bool>;     // (B, T, max_keys, compute_logits)
+    using MtpGraphKey         = std::tuple<int32_t, int32_t, int32_t>;           // (commit_count, depth, max_keys_bucket)
+    using MtpBatchGraphKey    = std::tuple<int32_t, int32_t, int32_t, int32_t>;  // (B_bucket, nt_w, depth, max_keys_bucket)
+    using FusedGraphKey       = std::tuple<int32_t, int32_t, int32_t>;           // (verify_width, depth, max_keys_bucket)
+    using TreeGraphKey        = std::tuple<int32_t, int32_t>;                    // (M, max_keys_bucket)
+    using MtpPass0GraphKey    = std::tuple<int32_t, int32_t>;                    // (commit_count, max_keys_bucket)
+    using MtpTailLinGraphKey  = std::tuple<int32_t, int32_t>;                    // (depth, max_keys_bucket)
+    using MtpTailTreeGraphKey = std::tuple<int32_t, int32_t>;                    // (M, max_keys_bucket)
 
     static int32_t select_batch_bucket(int32_t actual_b) noexcept;
     DecodeGraphExecutable& get_or_capture_graph(int32_t B_bucket, int32_t T_bucket,
@@ -154,6 +163,15 @@ private:
                             bool compute_logits, cudaStream_t s);
     DecodeGraphExecutable& get_or_capture_fused_graph(int32_t W, int32_t depth, int32_t max_keys);
     void enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, int32_t max_keys, cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_tree_graph(int32_t M, int32_t max_keys);
+    void enqueue_tree_step_graph(int32_t M, int32_t max_keys, cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_mtp_pass0_graph(int32_t commit_count, int32_t max_keys);
+    void enqueue_mtp_pass0_graph(int32_t commit_count, int32_t max_keys, cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_mtp_tail_lin_graph(int32_t depth, int32_t max_keys);
+    void enqueue_mtp_tail_lin_graph(int32_t depth, int32_t max_keys, cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_mtp_tail_tree_graph(int32_t M, int32_t max_keys);
+    void enqueue_mtp_tail_tree_graph(int32_t M, int32_t max_keys, cudaStream_t s);
+    bool try_run_single_tree_verify_and_draft(const BatchDecodeEntry& entry, BatchDecodeOutput& out);
     bool try_run_single_verify_and_mtp_draft(const BatchDecodeEntry& entry, BatchDecodeOutput& out);
     std::vector<BatchDecodeOutput> step_two_graph(std::span<const BatchDecodeEntry> entries);
     DecodeGraphExecutable& get_or_capture_mtp_graph(int32_t commit_count, int32_t depth,
@@ -166,10 +184,13 @@ private:
 
     // Runs 1..kMtpDrafts MTP drafting for a single active slot using its committed hidden states
     // (`commit_count` rows at `slot_mtp_hidden_dev_[slot]`) and committed tokens `commit_toks`.
+    // When `allow_tree` is true and confidence-gated Pass 0 triggers branching, expands a parallel
+    // T=2 depth-1 top-2 tree (M in {5, 6, 7}) while mirroring branch A into the linear cache.
     void run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, int32_t commit_count,
                             std::span<const int32_t> commit_toks,
                             const kernels::SamplingConfig& sampling, uint64_t seed,
-                            int32_t requested_depth = kMtpDrafts);
+                            int32_t requested_depth = kMtpDrafts, bool allow_tree = false,
+                            int32_t eos_token = dims::kTokEos);
 
     struct MtpBatchJob {
         int32_t slot = -1;
@@ -179,6 +200,8 @@ private:
         kernels::SamplingConfig sampling{};
         uint64_t seed = 0;
         int32_t depth = kMtpDrafts;
+        bool allow_tree = false;
+        int32_t eos_token = dims::kTokEos;
     };
 
     // Batched 1..kMtpDrafts MTP drafting for K >= 2 concurrent slots: reads lm_head & mtp_layers.0
@@ -238,20 +261,24 @@ private:
     };
 
     ModelRuntime& rt_;
-    bool use_graphs_         = true;
-    bool fused_verify_draft_ = false;
-    int32_t max_running_     = 1;
+    bool use_graphs_                    = true;
+    bool fused_verify_draft_            = false;
+    kernels::SpecTreeMode spec_tree_mode_ = kernels::SpecTreeMode::Auto;
+    int32_t max_running_                = 1;
 
     // Device & mapped host I/O for CUDA-graphed trunk steps.
     DeviceBuffer dev_buf_;
     MappedHostBuffer host_io_;
     BatchStepInDev* in_dev_                = nullptr;
     BatchStepOutDev* out_dev_              = nullptr;
+    TreeStepInDev* tree_in_dev_            = nullptr;
+    kernels::SpecTreeCommit* tree_commit_dev_ = nullptr;
     kernels::SamplingConfig* seq_cfgs_dev_ = nullptr;
     kernels::SamplingConfig* row_cfgs_dev_ = nullptr;
     int32_t* batch_block_tables_dev_       = nullptr;
     int32_t* slot_token_counts_dev_        = nullptr;  // [max_running][kVocab]
-    kernels::DraftDistribution* slot_mtp_dists_dev_ = nullptr;  // [max_running][kMtpDrafts]
+    kernels::DraftDistribution* slot_mtp_dists_dev_  = nullptr;  // [max_running][kMtpDrafts]
+    kernels::DraftDistribution* slot_tree_dists_dev_ = nullptr;  // [max_running][kSpecTreeMaxNodes]
     __nv_bfloat16* slot_mtp_hidden_dev_    = nullptr;  // [max_running][kStepMaxTokens][kHidden]
 
     // Dedicated device + mapped host I/O for CUDA-graphed 3-token MTP drafting.
@@ -262,6 +289,13 @@ private:
     const MtpStepInDev* mtp_in_mapped_      = nullptr;
     MtpStepOutDev* mtp_out_host_            = nullptr;
     MtpStepOutDev* mtp_out_mapped_          = nullptr;
+    MtpPass0OutDev* mtp_pass0_out_host_     = nullptr;
+    MtpPass0OutDev* mtp_pass0_out_mapped_   = nullptr;
+    MtpTreeTailInDev* mtp_tail_in_dev_      = nullptr;
+    MtpTreeTailInDev* mtp_tail_in_host_     = nullptr;
+    const MtpTreeTailInDev* mtp_tail_in_mapped_ = nullptr;
+    MtpTreeTailOutDev* mtp_tail_out_host_   = nullptr;
+    MtpTreeTailOutDev* mtp_tail_out_mapped_ = nullptr;
     MtpBatchInDev* mtp_batch_in_dev_        = nullptr;
     MtpBatchInDev* mtp_batch_in_host_       = nullptr;
     const MtpBatchInDev* mtp_batch_in_mapped_ = nullptr;
@@ -275,6 +309,8 @@ private:
     kernels::SamplingConfig* mtp_cfg_dev_   = nullptr;  // [kMaxBatchSeqs]
     int32_t* mtp_drafts_dev_                = nullptr;  // [kMtpDrafts * kMaxBatchSeqs]
     kernels::DraftDistribution* mtp_tmp_dists_dev_ = nullptr;  // [kMtpDrafts * kMaxBatchSeqs]
+    int32_t* mtp_tail_toks_dev_             = nullptr;  // [6]: pass1_in[2], pass1_out[2], pass2_out[2]
+    kernels::DraftDistribution* mtp_tail_dists_dev_ = nullptr;  // [4]: pass1[2], pass2[2]
     kernels::LocalTopKEntry* mtp_local_topk_dev_   = nullptr;  // [kMaxBatchSeqs * kDraftSupport]
     kernels::LocalTopKEntry* mtp_peer_topk_dev_    = nullptr;  // [kMaxBatchSeqs * kDraftSupport]
     int32_t* mtp_toks_dev_                  = nullptr;  // [kStepMaxTokens] (for note_slot_tokens)
@@ -284,19 +320,27 @@ private:
     std::unique_ptr<PinnedHostBuffer> mask_stage_;
     std::size_t mask_words_ = 0;
 
-    BatchStepInDev* in_host_        = nullptr;
-    BatchStepOutDev* out_host_      = nullptr;
+    BatchStepInDev* in_host_         = nullptr;
+    BatchStepOutDev* out_host_       = nullptr;
     const BatchStepInDev* in_mapped_ = nullptr;
-    BatchStepOutDev* out_mapped_    = nullptr;
+    BatchStepOutDev* out_mapped_     = nullptr;
+    TreeStepInDev* tree_in_host_     = nullptr;
+    const TreeStepInDev* tree_in_mapped_ = nullptr;
 
-    // Per-slot host-mirrored MTP draft cache.
+    // Per-slot host-mirrored MTP draft & tree caches.
     std::vector<std::array<int32_t, kMtpDrafts>> slot_mtp_drafts_;
     std::vector<int32_t> slot_mtp_count_;
+    std::vector<kernels::SpecTreeDesc> slot_mtp_tree_;
+    std::vector<uint8_t> slot_has_tree_;
 
     LruGraphCache<GraphKey> graphs_{kMaxCachedGraphs};
     LruGraphCache<MtpGraphKey> mtp_graphs_{kMaxCachedGraphs};
     LruGraphCache<MtpBatchGraphKey> mtp_batch_graphs_{kMaxCachedGraphs};
     LruGraphCache<FusedGraphKey> fused_graphs_{kMaxCachedGraphs};
+    LruGraphCache<TreeGraphKey> tree_graphs_{kMaxCachedTreeGraphs};
+    LruGraphCache<MtpPass0GraphKey> mtp_pass0_graphs_{kMaxCachedTreeGraphs};
+    LruGraphCache<MtpTailLinGraphKey> mtp_tail_lin_graphs_{kMaxCachedTreeGraphs};
+    LruGraphCache<MtpTailTreeGraphKey> mtp_tail_tree_graphs_{kMaxCachedTreeGraphs};
 };
 
 }  // namespace chonkengine::model

@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <math_constants.h>
 #include <stdexcept>
 
 namespace chonkengine::kernels {
@@ -258,12 +259,17 @@ __global__ __launch_bounds__(256) void dsa_indexer_score_kernel(
     DsaIndexerCache cache, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ block_tables, std::int32_t max_pages_per_seq,
     std::int32_t T_per_seq, std::int32_t row_base, int tp_rank,
-    float* __restrict__ scores_out, std::int32_t score_stride) {
+    const SpecTreeDesc* __restrict__ tree, float* __restrict__ scores_out,
+    std::int32_t score_stride) {
     const int local_t         = static_cast<int>(blockIdx.y);
     const int t               = row_base + local_t;
     const std::int32_t p      = positions[t];
     const std::int32_t n_keys = p + 1;
     if (n_keys <= kTopK) return;  // dense path: no scoring needed!
+
+    const int tree_pos0           = tree ? tree->pos0 : 0;
+    const int tree_nodes          = tree ? min(max(tree->num_nodes, 0), kSpecTreeMaxNodes) : 0;
+    const std::uint32_t tree_mask = tree ? spec_tree_ancestor_mask(*tree, t) : 0u;
 
     const int local_page            = static_cast<int>(blockIdx.x);
     const int abs_page              = Sharded ? (local_page * 2 + tp_rank) : local_page;
@@ -300,6 +306,17 @@ __global__ __launch_bounds__(256) void dsa_indexer_score_kernel(
     for (int off = warp; off < kDsaPageTokens; off += 8) {
         const std::int32_t key_pos = key_base + off;
         if (key_pos >= n_keys) break;
+
+        if (tree != nullptr && key_pos >= tree_pos0) {
+            const int j = key_pos - tree_pos0;
+            if (j >= tree_nodes || ((tree_mask & (1u << j)) == 0u)) {
+                if (lane == 0) {
+                    scores_out[static_cast<std::int64_t>(local_t) * score_stride + local_k_base + off] =
+                        -CUDART_INF_F;
+                }
+                continue;
+            }
+        }
 
         const std::int64_t slot = page_slot_base + off;
         const float4 key        = load_e4m3x4_k<Streaming>(cache.k_fp8 + slot * kIdxD + lane * 4);
@@ -338,7 +355,7 @@ __global__ __launch_bounds__(256) void dsa_indexer_score_tiled_kernel(
     DsaIndexerCache cache, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ block_tables, int max_pages_per_seq,
     int T_per_seq, int row_base, int chunk, bool align_by_seq, int tp_rank,
-    float* __restrict__ scores_out, int score_stride) {
+    const SpecTreeDesc* __restrict__ tree, float* __restrict__ scores_out, int score_stride) {
     int local_t = 0;
     int rows    = 0;
     if (align_by_seq) {
@@ -372,6 +389,10 @@ __global__ __launch_bounds__(256) void dsa_indexer_score_tiled_kernel(
     const bool active  = n > kTopK && key_base < n;
     unsigned remaining = __ballot_sync(kFullWarpMask, active);
     if (!remaining) return;
+
+    const int tree_pos0          = tree ? tree->pos0 : 0;
+    const int tree_nodes         = tree ? min(max(tree->num_nodes, 0), kSpecTreeMaxNodes) : 0;
+    const std::uint32_t my_tmask = (tree && lane < rows) ? spec_tree_ancestor_mask(*tree, t + lane) : 0u;
 
     __shared__ float4 s_q[kQueryTile][kIdxH][32];
     __shared__ float s_w[kQueryTile][kIdxH];
@@ -417,6 +438,7 @@ __global__ __launch_bounds__(256) void dsa_indexer_score_tiled_kernel(
                 const int r     = __ffs(todo) - 1;
                 const int count = __shfl_sync(kFullWarpMask, n, r);
                 if (first >= count) continue;
+                const std::uint32_t tmask = tree ? __shfl_sync(kFullWarpMask, my_tmask, r) : 0u;
                 float score = 0.0f;
 #pragma unroll
                 for (int h = 0; h < kIdxH; ++h) {
@@ -426,8 +448,15 @@ __global__ __launch_bounds__(256) void dsa_indexer_score_tiled_kernel(
                     if (dot > 0.0f) score = fmaf(s_w[r][h], dot, score);
                 }
                 if (writer && key < count) {
+                    float out_s = score * scale;
+                    if (tree != nullptr && key >= tree_pos0) {
+                        const int j = key - tree_pos0;
+                        if (j >= tree_nodes || ((tmask & (1u << j)) == 0u)) {
+                            out_s = -CUDART_INF_F;
+                        }
+                    }
                     scores_out[static_cast<std::int64_t>(local_t + r) * score_stride + loc_key] =
-                        score * scale;
+                        out_s;
                 }
             }
         }
@@ -2154,6 +2183,128 @@ __global__ __launch_bounds__(256) void dsa_indexer_reuse_update_kernel(
     }
 }
 
+__global__ __launch_bounds__(256) void dsa_indexer_reuse_update_tree_kernel(
+    const std::int32_t* __restrict__ positions, const SpecTreeDesc* __restrict__ tree,
+    std::int32_t* __restrict__ selected_inout, std::int32_t* __restrict__ counts_out) {
+    pdl_wait();
+    pdl_trigger();
+    const int t               = static_cast<int>(blockIdx.x);
+    const int tid             = static_cast<int>(threadIdx.x);
+    const SpecTreeDesc* t_ptr = pdl_coherent(tree);
+    const int pos             = pdl_coherent(positions)[t];
+    const int n               = pos + 1;
+    if (tid == 0) counts_out[t] = min(max(n, 0), kTopK);
+    if (n <= kTopK || t_ptr == nullptr) return;
+
+    const int tree_pos0           = t_ptr->pos0;
+    const int tree_nodes          = min(max(t_ptr->num_nodes, 0), kSpecTreeMaxNodes);
+    const std::uint32_t tree_mask = spec_tree_ancestor_mask(*t_ptr, t);
+    std::int32_t* sel             = pdl_coherent(selected_inout) + static_cast<std::int64_t>(t) * kTopK;
+
+    int anc_pos[kSpecTreeMaxDepth];
+    int n_anc = 0;
+    if (t < tree_nodes) {
+        const int d = min(max(t_ptr->depth[t], 0), kSpecTreeMaxDepth - 1);
+        for (int a = 0; a <= d; ++a) {
+            const int node = static_cast<int>(t_ptr->ancestors[t][a]);
+            if (node >= 0 && node < tree_nodes) {
+                const int ap = tree_pos0 + node;
+                if (ap >= 0 && ap <= pos) anc_pos[n_anc++] = ap;
+            }
+        }
+    }
+
+    if (n <= kTopK + kSpecTreeMaxNodes) {
+        const int hist_n    = max(0, tree_pos0);
+        const int take_hist = min(hist_n, kTopK - n_anc);
+        const int hist_base = hist_n - take_hist;
+        const int total_out = take_hist + n_anc;
+        if (tid == 0) counts_out[t] = total_out;
+        for (int i = tid; i < kTopK; i += 256) {
+            if (i < take_hist) {
+                sel[i] = hist_base + i;
+            } else if (i < total_out) {
+                sel[i] = anc_pos[i - take_hist];
+            } else {
+                sel[i] = -1;
+            }
+        }
+        return;
+    }
+
+    constexpr int kHistLocal = 3;
+    int req[kHistLocal + kSpecTreeMaxDepth];
+    int n_req = 0;
+    for (int h = kHistLocal; h >= 1; --h) {
+        const int hp = tree_pos0 - h;
+        if (hp >= 0) req[n_req++] = hp;
+    }
+    for (int a = 0; a < n_anc; ++a) req[n_req++] = anc_pos[a];
+
+    __shared__ unsigned s_present;
+    if (tid == 0) s_present = 0u;
+    __syncthreads();
+
+    unsigned local_mask = 0u;
+    for (int i = tid; i < kTopK; i += 256) {
+        int v = sel[i];
+        if (v >= tree_pos0) {
+            const int j = v - tree_pos0;
+            if (j >= tree_nodes || ((tree_mask & (1u << j)) == 0u)) {
+                sel[i] = -1;
+                v      = -1;
+            }
+        }
+        if (v >= 0) {
+            for (int r = 0; r < n_req; ++r) {
+                if (v == req[r]) {
+                    local_mask |= (1u << r);
+                    break;
+                }
+            }
+        }
+    }
+    local_mask = __reduce_or_sync(kFullWarpMask, local_mask);
+    if ((tid & 31) == 0 && local_mask) atomicOr(&s_present, local_mask);
+    __syncthreads();
+
+    if (tid == 0) {
+        const unsigned present = s_present;
+        int empty_cursor       = 0;
+        int tail_cursor        = kTopK - 1;
+        for (int r = 0; r < n_req; ++r) {
+            if (present & (1u << r)) continue;
+            const int target = req[r];
+            int dst          = -1;
+            while (empty_cursor < kTopK) {
+                if (sel[empty_cursor] < 0) {
+                    dst = empty_cursor++;
+                    break;
+                }
+                ++empty_cursor;
+            }
+            if (dst < 0) {
+                while (tail_cursor >= 0) {
+                    const int cur = sel[tail_cursor];
+                    bool is_req   = false;
+                    for (int q = 0; q < n_req; ++q) {
+                        if (cur == req[q]) {
+                            is_req = true;
+                            break;
+                        }
+                    }
+                    if (!is_req) {
+                        dst = tail_cursor--;
+                        break;
+                    }
+                    --tail_cursor;
+                }
+            }
+            if (dst >= 0) sel[dst] = target;
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Unified host launcher for unsharded (Sharded=false) and TP=2 sharded (Sharded=true).
 // -----------------------------------------------------------------------------
@@ -2164,7 +2315,8 @@ void launch_score_and_topk(const std::uint8_t* q_fp8, const float* w_eff,
                            std::int32_t B, std::int32_t T_per_seq, std::int32_t max_keys,
                            int tp_rank, void* workspace, std::size_t workspace_bytes,
                            std::int32_t* selected_out, std::int32_t* counts_out,
-                           DsaScorePos* pairs_out, cudaStream_t stream) {
+                           DsaScorePos* pairs_out, cudaStream_t stream,
+                           const SpecTreeDesc* tree = nullptr) {
     if (B <= 0 || T_per_seq <= 0) return;
     if constexpr (Sharded) {
         if (max_keys <= kTopK) return;  // Dense rows skipped; merge writes counts_out directly.
@@ -2184,10 +2336,12 @@ void launch_score_and_topk(const std::uint8_t* q_fp8, const float* w_eff,
 
     // Note: in Sharded mode, stride is per-rank (half of global), and K-slab still triggers
     // whenever single-sequence prefill has local stride > kSlabKeys!
-    DsaScorePlan plan = dsa_score_plan(T, stride, workspace_bytes, B == 1);
+    // Force SIMT path when tree != nullptr so non-ancestor tree masking applies to all M <= 16.
+    const bool allow_mma = (B == 1) && (tree == nullptr);
+    DsaScorePlan plan    = dsa_score_plan(T, stride, workspace_bytes, allow_mma);
     if (plan.k_slab_keys > 0 && dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) > usable) {
         // Unaligned workspace reduced usable bytes slightly; recompute plan on aligned bytes.
-        plan = dsa_score_plan(T, stride, usable, B == 1);
+        plan = dsa_score_plan(T, stride, usable, allow_mma);
     }
 
     auto* scores = static_cast<float*>(workspace);
@@ -2277,14 +2431,14 @@ void launch_score_and_topk(const std::uint8_t* q_fp8, const float* w_eff,
                     : dsa_indexer_score_tiled_kernel<false, Sharded>;
                 tiled_kernel<<<grid, 256, 0, stream>>>(
                     q_fp8, w_eff, cache, positions, block_tables, max_pages_per_seq, T_per_seq,
-                    base, chunk, align_by_seq, tp_rank, scores, stride);
+                    base, chunk, align_by_seq, tp_rank, tree, scores, stride);
             } else {
                 const auto scalar_kernel = streaming
                     ? dsa_indexer_score_kernel<true, Sharded>
                     : dsa_indexer_score_kernel<false, Sharded>;
                 scalar_kernel<<<dim3(local_pages, chunk), 256, 0, stream>>>(
                     q_fp8, w_eff, cache, positions, block_tables, max_pages_per_seq, T_per_seq,
-                    base, tp_rank, scores, stride);
+                    base, tp_rank, tree, scores, stride);
             }
         }
 
@@ -2403,9 +2557,10 @@ void dsa_indexer_score_topk(const std::uint8_t* q_fp8, const float* w_eff,
                             std::int32_t T, std::int32_t max_keys, void* workspace,
                             std::size_t workspace_bytes, std::int32_t* selected_out,
                             std::int32_t* counts_out, cudaStream_t stream,
-                            const std::int32_t* block_table) {
-    dsa_indexer_score_topk_batched(q_fp8, w_eff, cache, positions, block_table, 0, 1, T, max_keys,
-                                   workspace, workspace_bytes, selected_out, counts_out, stream);
+                            const std::int32_t* block_table, const SpecTreeDesc* tree) {
+    launch_score_and_topk<false>(q_fp8, w_eff, cache, positions, block_table, 0, 1, T, max_keys, 0,
+                                 workspace, workspace_bytes, selected_out, counts_out, nullptr,
+                                 stream, tree);
 }
 
 void dsa_indexer_score_topk_batched(const std::uint8_t* q_fp8, const float* w_eff,
@@ -2443,10 +2598,13 @@ void dsa_indexer_score_topk_sharded(const std::uint8_t* q_fp8, const float* w_ef
                                     std::int32_t T, std::int32_t max_keys, int tp_rank,
                                     void* workspace, std::size_t workspace_bytes,
                                     DsaScorePos* local_pairs_out, cudaStream_t stream,
-                                    const std::int32_t* block_table) {
-    dsa_indexer_score_topk_sharded_batched(q_fp8, w_eff, cache, positions, block_table, 0, 1, T,
-                                           max_keys, tp_rank, workspace, workspace_bytes,
-                                           local_pairs_out, stream);
+                                    const std::int32_t* block_table, const SpecTreeDesc* tree) {
+    if (tp_rank != 0 && tp_rank != 1) {
+        throw std::invalid_argument("dsa_indexer_score_topk_sharded: tp_rank must be 0 or 1");
+    }
+    launch_score_and_topk<true>(q_fp8, w_eff, cache, positions, block_table, 0, 1, T, max_keys,
+                                tp_rank, workspace, workspace_bytes, nullptr, nullptr,
+                                local_pairs_out, stream, tree);
 }
 
 void dsa_indexer_score_topk_sharded_batched(const std::uint8_t* q_fp8, const float* w_eff,
@@ -2482,6 +2640,18 @@ void dsa_indexer_reuse_update(const std::int32_t* positions, std::int32_t T,
     if (T <= 0) return;
     CUDA_CHECK(pdl_launch(dsa_indexer_reuse_update_kernel, dim3(static_cast<unsigned int>(T)),
                           dim3(256), 0, stream, positions, selected_inout, counts_out));
+}
+
+void dsa_indexer_reuse_update_tree(const std::int32_t* positions, std::int32_t T,
+                                   const SpecTreeDesc* tree, std::int32_t* selected_inout,
+                                   std::int32_t* counts_out, cudaStream_t stream) {
+    if (T <= 0) return;
+    if (tree == nullptr) {
+        dsa_indexer_reuse_update(positions, T, selected_inout, counts_out, stream);
+        return;
+    }
+    CUDA_CHECK(pdl_launch(dsa_indexer_reuse_update_tree_kernel, dim3(static_cast<unsigned int>(T)),
+                          dim3(256), 0, stream, positions, tree, selected_inout, counts_out));
 }
 
 }  // namespace chonkengine::kernels
