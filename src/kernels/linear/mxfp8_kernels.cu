@@ -1083,12 +1083,33 @@ __global__ __launch_bounds__(RowWarps * 32) void lowbit_gemv_kernel(
     const int row_base = (static_cast<int>(blockIdx.x) * RowWarps + warp) * RowsPerWarp;
     if (detail::head_tile_inactive(output, row_base, RowsPerWarp)) return;
 
-    pdl_wait();
     pdl_trigger();
-    x = pdl_coherent(x);
 
     const std::int32_t k_blocks = w.k >> 5;
     const std::uint64_t pol     = l2::policy<l2::Evict::first>();
+
+    struct RowBlocks {
+        typename Format::Block codes[RowsPerWarp];
+        float2 scales[RowsPerWarp];
+    };
+    const auto load_rows = [&](std::int32_t kb) {
+        RowBlocks b;
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const std::int32_t row = min(row_base + r, w.n - 1);  // past the end: read, never stored
+            b.codes[r]             = Format::load(w, row, kb, pol);
+            b.scales[r]            = Format::scales(w, row, kb);
+        }
+        return b;
+    };
+
+    // Weights are immutable, so the first block streams in while the previous kernel finishes, and
+    // each later one while its predecessor is multiplied.
+    RowBlocks cur;
+    if (lane < k_blocks) cur = load_rows(lane);
+    pdl_wait();
+    // Ordinary loads: x is written earlier in the step, so it must not become ld.global.nc.
+    x = pdl_coherent(x);
 
     float acc[RowsPerWarp][Tokens];
 #pragma unroll
@@ -1098,61 +1119,49 @@ __global__ __launch_bounds__(RowWarps * 32) void lowbit_gemv_kernel(
     }
 
     for (std::int32_t kb = lane; kb < k_blocks; kb += 32) {
-        // Ordinary loads: x is written earlier in the step, so it must not become ld.global.nc.
-        const auto load_x = [&](int t, int g) {
-            return *reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * w.k +
-                                                   kb * 32 + g * 8);
-        };
-        // Holding x in registers pays off only when several rows share it. Wider steps would spill.
-        constexpr bool kHoldX = Tokens <= 2;
-        uint4 x_held[kHoldX ? Tokens : 1][4];
-        if constexpr (kHoldX) {
+        RowBlocks next;
+        if (kb + 32 < k_blocks) next = load_rows(kb + 32);
+
+        float dot[RowsPerWarp][2][Tokens];
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) dot[r][0][t] = dot[r][1][t] = 0.0f;
+        }
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float2 wf[RowsPerWarp][4];
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) Format::decode8(cur.codes[r], g, wf[r]);
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
                 if (FullTokens || t < live_tokens) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(
+                        x + static_cast<std::int64_t>(t) * w.k + kb * 32 + g * 8);
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
 #pragma unroll
-                    for (int g = 0; g < 4; ++g) x_held[t][g] = load_x(t, g);
-                }
-            }
-        }
-
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 xf = __bfloat1622float2(x2[j]);
 #pragma unroll
-        for (int r = 0; r < RowsPerWarp; ++r) {
-            const std::int32_t row = row_base + r;
-            if (row >= w.n) continue;
-            const float2 sc  = Format::scales(w, row, kb);
-            const auto block = Format::load(w, row, kb, pol);
-
-            float dot[2][Tokens];
-#pragma unroll
-            for (int t = 0; t < Tokens; ++t) dot[0][t] = dot[1][t] = 0.0f;
-#pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                float2 wf[4];
-                Format::decode8(block, g, wf);
-#pragma unroll
-                for (int t = 0; t < Tokens; ++t) {
-                    if (FullTokens || t < live_tokens) {
-                        uint4 xv;
-                        if constexpr (kHoldX) xv = x_held[t][g];
-                        else xv = load_x(t, g);
-                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                        float& d                 = dot[g >> 1][t];
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const float2 xf = __bfloat1622float2(x2[j]);
-                            d               = fmaf(xf.x, wf[j].x, fmaf(xf.y, wf[j].y, d));
+                        for (int r = 0; r < RowsPerWarp; ++r) {
+                            float& d = dot[r][g >> 1][t];
+                            d        = fmaf(xf.x, wf[r][j].x, fmaf(xf.y, wf[r][j].y, d));
                         }
                     }
                 }
             }
+        }
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const float2 sc = cur.scales[r];
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
                 if (FullTokens || t < live_tokens) {
-                    acc[r][t] = fmaf(dot[1][t], sc.y, fmaf(dot[0][t], sc.x, acc[r][t]));
+                    acc[r][t] = fmaf(dot[r][1][t], sc.y, fmaf(dot[r][0][t], sc.x, acc[r][t]));
                 }
             }
         }
+        cur = next;
     }
 
 #pragma unroll
@@ -1170,17 +1179,18 @@ __global__ __launch_bounds__(RowWarps * 32) void lowbit_gemv_kernel(
     }
 }
 
-template <class Format, int Tokens, int RowsPerWarp, class Output>
+template <class Format, int Tokens, class Output>
 void launch_lowbit_gemv(const __nv_bfloat16* x, std::int32_t tokens,
                         const typename Format::Weight& w, Output output, cudaStream_t stream) {
-    constexpr int kRowWarps = 8;
-    const dim3 grid(div_up(w.n, kRowWarps * RowsPerWarp));
+    // Fastest or level with the best of 8x2, 4x2, 2x2, 8x1 and 4x1 for every trunk shape at T = 1..4.
+    constexpr int kRowWarps = 4, kRowsPerWarp = 2;
+    const dim3 grid(div_up(w.n, kRowWarps * kRowsPerWarp));
     const dim3 block(kRowWarps * 32);
     if (tokens == Tokens) {
-        CUDA_CHECK(pdl_launch(lowbit_gemv_kernel<Format, Tokens, RowsPerWarp, kRowWarps, Output, true>,
+        CUDA_CHECK(pdl_launch(lowbit_gemv_kernel<Format, Tokens, kRowsPerWarp, kRowWarps, Output, true>,
                               grid, block, 0, stream, x, w, tokens, output));
     } else {
-        CUDA_CHECK(pdl_launch(lowbit_gemv_kernel<Format, Tokens, RowsPerWarp, kRowWarps, Output, false>,
+        CUDA_CHECK(pdl_launch(lowbit_gemv_kernel<Format, Tokens, kRowsPerWarp, kRowWarps, Output, false>,
                               grid, block, 0, stream, x, w, tokens, output));
     }
 }
@@ -1189,15 +1199,15 @@ template <class Format, class Output>
 void dispatch_lowbit_gemv(const __nv_bfloat16* x, std::int32_t tokens,
                           const typename Format::Weight& w, Output output, cudaStream_t stream) {
     for (; tokens > 8; tokens -= 8) {
-        launch_lowbit_gemv<Format, 8, 1>(x, 8, w, output, stream);
+        launch_lowbit_gemv<Format, 8>(x, 8, w, output, stream);
         x += static_cast<std::int64_t>(8) * w.k;
         output.data += static_cast<std::int64_t>(8) * output.ld;
     }
-    if (tokens == 1)      launch_lowbit_gemv<Format, 1, 2>(x, tokens, w, output, stream);
-    else if (tokens == 2) launch_lowbit_gemv<Format, 2, 2>(x, tokens, w, output, stream);
-    else if (tokens == 3) launch_lowbit_gemv<Format, 3, 1>(x, tokens, w, output, stream);
-    else if (tokens == 4) launch_lowbit_gemv<Format, 4, 1>(x, tokens, w, output, stream);
-    else                  launch_lowbit_gemv<Format, 8, 1>(x, tokens, w, output, stream);
+    if (tokens == 1)      launch_lowbit_gemv<Format, 1>(x, tokens, w, output, stream);
+    else if (tokens == 2) launch_lowbit_gemv<Format, 2>(x, tokens, w, output, stream);
+    else if (tokens == 3) launch_lowbit_gemv<Format, 3>(x, tokens, w, output, stream);
+    else if (tokens == 4) launch_lowbit_gemv<Format, 4>(x, tokens, w, output, stream);
+    else                  launch_lowbit_gemv<Format, 8>(x, tokens, w, output, stream);
 }
 
 template <class Format>
