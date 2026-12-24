@@ -263,7 +263,7 @@ private:
     ModelRuntime& rt_;
     bool use_graphs_                    = true;
     bool fused_verify_draft_            = false;
-    kernels::SpecTreeMode spec_tree_mode_ = kernels::SpecTreeMode::Auto;
+    kernels::SpecTreeMode spec_tree_mode_ = kernels::SpecTreeMode::Off;
     int32_t max_running_                = 1;
 
     // Device & mapped host I/O for CUDA-graphed trunk steps.

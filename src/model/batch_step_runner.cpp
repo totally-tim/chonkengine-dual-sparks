@@ -35,8 +35,12 @@ bool parse_env_bool(const char* name, bool default_val) noexcept {
 }
 
 k::SpecTreeMode parse_spec_tree_mode(const char* name) noexcept {
+    // Default Off: live Dual Sparks A/B showed linear 2-graph beats M=6/7 tree on stock MTP
+    // (129.6 vs 119.8 tok/s bench.py, 119.0 vs 116.0 tok/s @ 215K, 40.95 vs 40.67 GiB free)
+    // because M=6/7 bypasses T<=4 screened hi3 lm_head; opt-in via CHONKENGINE_SPEC_TREE=auto|1
+    // for strong fine-tuned EAGLE-3 drafters.
     const char* raw = std::getenv(name);
-    if (!raw || !*raw) return k::SpecTreeMode::Auto;
+    if (!raw || !*raw) return k::SpecTreeMode::Off;
     const std::string_view v(raw);
     if (v == "0" || v == "off" || v == "OFF" || v == "false" || v == "FALSE") {
         return k::SpecTreeMode::Off;
@@ -45,7 +49,10 @@ k::SpecTreeMode parse_spec_tree_mode(const char* name) noexcept {
         v == "TRUE") {
         return k::SpecTreeMode::All;
     }
-    return k::SpecTreeMode::Auto;
+    if (v == "auto" || v == "AUTO") {
+        return k::SpecTreeMode::Auto;
+    }
+    return k::SpecTreeMode::Off;
 }
 
 const char* spec_tree_mode_name(k::SpecTreeMode m) noexcept {
