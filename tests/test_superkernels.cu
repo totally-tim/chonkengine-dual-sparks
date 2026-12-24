@@ -2140,6 +2140,523 @@ void test_moe_w2_col_s2(cudaStream_t stream) {
 
 }
 
+void test_tree_gdp_dsa(cudaStream_t stream) {
+    using namespace chonkengine;
+    using namespace chonkengine::kernels;
+
+    auto make_tree = [](const std::vector<int>& parents, int pos0, int slot) {
+        SpecTreeDesc t{};
+        spec_tree_init_root(t, 100);
+        t.num_nodes   = static_cast<std::int32_t>(parents.size());
+        t.pos0        = pos0;
+        t.active_slot = slot;
+        for (int u = 1; u < t.num_nodes; ++u) {
+            const int p                   = parents[static_cast<std::size_t>(u)];
+            t.tokens[u]                   = 100 + u;
+            t.parent[u]                   = p;
+            const int ci                  = t.num_children[p]++;
+            t.children[p][ci]             = u;
+            t.child_is_point_mass[p][ci]  = 1u;
+        }
+        const int peak_ckpt = spec_tree_finalize(t);
+        CHECK(peak_ckpt <= kSpecTreeMaxCheckpoints, "tree exceeded 3-checkpoint theorem bound");
+        return t;
+    };
+
+    auto collect_leaf_paths = [](const SpecTreeDesc& t) {
+        std::vector<std::vector<int>> paths;
+        for (int u = 0; u < t.num_nodes; ++u) {
+            if (t.num_children[u] == 0) {
+                std::vector<int> p;
+                for (int d = 0; d <= t.depth[u]; ++d) {
+                    p.push_back(static_cast<int>(t.ancestors[u][d]));
+                }
+                paths.push_back(std::move(p));
+            }
+        }
+        return paths;
+    };
+
+    struct TreeCase {
+        const char* name;
+        std::vector<int> parents;
+    };
+    const std::vector<TreeCase> cases = {
+        {"(2,2,1)", {-1, 0, 1, 2, 0, 4}},
+        {"(2,1,1,1)", {-1, 0, 1, 2, 3, 0}},
+        {"multi-fork-M7", {-1, 0, 1, 1, 0, 4, 4}},
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. GDP Tree Verify & Fold: 0.0f BIT-EXACT parity vs sequential gdp_decode
+    //    for EVERY root-to-leaf path and EVERY fold acceptance length 1..L!
+    // -------------------------------------------------------------------------
+    {
+        constexpr int tp      = 2;
+        constexpr int H       = gdp_dims::heads(tp);          // 12
+        constexpr int C       = gdp_dims::conv_channels(tp);  // 8448
+        constexpr int LD      = gdp_dims::qkv_gate_ld(tp);    // 9216
+        constexpr int OD      = gdp_dims::out_dim(tp);        // 768
+        constexpr int kWarmup = 5;
+        constexpr int kMaxM   = 8;
+
+        std::mt19937 rng(2026);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        std::vector<float> h_cw(C * 4), h_al(H), h_dt(H);
+        for (auto& v : h_cw) v = dist(rng);
+        for (auto& v : h_al) v = dist(rng);
+        for (auto& v : h_dt) v = dist(rng);
+
+        std::vector<__nv_bfloat16> h_warm_qg(kWarmup * LD), h_tree_qg(kMaxM * LD),
+            h_next_qg(LD);
+        std::vector<float> h_warm_db(kWarmup * 4 * H), h_tree_db(kMaxM * 4 * H),
+            h_next_db(4 * H);
+        for (auto& v : h_warm_qg) v = f2bf(dist(rng));
+        for (auto& v : h_tree_qg) v = f2bf(dist(rng));
+        for (auto& v : h_next_qg) v = f2bf(dist(rng));
+        for (auto& v : h_warm_db) v = dist(rng);
+        for (auto& v : h_tree_db) v = dist(rng);
+        for (auto& v : h_next_db) v = dist(rng);
+
+        DeviceBuffer d_cw(h_cw.size() * 4), d_al(h_al.size() * 4), d_dt(h_dt.size() * 4),
+            d_warm_qg(h_warm_qg.size() * 2), d_warm_db(h_warm_db.size() * 4),
+            d_warm_co(kWarmup * C * 2), d_warm_g(kWarmup * H * 4), d_warm_b(kWarmup * 3 * H * 4),
+            d_warm_core(kWarmup * OD * 2),
+            d_tree_qg(h_tree_qg.size() * 2), d_tree_db(h_tree_db.size() * 4),
+            d_tree_co(kMaxM * C * 2), d_tree_g(kMaxM * H * 4), d_tree_b(kMaxM * 3 * H * 4),
+            d_tree_core(kMaxM * OD * 2),
+            d_seq_co(kMaxM * C * 2), d_seq_core(kMaxM * OD * 2),
+            d_next_qg(h_next_qg.size() * 2), d_next_db(h_next_db.size() * 4),
+            d_next_g(H * 4), d_next_b(3 * H * 4), d_next_co(C * 2),
+            d_next_o_ref(OD * 2), d_next_o_fold(OD * 2),
+            d_pool_mem(gdp_state_pool_bytes(3, tp)), d_rec_mem(gdp_records_bytes(tp, 1)),
+            d_tree_desc(sizeof(SpecTreeDesc)), d_commit(sizeof(SpecTreeCommit)),
+            d_ctrl(sizeof(GdpStepControl));
+
+        CUDA_CHECK(cudaMemcpy(d_cw.p, h_cw.data(), d_cw.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_al.p, h_al.data(), d_al.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_dt.p, h_dt.data(), d_dt.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_warm_qg.p, h_warm_qg.data(), d_warm_qg.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_warm_db.p, h_warm_db.data(), d_warm_db.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tree_qg.p, h_tree_qg.data(), d_tree_qg.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tree_db.p, h_tree_db.data(), d_tree_db.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_next_qg.p, h_next_qg.data(), d_next_qg.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_next_db.p, h_next_db.data(), d_next_db.bytes, cudaMemcpyHostToDevice));
+
+        auto pool = gdp_state_pool_bind(d_pool_mem.p, d_pool_mem.bytes, 3, tp);
+        auto recs = gdp_records_bind(d_rec_mem.p, d_rec_mem.bytes, tp, 1);
+
+        const std::size_t slot_rec_bytes  = gdp_state_slot_recurrent_bytes(tp);
+        const std::size_t slot_conv_bytes = gdp_state_slot_conv_bytes(tp);
+        const std::size_t layer_rec_elems = gdp_dims::recurrent_layer_elems(tp);
+        const std::size_t layer_conv_elems = gdp_dims::conv_layer_elems(tp);
+
+        auto copy_slot = [&](int src, int dst) {
+            CUDA_CHECK(cudaMemcpyAsync(gdp_recurrent_state(pool, dst, 0),
+                                       gdp_recurrent_state(pool, src, 0), slot_rec_bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(gdp_conv_state(pool, dst, 0), gdp_conv_state(pool, src, 0),
+                                       slot_conv_bytes, cudaMemcpyDeviceToDevice, stream));
+        };
+
+        // Seed warm non-zero state in slot 0 (layer 0) via 5 prefill tokens.
+        CUDA_CHECK(cudaMemset(d_pool_mem.p, 0, d_pool_mem.bytes));
+        CUDA_CHECK(cudaMemset(d_rec_mem.p, 0, d_rec_mem.bytes));
+        gdp_gating(static_cast<const float*>(d_warm_db.p), static_cast<const float*>(d_al.p),
+                   static_cast<const float*>(d_dt.p), static_cast<float*>(d_warm_g.p),
+                   static_cast<float*>(d_warm_b.p), kWarmup, stream, tp);
+        gdp_conv_prefill(static_cast<const __nv_bfloat16*>(d_warm_qg.p),
+                         static_cast<const float*>(d_cw.p), nullptr, gdp_conv_state(pool, 0, 0),
+                         static_cast<__nv_bfloat16*>(d_warm_co.p), kWarmup, stream, tp);
+        gdp_recurrent_prefill(static_cast<const __nv_bfloat16*>(d_warm_co.p),
+                              static_cast<const float*>(d_warm_g.p),
+                              static_cast<const float*>(d_warm_b.p), nullptr,
+                              gdp_recurrent_state(pool, 0, 0),
+                              static_cast<__nv_bfloat16*>(d_warm_core.p), kWarmup, stream, tp);
+        gdp_gating(static_cast<const float*>(d_next_db.p), static_cast<const float*>(d_al.p),
+                   static_cast<const float*>(d_dt.p), static_cast<float*>(d_next_g.p),
+                   static_cast<float*>(d_next_b.p), 1, stream, tp);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> init_rec0(layer_rec_elems);
+        std::vector<std::uint16_t> init_conv0(layer_conv_elems);
+        CUDA_CHECK(cudaMemcpy(init_rec0.data(), gdp_recurrent_state(pool, 0, 0),
+                              layer_rec_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(init_conv0.data(), gdp_conv_state(pool, 0, 0),
+                              layer_conv_elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+
+        for (const auto& tc : cases) {
+            const SpecTreeDesc tree = make_tree(tc.parents, /*pos0=*/kWarmup, /*slot=*/0);
+            const int M             = tree.num_nodes;
+            CUDA_CHECK(cudaMemcpyAsync(d_tree_desc.p, &tree, sizeof(tree), cudaMemcpyHostToDevice,
+                                       stream));
+
+            gdp_gating(static_cast<const float*>(d_tree_db.p), static_cast<const float*>(d_al.p),
+                       static_cast<const float*>(d_dt.p), static_cast<float*>(d_tree_g.p),
+                       static_cast<float*>(d_tree_b.p), M, stream, tp);
+            gdp_conv_tree_verify(static_cast<const __nv_bfloat16*>(d_tree_qg.p),
+                                 static_cast<const float*>(d_cw.p), pool, 0,
+                                 static_cast<const SpecTreeDesc*>(d_tree_desc.p), recs,
+                                 static_cast<__nv_bfloat16*>(d_tree_co.p), stream);
+            gdp_tree_verify(static_cast<const __nv_bfloat16*>(d_tree_co.p),
+                            static_cast<const float*>(d_tree_g.p),
+                            static_cast<const float*>(d_tree_b.p), pool, 0,
+                            static_cast<const SpecTreeDesc*>(d_tree_desc.p), recs,
+                            static_cast<__nv_bfloat16*>(d_tree_core.p), stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            // Verify slot 0 was NOT mutated by non-mutating tree verify!
+            std::vector<float> post_rec0(layer_rec_elems);
+            std::vector<std::uint16_t> post_conv0(layer_conv_elems);
+            CUDA_CHECK(cudaMemcpy(post_rec0.data(), gdp_recurrent_state(pool, 0, 0),
+                                  layer_rec_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(post_conv0.data(), gdp_conv_state(pool, 0, 0),
+                                  layer_conv_elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+            CHECK(post_rec0 == init_rec0 && post_conv0 == init_conv0,
+                  "gdp_tree_verify mutated persistent slot state");
+
+            std::vector<std::uint16_t> tree_co(M * C), tree_core(M * OD);
+            CUDA_CHECK(cudaMemcpy(tree_co.data(), d_tree_co.p, tree_co.size() * 2,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(tree_core.data(), d_tree_core.p, tree_core.size() * 2,
+                                  cudaMemcpyDeviceToHost));
+
+            // Check EVERY root-to-leaf path AND EVERY fold acceptance length 1..L!
+            for (const auto& path : collect_leaf_paths(tree)) {
+                const int L = static_cast<int>(path.size());
+                // Sequential decode reference along path -> compare every node's conv + core output.
+                copy_slot(0, 1);
+                GdpStepControl ctrl1{1, 1, 0, 0};
+                CUDA_CHECK(cudaMemcpyAsync(d_ctrl.p, &ctrl1, sizeof(ctrl1), cudaMemcpyHostToDevice,
+                                           stream));
+                for (int d = 0; d < L; ++d) {
+                    const int u = path[static_cast<std::size_t>(d)];
+                    gdp_conv_decode(static_cast<const __nv_bfloat16*>(d_tree_qg.p) + u * LD,
+                                    static_cast<const float*>(d_cw.p), pool, 0,
+                                    static_cast<const GdpStepControl*>(d_ctrl.p),
+                                    static_cast<__nv_bfloat16*>(d_seq_co.p) + d * C, stream);
+                    gdp_recurrent_decode(static_cast<const __nv_bfloat16*>(d_seq_co.p) + d * C,
+                                         static_cast<const float*>(d_tree_g.p) + u * H,
+                                         static_cast<const float*>(d_tree_b.p) + u * 3 * H, pool, 0,
+                                         static_cast<const GdpStepControl*>(d_ctrl.p),
+                                         static_cast<__nv_bfloat16*>(d_seq_core.p) + d * OD, stream);
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<std::uint16_t> seq_co(L * C), seq_core(L * OD);
+                CUDA_CHECK(cudaMemcpy(seq_co.data(), d_seq_co.p, seq_co.size() * 2,
+                                      cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(seq_core.data(), d_seq_core.p, seq_core.size() * 2,
+                                      cudaMemcpyDeviceToHost));
+                for (int d = 0; d < L; ++d) {
+                    const int u = path[static_cast<std::size_t>(d)];
+                    for (int i = 0; i < C; ++i) {
+                        CHECK(tree_co[u * C + i] == seq_co[d * C + i],
+                              "gdp_conv_tree_verify mismatch vs sequential gdp_conv_decode");
+                    }
+                    for (int i = 0; i < OD; ++i) {
+                        CHECK(tree_core[u * OD + i] == seq_core[d * OD + i],
+                              "gdp_tree_verify mismatch vs sequential gdp_recurrent_decode");
+                    }
+                }
+
+                // Test EVERY fold acceptance length acc_len in [1 .. L]!
+                for (int acc_len = 1; acc_len <= L; ++acc_len) {
+                    // Reference: acc_len sequential decode steps on slot 1.
+                    copy_slot(0, 1);
+                    CUDA_CHECK(cudaMemcpyAsync(d_ctrl.p, &ctrl1, sizeof(ctrl1),
+                                               cudaMemcpyHostToDevice, stream));
+                    for (int d = 0; d < acc_len; ++d) {
+                        const int u = path[static_cast<std::size_t>(d)];
+                        gdp_conv_decode(static_cast<const __nv_bfloat16*>(d_tree_qg.p) + u * LD,
+                                        static_cast<const float*>(d_cw.p), pool, 0,
+                                        static_cast<const GdpStepControl*>(d_ctrl.p),
+                                        static_cast<__nv_bfloat16*>(d_seq_co.p), stream);
+                        gdp_recurrent_decode(static_cast<const __nv_bfloat16*>(d_seq_co.p),
+                                             static_cast<const float*>(d_tree_g.p) + u * H,
+                                             static_cast<const float*>(d_tree_b.p) + u * 3 * H,
+                                             pool, 0,
+                                             static_cast<const GdpStepControl*>(d_ctrl.p),
+                                             static_cast<__nv_bfloat16*>(d_seq_core.p), stream);
+                    }
+
+                    // Tree fold on slot 2 with SpecTreeCommit.
+                    copy_slot(0, 2);
+                    SpecTreeCommit cm{};
+                    cm.count       = acc_len;
+                    cm.active_slot = 2;
+                    cm.pos0        = kWarmup;
+                    for (int d = 0; d < acc_len; ++d) cm.path[d] = path[static_cast<std::size_t>(d)];
+                    CUDA_CHECK(cudaMemcpyAsync(d_commit.p, &cm, sizeof(cm), cudaMemcpyHostToDevice,
+                                               stream));
+                    gdp_tree_fold(pool, recs, static_cast<const SpecTreeCommit*>(d_commit.p),
+                                  stream);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                    // Bit-exact FP32 recurrent state + BF16 conv state parity!
+                    std::vector<float> rec_ref(layer_rec_elems), rec_fold(layer_rec_elems);
+                    std::vector<std::uint16_t> conv_ref(layer_conv_elems),
+                        conv_fold(layer_conv_elems);
+                    CUDA_CHECK(cudaMemcpy(rec_ref.data(), gdp_recurrent_state(pool, 1, 0),
+                                          layer_rec_elems * sizeof(float), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(rec_fold.data(), gdp_recurrent_state(pool, 2, 0),
+                                          layer_rec_elems * sizeof(float), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(conv_ref.data(), gdp_conv_state(pool, 1, 0),
+                                          layer_conv_elems * sizeof(std::uint16_t),
+                                          cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(conv_fold.data(), gdp_conv_state(pool, 2, 0),
+                                          layer_conv_elems * sizeof(std::uint16_t),
+                                          cudaMemcpyDeviceToHost));
+                    CHECK(rec_ref == rec_fold, "gdp_tree_fold FP32 recurrent state not bit-exact");
+                    CHECK(conv_ref == conv_fold, "gdp_tree_fold BF16 conv state not bit-exact");
+
+                    // Also run 1 follow-up decode step on both folded & ref slots -> bit-exact!
+                    GdpStepControl ctrl2{2, 2, 0, 0};
+                    gdp_conv_decode(static_cast<const __nv_bfloat16*>(d_next_qg.p),
+                                    static_cast<const float*>(d_cw.p), pool, 0,
+                                    static_cast<const GdpStepControl*>(d_ctrl.p),
+                                    static_cast<__nv_bfloat16*>(d_next_co.p), stream);
+                    gdp_recurrent_decode(static_cast<const __nv_bfloat16*>(d_next_co.p),
+                                         static_cast<const float*>(d_next_g.p),
+                                         static_cast<const float*>(d_next_b.p), pool, 0,
+                                         static_cast<const GdpStepControl*>(d_ctrl.p),
+                                         static_cast<__nv_bfloat16*>(d_next_o_ref.p), stream);
+                    CUDA_CHECK(cudaMemcpyAsync(d_ctrl.p, &ctrl2, sizeof(ctrl2),
+                                               cudaMemcpyHostToDevice, stream));
+                    gdp_conv_decode(static_cast<const __nv_bfloat16*>(d_next_qg.p),
+                                    static_cast<const float*>(d_cw.p), pool, 0,
+                                    static_cast<const GdpStepControl*>(d_ctrl.p),
+                                    static_cast<__nv_bfloat16*>(d_next_co.p), stream);
+                    gdp_recurrent_decode(static_cast<const __nv_bfloat16*>(d_next_co.p),
+                                         static_cast<const float*>(d_next_g.p),
+                                         static_cast<const float*>(d_next_b.p), pool, 0,
+                                         static_cast<const GdpStepControl*>(d_ctrl.p),
+                                         static_cast<__nv_bfloat16*>(d_next_o_fold.p), stream);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    std::vector<std::uint16_t> o_ref(OD), o_fold(OD);
+                    CUDA_CHECK(cudaMemcpy(o_ref.data(), d_next_o_ref.p, OD * 2,
+                                          cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(o_fold.data(), d_next_o_fold.p, OD * 2,
+                                          cudaMemcpyDeviceToHost));
+                    CHECK(o_ref == o_fold, "post-fold follow-up GDP decode not bit-exact");
+                }
+            }
+            std::cout << "[PASS] GDP Tree Verify + Fold " << tc.name
+                      << " (BIT-EXACT 0.0 diff across all paths & fold lengths 1..L!)\n";
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. DSA Tree Attention: dense (Fp8 & BF16, H=8 & H=16, direct & split-K)
+    //    and sparse top-2048 (pos0 > 2048 with sibling keys injected into selected!)
+    //    verified against linear sequential dsa_attention on EVERY root-to-leaf path!
+    // -------------------------------------------------------------------------
+    {
+        std::mt19937 rng(4040);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+        // 2A. Dense tree attention parity (Fp8 + BF16, H=8 + H=16).
+        for (DsaKvFormat fmt : {DsaKvFormat::Fp8, DsaKvFormat::BF16}) {
+            for (int q_heads : {8, 16}) {
+                constexpr int pos0 = 70;
+                constexpr int kMaxM = 8;
+                const int pages    = (pos0 + kMaxM + 63) / 64;
+                const int q_dim    = q_heads * 256;
+                const int qkv_ld   = q_dim + 512;
+
+                std::vector<__nv_bfloat16> h_hist(pos0 * qkv_ld), h_tree(kMaxM * qkv_ld);
+                for (auto& v : h_hist) v = f2bf(dist(rng));
+                for (auto& v : h_tree) v = f2bf(dist(rng));
+                std::vector<std::int32_t> h_hist_pos(pos0);
+                for (int i = 0; i < pos0; ++i) h_hist_pos[i] = i;
+
+                DeviceBuffer d_kv_tree(dsa_kv_layer_bytes(fmt, pages)),
+                    d_kv_ref(dsa_kv_layer_bytes(fmt, pages)),
+                    d_hist(h_hist.size() * 2), d_tree_qkv(h_tree.size() * 2),
+                    d_hist_pos(pos0 * 4), d_tree_pos(kMaxM * 4),
+                    d_ref_qkv(kMaxM * qkv_ld * 2), d_ref_pos(kMaxM * 4),
+                    d_tree_desc(sizeof(SpecTreeDesc)),
+                    d_aws(dsa_attention_workspace_bytes(kMaxM, 16 / q_heads)),
+                    d_out_tree(kMaxM * q_dim * 2), d_out_ref(kMaxM * q_dim * 2);
+
+                CUDA_CHECK(cudaMemcpy(d_hist.p, h_hist.data(), d_hist.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_tree_qkv.p, h_tree.data(), d_tree_qkv.bytes,
+                                      cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_hist_pos.p, h_hist_pos.data(), d_hist_pos.bytes,
+                                      cudaMemcpyHostToDevice));
+
+                auto kv_tree = dsa_kv_cache_bind(fmt, d_kv_tree.p, d_kv_tree.bytes, pages);
+                auto kv_ref  = dsa_kv_cache_bind(fmt, d_kv_ref.p, d_kv_ref.bytes, pages);
+
+                dsa_kv_append(kv_tree, static_cast<const __nv_bfloat16*>(d_hist.p), q_dim,
+                              static_cast<const std::int32_t*>(d_hist_pos.p), pos0, stream);
+                dsa_kv_append(kv_ref, static_cast<const __nv_bfloat16*>(d_hist.p), q_dim,
+                              static_cast<const std::int32_t*>(d_hist_pos.p), pos0, stream);
+
+                for (const auto& tc : cases) {
+                    const SpecTreeDesc tree = make_tree(tc.parents, pos0, 0);
+                    const int M             = tree.num_nodes;
+                    std::vector<std::int32_t> tree_pos(M);
+                    for (int i = 0; i < M; ++i) tree_pos[i] = pos0 + i;
+
+                    CUDA_CHECK(cudaMemcpyAsync(d_tree_desc.p, &tree, sizeof(tree),
+                                               cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(d_tree_pos.p, tree_pos.data(), M * 4,
+                                               cudaMemcpyHostToDevice, stream));
+                    dsa_kv_append(kv_tree, static_cast<const __nv_bfloat16*>(d_tree_qkv.p), q_dim,
+                                  static_cast<const std::int32_t*>(d_tree_pos.p), M, stream);
+
+                    for (bool use_split : {false, true}) {
+                        // Also exercise positions=nullptr (auto pos0 + i) on direct path.
+                        const std::int32_t* pos_arg =
+                            use_split ? static_cast<const std::int32_t*>(d_tree_pos.p) : nullptr;
+                        dsa_attention_tree(kv_tree,
+                                           static_cast<const __nv_bfloat16*>(d_tree_qkv.p), q_heads,
+                                           pos_arg, nullptr, nullptr, M,
+                                           static_cast<const SpecTreeDesc*>(d_tree_desc.p),
+                                           use_split ? d_aws.p : nullptr,
+                                           use_split ? d_aws.bytes : 0,
+                                           static_cast<__nv_bfloat16*>(d_out_tree.p), stream);
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        std::vector<__nv_bfloat16> out_tree(M * q_dim);
+                        CUDA_CHECK(cudaMemcpy(out_tree.data(), d_out_tree.p, out_tree.size() * 2,
+                                              cudaMemcpyDeviceToHost));
+
+                        for (const auto& path : collect_leaf_paths(tree)) {
+                            const int L = static_cast<int>(path.size());
+                            std::vector<__nv_bfloat16> ref_qkv(L * qkv_ld);
+                            std::vector<std::int32_t> ref_pos(L);
+                            for (int d = 0; d < L; ++d) {
+                                const int u = path[static_cast<std::size_t>(d)];
+                                std::copy_n(h_tree.data() + static_cast<std::size_t>(u) * qkv_ld,
+                                            qkv_ld,
+                                            ref_qkv.data() + static_cast<std::size_t>(d) * qkv_ld);
+                                ref_pos[d] = pos0 + d;
+                            }
+                            CUDA_CHECK(cudaMemcpyAsync(d_ref_qkv.p, ref_qkv.data(),
+                                                       ref_qkv.size() * 2, cudaMemcpyHostToDevice,
+                                                       stream));
+                            CUDA_CHECK(cudaMemcpyAsync(d_ref_pos.p, ref_pos.data(), L * 4,
+                                                       cudaMemcpyHostToDevice, stream));
+                            dsa_kv_append(kv_ref, static_cast<const __nv_bfloat16*>(d_ref_qkv.p),
+                                          q_dim, static_cast<const std::int32_t*>(d_ref_pos.p), L,
+                                          stream);
+                            dsa_attention(kv_ref, static_cast<const __nv_bfloat16*>(d_ref_qkv.p),
+                                          q_heads, static_cast<const std::int32_t*>(d_ref_pos.p),
+                                          nullptr, nullptr, L, nullptr, 0,
+                                          static_cast<__nv_bfloat16*>(d_out_ref.p), stream);
+                            CUDA_CHECK(cudaStreamSynchronize(stream));
+                            std::vector<__nv_bfloat16> out_ref(L * q_dim);
+                            CUDA_CHECK(cudaMemcpy(out_ref.data(), d_out_ref.p, out_ref.size() * 2,
+                                                  cudaMemcpyDeviceToHost));
+
+                            for (int d = 0; d < L; ++d) {
+                                const int u = path[static_cast<std::size_t>(d)];
+                                for (int i = 0; i < q_dim; ++i) {
+                                    const float vt = bf2f(out_tree[u * q_dim + i]);
+                                    const float vr = bf2f(out_ref[d * q_dim + i]);
+                                    if (!use_split) {
+                                        // Same key scan order -> BIT-EXACT 0.0 diff!
+                                        CHECK(vt == vr, "DSA direct tree attention not bit-exact");
+                                    } else {
+                                        CHECK(std::fabs(vt - vr) <= 0.005f * std::fabs(vr) + 1e-4f,
+                                              "DSA split-K tree attention exceeded BF16 tolerance");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2B. Sparse top-2048 tree attention (pos0 = 2100 > 2048, Fp8, H=8) with forbidden sibling
+        //     positions intentionally injected into selected[i] -> proves exact ancestor filtering!
+        {
+            constexpr int pos0    = 2100;
+            constexpr int q_heads = 8;
+            constexpr int q_dim   = q_heads * 256;
+            constexpr int qkv_ld  = q_dim + 512;
+            const SpecTreeDesc tree = make_tree(cases[0].parents, pos0, 0);  // (2,2,1), M=6
+            const int M             = tree.num_nodes;
+            const int pages         = (pos0 + M + 63) / 64;
+
+            std::vector<__nv_bfloat16> h_all((pos0 + M) * qkv_ld);
+            for (auto& v : h_all) v = f2bf(dist(rng));
+            std::vector<std::int32_t> h_pos(pos0 + M);
+            for (int i = 0; i < pos0 + M; ++i) h_pos[i] = i;
+
+            DeviceBuffer d_kv(dsa_kv_layer_bytes(DsaKvFormat::Fp8, pages)),
+                d_all(h_all.size() * 2), d_pos(h_pos.size() * 4),
+                d_tree_desc(sizeof(SpecTreeDesc)),
+                d_sel_tree(static_cast<std::size_t>(M) * 2048 * 4),
+                d_cnt_tree(M * 4),
+                d_sel_ref(static_cast<std::size_t>(M) * 2048 * 4),
+                d_cnt_ref(M * 4),
+                d_out_tree(M * q_dim * 2), d_out_ref(M * q_dim * 2);
+
+            CUDA_CHECK(cudaMemcpy(d_all.p, h_all.data(), d_all.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_tree_desc.p, &tree, sizeof(tree), cudaMemcpyHostToDevice));
+
+            auto kv = dsa_kv_cache_bind(DsaKvFormat::Fp8, d_kv.p, d_kv.bytes, pages);
+            dsa_kv_append(kv, static_cast<const __nv_bfloat16*>(d_all.p), q_dim,
+                          static_cast<const std::int32_t*>(d_pos.p), pos0 + M, stream);
+
+            std::vector<std::int32_t> sel_tree(M * 2048, -1), cnt_tree(M, 0);
+            std::vector<std::int32_t> sel_ref(M * 2048, -1), cnt_ref(M, 0);
+            for (int u = 0; u < M; ++u) {
+                const std::uint32_t mask = spec_tree_ancestor_mask(tree, u);
+                int wt = 0, wr = 0;
+                // First 2040 shared history keys.
+                for (int k = 0; k < 2040; ++k) {
+                    const int hpos         = (k * 1009) % pos0;
+                    sel_tree[u * 2048 + wt++] = hpos;
+                    sel_ref[u * 2048 + wr++]  = hpos;
+                }
+                // Inject ALL tree keys [pos0 .. pos0 + u] into sel_tree, but ONLY true ancestors
+                // into sel_ref!
+                for (int j = 0; j <= u; ++j) {
+                    sel_tree[u * 2048 + wt++] = pos0 + j;
+                    if (mask & (1u << j)) {
+                        sel_ref[u * 2048 + wr++] = pos0 + j;
+                    }
+                }
+                cnt_tree[u] = wt;
+                cnt_ref[u]  = wr;
+            }
+            CUDA_CHECK(cudaMemcpy(d_sel_tree.p, sel_tree.data(), d_sel_tree.bytes,
+                                  cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_cnt_tree.p, cnt_tree.data(), d_cnt_tree.bytes,
+                                  cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_sel_ref.p, sel_ref.data(), d_sel_ref.bytes,
+                                  cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_cnt_ref.p, cnt_ref.data(), d_cnt_ref.bytes,
+                                  cudaMemcpyHostToDevice));
+
+            const auto* tree_qkv_dev =
+                static_cast<const __nv_bfloat16*>(d_all.p) + static_cast<std::size_t>(pos0) * qkv_ld;
+            const auto* tree_pos_dev = static_cast<const std::int32_t*>(d_pos.p) + pos0;
+
+            dsa_attention_tree(kv, tree_qkv_dev, q_heads, tree_pos_dev,
+                               static_cast<const std::int32_t*>(d_sel_tree.p),
+                               static_cast<const std::int32_t*>(d_cnt_tree.p), M,
+                               static_cast<const SpecTreeDesc*>(d_tree_desc.p), nullptr, 0,
+                               static_cast<__nv_bfloat16*>(d_out_tree.p), stream);
+            dsa_attention(kv, tree_qkv_dev, q_heads, tree_pos_dev,
+                          static_cast<const std::int32_t*>(d_sel_ref.p),
+                          static_cast<const std::int32_t*>(d_cnt_ref.p), M, nullptr, 0,
+                          static_cast<__nv_bfloat16*>(d_out_ref.p), stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<std::uint16_t> ot(M * q_dim), oref(M * q_dim);
+            CUDA_CHECK(cudaMemcpy(ot.data(), d_out_tree.p, ot.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(oref.data(), d_out_ref.p, oref.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK(ot == oref, "DSA sparse top-2048 tree attention not bit-exact vs ancestor-filtered ref");
+        }
+        std::cout << "[PASS] DSA Tree Attention ((2,2,1), (2,1,1,1), multi-fork M=7; Fp8+BF16, H=8+16, dense+sparse top-2048 BIT-EXACT!)\n";
+    }
+}
+
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
@@ -2166,6 +2683,7 @@ int main(int argc, char** argv) {
         test_moe_w1_scale_s2(stream);
     test_moe_w2_col_s2(stream);
         test_gdp_parity(stream);
+        test_tree_gdp_dsa(stream);
     }
     test_dsa_oracles(stream, mode != "--dsa-quick");
     if (mode != "--dsa-quick") test_dsa_sparse_and_dense(stream);

@@ -13,6 +13,7 @@ add_library(chonkengine_text STATIC
   tool_call_parser.cpp
   structured_output.cpp
   output_session.cpp
+  suffix_automaton.cpp
   prompt_lookup.cpp
   image_processor.cpp
   frontend.cpp

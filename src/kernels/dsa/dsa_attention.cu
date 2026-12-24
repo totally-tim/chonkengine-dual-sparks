@@ -87,13 +87,21 @@ __device__ __forceinline__ float4 decode_kv(uint2 raw, float scale, bool bf16) {
 }
 
 // Two warps per key, one per 128-element FP8 scale group.
+template <bool TreeMask = false>
 __device__ __forceinline__ PendingKv fetch_kv(const DsaKvCache& cache, const int* sel,
                                               const int* bt, int n_keys, int first,
-                                              int end, int tid) {
+                                              int end, int tid, int tree_pos0 = 0,
+                                              int tree_nodes = 0, std::uint32_t tree_mask = 0u) {
     const int ki = first + tid / kVectors;
     if (ki >= end) return {};
     const int pos = sel ? sel[ki] : ki;
     if (pos < 0 || pos >= n_keys) return {};
+    if constexpr (TreeMask) {
+        if (pos >= tree_pos0) {
+            const int j = pos - tree_pos0;
+            if (j >= tree_nodes || ((tree_mask & (1u << j)) == 0u)) return {};
+        }
+    }
     const int lp = pos / kDsaPageTokens;
     const int pp = bt ? bt[lp] : lp;
     if (pp < 0 || pp >= cache.num_pages) return {};
@@ -131,15 +139,17 @@ __device__ __forceinline__ void stage_kv(AttentionTile& tile, PendingKv raw, boo
 //   Each lane holds 8 elements of Q[256] and 8 elements of accumulator O[256].
 //   When splits == 1, writes final BF16 directly to `out`; when splits > 1, writes FP32
 //   partial O and (m, l) to workspace for the merge kernel.
+//   TreeMask == true applies ancestor-only visibility for keys at [tree->pos0 .. tree->pos0 + M - 1]
+//   with zero overhead on non-tree paths.
 // -----------------------------------------------------------------------------
-template <bool Batched, bool DirectOut>
+template <bool Batched, bool DirectOut, bool TreeMask = false>
 __global__ __launch_bounds__(256) void dsa_attention_kernel(
     DsaKvCache cache, const __nv_bfloat16* __restrict__ qkv, std::int32_t q_heads,
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
     const std::int32_t* __restrict__ counts, const std::int32_t* __restrict__ block_tables,
     std::int32_t max_pages_per_seq, std::int32_t T_per_seq, std::int32_t splits,
     float* __restrict__ partial_o, float* __restrict__ partial_m, float* __restrict__ partial_l,
-    __nv_bfloat16* __restrict__ out) {
+    __nv_bfloat16* __restrict__ out, const SpecTreeDesc* __restrict__ tree) {
     pdl_wait();
     pdl_trigger();
 
@@ -151,27 +161,50 @@ __global__ __launch_bounds__(256) void dsa_attention_kernel(
     const int lane      = tid & 31;
     const int h         = head_grp * 8 + warp;
 
-    const int n_keys = attention_length(pdl_coherent(positions)[t], cache.capacity_tokens,
-                                         Batched ? max_pages_per_seq : 0);
-    const bool is_sparse = n_keys > kTopK;
-    const int total_k    = key_count(n_keys, pdl_coherent(counts), t);
+    int tree_pos0           = 0;
+    int tree_nodes          = 0;
+    std::uint32_t tree_mask = 0u;
+    int pos_t               = 0;
+    bool active_row         = true;
+    if constexpr (TreeMask) {
+        const SpecTreeDesc* t_ptr = pdl_coherent(tree);
+        tree_pos0                 = t_ptr->pos0;
+        tree_nodes                = min(max(t_ptr->num_nodes, 0), kSpecTreeMaxNodes);
+        if (t >= tree_nodes) {
+            active_row = false;
+        } else {
+            tree_mask = spec_tree_ancestor_mask(*t_ptr, t);
+            pos_t     = positions ? pdl_coherent(positions)[t] : (tree_pos0 + t);
+        }
+    } else {
+        pos_t = pdl_coherent(positions)[t];
+    }
+
+    const int n_keys     = active_row
+                               ? attention_length(pos_t, cache.capacity_tokens,
+                                                  Batched ? max_pages_per_seq : 0)
+                               : 0;
+    const bool is_sparse = active_row && (n_keys > kTopK);
+    const int total_k    = active_row ? key_count(n_keys, pdl_coherent(counts), t) : 0;
 
     const std::int32_t per_split = (total_k + splits - 1) / splits;
     const std::int32_t k_begin   = split_id * per_split;
     const std::int32_t k_end     = min(total_k, k_begin + per_split);
 
     // Load Q[h][lane*8 .. lane*8+7] into registers.
-    const std::int32_t qkv_ld  = q_heads * kD + 2 * kD;
-    const __nv_bfloat16* q_ptr =
-        pdl_coherent(qkv) + static_cast<std::int64_t>(t) * qkv_ld + h * kD + lane * 8;
-    const uint4 q_raw             = *reinterpret_cast<const uint4*>(q_ptr);
-    const __nv_bfloat162* q_pairs = reinterpret_cast<const __nv_bfloat162*>(&q_raw);
-    float q_reg[8];
+    float q_reg[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (active_row) {
+        const std::int32_t qkv_ld  = q_heads * kD + 2 * kD;
+        const __nv_bfloat16* q_ptr =
+            pdl_coherent(qkv) + static_cast<std::int64_t>(t) * qkv_ld + h * kD + lane * 8;
+        const uint4 q_raw             = *reinterpret_cast<const uint4*>(q_ptr);
+        const __nv_bfloat162* q_pairs = reinterpret_cast<const __nv_bfloat162*>(&q_raw);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 f   = __bfloat1622float2(q_pairs[i]);
-        q_reg[2 * i]     = f.x;
-        q_reg[2 * i + 1] = f.y;
+        for (int i = 0; i < 4; ++i) {
+            const float2 f   = __bfloat1622float2(q_pairs[i]);
+            q_reg[2 * i]     = f.x;
+            q_reg[2 * i + 1] = f.y;
+        }
     }
 
     float o_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -193,14 +226,18 @@ __global__ __launch_bounds__(256) void dsa_attention_kernel(
     int bank = 0;
     const bool bf16 = cache.format == DsaKvFormat::BF16;
     if (k_begin < k_end) {
-        stage_kv(tiles[0], fetch_kv(cache, sel, bt, n_keys, k_begin, k_end, tid), bf16, tid);
+        stage_kv(tiles[0],
+                 fetch_kv<TreeMask>(cache, sel, bt, n_keys, k_begin, k_end, tid, tree_pos0,
+                                    tree_nodes, tree_mask),
+                 bf16, tid);
     }
     for (int first = k_begin; first < k_end; first += kKeysPerTile) {
         // All warps have finished reading the opposite bank before it can be
         // reused. This same barrier publishes the current bank to every head.
         __syncthreads();
         const int next = first + kKeysPerTile;
-        const auto pending = fetch_kv(cache, sel, bt, n_keys, next, k_end, tid);
+        const auto pending = fetch_kv<TreeMask>(cache, sel, bt, n_keys, next, k_end, tid,
+                                                tree_pos0, tree_nodes, tree_mask);
 
         const AttentionTile& tile = tiles[bank];
 #pragma unroll
@@ -692,15 +729,17 @@ void launch_dsa_attention_impl(
 
     const dim3 grid(static_cast<unsigned int>(splits), static_cast<unsigned int>(T),
                     static_cast<unsigned int>(q_heads / 8));
+    const SpecTreeDesc* no_tree = nullptr;
     if (splits == 1) {
         if (batched) {
-            CUDA_CHECK(pdl_launch(dsa_attention_kernel<true, true>, grid, dim3(256), 0, stream,
+            CUDA_CHECK(pdl_launch(dsa_attention_kernel<true, true, false>, grid, dim3(256), 0, stream,
                                   cache, qkv, q_heads, positions, selected, counts, block_tables,
-                                  max_pages_per_seq, T_per_seq, 1, nullptr, nullptr, nullptr, out));
+                                  max_pages_per_seq, T_per_seq, 1, nullptr, nullptr, nullptr, out,
+                                  no_tree));
         } else {
-            CUDA_CHECK(pdl_launch(dsa_attention_kernel<false, true>, grid, dim3(256), 0, stream,
+            CUDA_CHECK(pdl_launch(dsa_attention_kernel<false, true, false>, grid, dim3(256), 0, stream,
                                   cache, qkv, q_heads, positions, selected, counts, block_tables,
-                                  0, 0, 1, nullptr, nullptr, nullptr, out));
+                                  0, 0, 1, nullptr, nullptr, nullptr, out, no_tree));
         }
         return;
     }
@@ -713,14 +752,54 @@ void launch_dsa_attention_impl(
     auto* part_l  = reinterpret_cast<float*>(p);
 
     if (batched) {
-        CUDA_CHECK(pdl_launch(dsa_attention_kernel<true, false>, grid, dim3(256), 0, stream,
+        CUDA_CHECK(pdl_launch(dsa_attention_kernel<true, false, false>, grid, dim3(256), 0, stream,
                               cache, qkv, q_heads, positions, selected, counts, block_tables,
-                              max_pages_per_seq, T_per_seq, splits, part_o, part_m, part_l, out));
+                              max_pages_per_seq, T_per_seq, splits, part_o, part_m, part_l, out,
+                              no_tree));
     } else {
-        CUDA_CHECK(pdl_launch(dsa_attention_kernel<false, false>, grid, dim3(256), 0, stream,
+        CUDA_CHECK(pdl_launch(dsa_attention_kernel<false, false, false>, grid, dim3(256), 0, stream,
                               cache, qkv, q_heads, positions, selected, counts, block_tables,
-                              0, 0, splits, part_o, part_m, part_l, out));
+                              0, 0, splits, part_o, part_m, part_l, out, no_tree));
     }
+    dsa_attention_merge_kernel<<<static_cast<unsigned int>(th_total), 256, 0, stream>>>(
+        part_o, part_m, part_l, T, q_heads, splits, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_dsa_attention_tree_impl(
+    const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_heads,
+    const std::int32_t* positions, const std::int32_t* selected, const std::int32_t* counts,
+    const std::int32_t* block_table, std::int32_t T, const SpecTreeDesc* tree, void* workspace,
+    std::size_t workspace_bytes, __nv_bfloat16* out, cudaStream_t stream) {
+    if (T <= 0 || tree == nullptr) return;
+    int splits                 = choose_splits(T, q_heads);
+    const std::size_t th_total = static_cast<std::size_t>(T) * q_heads;
+    while (splits > 1) {
+        const std::size_t need = align256(th_total * splits * kD * sizeof(float)) +
+                                 align256(th_total * splits * sizeof(float)) * 2u;
+        if (workspace != nullptr && workspace_bytes >= need) break;
+        splits >>= 1;
+    }
+
+    const dim3 grid(static_cast<unsigned int>(splits), static_cast<unsigned int>(T),
+                    static_cast<unsigned int>(q_heads / 8));
+    if (splits == 1) {
+        CUDA_CHECK(pdl_launch(dsa_attention_kernel<false, true, true>, grid, dim3(256), 0, stream,
+                              cache, qkv, q_heads, positions, selected, counts, block_table,
+                              0, 0, 1, nullptr, nullptr, nullptr, out, tree));
+        return;
+    }
+
+    auto* p      = static_cast<std::uint8_t*>(workspace);
+    auto* part_o = reinterpret_cast<float*>(p);
+    p += align256(th_total * splits * kD * sizeof(float));
+    auto* part_m = reinterpret_cast<float*>(p);
+    p += align256(th_total * splits * sizeof(float));
+    auto* part_l = reinterpret_cast<float*>(p);
+
+    CUDA_CHECK(pdl_launch(dsa_attention_kernel<false, false, true>, grid, dim3(256), 0, stream,
+                          cache, qkv, q_heads, positions, selected, counts, block_table,
+                          0, 0, splits, part_o, part_m, part_l, out, tree));
     dsa_attention_merge_kernel<<<static_cast<unsigned int>(th_total), 256, 0, stream>>>(
         part_o, part_m, part_l, T, q_heads, splits, out);
     CUDA_CHECK(cudaGetLastError());
@@ -770,6 +849,15 @@ void dsa_attention_packed(const DsaKvCache& cache, const __nv_bfloat16* qkv, std
                       out + static_cast<std::int64_t>(d.offset) * (q_heads * kD), stream,
                       d.block_table);
     }
+}
+
+void dsa_attention_tree(const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_heads,
+                        const std::int32_t* positions, const std::int32_t* selected,
+                        const std::int32_t* counts, std::int32_t T, const SpecTreeDesc* tree,
+                        void* workspace, std::size_t workspace_bytes, __nv_bfloat16* out,
+                        cudaStream_t stream, const std::int32_t* block_table) {
+    launch_dsa_attention_tree_impl(cache, qkv, q_heads, positions, selected, counts, block_table, T,
+                                   tree, workspace, workspace_bytes, out, stream);
 }
 
 }  // namespace chonkengine::kernels
