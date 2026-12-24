@@ -1382,7 +1382,8 @@ __device__ __forceinline__ void q6_screen_hist_find_bin(
 template <int Tokens, int RowsPerWarp, int RowWarps, bool FullTokens, bool HasTiles>
 __global__ __launch_bounds__(RowWarps * 32) void q6_split_screen_stage1_kernel(
     const __nv_bfloat16* x, Q6SplitWeight w, std::int32_t live_tokens, float* logits,
-    const HeadTiles* tiles, Q6ScreenMeta* meta, std::uint32_t* hist1, std::uint32_t* hist2) {
+    const HeadTiles* tiles, const std::int32_t* force_exact_dev, Q6ScreenMeta* meta,
+    std::uint32_t* hist1, std::uint32_t* hist2) {
     if constexpr (FullTokens) live_tokens = Tokens;
     constexpr int kThreads = RowWarps * 32;
 
@@ -1420,21 +1421,28 @@ __global__ __launch_bounds__(RowWarps * 32) void q6_split_screen_stage1_kernel(
 
     bool full_vocab            = true;
     const HeadTiles* tiles_coh = nullptr;
+    if (force_exact_dev != nullptr && *pdl_coherent(force_exact_dev) != 0) {
+        full_vocab = false;
+    }
     if constexpr (HasTiles) {
         tiles_coh = pdl_coherent(tiles);
-        if (tiles_coh != nullptr) {
-            const int num_tiles = div_up(w.n, HeadTiles::kRows);
-            const int num_words = min(HeadTiles::kWords, div_up(num_tiles, 32));
-            bool my_all         = true;
-            for (int wi = tid; wi < num_words; wi += kThreads) {
-                const int rem_bits = num_tiles - wi * 32;
-                const std::uint32_t expected =
-                    (rem_bits >= 32) ? 0xFFFFFFFFu : ((1u << rem_bits) - 1u);
-                if ((static_cast<std::uint32_t>(tiles_coh->bits[wi]) & expected) != expected) {
-                    my_all = false;
+        if (tiles_coh != nullptr && full_vocab) {
+            if (tiles_coh->force_exact != 0) {
+                full_vocab = false;
+            } else {
+                const int num_tiles = div_up(w.n, HeadTiles::kRows);
+                const int num_words = min(HeadTiles::kWords, div_up(num_tiles, 32));
+                bool my_all         = true;
+                for (int wi = tid; wi < num_words; wi += kThreads) {
+                    const int rem_bits = num_tiles - wi * 32;
+                    const std::uint32_t expected =
+                        (rem_bits >= 32) ? 0xFFFFFFFFu : ((1u << rem_bits) - 1u);
+                    if ((static_cast<std::uint32_t>(tiles_coh->bits[wi]) & expected) != expected) {
+                        my_all = false;
+                    }
                 }
+                full_vocab = (__syncthreads_and(my_all) != 0);
             }
-            full_vocab = (__syncthreads_and(my_all) != 0);
         }
     }
 
@@ -1460,22 +1468,25 @@ __global__ __launch_bounds__(RowWarps * 32) void q6_split_screen_stage1_kernel(
         }
     }
 
-    // Sparse grammar-mask fallback: skip inactive tiles and compute exact full Q6Split on active
-    // tiles directly so low-logit grammar-allowed tokens are never pruned.
-    if constexpr (HasTiles) {
-        if (!full_vocab) {
-            if (row_base >= w.n) return;
-            const int first_tile = row_base / HeadTiles::kRows;
-            const int last_tile  = min(row_base + RowsPerWarp - 1, w.n - 1) / HeadTiles::kRows;
-            bool active          = false;
-            for (int tile = first_tile; tile <= last_tile; ++tile) {
-                if (tile < HeadTiles::kTiles &&
-                    ((static_cast<std::uint32_t>(tiles_coh->bits[tile >> 5]) >> (tile & 31)) &
-                     1u)) {
-                    active = true;
+    // Masked / exact fallback: compute exact full Q6Split directly (skipping inactive tiles when
+    // TP=2 HeadTiles is provided) so low-logit grammar-allowed tokens are never pruned.
+    if (!full_vocab) {
+        if (row_base >= w.n) return;
+        if constexpr (HasTiles) {
+            if (tiles_coh != nullptr) {
+                const int first_tile = row_base / HeadTiles::kRows;
+                const int last_tile  = min(row_base + RowsPerWarp - 1, w.n - 1) / HeadTiles::kRows;
+                bool active          = false;
+                for (int tile = first_tile; tile <= last_tile; ++tile) {
+                    if (tile < HeadTiles::kTiles &&
+                        ((static_cast<std::uint32_t>(tiles_coh->bits[tile >> 5]) >> (tile & 31)) &
+                         1u)) {
+                        active = true;
+                    }
                 }
+                if (!active) return;
             }
-            if (!active) return;
+        }
 
             struct FullRowBlocks {
                 Q6SplitFormat::Block codes[RowsPerWarp];
@@ -1575,7 +1586,6 @@ __global__ __launch_bounds__(RowWarps * 32) void q6_split_screen_stage1_kernel(
                 }
             }
             return;
-        }
     }
 
     // Fast unconstrained Stage 1: coarse 3-bit deadzone plane only (zero lo3 DRAM traffic!).
@@ -2002,8 +2012,8 @@ __global__ __launch_bounds__(128) void q6_split_screen_stage2_kernel(
 template <int Tokens, bool FullTokens>
 void launch_q6_split_screened_t(const __nv_bfloat16* x, std::int32_t tokens,
                                 const Q6SplitWeight& w, float* logits, const HeadTiles* tiles,
-                                const Q6ScreenWorkspace& sw, std::int32_t k_cand,
-                                cudaStream_t stream) {
+                                const std::int32_t* force_exact_dev, const Q6ScreenWorkspace& sw,
+                                std::int32_t k_cand, cudaStream_t stream) {
     constexpr int kRowWarps    = 4;
     constexpr int kRowsPerWarp = 2;
     const dim3 grid1(div_up(w.n, kRowWarps * kRowsPerWarp));
@@ -2011,11 +2021,13 @@ void launch_q6_split_screened_t(const __nv_bfloat16* x, std::int32_t tokens,
     if (tiles != nullptr) {
         CUDA_CHECK(pdl_launch(
             q6_split_screen_stage1_kernel<Tokens, kRowsPerWarp, kRowWarps, FullTokens, true>, grid1,
-            block1, 0, stream, x, w, tokens, logits, tiles, sw.meta, sw.hist1, sw.hist2));
+            block1, 0, stream, x, w, tokens, logits, tiles, force_exact_dev, sw.meta, sw.hist1,
+            sw.hist2));
     } else {
         CUDA_CHECK(pdl_launch(
             q6_split_screen_stage1_kernel<Tokens, kRowsPerWarp, kRowWarps, FullTokens, false>,
-            grid1, block1, 0, stream, x, w, tokens, logits, tiles, sw.meta, sw.hist1, sw.hist2));
+            grid1, block1, 0, stream, x, w, tokens, logits, tiles, force_exact_dev, sw.meta,
+            sw.hist1, sw.hist2));
     }
 
     const dim3 hist_grid(kQ6ScreenHistSplits, static_cast<unsigned int>(tokens));
@@ -2297,7 +2309,7 @@ std::size_t linear_q6_split_screened_workspace_bytes(std::int32_t n, std::int32_
 void linear_q6_split_screened(const __nv_bfloat16* x, std::int32_t tokens,
                               const Q6SplitWeight& weight, float* logits, const HeadTiles* tiles,
                               void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
-                              std::int32_t k_cand) {
+                              std::int32_t k_cand, const std::int32_t* force_exact_dev) {
     if (tokens <= 0) return;
     if ((weight.k & 31) != 0) {
         throw std::invalid_argument("linear_q6_split_screened: k must be multiple of 32");
@@ -2311,12 +2323,12 @@ void linear_q6_split_screened(const __nv_bfloat16* x, std::int32_t tokens,
     }
 
     const Q6ScreenWorkspace sw = bind_q6_screen_ws(workspace, tokens);
-    if (tokens == 1)      launch_q6_split_screened_t<1, true>(x, tokens, weight, logits, tiles, sw, k_cand, stream);
-    else if (tokens == 2) launch_q6_split_screened_t<2, true>(x, tokens, weight, logits, tiles, sw, k_cand, stream);
-    else if (tokens == 3) launch_q6_split_screened_t<3, true>(x, tokens, weight, logits, tiles, sw, k_cand, stream);
-    else if (tokens == 4) launch_q6_split_screened_t<4, true>(x, tokens, weight, logits, tiles, sw, k_cand, stream);
-    else if (tokens == 8) launch_q6_split_screened_t<8, true>(x, tokens, weight, logits, tiles, sw, k_cand, stream);
-    else                  launch_q6_split_screened_t<8, false>(x, tokens, weight, logits, tiles, sw, k_cand, stream);
+    if (tokens == 1)      launch_q6_split_screened_t<1, true>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
+    else if (tokens == 2) launch_q6_split_screened_t<2, true>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
+    else if (tokens == 3) launch_q6_split_screened_t<3, true>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
+    else if (tokens == 4) launch_q6_split_screened_t<4, true>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
+    else if (tokens == 8) launch_q6_split_screened_t<8, true>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
+    else                  launch_q6_split_screened_t<8, false>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
 }
 
 }  // namespace chonkengine::kernels

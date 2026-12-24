@@ -738,8 +738,9 @@ void BatchStepRunner::enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, i
     io.active_slots      = in_dev_->active_slots;
     io.block_tables      = batch_block_tables_dev_;
     io.max_pages_per_seq = max_pages;
-    io.compute_logits    = true;
-    io.last_row_only     = false;
+    io.compute_logits       = true;
+    io.last_row_only        = false;
+    io.force_exact_head_dev = &in_dev_->head_tiles.force_exact;
     fwd.run_trunk(io, s, (rt_.tp_size() == 2) ? &in_dev_->head_tiles : nullptr);
 
     const k::LocalTopKEntry* verify_peer = nullptr;
@@ -903,8 +904,9 @@ void BatchStepRunner::enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int
     io.active_slots      = in_dev_->active_slots;
     io.block_tables      = batch_block_tables_dev_;
     io.max_pages_per_seq = max_pages;
-    io.compute_logits    = compute_logits;
-    io.last_row_only     = false;
+    io.compute_logits       = compute_logits;
+    io.last_row_only        = false;
+    io.force_exact_head_dev = &in_dev_->head_tiles.force_exact;
     fwd.run_trunk(io, s, (rt_.tp_size() == 2) ? &in_dev_->head_tiles : nullptr);
 
     // 4. Local Top-K extraction + optional TP=2 dual-rail RoCEv2 Top-K exchange.
@@ -1447,6 +1449,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step_two_graph(
             static_cast<std::size_t>(mask_count) * mask_words_ * sizeof(uint32_t),
             cudaMemcpyHostToDevice, s));
         // Only enable HeadTiles skip if EVERY active row in the batch is masked!
+        // Always force exact full-vocab lm_head whenever ANY row has a sampler mask.
         if (rt_.tp_size() == 2 && static_cast<int32_t>(active_masks.size()) == B * T_bucket) {
             std::vector<uint32_t> flat(active_masks.size() * mask_words_);
             for (std::size_t i = 0; i < active_masks.size(); ++i) {
@@ -1455,7 +1458,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step_two_graph(
             }
             in_host_->head_tiles.select(flat.data(), static_cast<int>(active_masks.size()));
         } else {
-            in_host_->head_tiles.select(nullptr, 0);
+            in_host_->head_tiles.set_all_exact();
         }
     } else {
         in_host_->head_tiles.select(nullptr, 0);

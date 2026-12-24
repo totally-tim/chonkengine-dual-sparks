@@ -863,24 +863,28 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
     // 3. Optional lm_head projection.
     if (io.compute_logits) {
         if (io.last_row_only) {
-            lm_head(ws.hidden + static_cast<std::int64_t>(T - 1) * kHidden, 1, ws.logits, s, tiles);
+            lm_head(ws.hidden + static_cast<std::int64_t>(T - 1) * kHidden, 1, ws.logits, s, tiles,
+                    io.allow_screened_head, io.force_exact_head_dev);
         } else {
-            lm_head(ws.hidden, T, ws.logits, s, tiles);
+            lm_head(ws.hidden, T, ws.logits, s, tiles, io.allow_screened_head,
+                    io.force_exact_head_dev);
         }
     }
 }
 
 void Forward::lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits,
-                      cudaStream_t s, const k::HeadTiles* tiles) {
+                      cudaStream_t s, const k::HeadTiles* tiles, bool allow_screened,
+                      const std::int32_t* force_exact_dev) {
     if (rows <= 0) return;
     ensure_l2_pin(s);
     const DenseWeight& head = ctx_.weights->lm_head();
-    if (ctx_.weights->screened_head() && head.is_q6_split() &&
+    if (allow_screened && ctx_.weights->screened_head() && head.is_q6_split() &&
         rows <= std::min<std::int32_t>(8, head.lowbit_max_t)) {
         ++paths_.head_screened;
         Workspace& ws = *ctx_.ws;
         k::linear_q6_split_screened(hidden, rows, head.q6_split, logits, tiles, ws.linear_ws,
-                                    ws.linear_ws_bytes, s);
+                                    ws.linear_ws_bytes, s, k::kQ6ScreenDefaultCand,
+                                    force_exact_dev);
         return;
     }
     dense(hidden, rows, head, k::linear_store_f32(logits, tiles), s);

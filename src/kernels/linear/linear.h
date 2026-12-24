@@ -204,7 +204,8 @@ void linear_q6_split_screened(const __nv_bfloat16* x, std::int32_t tokens,
                               const Q6SplitWeight& weight, float* logits,
                               const HeadTiles* tiles, void* workspace,
                               std::size_t workspace_bytes, cudaStream_t stream,
-                              std::int32_t k_cand = kQ6ScreenDefaultCand);
+                              std::int32_t k_cand = kQ6ScreenDefaultCand,
+                              const std::int32_t* force_exact_dev = nullptr);
 
 // Bit-exact (0-ULP, memcmp == 0) LBF12 packer for BF16 weights [n][k] (k % 32 == 0).
 // Cuts BF16 DRAM reads by 23.4% (16 -> 12.25 bits/wt) on >99.5% of blocks with exact raw fallback.

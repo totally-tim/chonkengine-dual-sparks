@@ -72,7 +72,9 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
     auto dense = [&](const __nv_bfloat16* x, int32_t rows, const model::DenseWeight& w,
                      const k::LinearEpilogueParams& ep) {
         if (w.reads_lowbit(rows)) {
-            if (w.is_q6()) {
+            if (w.is_q6_split()) {
+                k::linear_q6_split(x, rows, w.q6_split, ep, s);
+            } else if (w.is_q6()) {
                 k::linear_q6(x, rows, w.q6, ep, s);
             } else {
                 k::linear_nvfp4(x, rows, w.nvfp4, ep, s);
@@ -304,7 +306,7 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
         }
 
         us["07_lm_head"] += tm.measure_us(s, [&] {
-            dense(ws.hidden, T, wts.lm_head(), k::linear_store_f32(ws.logits));
+            rt.forward().lm_head(ws.hidden, T, ws.logits, s);
         });
         if (T > 1) {
             us["08_gdp_fold"] += tm.measure_us(s, [&] {
@@ -349,7 +351,9 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     auto dense = [&](const __nv_bfloat16* x, int32_t rows, const model::DenseWeight& w,
                      const k::LinearEpilogueParams& ep) {
         if (w.reads_lowbit(rows)) {
-            if (w.is_q6()) {
+            if (w.is_q6_split()) {
+                k::linear_q6_split(x, rows, w.q6_split, ep, s);
+            } else if (w.is_q6()) {
                 k::linear_q6(x, rows, w.q6, ep, s);
             } else {
                 k::linear_nvfp4(x, rows, w.nvfp4, ep, s);
@@ -858,7 +862,7 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
     }
 }
 
-void run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runner,
+bool run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runner,
                           const std::vector<int32_t>& prompt, int32_t pos0_override,
                           int32_t decode_steps, int32_t mtp_drafts,
                           const kernels::SamplingConfig& sampling) {
@@ -866,7 +870,7 @@ void run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runne
         if (rt.tp_rank() == 0) {
             std::cerr << "--fused-step-bench requires MTP weights (do not pass --no-mtp)\n";
         }
-        return;
+        return false;
     }
 
     const int32_t prefill_len  = static_cast<int32_t>(prompt.size());
@@ -987,8 +991,10 @@ void run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runne
                       << (exact ? "BIT-EXACT" : "MISMATCH")
                       << " (" << one_g.emitted.size() << "/" << two_g.emitted.size()
                       << " tokens)\n";
+            return exact;
         }
     }
+    return true;
 }
 
 }  // namespace
@@ -1122,8 +1128,9 @@ int main(int argc, char** argv) {
     greedy.top_k       = 0;
 
     if (fused_step_bench) {
-        run_fused_step_bench(rt, runner, prompt, pos0_override, decode_steps, mtp_drafts, greedy);
-        return 0;
+        const bool ok = run_fused_step_bench(rt, runner, prompt, pos0_override, decode_steps,
+                                             mtp_drafts, greedy);
+        return ok ? 0 : 1;
     }
 
     const auto tp0 = std::chrono::steady_clock::now();

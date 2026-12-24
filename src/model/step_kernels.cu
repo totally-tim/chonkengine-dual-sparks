@@ -37,6 +37,9 @@ __global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
     for (int i = tid; i < kernels::HeadTiles::kWords; i += static_cast<int>(blockDim.x)) {
         dst->head_tiles.bits[i] = src->head_tiles.bits[i];
     }
+    if (tid == 0) {
+        dst->head_tiles.force_exact = src->head_tiles.force_exact;
+    }
     for (int b = tid; b < B; b += static_cast<int>(blockDim.x)) {
         dst->active_slots[b]  = src->active_slots[b];
         dst->pos0[b]          = src->pos0[b];

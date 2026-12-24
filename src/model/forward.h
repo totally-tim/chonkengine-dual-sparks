@@ -55,8 +55,10 @@ struct StepIo {
     std::int32_t vision_count           = 0;
 
     // Output control:
-    bool compute_logits               = true;
-    bool last_row_only                = false;    // prefill: only compute lm_head for last row
+    bool compute_logits                      = true;
+    bool last_row_only                       = false;    // prefill: only compute lm_head for last row
+    bool allow_screened_head                 = true;     // false whenever any row has a sampler logit mask
+    const std::int32_t* force_exact_head_dev = nullptr;  // device flag inside captured graphs
 };
 
 struct ForwardContext {
@@ -100,7 +102,8 @@ public:
 
     // Project `rows` BF16 hidden vectors [rows][3072] through lm_head -> FP32 logits [rows][V/tp].
     void lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits, cudaStream_t s,
-                 const kernels::HeadTiles* tiles = nullptr);
+                 const kernels::HeadTiles* tiles = nullptr, bool allow_screened = true,
+                 const std::int32_t* force_exact_dev = nullptr);
     void mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits, cudaStream_t s);
 
     // Run one built-in MTP step (mtp_layers.0):
