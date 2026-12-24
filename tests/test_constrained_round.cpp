@@ -377,6 +377,7 @@ int main() {
     // never truncate below forced_count, and invalid forced prefixes throw immediately.
     {
         auto r = harness.start(cases[10]);  // named forced tool call: get_weather
+        harness.commit(cases[10], r, {dims::kTokToolCalls});
         const auto run = engine::forced_run(r.state(), 6);
         CHECK(run.size() >= 2);
         ResolvedSamplingParameters seeded;
