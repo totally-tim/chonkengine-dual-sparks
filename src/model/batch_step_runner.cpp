@@ -1213,7 +1213,8 @@ void BatchStepRunner::enqueue_tree_step_graph(int32_t M, int32_t max_keys, cudaS
 
     // 8. Gather winning-path trunk hidden states into slot_mtp_hidden_dev_ for next MTP refresh.
     if (rt_.has_mtp()) {
-        step_save_committed_hidden_tree(ws.hidden, tree_commit_dev_, slot_mtp_hidden_dev_, s);
+        step_save_committed_hidden_tree(ws.mtp_trunk_hidden(), tree_commit_dev_,
+                                        slot_mtp_hidden_dev_, s);
     }
 
     // 9. Copy compact BatchStepOutDev back to zero-copy mapped host memory.
