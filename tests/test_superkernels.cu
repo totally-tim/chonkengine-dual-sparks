@@ -13,6 +13,7 @@
 #include "core/model_dims.h"
 #include "kernels/common/mx_mma.cuh"
 #include "kernels/dsa/dsa.h"
+#include "kernels/dsa/dsa_plan.h"
 #include "kernels/gdp/gdp.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
@@ -1071,8 +1072,445 @@ void test_indexer_mma(cudaStream_t stream) {
     }
 }
 
+// Verify 100% bit-exact top-2048 parity for Outer 16K K-Slab Prefill Tiling across:
+//   - all-zero plateau, negative scores, dense row, slab-0-only sparse row, exact slab boundaries,
+//     partial slab, >2048 late-slab beaters (bitmap radix + 4096->2048 merge), and 0-beater slabs.
+void test_indexer_k_slab_parity(cudaStream_t stream, int rows, int max_keys, std::size_t ws_bytes) {
+    const int pages  = (max_keys + 63) / 64;
+    const int stride = pages * 64;
+    const auto plan  = dsa_score_plan(rows, stride, ws_bytes, /*single_sequence=*/true);
+    CHECK(plan.k_slab_keys == kSlabKeys, "fixture must exercise outer K-slab tiling");
+
+    auto tables = page_tables(1, pages, false);
+    std::vector<int> positions(rows);
+    for (int t = 0; t < rows; ++t) {
+        if (t == 2)      positions[t] = 2047;                         // dense boundary
+        else if (t == 3) positions[t] = 12000;                        // finishes in slab 0
+        else if (t == 4) positions[t] = kSlabKeys - 1;                // exact slab 0 end
+        else if (t == 5) positions[t] = kSlabKeys;                    // 1 key in slab 1
+        else             positions[t] = std::min(max_keys - 1, std::max(kSlabKeys + 2500, max_keys - 1 - (t % 128)));
+    }
+
+    // Use exact small-integer E4M3 codes {0, +1, -1, +2, -2} and power-of-2 scales/weights so
+    // Tensor Core MMA and scalar SIMT produce bit-identical FP32 scores (exact 0-diff tie-breaks!).
+    constexpr std::uint8_t kExactCodes[5] = {0x00, 0x38, 0xB8, 0x40, 0xC0};
+    std::mt19937 rng(31415 + rows + max_keys);
+    std::vector<std::uint8_t> k(static_cast<std::size_t>(stride) * 128, 0);
+    std::vector<std::uint8_t> q(static_cast<std::size_t>(rows) * 512, 0);
+    std::vector<float> scales(stride, 1.0f);
+    std::vector<float> weights(rows * 4, 0.5f);
+
+    for (int s = 0; s < stride; ++s) {
+        scales[s] = std::ldexp(1.0f, (s % 3) - 1);  // {0.5, 1.0, 2.0}
+        for (int d = 4; d < 128; ++d) k[static_cast<std::size_t>(s) * 128 + d] = kExactCodes[rng() % 5];
+        k[static_cast<std::size_t>(s) * 128 + 0] = 0x38;  // +1.0 for negative/late-slab channels
+    }
+    for (int t = 0; t < rows; ++t) {
+        for (int h = 0; h < 4; ++h) {
+            weights[t * 4 + h] = (rng() & 1) ? 0.5f : -0.5f;
+            for (int d = 4; d < 128; ++d) {
+                q[(static_cast<std::size_t>(t) * 4 + h) * 128 + d] = kExactCodes[rng() % 5];
+            }
+        }
+    }
+    // Row 0: all-zero plateau across every slab -> must select [0..2047] in ascending pos.
+    std::fill_n(q.data(), 512, 0);
+    std::fill_n(weights.data(), 4, 0.0f);
+    // Row 1: strictly negative scores everywhere.
+    std::fill_n(q.data() + 512, 512, 0);
+    q[512 + 0] = 0x38;
+    weights[4] = -1.0f;
+    // Row 6: >2048 beaters concentrated in the final slab (forces slab_radix_extract_from_hist<true>).
+    if (rows > 6) {
+        std::fill_n(q.data() + 6 * 512, 512, 0);
+        q[6 * 512 + 1] = 0x40;  // +2.0
+        std::fill_n(weights.data() + 6 * 4, 4, 0.0f);
+        weights[6 * 4] = 1.0f;
+        const int last_slab_begin = ((max_keys - 1) / kSlabKeys) * kSlabKeys;
+        for (int pos = last_slab_begin; pos < max_keys && pos < last_slab_begin + 3000; ++pos) {
+            const int slot = tables[pos / 64] * 64 + (pos % 64);
+            k[static_cast<std::size_t>(slot) * 128 + 1] = (pos & 1) ? 0x40 : 0x38;
+        }
+    }
+    // Row 7: all top winners in slab 0 -> subsequent slabs have beat_count == 0.
+    if (rows > 7) {
+        std::fill_n(q.data() + 7 * 512, 512, 0);
+        q[7 * 512 + 2] = 0x40;
+        std::fill_n(weights.data() + 7 * 4, 4, 0.0f);
+        weights[7 * 4] = 1.0f;
+        for (int pos = 0; pos < 2500; ++pos) {
+            const int slot = tables[pos / 64] * 64 + (pos % 64);
+            k[static_cast<std::size_t>(slot) * 128 + 2] = 0x40;
+        }
+    }
+
+    TestBuffer<std::uint8_t> dk(k), dq(q);
+    TestBuffer<float> ds(scales), dw(weights);
+    TestBuffer<int> dp(positions), dt(tables);
+    TestBuffer<int> ids_slab(rows * top_k), cnt_slab(rows), ids_ref(rows * top_k), cnt_ref(rows);
+    DsaIndexerCache cache{pages, dk.p, ds.p};
+    DeviceBuffer ws_slab(ws_bytes), ws_ref(static_cast<std::size_t>(stride) * sizeof(float));
+    ws_slab.fill(0x7f);
+    ids_slab.storage.fill(0xff);
+    cnt_slab.storage.fill(0xff);
+
+    dsa_indexer_score_topk(dq.p, dw.p, cache, dp.p, rows, max_keys, ws_slab.p, ws_slab.bytes,
+                           ids_slab.p, cnt_slab.p, stream, dt.p);
+    for (int t = 0; t < rows; ++t) {
+        dsa_indexer_score_topk(dq.p + static_cast<std::size_t>(t) * 512,
+                               dw.p + static_cast<std::size_t>(t) * 4, cache, dp.p + t, 1,
+                               max_keys, ws_ref.p, ws_ref.bytes, ids_ref.p + t * top_k,
+                               cnt_ref.p + t, stream, dt.p);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const auto cs = cnt_slab.read();
+    const auto cr = cnt_ref.read();
+    CHECK(cs == cr, "K-slab counts mismatch");
+    const auto is = ids_slab.read();
+    const auto ir = ids_ref.read();
+    for (int t = 0; t < rows; ++t) {
+        if (positions[t] + 1 <= top_k) continue;
+        std::vector<int> a(is.begin() + t * top_k, is.begin() + (t + 1) * top_k);
+        std::vector<int> b(ir.begin() + t * top_k, ir.begin() + (t + 1) * top_k);
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        CHECK(a == b, "K-slab prefill top-2048 differs from unsharded scalar reference");
+        for (int j = 0; j < top_k; ++j) {
+            CHECK(a[j] >= 0 && a[j] <= positions[t], "K-slab causal violation");
+            if (j > 0) CHECK(a[j] > a[j - 1], "K-slab duplicate selected index");
+        }
+    }
+    std::cout << "[PASS] DSA Outer 16K K-Slab prefill bit-exact parity (T=" << rows
+              << ", N=" << max_keys << ", Q_chunk=" << plan.k_slab_q_chunk << ")\n";
+}
+
+// Verify T=2,3 tiled scorer, seq-aligned batched tiles, streaming __ldcs K loads (N > 65536),
+// and 48-SM multi-CTA parallel radix top-K (including Branch A compact, Branch B plateau,
+// and Branch C mixed high-bin overflow) match S=1 / T=1 bit-for-bit in exact element order.
+void test_indexer_decode_t23_and_parallel_radix(cudaStream_t stream, bool stress) {
+    struct Shape {
+        int batch;
+        int width;
+        int max_keys;
+    };
+    std::vector<Shape> shapes = {
+        {1, 1, 35000},
+        {1, 2, 35000},
+        {1, 3, 35000},
+        {1, 4, 81003},
+        {2, 3, 35000},
+        {3, 5, 35000},
+    };
+    if (stress) {
+        shapes.push_back({1, 1, 215040});
+        shapes.push_back({1, 3, 215040});
+        shapes.push_back({1, 8, 215040});
+        shapes.push_back({2, 3, 81003});
+    }
+
+    for (const auto& sh : shapes) {
+        const int rows   = sh.batch * sh.width;
+        const int pages  = (sh.max_keys + 63) / 64;
+        const int stride = pages * 64;
+        const int slots  = sh.batch * stride;
+        auto tables      = page_tables(sh.batch, pages);
+        std::vector<int> positions(rows);
+        for (int t = 0; t < rows; ++t) {
+            positions[t] = sh.max_keys - 1 - (t % 7);
+        }
+        if (rows >= 5) {
+            positions[rows - 2] = 2047;  // dense
+            positions[rows - 1] = 2048;  // sparse boundary
+        }
+
+        std::mt19937 rng(2026 + rows * 31 + sh.max_keys);
+        auto code = [&] {
+            const auto bits = rng();
+            return static_cast<std::uint8_t>((bits & 0x80) | ((bits >> 8) % 124));
+        };
+        std::vector<std::uint8_t> k(static_cast<std::size_t>(slots) * 128),
+            q(static_cast<std::size_t>(rows) * 512);
+        std::vector<float> scales(slots), weights(rows * 4);
+        for (auto& x : k) x = code();
+        for (auto& x : q) x = code();
+        for (auto& x : weights) x = (int(rng() % 37) - 18) * 0.03125f;
+        for (int s = 0; s < slots; ++s) scales[s] = std::ldexp(1.0f, (s % 5) - 2);
+
+        // Row 0: force mixed high-bin overflow (>4096 keys in the same top-12-bit bin [1.0, 1.0625)
+        // with distinct lower mantissa bits -> exercises Branch C of parallel radix!).
+        std::fill_n(q.data(), 512, 0);
+        q[0] = 0x38;  // 1.0
+        q[1] = 0x38;  // 1.0
+        std::fill_n(weights.data(), 4, 0.0f);
+        weights[0] = 1.0f;
+        for (int i = 0; i < std::min(sh.max_keys, 7000); ++i) {
+            const int s = tables[i / 64] * 64 + (i % 64);
+            scales[s]   = 1.0f;
+            k[static_cast<std::size_t>(s) * 128 + 0] = 0x38;  // +1.0
+            // Small positive perturbation in dim 1 -> distinct mantissas in [1.0, 1.0625)
+            k[static_cast<std::size_t>(s) * 128 + 1] = static_cast<std::uint8_t>(i % 8);
+        }
+        // Row 1 (if present): exact all-zero plateau (Branch B).
+        if (rows >= 2) {
+            std::fill_n(q.data() + 512, 512, 0);
+            std::fill_n(weights.data() + 4, 4, 0.0f);
+        }
+
+        TestBuffer<std::uint8_t> dk(k), dq(q);
+        TestBuffer<float> ds(scales), dw(weights);
+        TestBuffer<int> dp(positions), dt(tables);
+        TestBuffer<int> ids_par(rows * top_k), cnt_par(rows), ids_ref(rows * top_k), cnt_ref(rows);
+        DsaIndexerCache cache{sh.batch * pages, dk.p, ds.p};
+
+        const std::size_t row_bytes   = static_cast<std::size_t>(stride) * sizeof(float);
+        const std::size_t ws_par_size = dsa_plan_align256(rows * row_bytes) + (std::size_t{4} << 20);
+        const int expected_shards     = dsa_parallel_radix_shards(rows, stride, ws_par_size);
+        CHECK(expected_shards >= 2, "fixture must trigger multi-CTA parallel radix");
+
+        DeviceBuffer ws_par(ws_par_size), ws_ref(row_bytes);
+        ids_par.storage.fill(0xff);
+        cnt_par.storage.fill(0xff);
+        dsa_indexer_score_topk_batched(dq.p, dw.p, cache, dp.p, dt.p, pages, sh.batch, sh.width,
+                                       sh.max_keys, ws_par.p, ws_par.bytes, ids_par.p, cnt_par.p,
+                                       stream);
+        for (int t = 0; t < rows; ++t) {
+            dsa_indexer_score_topk(dq.p + static_cast<std::size_t>(t) * 512,
+                                   dw.p + static_cast<std::size_t>(t) * 4, cache, dp.p + t, 1,
+                                   sh.max_keys, ws_ref.p, ws_ref.bytes, ids_ref.p + t * top_k,
+                                   cnt_ref.p + t, stream, dt.p + (t / sh.width) * pages);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        const auto cp = cnt_par.read();
+        const auto cr = cnt_ref.read();
+        CHECK(cp == cr, "parallel radix counts mismatch");
+        const auto ip = ids_par.read();
+        const auto ir = ids_ref.read();
+        for (int t = 0; t < rows; ++t) {
+            if (positions[t] + 1 <= top_k) continue;
+            CHECK(std::equal(ir.begin() + t * top_k, ir.begin() + (t + 1) * top_k,
+                             ip.begin() + t * top_k),
+                  "parallel radix / T=2..3 tiled / seq-aligned output differs from S=1 reference");
+        }
+        std::cout << "[PASS] DSA 48-SM parallel radix + tiled decode (B=" << sh.batch
+                  << ", T=" << sh.width << ", N=" << sh.max_keys << ", S=" << expected_shards
+                  << ", bit-exact)\n";
+    }
+}
+
+// Verify TP=2 even/odd logical page sharding + 2048+2048->2048 SMEM merge against unsharded
+// reference across decode (chunk=1,2,3), batched (B=2,T=3), dense/boundary (n=2048,2049,3000,4096),
+// and K-slab prefill (T=72/256, N=70000/215040).
+void test_indexer_tp2_even_odd_sharded(cudaStream_t stream, bool stress) {
+    // 1. Decode & batched sharded parity (including local_n <= 2048 sparse rows!).
+    {
+        struct Case {
+            int batch;
+            int width;
+            int max_keys;
+            std::vector<int> lengths;
+        };
+        std::vector<Case> cases = {
+            {1, 1, 35000, {34999}},
+            {1, 3, 35000, {2049, 4096, 34997}},
+            {1, 4, 81003, {2048, 2049, 4097, 81003}},
+            {2, 3, 35000, {2048, 2049, 34000, 3000, 16385, 34999}},
+        };
+        if (stress) {
+            cases.push_back({1, 4, 215040, {2049, 4096, 100000, 215040}});
+        }
+
+        for (const auto& c : cases) {
+            const int rows   = c.batch * c.width;
+            const int pages  = (c.max_keys + 63) / 64;
+            const int stride = pages * 64;
+            const int slots  = c.batch * stride;
+            auto tables      = page_tables(c.batch, pages);
+            std::vector<int> positions(rows);
+            for (int t = 0; t < rows; ++t) positions[t] = c.lengths[t] - 1;
+
+            std::mt19937 rng(7070 + rows + c.max_keys);
+            auto code = [&] {
+                const auto bits = rng();
+                return static_cast<std::uint8_t>((bits & 0x80) | ((bits >> 8) % 124));
+            };
+            std::vector<std::uint8_t> k(static_cast<std::size_t>(slots) * 128),
+                q(static_cast<std::size_t>(rows) * 512);
+            std::vector<float> scales(slots), weights(rows * 4);
+            for (auto& x : k) x = code();
+            for (auto& x : q) x = code();
+            for (auto& x : weights) x = (int(rng() % 37) - 18) * 0.03125f;
+            for (int s = 0; s < slots; ++s) scales[s] = std::ldexp(1.0f, (s % 5) - 2);
+            // Force exact score ties spanning BOTH even and odd pages on row 0 (when sparse).
+            if (c.lengths[0] > top_k) {
+                std::fill_n(q.data(), 512, 0);
+                q[0] = 0x38;
+                std::fill_n(weights.data(), 4, 0.0f);
+                weights[0] = 1.0f;
+                for (int i = 0; i < c.lengths[0]; ++i) {
+                    const int s = tables[i / 64] * 64 + (i % 64);
+                    scales[s]   = 1.0f;
+                    // Identical score across all even & odd pages -> must pick exact [0..2047]!
+                    k[static_cast<std::size_t>(s) * 128 + 0] = (i % 3 == 0) ? 0x40 : 0x38;
+                }
+            }
+
+            TestBuffer<std::uint8_t> dk(k), dq(q);
+            TestBuffer<float> ds(scales), dw(weights);
+            TestBuffer<int> dp(positions), dt(tables);
+            TestBuffer<DsaScorePos> even_p(rows * top_k), odd_p(rows * top_k);
+            TestBuffer<int> ids_sh(rows * top_k), cnt_sh(rows), ids_ref(rows * top_k), cnt_ref(rows);
+            DsaIndexerCache cache{c.batch * pages, dk.p, ds.p};
+
+            const std::size_t ws_size =
+                dsa_plan_align256(static_cast<std::size_t>(rows) * stride * sizeof(float)) +
+                (std::size_t{4} << 20);
+            DeviceBuffer ws(ws_size);
+            even_p.storage.fill(0x7f);
+            odd_p.storage.fill(0x7f);
+
+            dsa_indexer_score_topk_sharded_batched(dq.p, dw.p, cache, dp.p, dt.p, pages, c.batch,
+                                                   c.width, c.max_keys, /*tp_rank=*/0, ws.p,
+                                                   ws.bytes, even_p.p, stream);
+            dsa_indexer_score_topk_sharded_batched(dq.p, dw.p, cache, dp.p, dt.p, pages, c.batch,
+                                                   c.width, c.max_keys, /*tp_rank=*/1, ws.p,
+                                                   ws.bytes, odd_p.p, stream);
+            dsa_indexer_merge_topk_pairs(even_p.p, odd_p.p, dp.p, rows, ids_sh.p, cnt_sh.p, stream);
+
+            dsa_indexer_score_topk_batched(dq.p, dw.p, cache, dp.p, dt.p, pages, c.batch, c.width,
+                                           c.max_keys, ws.p, ws.bytes, ids_ref.p, cnt_ref.p, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            CHECK(cnt_sh.read() == cnt_ref.read(), "TP=2 sharded counts mismatch");
+            const auto is = ids_sh.read();
+            const auto ir = ids_ref.read();
+            for (int t = 0; t < rows; ++t) {
+                if (c.lengths[t] <= top_k) continue;
+                std::vector<int> a(is.begin() + t * top_k, is.begin() + (t + 1) * top_k);
+                std::vector<int> b(ir.begin() + t * top_k, ir.begin() + (t + 1) * top_k);
+                std::sort(a.begin(), a.end());
+                std::sort(b.begin(), b.end());
+                CHECK(a == b, "TP=2 even/odd sharded merge differs from unsharded reference");
+            }
+        }
+        std::cout << "[PASS] DSA TP=2 even/odd sharded decode & batched merge (bit-exact)\n";
+    }
+
+    // 2. Sharded K-slab prefill parity (exact integer E4M3 -> 0-diff bit-exact parity).
+    {
+        const int rows     = stress ? 256 : 72;
+        const int max_keys = stress ? 215040 : 140000;
+        const int pages    = (max_keys + 63) / 64;
+        const int stride   = pages * 64;
+        auto tables        = page_tables(1, pages, false);
+        std::vector<int> positions(rows);
+        for (int t = 0; t < rows; ++t) {
+            if (t == 0)      positions[t] = 2047;
+            else if (t == 1) positions[t] = 2048;
+            else if (t == 2) positions[t] = 4096;
+            else if (t == 3) positions[t] = 32768;
+            else             positions[t] = max_keys - 1 - (t % 64);
+        }
+
+        constexpr std::uint8_t kExactCodes[5] = {0x00, 0x38, 0xB8, 0x40, 0xC0};
+        std::mt19937 rng(8888 + rows);
+        std::vector<std::uint8_t> k(static_cast<std::size_t>(stride) * 128),
+            q(static_cast<std::size_t>(rows) * 512);
+        std::vector<float> scales(stride, 1.0f), weights(rows * 4, 0.5f);
+        for (auto& x : k) x = kExactCodes[rng() % 5];
+        for (auto& x : q) x = kExactCodes[rng() % 5];
+        for (int t = 0; t < rows * 4; ++t) weights[t] = (rng() & 1) ? 0.5f : -0.5f;
+        for (int s = 0; s < stride; ++s) scales[s] = std::ldexp(1.0f, (s % 3) - 1);
+
+        TestBuffer<std::uint8_t> dk(k), dq(q);
+        TestBuffer<float> ds(scales), dw(weights);
+        TestBuffer<int> dp(positions), dt(tables);
+        TestBuffer<DsaScorePos> even_p(rows * top_k), odd_p(rows * top_k);
+        TestBuffer<int> ids_sh(rows * top_k), cnt_sh(rows), ids_ref(rows * top_k), cnt_ref(rows);
+        DsaIndexerCache cache{pages, dk.p, ds.p};
+        DeviceBuffer ws(std::size_t{24} << 20);
+
+        dsa_indexer_score_topk_sharded(dq.p, dw.p, cache, dp.p, rows, max_keys, 0, ws.p, ws.bytes,
+                                       even_p.p, stream, dt.p);
+        dsa_indexer_score_topk_sharded(dq.p, dw.p, cache, dp.p, rows, max_keys, 1, ws.p, ws.bytes,
+                                       odd_p.p, stream, dt.p);
+        dsa_indexer_merge_topk_pairs(even_p.p, odd_p.p, dp.p, rows, ids_sh.p, cnt_sh.p, stream);
+        dsa_indexer_score_topk(dq.p, dw.p, cache, dp.p, rows, max_keys, ws.p, ws.bytes, ids_ref.p,
+                               cnt_ref.p, stream, dt.p);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        CHECK(cnt_sh.read() == cnt_ref.read(), "TP=2 sharded K-slab prefill counts mismatch");
+        const auto is = ids_sh.read();
+        const auto ir = ids_ref.read();
+        for (int t = 0; t < rows; ++t) {
+            if (positions[t] + 1 <= top_k) continue;
+            std::vector<int> a(is.begin() + t * top_k, is.begin() + (t + 1) * top_k);
+            std::vector<int> b(ir.begin() + t * top_k, ir.begin() + (t + 1) * top_k);
+            std::sort(a.begin(), a.end());
+            std::sort(b.begin(), b.end());
+            CHECK(a == b, "TP=2 sharded K-slab prefill differs from unsharded reference");
+        }
+        std::cout << "[PASS] DSA TP=2 even/odd sharded K-slab prefill (T=" << rows
+                  << ", N=" << max_keys << ", bit-exact)\n";
+    }
+}
+
+// Verify MTP cross-depth selected-index reuse update (d >= 1).
+void test_indexer_mtp_reuse_update(cudaStream_t stream) {
+    constexpr int B = 6;
+    std::vector<int> init_sel(B * top_k, -999);
+    // Seed row 5 with valid top-2048 at pos = 215040 (including 215039, 215040 at indices 10, 11).
+    for (int i = 0; i < top_k; ++i) init_sel[5 * top_k + i] = i * 50;
+    init_sel[5 * top_k + 10] = 215039;
+    init_sel[5 * top_k + 11] = 215040;
+
+    std::vector<int> pos_d1 = {-1, 0, 2047, 2048, 2055, 215041};
+    TestBuffer<int> dp(pos_d1), dsel(init_sel), dcnt(B);
+
+    dsa_indexer_reuse_update(dp.p, B, dsel.p, dcnt.p, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    auto cnt = dcnt.read();
+    auto sel = dsel.read();
+    CHECK(cnt[0] == 0 && cnt[1] == 1 && cnt[2] == 2048 && cnt[3] == 2048 && cnt[4] == 2048 &&
+              cnt[5] == 2048,
+          "MTP reuse counts mismatch");
+    // Rows 3 and 4 crossed dense->sparse boundary: must be filled with [n-2048..n-1].
+    for (int r : {3, 4}) {
+        const int base = (pos_d1[r] + 1) - top_k;
+        for (int i = 0; i < top_k; ++i) CHECK(sel[r * top_k + i] == base + i, "MTP boundary fill");
+    }
+
+    // Step row 5 across d=1 (215041), d=2 (215042), d=3 (215043).
+    for (int step_pos : {215041, 215042, 215043}) {
+        if (step_pos != 215041) {
+            pos_d1[5] = step_pos;
+            CUDA_CHECK(cudaMemcpy(dp.p, pos_d1.data(), B * sizeof(int), cudaMemcpyHostToDevice));
+            dsa_indexer_reuse_update(dp.p, B, dsel.p, dcnt.p, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            sel = dsel.read();
+        }
+        std::vector<int> row5(sel.begin() + 5 * top_k, sel.begin() + 6 * top_k);
+        // Top strict winners [0..2030] must remain untouched.
+        for (int i = 0; i < 10; ++i) CHECK(row5[i] == i * 50, "MTP reuse clobbered top winners");
+        std::sort(row5.begin(), row5.end());
+        for (int i = 0; i < top_k; ++i) {
+            CHECK(row5[i] >= 0 && row5[i] <= step_pos, "MTP reuse out-of-range index");
+            if (i > 0) CHECK(row5[i] > row5[i - 1], "MTP reuse duplicate index");
+        }
+        for (int w = step_pos - 3; w <= step_pos; ++w) {
+            CHECK(std::binary_search(row5.begin(), row5.end(), w), "MTP reuse missed local draft window");
+        }
+    }
+    std::cout << "[PASS] DSA MTP cross-depth selected-index reuse update (d=1..3, boundary-safe)\n";
+}
+
 void test_dsa_oracles(cudaStream_t stream, bool stress) {
     test_indexer_mma(stream);
+    test_indexer_k_slab_parity(stream, 72, 36000, (std::size_t{5} << 20) + (std::size_t{512} << 10));
+    test_indexer_decode_t23_and_parallel_radix(stream, stress);
+    test_indexer_tp2_even_odd_sharded(stream, stress);
+    test_indexer_mtp_reuse_update(stream);
     test_indexer_rows(stream, 1, {2049, 2050, 2051, 2052, 2047, 2048, 2049, 0, 2053});
     test_indexer_rows(stream, 2, {2055, 2056, 2057, 2058, 2059, 2112, 2113, 2114, 2115, 2116}, true);
     test_indexer_rows(stream, 4, {2051, 2112, 2067, 2113});
@@ -1094,6 +1532,7 @@ void test_dsa_oracles(cudaStream_t stream, bool stress) {
         test_attention_oracle(stream, fmt, 16, 1, sparse_len);
     }
     if (!stress) return;
+    test_indexer_k_slab_parity(stream, 256, 215040, std::size_t{24} << 20);
     test_indexer_rows(stream, 1, {65529, 65530, 65531, 65532, 65533, 65534, 65535, 65536});
     test_indexer_rows(stream, 2, {81000, 81001, 81002, 81003, 80997, 80998, 80999, 81000}, true);
     test_indexer_rows(stream, 1, {1048573, 1048574, 1048575, 1048576});

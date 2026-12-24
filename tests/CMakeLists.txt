@@ -23,6 +23,10 @@ add_executable(test_spec_policy test_spec_policy.cpp)
 chonkengine_internal_includes(test_spec_policy)
 add_test(NAME spec_policy COMMAND test_spec_policy)
 
+add_executable(test_dsa_plan test_dsa_plan.cpp)
+chonkengine_internal_includes(test_dsa_plan)
+add_test(NAME dsa_plan COMMAND test_dsa_plan)
+
 if(TARGET chonkengine_constrained_round)
   add_executable(test_constrained_round test_constrained_round.cpp)
   chonkengine_internal_includes(test_constrained_round)
