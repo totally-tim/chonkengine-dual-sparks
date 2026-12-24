@@ -239,7 +239,7 @@ private:
 
     ModelRuntime& rt_;
     bool use_graphs_         = true;
-    bool fused_verify_draft_ = true;
+    bool fused_verify_draft_ = false;
     int32_t max_running_     = 1;
 
     // Device & mapped host I/O for CUDA-graphed trunk steps.

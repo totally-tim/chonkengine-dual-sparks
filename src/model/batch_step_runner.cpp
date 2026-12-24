@@ -51,7 +51,9 @@ struct Bump {
 BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
     : rt_(rt),
       use_graphs_(use_graphs),
-      fused_verify_draft_(parse_env_bool("CHONKENGINE_FUSED_VERIFY_DRAFT", true)),
+      // Default OFF: measured 2-graph beats static padded 1-graph (+4.5 tok/s 4K, +5.9 tok/s 215K,
+      // +10.6 tok/s 512K) because 2-graph refreshes only `commit` MTP rows instead of `W` padded rows.
+      fused_verify_draft_(parse_env_bool("CHONKENGINE_FUSED_VERIFY_DRAFT", false)),
       max_running_(rt.state().max_running()) {
     if (max_running_ < 1 || max_running_ > kMaxBatchSeqs) {
         throw std::invalid_argument("BatchStepRunner: max_running must be in [1, 32]");
@@ -1163,11 +1165,12 @@ bool BatchStepRunner::try_run_single_verify_and_mtp_draft(const BatchDecodeEntry
     if (verify_max_keys != mtp_max_keys) return false;
     const int32_t max_keys = verify_max_keys;
 
-    const auto t0 = std::chrono::steady_clock::now();
-
-    // Capture BEFORE populating in_host_ / mtp_in_host_ because first-time capture seeds dummies.
+    // Capture BEFORE timing and populating in_host_ / mtp_in_host_ because first-time capture
+    // seeds dummies and should not inflate SpecPolicy step timing.
     DecodeGraphExecutable* g =
         use_graphs_ ? &get_or_capture_fused_graph(W, depth, max_keys) : nullptr;
+
+    const auto t0 = std::chrono::steady_clock::now();
 
     in_host_->active_slots[0]  = e.active_slot;
     in_host_->pos0[0]          = e.pos0;
@@ -1296,8 +1299,6 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step_two_graph(
         throw std::invalid_argument("BatchStepRunner::step: batch exceeds max_running");
     }
 
-    const auto t0 = std::chrono::steady_clock::now();
-
     // Determine effective draft plan for each sequence and unified verify width T_bucket.
     struct PlanItem {
         std::array<int32_t, kStepMaxTokens> drafts{};
@@ -1374,10 +1375,13 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step_two_graph(
     const bool compute_logits = std::any_of(entries.begin(), entries.end(), [](const auto& e) {
         return e.active_slot >= 0 && e.forced_token < 0;
     });
-    // Ensure the CUDA graph is captured BEFORE populating
-    // `in_host_`, because first-time capture seeds `in_host_` with safe dummy slots!
+    // Ensure the CUDA graph is captured BEFORE timing and populating `in_host_`,
+    // because first-time capture seeds `in_host_` with safe dummy slots and should not inflate
+    // SpecPolicy EMA timings.
     DecodeGraphExecutable* graph_exec =
         use_graphs_ ? &get_or_capture_graph(B_bucket, T_bucket, max_keys, compute_logits) : nullptr;
+
+    const auto t0 = std::chrono::steady_clock::now();
 
     // Populate zero-copy mapped host input struct.
     int32_t mask_count = 0;
