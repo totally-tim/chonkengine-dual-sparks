@@ -565,6 +565,9 @@ Scheduler::Scheduler(SchedulerConfig config, KvBlockAllocator& kv_alloc,
     if (config_.decode_priority_ratio <= 0) {
         throw std::invalid_argument("Scheduler: decode_priority_ratio must be positive");
     }
+    if (config_.max_decode_priority_ratio < 0) {
+        throw std::invalid_argument("Scheduler: max_decode_priority_ratio must be non-negative");
+    }
     if (config_.short_prefill_threshold < 0) {
         throw std::invalid_argument("Scheduler: short_prefill_threshold must be non-negative");
     }
@@ -661,10 +664,15 @@ void Scheduler::release_running_request(std::uint64_t request_id, FinishReason r
     running_.erase(it);
     erase_from_phase_list(request_id);
 
-    // If an in-flight checkpoint slot was never committed, return it cleanly.
+    // If an in-flight or rolling checkpoint slot was never committed, return it cleanly.
     if (req.in_flight_save_ckpt >= 0) {
         gdn_pool_.free(req.in_flight_save_ckpt);
         req.in_flight_save_ckpt = -1;
+    }
+    if (req.rolling_ckpt_slot >= 0) {
+        gdn_pool_.free(req.rolling_ckpt_slot);
+        req.rolling_ckpt_slot = -1;
+        req.rolling_ckpt_pos = 0;
     }
     if (req.locked_node_id != kInvalidNodeId) {
         radix_.unlock_path(req.locked_node_id);
@@ -727,9 +735,7 @@ void Scheduler::admit_waiting() {
         const bool is_short =
             config_.short_prefill_threshold > 0 &&
             remaining <= static_cast<std::uint32_t>(config_.short_prefill_threshold);
-        const std::uint32_t admit_chunk_cap =
-            is_short ? static_cast<std::uint32_t>(config_.prefill_chunk_size)
-                     : effective_long_prefill_chunk_size();
+        const std::uint32_t admit_chunk_cap = effective_long_prefill_chunk_size();
         const std::uint32_t first_chunk = std::min<std::uint32_t>(remaining, admit_chunk_cap);
         const std::size_t matched_pages =
             match.matched_tokens / static_cast<std::size_t>(kPageSize);
@@ -828,6 +834,37 @@ std::uint32_t Scheduler::effective_long_prefill_chunk_size() const noexcept {
         }
     }
     return limit;
+}
+
+int Scheduler::effective_decode_priority_ratio() const noexcept {
+    const int base = config_.decode_priority_ratio;
+    if (config_.max_decode_priority_ratio <= base || prefilling_.empty()) {
+        return base;
+    }
+    const auto it = running_.find(prefilling_.front());
+    if (it == running_.end()) {
+        return base;
+    }
+    const RunningRequest& head = it->second;
+    const std::uint32_t prompt_len = static_cast<std::uint32_t>(head.prompt_tokens.size());
+    const std::uint32_t remaining =
+        (prompt_len > head.prefill_pos) ? (prompt_len - head.prefill_pos) : 0u;
+    const std::uint32_t chunk_cap = effective_long_prefill_chunk_size();
+    const std::uint32_t chunk_end =
+        std::min<std::uint32_t>(prompt_len, head.prefill_pos + chunk_cap);
+
+    int dpr = base;
+    if (chunk_end >= 65536u || remaining >= 32768u) {
+        dpr = config_.max_decode_priority_ratio;
+    } else if (chunk_end >= 16384u || remaining >= 8192u) {
+        dpr = std::min(config_.max_decode_priority_ratio, base + 2);
+    } else if (chunk_end >= 4096u || remaining >= 2048u) {
+        dpr = std::min(config_.max_decode_priority_ratio, base + 1);
+    }
+    if (decoding_.size() >= 4u && remaining > chunk_cap) {
+        dpr = std::min(config_.max_decode_priority_ratio, dpr + 1);
+    }
+    return dpr;
 }
 
 std::int32_t Scheduler::alloc_ckpt_slot_with_eviction() {
@@ -930,6 +967,11 @@ void Scheduler::preempt_request(std::uint64_t victim_id, StepPlan* active_decode
     if (req.in_flight_save_ckpt >= 0) {
         gdn_pool_.free(req.in_flight_save_ckpt);
         req.in_flight_save_ckpt = -1;
+    }
+    if (req.rolling_ckpt_slot >= 0) {
+        gdn_pool_.free(req.rolling_ckpt_slot);
+        req.rolling_ckpt_slot = -1;
+        req.rolling_ckpt_pos = 0;
     }
 
     // Unlock committed Radix prefix (keeping it cached in RadixTree so victim can resume fast).
@@ -1074,7 +1116,6 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
     }
 
     const std::uint32_t interval = static_cast<std::uint32_t>(config_.checkpoint_interval);
-    const std::uint32_t full_chunk_cap = static_cast<std::uint32_t>(config_.prefill_chunk_size);
     const std::uint32_t long_chunk_cap = effective_long_prefill_chunk_size();
     struct ChunkBounds {
         std::uint32_t start_pos = 0;
@@ -1103,27 +1144,38 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
             req.allow_prefix_reuse &&
             prompt_len >= static_cast<std::uint32_t>(config_.min_prompt_split_tokens) &&
             total_uncached >= static_cast<std::uint32_t>(config_.min_uncached_prompt_split_tokens);
+        // Only split at A-64 when L is an exact multiple of 64 (so an exact-length replay
+        // with reserve_last_token=true can still cache-hit through A-64). When L % 64 != 0,
+        // aligned_prompt_end (A) already serves replays and follow-up turns without causing a
+        // phantom triple-chunk split on warm turns.
         b.pre_prompt_end_ckpt =
             (allow_prompt_split &&
+             b.aligned_prompt_end == prompt_len &&
              b.aligned_prompt_end >= 2u * static_cast<std::uint32_t>(kPageSize) &&
              (b.aligned_prompt_end - static_cast<std::uint32_t>(kPageSize)) > req.matched_tokens)
                 ? (b.aligned_prompt_end - static_cast<std::uint32_t>(kPageSize))
                 : 0u;
 
-        // A known divergence near the end is a better second checkpoint
-        // than the guessed penultimate page. Keep the aligned end for appends.
-        // An exactly aligned prompt needs its penultimate page for replays.
-        if (b.aligned_prompt_end < prompt_len && !req.has_vision && req.rope_delta == 0 &&
-            req.common_tokens < b.pre_prompt_end_ckpt &&
+        // A known divergence near the end (observed in RadixTree) is worth checkpointing
+        // before aligned_prompt_end so subsequent replays hit the branch point directly.
+        if (allow_prompt_split && b.aligned_prompt_end < prompt_len && !req.has_vision &&
+            req.rope_delta == 0 && req.common_tokens < b.aligned_prompt_end &&
             req.common_tokens >= req.matched_tokens + kPackedShortPrefillMaxTokens &&
             b.aligned_prompt_end - req.common_tokens <= kPackedShortPrefillMaxTokens) {
             b.pre_prompt_end_ckpt = req.common_tokens;
         }
 
         b.chunk_len = std::min<std::uint32_t>(b.remaining, chunk_cap);
-        const std::uint32_t next_ckpt_boundary = ((b.start_pos / interval) + 1u) * interval;
-        if (b.start_pos + b.chunk_len > next_ckpt_boundary) {
-            b.chunk_len = next_ckpt_boundary - b.start_pos;
+        if (req.allow_prefix_reuse) {
+            // Anchor checkpoint cadence to req.last_ckpt_pos so warm chunks are never sliced at
+            // an arbitrary absolute modulus that wouldn't even trigger a checkpoint save.
+            const std::uint32_t since_ckpt =
+                (b.start_pos >= req.last_ckpt_pos) ? (b.start_pos - req.last_ckpt_pos) : 0u;
+            const std::uint32_t next_ckpt_boundary =
+                req.last_ckpt_pos + ((since_ckpt / interval) + 1u) * interval;
+            if (b.start_pos + b.chunk_len > next_ckpt_boundary) {
+                b.chunk_len = next_ckpt_boundary - b.start_pos;
+            }
         }
         if (b.pre_prompt_end_ckpt > 0 && b.start_pos < b.pre_prompt_end_ckpt &&
             b.start_pos + b.chunk_len > b.pre_prompt_end_ckpt) {
@@ -1160,7 +1212,7 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
         if (req.matched_tokens == 0u || config_.short_prefill_threshold == 0) return false;
         const auto limit = std::max(std::min(kPackedShortPrefillMaxTokens,
                                              static_cast<std::uint32_t>(config_.short_prefill_threshold)),
-                                    full_chunk_cap / 2);
+                                    long_chunk_cap / 2);
         return req.prompt_tokens.size() - req.matched_tokens <= limit;
     };
 
@@ -1243,14 +1295,13 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
         return cp;
     };
 
-    // Pack short text prompts and warm tails up to the full batch budget. Warm
-    // tails can stop at a checkpoint and rejoin the batch on the next pass.
-    // The mixed-prefill cap applies to cold scans, not these latency-sensitive rows.
+    // Pack short text prompts and warm tails up to the active chunk budget (full 2048 when
+    // idle; mixed_prefill_chunk_size when decoders are active so packed waves never stall ITL).
     {
-        const std::uint32_t batch_token_cap = full_chunk_cap;
+        const std::uint32_t batch_token_cap = long_chunk_cap;
         const auto front_it = running_.find(prefilling_.front());
         if (front_it != running_.end()) {
-            const ChunkBounds front_b = compute_bounds(front_it->second, full_chunk_cap);
+            const ChunkBounds front_b = compute_bounds(front_it->second, batch_token_cap);
             // Only short requests may spend a whole packed chunk out of turn.
             const bool warm_turn = deferred_prefill_ != 0 &&
                                    front_it->second.prefill_class == PrefillClass::Warm;
@@ -1266,7 +1317,7 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
                 for (std::uint64_t cid : prefilling_) {
                     auto cit = running_.find(cid);
                     if (cit == running_.end()) continue;
-                    const ChunkBounds cb = compute_bounds(cit->second, full_chunk_cap);
+                    const ChunkBounds cb = compute_bounds(cit->second, batch_token_cap);
                     if (!is_packable(cit->second, cb)) continue;
                     if (candidates.size() >= kPackedShortPrefillMaxReqs) break;
                     if (total_tokens + cb.chunk_len > batch_token_cap) {
@@ -1340,7 +1391,7 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
         const bool is_short =
             config_.short_prefill_threshold > 0 &&
             total_uncached <= static_cast<std::uint32_t>(config_.short_prefill_threshold);
-        const ChunkBounds b = compute_bounds(req, is_short ? full_chunk_cap : long_chunk_cap, !is_short);
+        const ChunkBounds b = compute_bounds(req, long_chunk_cap, !is_short);
         if (req.has_vision && vision) {
             StepPlan slice;
             slice.prefill.request_id = req_id;
@@ -1431,9 +1482,15 @@ StepPlan Scheduler::build_decode_step() {
                     : 1u;
             spec_width = std::min<int>(spec_width, static_cast<int>(rem_out));
         }
-        const std::uint32_t next_ckpt = ((req.pos / interval) + 1u) * interval;
-        if (req.allow_prefix_reuse && req.pos + static_cast<std::uint32_t>(spec_width) > next_ckpt) {
-            spec_width = static_cast<int>(next_ckpt - req.pos);
+        if (req.allow_prefix_reuse && gdn_pool_.capacity() > 0) {
+            // Land cleanly on every 64-tok page boundary so rolling gen_end checkpoints capture
+            // exact GDP state and slot_last_hidden without skipping pages.
+            const std::uint32_t next_page =
+                ((req.pos / static_cast<std::uint32_t>(kPageSize)) + 1u) *
+                static_cast<std::uint32_t>(kPageSize);
+            if (req.pos + static_cast<std::uint32_t>(spec_width) > next_page) {
+                spec_width = static_cast<int>(next_page - req.pos);
+            }
         }
         if (spec_width < 1) {
             spec_width = 1;
@@ -1500,16 +1557,24 @@ StepPlan Scheduler::build_decode_step() {
             (live_req.pos % static_cast<std::uint32_t>(kPageSize)) == 0 &&
             ((live_req.pos % interval) == 0 ||
              (live_req.pos - live_req.last_ckpt_pos) >= interval)) {
-            const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
-            if (ckpt_slot >= 0) {
-                if (commit_segment_to_radix(live_req, live_req.pos, ckpt_slot,
-                                            /*attach_dflash_tip=*/false, nullptr)) {
-                    plan.pre_ops.push_back(StepPlan::CheckpointOp{
-                        StepPlan::CheckpointOp::Save,
-                        live_req.active_slot,
-                        ckpt_slot,
-                        -1,
-                    });
+            if (live_req.rolling_ckpt_slot >= 0 && live_req.rolling_ckpt_pos == live_req.pos) {
+                const std::int32_t ckpt_slot = live_req.rolling_ckpt_slot;
+                live_req.rolling_ckpt_slot = -1;
+                live_req.rolling_ckpt_pos = 0;
+                (void)commit_segment_to_radix(live_req, live_req.pos, ckpt_slot,
+                                              /*attach_dflash_tip=*/false, nullptr);
+            } else {
+                const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
+                if (ckpt_slot >= 0) {
+                    if (commit_segment_to_radix(live_req, live_req.pos, ckpt_slot,
+                                                /*attach_dflash_tip=*/false, nullptr)) {
+                        plan.pre_ops.push_back(StepPlan::CheckpointOp{
+                            StepPlan::CheckpointOp::Save,
+                            live_req.active_slot,
+                            ckpt_slot,
+                            -1,
+                        });
+                    }
                 }
             }
         }
@@ -1571,6 +1636,8 @@ StepPlan Scheduler::next_step(const NeedsVisionSlice& vision) {
         return idle;
     }
 
+    const int dpr = effective_decode_priority_ratio();
+
     // Let a short burst (including warm hits) jump the queue once. Even a
     // continuous supply must leave a turn for the stream and the skipped head.
     auto next = prefilling_.end();
@@ -1596,7 +1663,7 @@ StepPlan Scheduler::next_step(const NeedsVisionSlice& vision) {
         // either side of the bypass. Keep the first short batch immediate
         // when there is no unfinished scan.
         const bool can_promote = decoding_.empty() || consecutive_decode_steps_ > 0;
-        if (!can_promote && config_.decode_priority_ratio > 1 &&
+        if (!can_promote && dpr > 1 &&
             next != prefilling_.end() && next != prefilling_.begin() &&
             running_.at(prefilling_.front()).has_run_any_step) {
             next = prefilling_.end();
@@ -1617,7 +1684,7 @@ StepPlan Scheduler::next_step(const NeedsVisionSlice& vision) {
         fast = next != prefilling_.end();
     }
 
-    if (!fast && !decoding_.empty() && consecutive_decode_steps_ < config_.decode_priority_ratio) {
+    if (!fast && !decoding_.empty() && consecutive_decode_steps_ < dpr) {
         ++consecutive_decode_steps_;
         decode_due_ = false;
         return build_decode_step();
@@ -1633,7 +1700,7 @@ StepPlan Scheduler::next_step(const NeedsVisionSlice& vision) {
     // A turn before an overtaking prefill counts toward the scan's quota.
     // Always leave a turn for the active stream after the bypass.
     const bool credit = fast && next != prefilling_.begin() && consecutive_decode_steps_ > 0;
-    consecutive_decode_steps_ = credit && !decoding_.empty() && config_.decode_priority_ratio > 1 ? 1 : 0;
+    consecutive_decode_steps_ = credit && !decoding_.empty() && dpr > 1 ? 1 : 0;
     decode_due_ = fast && !decoding_.empty();
     deferred_prefill_ = fast && next != prefilling_.begin() ? prefilling_.front() : 0;
     if (next != prefilling_.end() && next != prefilling_.begin()) {
@@ -1796,6 +1863,7 @@ std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
     in_flight_decode_reqs_.clear();
 
     std::vector<StepPlan::CheckpointOp> gen_end_saves;
+    const std::uint32_t interval = static_cast<std::uint32_t>(config_.checkpoint_interval);
 
     for (const auto& res : results) {
         auto it = running_.find(res.request_id);
@@ -1812,7 +1880,9 @@ std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
         req.max_spec_width_override = res.next_max_spec_width;
 
         // Advance KV/GDN processed position by accepted token count and record newly sampled tokens.
+        std::size_t consumed = 0;
         for (TokenId tok : res.accepted_tokens) {
+            ++consumed;
             ++req.pos;
             req.generated_tokens.push_back(tok);
             req.all_tokens.push_back(tok);
@@ -1827,24 +1897,36 @@ std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
                 break;
             }
         }
+        const bool device_pos_exact = (consumed == res.accepted_tokens.size());
 
         if (req.cancelled) {
             release_running_request(res.request_id, FinishReason::Cancelled);
             continue;
         }
 
+        const bool at_saveable_page =
+            device_pos_exact && res.allow_gen_end_checkpoint && req.allow_prefix_reuse &&
+            gdn_pool_.capacity() > 0 && req.pos > req.committed_tokens &&
+            (req.pos % static_cast<std::uint32_t>(kPageSize)) == 0 &&
+            req.pos <= req.all_tokens.size() &&
+            (req.pos / static_cast<std::uint32_t>(kPageSize)) <= req.block_table.size();
+
         if (finish_reason != FinishReason::None) {
-            // Gen-end checkpoint when processed position lands on an aligned 64-token page boundary.
-            if (res.allow_gen_end_checkpoint && req.allow_prefix_reuse &&
-                req.pos > req.committed_tokens &&
-                (req.pos % static_cast<std::uint32_t>(kPageSize)) == 0 &&
-                req.pos <= req.all_tokens.size() &&
-                (req.pos / static_cast<std::uint32_t>(kPageSize)) <= req.block_table.size()) {
-                const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
+            if (at_saveable_page) {
+                // Gen-end landed right on a 64-token page boundary: reuse rolling slot if held,
+                // commit with leaf DFlash tip, and emit Save op.
+                std::int32_t ckpt_slot = -1;
+                if (req.rolling_ckpt_slot >= 0) {
+                    ckpt_slot = req.rolling_ckpt_slot;
+                    req.rolling_ckpt_slot = -1;
+                    req.rolling_ckpt_pos = 0;
+                } else {
+                    ckpt_slot = alloc_ckpt_slot_with_eviction();
+                }
                 if (ckpt_slot >= 0) {
                     std::int32_t tip_slot = -1;
-                    if (commit_segment_to_radix(req, req.pos, ckpt_slot, /*attach_dflash_tip=*/true,
-                                                &tip_slot)) {
+                    if (commit_segment_to_radix(req, req.pos, ckpt_slot,
+                                                /*attach_dflash_tip=*/true, &tip_slot)) {
                         gen_end_saves.push_back(StepPlan::CheckpointOp{
                             StepPlan::CheckpointOp::Save,
                             req.active_slot,
@@ -1853,8 +1935,60 @@ std::vector<StepPlan::CheckpointOp> Scheduler::finish_decode_step(
                         });
                     }
                 }
+            } else if (req.allow_prefix_reuse && req.rolling_ckpt_slot >= 0 &&
+                       req.rolling_ckpt_pos > req.committed_tokens &&
+                       req.rolling_ckpt_pos <= req.all_tokens.size() &&
+                       (req.rolling_ckpt_pos / static_cast<std::uint32_t>(kPageSize)) <=
+                           req.block_table.size()) {
+                // Off-page gen-end (63/64 of turns) or truncated terminal step: commit the
+                // already-saved rolling 64-tok boundary checkpoint directly into RadixTree.
+                const std::int32_t ckpt_slot = req.rolling_ckpt_slot;
+                const std::uint32_t save_pos = req.rolling_ckpt_pos;
+                req.rolling_ckpt_slot = -1;
+                req.rolling_ckpt_pos = 0;
+                (void)commit_segment_to_radix(req, save_pos, ckpt_slot,
+                                              /*attach_dflash_tip=*/false, nullptr);
             }
             release_running_request(res.request_id, finish_reason);
+        } else if (at_saveable_page && req.pos > req.rolling_ckpt_pos) {
+            // Mid-decode 64-tok boundary: commit immediately if interval reached, else snapshot
+            // into this active request's single reusable rolling checkpoint slot.
+            const bool reached_interval =
+                ((req.pos % interval) == 0) || ((req.pos - req.last_ckpt_pos) >= interval);
+            if (reached_interval) {
+                std::int32_t ckpt_slot = -1;
+                if (req.rolling_ckpt_slot >= 0) {
+                    ckpt_slot = req.rolling_ckpt_slot;
+                    req.rolling_ckpt_slot = -1;
+                    req.rolling_ckpt_pos = 0;
+                } else {
+                    ckpt_slot = alloc_ckpt_slot_with_eviction();
+                }
+                if (ckpt_slot >= 0) {
+                    if (commit_segment_to_radix(req, req.pos, ckpt_slot,
+                                                /*attach_dflash_tip=*/false, nullptr)) {
+                        gen_end_saves.push_back(StepPlan::CheckpointOp{
+                            StepPlan::CheckpointOp::Save,
+                            req.active_slot,
+                            ckpt_slot,
+                            -1,
+                        });
+                    }
+                }
+            } else {
+                if (req.rolling_ckpt_slot < 0) {
+                    req.rolling_ckpt_slot = alloc_ckpt_slot_with_eviction();
+                }
+                if (req.rolling_ckpt_slot >= 0) {
+                    req.rolling_ckpt_pos = req.pos;
+                    gen_end_saves.push_back(StepPlan::CheckpointOp{
+                        StepPlan::CheckpointOp::Save,
+                        req.active_slot,
+                        req.rolling_ckpt_slot,
+                        -1,
+                    });
+                }
+            }
         }
     }
 

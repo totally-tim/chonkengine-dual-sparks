@@ -76,7 +76,23 @@ struct VisBump {
     }
 };
 
+template <class Transport>
+std::uint32_t alloc_large_ar_slot_from(Transport* comm, std::uint32_t& fallback_toggle) noexcept {
+    // Use RdmaTransport's shared 128/129 slot allocator when available so interleaved
+    // VisionEncoder and Forward large collectives never collide on the same RDMA slot.
+    if constexpr (requires(Transport& t) { t.alloc_large_ar_slot(); }) {
+        if (comm != nullptr) {
+            return static_cast<std::uint32_t>(comm->alloc_large_ar_slot());
+        }
+    }
+    return 128u + (fallback_toggle++ & 1u);
+}
+
 }  // namespace
+
+std::uint32_t VisionEncoder::alloc_large_ar_slot(comm::RdmaTransport* comm) noexcept {
+    return alloc_large_ar_slot_from(comm != nullptr ? comm : comm_, large_ar_toggle_);
+}
 
 std::unique_ptr<VisionEncoder> VisionEncoder::try_load(const SafetensorsModel& sf,
                                                        cudaStream_t stream, int tp_size,
@@ -193,7 +209,8 @@ std::unique_ptr<VisionEncoder> VisionEncoder::try_load(const SafetensorsModel& s
 
 void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid_h, int32_t grid_w,
                                  __nv_bfloat16* out_dev, cudaStream_t stream,
-                                 const comm::DeviceCommHandle& handle, VisionSlice slice) {
+                                 const comm::DeviceCommHandle& handle, VisionSlice slice,
+                                 comm::RdmaTransport* comm) {
     const std::int32_t n         = grid_h * grid_w;
     const std::int32_t n_merged  = n / kVisionMergeUnit;
     const std::int32_t h_local   = kVisionHidden / tp_size_;
@@ -247,7 +264,7 @@ void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid
         constexpr std::size_t kMaxChunkElems = (16u << 20) / sizeof(__nv_bfloat16);
         for (std::size_t off = 0; off < elems; off += kMaxChunkElems) {
             const std::size_t cnt = std::min(kMaxChunkElems, elems - off);
-            const std::uint32_t slot = 128u + (large_ar_toggle_++ & 1u);
+            const std::uint32_t slot = alloc_large_ar_slot(comm);
             comm::launch_tp2_allreduce_bf16(stream, handle, slot, in + off, out + off, cnt);
         }
     };
@@ -264,7 +281,7 @@ void VisionEncoder::encode_image(const uint16_t* patches_bf16_host, int32_t grid
             constexpr std::size_t kMaxB = 16u << 20;
             for (std::size_t off = 0; off < p_bytes; off += kMaxB) {
                 const std::size_t cnt    = std::min(kMaxB, p_bytes - off);
-                const std::uint32_t slot = 128u + (large_ar_toggle_++ & 1u);
+                const std::uint32_t slot = alloc_large_ar_slot(comm);
                 auto* dst                = reinterpret_cast<std::uint8_t*>(patches_dev) + off;
                 if (handle.rank == 0) {
                     comm::launch_tp2_exchange_bytes(stream, handle, slot, dst,

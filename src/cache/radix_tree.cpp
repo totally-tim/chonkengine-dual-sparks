@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -37,6 +38,22 @@ inline std::uint64_t hash_page_tokens(const std::array<TokenId, kPageSize>& toke
 inline std::uint64_t vision_hash_at(std::span<const std::uint64_t> hashes,
                                     std::size_t page_idx) noexcept {
     return hashes.empty() ? 0ULL : hashes[page_idx];
+}
+
+inline bool page_equals(const RadixNode& node, std::size_t node_page_idx,
+                        std::span<const TokenId> tokens, std::size_t tok_page_idx,
+                        std::span<const std::uint64_t> page_vision_hashes,
+                        std::uint64_t loop_key) noexcept {
+    if (node.loop_key != loop_key ||
+        node.page_vision_hashes[node_page_idx] !=
+            vision_hash_at(page_vision_hashes, tok_page_idx)) {
+        return false;
+    }
+    const TokenId* lhs =
+        node.tokens.data() + node_page_idx * static_cast<std::size_t>(kPageSize);
+    const TokenId* rhs =
+        tokens.data() + tok_page_idx * static_cast<std::size_t>(kPageSize);
+    return std::memcmp(lhs, rhs, static_cast<std::size_t>(kPageSize) * sizeof(TokenId)) == 0;
 }
 
 // Request-level staleness window before a previously hot prefix demotes back to probationary.
@@ -344,12 +361,10 @@ MatchResult RadixTree::match_prefix(std::span<const TokenId> prompt_tokens,
         // partial edge. Page zero already matched via exact PageKey equality.
         std::size_t common = 1;
         for (; common < std::min(remaining, child_pages); ++common) {
-            const PageKey expected = make_node_page_key(*child, common);
-            const PageKey actual = PageKey::make(
-                prompt_tokens.subspan((page_off + common) * static_cast<std::size_t>(kPageSize),
-                                      static_cast<std::size_t>(kPageSize)),
-                vision_hash_at(page_vision_hashes, page_off + common), loop_key);
-            if (!(expected == actual)) break;
+            if (!page_equals(*child, common, prompt_tokens, page_off + common,
+                             page_vision_hashes, loop_key)) {
+                break;
+            }
         }
         page_off += common;
         if (common < child_pages) break;
@@ -528,13 +543,8 @@ RadixNodeId RadixTree::insert_or_attach(RadixNodeId parent_or_root,
 
         std::size_t common_pages = 1;  // Page 0 already matched via map lookup.
         while (common_pages < max_cmp) {
-            const PageKey child_k = make_node_page_key(*child, common_pages);
-            const PageKey new_k = PageKey::make(
-                new_tokens_aligned64.subspan((page_off + common_pages) *
-                                                 static_cast<std::size_t>(kPageSize),
-                                             static_cast<std::size_t>(kPageSize)),
-                vision_hash_at(page_vision_hashes, page_off + common_pages), loop_key);
-            if (!(child_k == new_k)) {
+            if (!page_equals(*child, common_pages, new_tokens_aligned64,
+                             page_off + common_pages, page_vision_hashes, loop_key)) {
                 break;
             }
             ++common_pages;

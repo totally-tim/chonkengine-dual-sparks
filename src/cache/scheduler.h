@@ -26,8 +26,11 @@ struct SchedulerConfig {
     // Optional tighter mixed chunk cap when decoding_.size() >= high_load_decode_threshold (0 = use mixed_prefill_chunk_size).
     int high_load_mixed_prefill_chunk_size = 0;
     int high_load_decode_threshold = 8;
-    int checkpoint_interval = 1024;
+    int checkpoint_interval = 4096;
     int decode_priority_ratio = 2;
+    // Optional dynamic decode_priority_ratio ceiling for heavy/long-context prefills
+    // (0 = fixed decode_priority_ratio).
+    int max_decode_priority_ratio = 0;
     int short_prefill_threshold = 256;
     int reserve_pages_per_running = 4;
     int default_spec_width = 8;
@@ -357,6 +360,11 @@ private:
         bool in_flight_final_chunk = false;
         std::int32_t in_flight_save_ckpt = -1;
         std::uint32_t in_flight_save_pos = 0;
+
+        // Reusable per-active-slot rolling 64-tok page-boundary checkpoint saved mid-decode
+        // and committed into RadixTree at gen_end so off-page turns retain floor(pos/64)*64.
+        std::int32_t rolling_ckpt_slot = -1;
+        std::uint32_t rolling_ckpt_pos = 0;
     };
 
     void reap_cancelled();
@@ -378,6 +386,7 @@ private:
     void release_waiting_request(std::deque<PendingRequest>::iterator it, FinishReason reason);
     [[nodiscard]] bool is_stop_token(const RunningRequest& req, TokenId tok) const noexcept;
     [[nodiscard]] std::uint32_t effective_long_prefill_chunk_size() const noexcept;
+    [[nodiscard]] int effective_decode_priority_ratio() const noexcept;
     [[nodiscard]] std::int32_t alloc_ckpt_slot_with_eviction();
     void erase_from_phase_list(std::uint64_t request_id);
 

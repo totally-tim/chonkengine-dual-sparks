@@ -55,7 +55,7 @@ inline PoolPlan plan_pools(const PoolOffer& local, const PoolOffer& peer) {
         const auto budget = std::min(local.budget(), peer.budget());
         const bool large = std::min(local.total_bytes, peer.total_bytes) >= kLargeDevice;
         const auto page_cap = l.context_pages * (large ? 4 : 2);
-        const std::uint64_t slot_cap = large ? 4096 : 1024;
+        const std::uint64_t slot_cap = 1024;
         // Reserve either explicit pool in full before sizing the other. The
         // all-auto split retains 60% for KV until the page cap is reached.
         if (pages > budget / l.page_bytes || slots > budget / l.checkpoint_bytes) {

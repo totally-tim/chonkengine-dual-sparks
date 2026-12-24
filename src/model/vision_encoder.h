@@ -20,7 +20,10 @@
 #include <cstdint>
 #include <memory>
 
-namespace chonkengine::comm { struct DeviceCommHandle; }
+namespace chonkengine::comm {
+struct DeviceCommHandle;
+class RdmaTransport;
+}
 
 namespace chonkengine::model {
 
@@ -45,7 +48,12 @@ public:
     // embeddings [(grid_h/2)*(grid_w/2), 3072] at `out_dev`.
     void encode_image(const uint16_t* patches_bf16_host, int32_t grid_h, int32_t grid_w,
                       __nv_bfloat16* out_dev, cudaStream_t stream,
-                      const comm::DeviceCommHandle& handle, VisionSlice slice = {});
+                      const comm::DeviceCommHandle& handle, VisionSlice slice = {},
+                      comm::RdmaTransport* comm = nullptr);
+
+    // Bind the shared TP=2 transport so vision and trunk collectives share one 128/129
+    // large-slot toggle (eliminating back-to-back slot reuse across interleaved calls).
+    void set_comm(comm::RdmaTransport* comm) noexcept { comm_ = comm; }
 
     void discard_image() { scratch_buf_ = DeviceBuffer{}; }
 
@@ -67,9 +75,12 @@ private:
     const __nv_bfloat16* adapter_w_in_    = nullptr;  // [3072, 2048]
     const __nv_bfloat16* adapter_w_out_   = nullptr;  // [3072, 3072]
 
+    [[nodiscard]] std::uint32_t alloc_large_ar_slot(comm::RdmaTransport* comm) noexcept;
+
     kernels::VisionCublas cublas_;
     DeviceBuffer cublas_ws_;
     DeviceBuffer scratch_buf_;
+    comm::RdmaTransport* comm_     = nullptr;
     std::uint32_t large_ar_toggle_ = 0;
 };
 
