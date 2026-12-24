@@ -189,10 +189,106 @@ void test_json_depth_limit() {
     REQUIRE(parsed.content == output);
 }
 
+void test_strict_tools_and_parallel_tool_calls() {
+    // 1. tools[].function.strict: true accepted cleanly with valid JSON Schema.
+    {
+        Json body = final_round_body("auto");
+        body["tools"][0]["function"]["strict"] = true;
+        body["tools"][0]["function"]["parameters"]["additionalProperties"] = false;
+        const Translated translated = translate(body);
+        REQUIRE(translated.input.options.tool_jsons.size() == 1);
+        REQUIRE(translated.options.output.parse_tool_calls);
+    }
+
+    // 2. tools[].function.strict: true with invalid JSON Schema rejected with 400 invalid_json_schema.
+    {
+        Json body = final_round_body("auto");
+        body["tools"][0]["function"]["strict"] = true;
+        body["tools"][0]["function"]["parameters"] = {
+            {"type", "object"},
+            {"properties", {{"city", {{"type", "not_a_real_json_type"}}}}},
+        };
+        bool rejected = false;
+        try {
+            (void)parse_chat_completion_request(body, RequestLimits{});
+        } catch (const ApiException& e) {
+            rejected = (e.error().status == 400 && e.error().code == "invalid_json_schema" &&
+                        e.error().param == "tools");
+        }
+        REQUIRE(rejected);
+    }
+
+    // 3. tools[].function.strict with non-boolean rejected with 400.
+    {
+        Json body = final_round_body("auto");
+        body["tools"][0]["function"]["strict"] = "yes";
+        bool rejected = false;
+        try {
+            (void)parse_chat_completion_request(body, RequestLimits{});
+        } catch (const ApiException& e) {
+            rejected = (e.error().status == 400 && e.error().param == "tools");
+        }
+        REQUIRE(rejected);
+    }
+
+    // 4. parallel_tool_calls: false accepted with tools enabled and propagated via
+    // chat_template_kwargs_json through resolve_prompt_semantics without changing prompt tools.
+    {
+        Json body = final_round_body("auto");
+        body["parallel_tool_calls"] = false;
+        const OpenAIChatRequest req = parse_chat_completion_request(body, RequestLimits{});
+        REQUIRE(!req.generation.chat_template_kwargs_json.empty());
+        const Json kwargs = Json::parse(req.generation.chat_template_kwargs_json);
+        REQUIRE(kwargs.is_object() && kwargs.contains("parallel_tool_calls") &&
+                kwargs.at("parallel_tool_calls").is_boolean() &&
+                !kwargs.at("parallel_tool_calls").get<bool>());
+
+        const ServeOptions server;
+        const ResolvedPromptSemantics sem = resolve_prompt_semantics(req.generation, server);
+        const Json sem_kwargs = Json::parse(sem.chat_template_kwargs_json);
+        REQUIRE(sem_kwargs.contains("parallel_tool_calls") &&
+                !sem_kwargs.at("parallel_tool_calls").get<bool>());
+
+        const Translated baseline = translate(final_round_body("auto"));
+        const Translated single   = translate(body);
+        REQUIRE(single.input.options.tool_jsons == baseline.input.options.tool_jsons);
+        REQUIRE(single.options.output.parse_tool_calls);
+    }
+
+    // 5. parallel_tool_calls: false preserves existing chat_template_kwargs fields cleanly.
+    {
+        Json body = final_round_body("auto");
+        body["parallel_tool_calls"] = false;
+        body["chat_template_kwargs"] = {{"enable_thinking", false}, {"custom_flag", 7}};
+        const OpenAIChatRequest req = parse_chat_completion_request(body, RequestLimits{});
+        const Json kwargs = Json::parse(req.generation.chat_template_kwargs_json);
+        REQUIRE(!kwargs.at("parallel_tool_calls").get<bool>());
+        REQUIRE(kwargs.at("custom_flag").get<int>() == 7);
+    }
+
+    // 6. parallel_tool_calls: false accepted when tools disabled, and non-boolean rejected.
+    {
+        Json body = final_round_body("none");
+        body["parallel_tool_calls"] = false;
+        const OpenAIChatRequest req = parse_chat_completion_request(body, RequestLimits{});
+        REQUIRE(req.generation.chat_template_kwargs_json.empty());
+
+        body["parallel_tool_calls"] = "false";
+        bool rejected = false;
+        try {
+            (void)parse_chat_completion_request(body, RequestLimits{});
+        } catch (const ApiException& e) {
+            rejected = (e.error().status == 400 && e.error().param == "parallel_tool_calls");
+        }
+        REQUIRE(rejected);
+    }
+}
+
 } // namespace
 
 int main() {
     test_json_depth_limit();
+    test_strict_tools_and_parallel_tool_calls();
     const Translated with_auto     = translate(final_round_body("auto"));
     const Translated with_none     = translate(final_round_body("none"));
     const Translated without_tools = translate(final_round_body(nullptr));

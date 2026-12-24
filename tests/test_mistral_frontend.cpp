@@ -81,6 +81,31 @@ void test_tool_call_parser() {
     REQUIRE(term.content.empty());
     REQUIRE(term.tool_calls.size() == 1);
     REQUIRE(term.tool_calls[0].name == "get_weather");
+
+    // Non-alphabetical JSON keys (e.g. OpenCode `edit`: filePath/oldString/newString + nested keys)
+    // must preserve exact emission key order via ordered_json so Turn N+1 echoes match the
+    // 200K KV prefix cache token-for-token.
+    std::vector<std::string> edit_tools = {
+        R"({"type":"function","function":{"name":"edit","description":"Edit","parameters":{"type":"object","properties":{"filePath":{"type":"string"},"oldString":{"type":"string"},"newString":{"type":"string"}}}}})",
+    };
+    auto edit_contract = build_tool_call_output_contract(edit_tools, true);
+    REQUIRE(edit_contract != nullptr);
+    const std::string raw_edit =
+        R"([TOOL_CALLS]edit[ARGS]{"filePath": "src/a.cpp", "oldString": "foo", "newString": "bar", "meta": {"zeta": 1, "alpha": 2}})";
+    auto parsed_edit = parse_mistral_tool_call_output(raw_edit, 128, *edit_contract, true);
+    REQUIRE(parsed_edit.is_tool_call_response);
+    REQUIRE(parsed_edit.tool_calls.size() == 1);
+    REQUIRE(parsed_edit.tool_calls[0].name == "edit");
+    REQUIRE(parsed_edit.tool_calls[0].arguments_json ==
+            R"({"filePath":"src/a.cpp","oldString":"foo","newString":"bar","meta":{"zeta":1,"alpha":2}})");
+
+    // Streaming decoder also preserves exact key order.
+    ToolCallOutputDecoder edit_dec(edit_contract, 128);
+    REQUIRE(edit_dec.feed(raw_edit).empty());
+    auto edit_term = edit_dec.finish(true);
+    REQUIRE(edit_term.tool_calls.size() == 1);
+    REQUIRE(edit_term.tool_calls[0].arguments_json ==
+            R"({"filePath":"src/a.cpp","oldString":"foo","newString":"bar","meta":{"zeta":1,"alpha":2}})");
 }
 
 void test_tekken_and_chat_with_real_file(const std::filesystem::path& tekken_path) {

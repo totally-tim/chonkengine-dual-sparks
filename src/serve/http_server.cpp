@@ -308,7 +308,8 @@ void HttpServer::handle_metrics(const httplib::Request&, httplib::Response& res)
         write_unavailable_error(res);
         return;
     }
-    const chonkengine::RuntimeStats s = service_->runtime_stats();
+    const chonkengine::RuntimeStats s  = service_->runtime_stats();
+    const ExtendedRuntimeStats ext     = service_->extended_runtime_stats();
     const std::uint64_t spec_verify_calls = s.mtp_rounds + s.lookup_rounds;
     const std::uint64_t spec_drafted      = s.mtp_drafted_tokens + s.lookup_drafted_tokens;
     const std::uint64_t spec_accepted     = s.mtp_accepted_tokens + s.lookup_accepted_tokens;
@@ -448,6 +449,14 @@ void HttpServer::handle_metrics(const httplib::Request&, httplib::Response& res)
              s.max_gdp_slots);
     emit_f64("chonkengine_kv_cache_memory_gb", "gauge", "KV cache memory footprint in GB.", "",
              kv_cache_memory_gb);
+    emit_f64("chonkengine_gdp_cache_memory_gb", "gauge",
+             "GDP checkpoint cache memory footprint in GB.", "", ext.gdp_cache_memory_gb);
+    emit_u64("chonkengine_prefill_chunks_total", "counter",
+             "Total prefill chunk and packed prefill batch steps executed.", "",
+             ext.prefill_chunks_total);
+    emit_u64("chonkengine_max_active_context_tokens", "gauge",
+             "Maximum context length (prompt + generated tokens) across currently active requests.",
+             "", ext.max_active_context_tokens);
     emit_f64("chonkengine_cache_hit_rate", "gauge", "Prefix cache hit rate.", "", cache_hit_rate);
     emit_u64("chonkengine_scheduler_cancellations_total", "counter",
              "Requests released by scheduler cancellation.", "", s.cancelled_requests);

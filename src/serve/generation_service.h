@@ -79,6 +79,12 @@ ApiError request_error_to_api_error(const chonkengine::RequestError& exception);
 // Preparation ends by synchronously submitting the owning prompt to the Engine FIFO. The returned
 // request keeps its admission reservation until the HTTP response is released and is consumed
 // exactly once by run().
+struct ExtendedRuntimeStats {
+    double gdp_cache_memory_gb              = 0.0;
+    std::uint64_t prefill_chunks_total      = 0;
+    std::uint64_t max_active_context_tokens = 0;
+};
+
 struct PreparedRequest {
     chonkengine::GenerationHandle generation;
     chonkengine::ResolvedSamplingParameters sampling;
@@ -87,6 +93,7 @@ struct PreparedRequest {
     int prompt_tokens    = 0;
     int image_tokens     = 0;
     bool require_tool_call = false;
+    bool parallel_tool_calls = true;
     bool enable_thinking = true;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<chonkengine::ReasoningEffort> reasoning_effort;
@@ -103,6 +110,7 @@ public:
     [[nodiscard]] chonkengine::LoadSummary load_summary() const { return engine_->load_summary(); }
     [[nodiscard]] chonkengine::MemorySummary memory_summary() const { return engine_->memory_summary(); }
     [[nodiscard]] chonkengine::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
+    [[nodiscard]] ExtendedRuntimeStats extended_runtime_stats() const;
     [[nodiscard]] bool is_available() const { return engine_->is_available(); }
     [[nodiscard]] bool has_failed() const { return engine_->has_failed(); }
     void request_stop() { engine_->request_stop(); }

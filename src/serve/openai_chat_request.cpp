@@ -580,10 +580,18 @@ void parse_tools(const Json& body, GenerationRequest& output) {
                 bad_request("function strict must be a boolean", "tools");
             }
             if (function.at("strict").get<bool>()) {
-                bad_request(
-                    "strict=true requires generated function arguments to satisfy the declared "
-                    "JSON Schema, which chonkengine cannot guarantee",
-                    "tools", "strict_tools_not_supported");
+                ResponseFormat tool_schema;
+                tool_schema.type        = ResponseFormatType::JsonSchema;
+                tool_schema.name        = tool.name;
+                tool_schema.schema_json = tool.input_schema_json;
+                tool_schema.strict      = true;
+                try {
+                    chonkengine::text::CompiledSchema::validate_response_format(tool_schema);
+                } catch (const std::invalid_argument& error) {
+                    bad_request(std::string("invalid strict tool schema for '") + tool.name +
+                                    "': " + error.what(),
+                                "tools", "invalid_json_schema");
+                }
             }
         }
         output.tools.push_back(std::move(tool));
@@ -690,19 +698,14 @@ void parse_tool_choice(const Json& body, GenerationRequest& output) {
     }
 }
 
-void parse_parallel_tool_calls(const Json& body, const GenerationRequest& output) {
+bool parse_parallel_tool_calls(const Json& body) {
     if (!body.contains("parallel_tool_calls") || body.at("parallel_tool_calls").is_null()) {
-        return;
+        return true;
     }
     if (!body.at("parallel_tool_calls").is_boolean()) {
         bad_request("parallel_tool_calls must be a boolean", "parallel_tool_calls");
     }
-    if (!body.at("parallel_tool_calls").get<bool>() && output.uses_tools()) {
-        bad_request(
-            "parallel_tool_calls=false requires the model to emit at most one tool call, which "
-            "chonkengine cannot guarantee while tools are enabled",
-            "parallel_tool_calls", "parallel_tool_calls_not_supported");
-    }
+    return body.at("parallel_tool_calls").get<bool>();
 }
 
 void parse_stop(const Json& body, GenerationRequest& output) {
@@ -930,7 +933,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
 
     parse_tools(body, output.generation);
     parse_tool_choice(body, output.generation);
-    parse_parallel_tool_calls(body, output.generation);
+    const bool allow_parallel_tool_calls = parse_parallel_tool_calls(body);
     parse_messages(body, output.generation);
     parse_stop(body, output.generation);
     parse_sampling(body, output.generation);
@@ -949,7 +952,15 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     output.generation.enable_thinking           = template_options.enable_thinking;
     output.generation.preserve_thinking         = template_options.preserve_thinking;
     output.generation.thinking_budget           = template_options.thinking_budget;
-    output.generation.chat_template_kwargs_json = template_options.kwargs_json;
+    if (!allow_parallel_tool_calls && output.generation.uses_tools()) {
+        Json kwargs = template_options.kwargs_json.empty()
+                          ? Json::object()
+                          : Json::parse(template_options.kwargs_json);
+        kwargs["parallel_tool_calls"] = false;
+        output.generation.chat_template_kwargs_json = kwargs.dump();
+    } else {
+        output.generation.chat_template_kwargs_json = template_options.kwargs_json;
+    }
     return output;
 }
 
