@@ -258,7 +258,7 @@ __global__ __launch_bounds__(128, 8) void moe_route_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// 2. Single-CTA GPU expert deduplication for M >= 2 (<= 240 pairs across E=512).
+// 2. Single-CTA GPU expert deduplication for M >= 2 (<= 640 pairs across E=512).
 //    Runs in ~2 us; CUDA-graph capturable (fixed grid for downstream grouped kernels).
 // -----------------------------------------------------------------------------
 __global__ __launch_bounds__(256) void moe_group_decode_kernel(
@@ -279,8 +279,8 @@ __global__ __launch_bounds__(256) void moe_group_decode_kernel(
     __syncthreads();
 
     const std::int32_t* idx_p = pdl_coherent(idx);
-    if (tid < total_pairs) {
-        const int e = idx_p[tid];
+    for (int i = tid; i < total_pairs; i += 256) {
+        const int e = idx_p[i];
         if (e >= 0 && e < kE) atomicAdd(&s_cnt[e], 1u);
     }
     __syncthreads();
@@ -354,11 +354,11 @@ __global__ __launch_bounds__(256) void moe_group_decode_kernel(
     }
     __syncthreads();
 
-    if (tid < total_pairs) {
-        const int e = idx_p[tid];
+    for (int i = tid; i < total_pairs; i += 256) {
+        const int e = idx_p[i];
         if (e >= 0 && e < kE) {
             const std::uint32_t dst = atomicAdd(&s_cur[e], 1u);
-            group_pairs[dst]        = tid;
+            group_pairs[dst]        = i;
         }
     }
 }
@@ -544,7 +544,7 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_m1_kernel(
 
 // -----------------------------------------------------------------------------
 // 3B. SMEM-FP16, Expert-Deduplicated MXFP4 Up (M >= 2).
-//     Each job covers 32 rows, reusing W1 over two tokens at a time.
+//     Each job covers 32 rows, reusing W1 over up to four tokens at a time.
 // -----------------------------------------------------------------------------
 __device__ __forceinline__ void moe_up_grouped_tile(
     int tile, int e, int off, int cnt, const std::int32_t* gp, const __nv_bfloat16* h_p,
@@ -564,11 +564,10 @@ __device__ __forceinline__ void moe_up_grouped_tile(
     const std::uint64_t pol     = l2::policy<l2::Evict::first>();
     const std::uint64_t s2w     = load_w1_s2_warp(w1_scale_s2, e, tile, inter_dim, tid);
 
-    __shared__ uint4 s_x[2][3][4][8];
+    __shared__ uint4 s_x[4][3][4][8];
     __shared__ float s_wmax[3];
-    __shared__ float s_scale[2];
-    __shared__ std::uint32_t s_nib0[8];
-    __shared__ std::uint32_t s_nib1[8];
+    __shared__ float s_scale[4];
+    __shared__ std::uint32_t s_nib[4][8];
     const int k_blocks = inter_dim >> 5;
 
     // Singletons retain the two independent half2 accumulators in the dot helper, and
@@ -602,20 +601,20 @@ __device__ __forceinline__ void moe_up_grouped_tile(
         __half hv = __float2half_rn(0.0f);
         if (sub == 0) {
             hv = __float2half_rn(mx::clamped_relu2_f32(dot, dims::kClampedRelu2Max));
-            act_out[pair * inter_dim + row] = hv;
+            act_out[static_cast<std::int64_t>(pair) * inter_dim + row] = hv;
         }
         if (act_mask != nullptr) {
             const bool nz    = (sub == 0) && ((__half_as_ushort(hv) & 0x7FFFu) != 0u);
             const unsigned b = __ballot_sync(0xffffffffu, nz);
             if ((tid & 31) == 0) {
-                s_nib0[tid >> 5] = ((b >> 0) & 1u) | (((b >> 8) & 1u) << 1)
-                                 | (((b >> 16) & 1u) << 2) | (((b >> 24) & 1u) << 3);
+                s_nib[0][tid >> 5] = ((b >> 0) & 1u) | (((b >> 8) & 1u) << 1)
+                                   | (((b >> 16) & 1u) << 2) | (((b >> 24) & 1u) << 3);
             }
             __syncthreads();
             if (tid == 0) {
                 std::uint32_t m = 0u;
 #pragma unroll
-                for (int w = 0; w < 8; ++w) m |= (s_nib0[w] << (w * 4));
+                for (int w = 0; w < 8; ++w) m |= (s_nib[0][w] << (w * 4));
                 if (w2_live_mask != nullptr) m &= w2_live_mask[static_cast<std::int64_t>(e) * k_blocks + tile];
                 act_mask[static_cast<std::int64_t>(pair) * k_blocks + tile] = m;
             }
@@ -623,107 +622,102 @@ __device__ __forceinline__ void moe_up_grouped_tile(
         return;
     }
 
-    // Collisions retain one half2 chain per token, including an odd final token.
-    for (int t0 = 0; t0 < cnt; t0 += 2) {
-        const int pair0  = gp[off + t0];
-        const bool has1  = (t0 + 1 < cnt);
-        const int pair1  = has1 ? gp[off + t0 + 1] : 0;
-        stage_h_lat_to_fp16_smem(h_p + (pair0 / kTopK) * kLatent,
-                                 s_x[0], s_wmax, &s_scale[0], tid);
-        if (has1) {
-            stage_h_lat_to_fp16_smem(h_p + (pair1 / kTopK) * kLatent,
-                                     s_x[1], s_wmax, &s_scale[1], tid);
+    // Collisions reuse each W1 load across up to 4 tokens per pass (halving W1 reads at T=16..64).
+    for (int t0 = 0; t0 < cnt; t0 += 4) {
+        const int n = (cnt - t0 >= 4) ? 4 : (cnt - t0);
+        int pairs[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            pairs[t] = (t < n) ? gp[off + t0 + t] : 0;
+            if (t < n) {
+                stage_h_lat_to_fp16_smem(h_p + (pairs[t] / kTopK) * kLatent,
+                                         s_x[t], s_wmax, &s_scale[t], tid);
+            }
         }
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (row < inter_dim) {
-            float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll 1
             for (int p = 0; p < 3; ++p) {
                 const int kb             = block + p * 8;
                 const uint4 w_raw        = ld_stream_u4(w1 + kb * 16, pol);
-                const float sc           = mx::ue8m0_to_f32(static_cast<std::uint8_t>(decode_w1_s2_byte(s2w, s_row, p * 8 + sub)));
+                const float sc           = mx::ue8m0_to_f32(
+                    static_cast<std::uint8_t>(decode_w1_s2_byte(s2w, s_row, p * 8 + sub)));
                 const std::uint32_t w[4] = {w_raw.x, w_raw.y, w_raw.z, w_raw.w};
-                __half2 bh0              = __float2half2_rn(0.0f);
-                __half2 bh1              = __float2half2_rn(0.0f);
+                __half2 bh[4];
+#pragma unroll
+                for (int t = 0; t < 4; ++t) bh[t] = __float2half2_rn(0.0f);
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     std::uint32_t f16x2[4];
                     mx::f16x2_from_e2m1x8(w[g], f16x2);
                     const __half2* w2 = reinterpret_cast<const __half2*>(f16x2);
-                    const uint4 xv0   = s_x[0][p][g][x_smem_sub(sub, g)];
-                    const __half2* x0 = reinterpret_cast<const __half2*>(&xv0);
-                    bh0               = __hfma2(x0[0], w2[0], bh0);
-                    bh0               = __hfma2(x0[1], w2[1], bh0);
-                    bh0               = __hfma2(x0[2], w2[2], bh0);
-                    bh0               = __hfma2(x0[3], w2[3], bh0);
-                    if (has1) {
-                        const uint4 xv1   = s_x[1][p][g][x_smem_sub(sub, g)];
-                        const __half2* x1 = reinterpret_cast<const __half2*>(&xv1);
-                        bh1               = __hfma2(x1[0], w2[0], bh1);
-                        bh1               = __hfma2(x1[1], w2[1], bh1);
-                        bh1               = __hfma2(x1[2], w2[2], bh1);
-                        bh1               = __hfma2(x1[3], w2[3], bh1);
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        if (t < n) {
+                            const uint4 xvt   = s_x[t][p][g][x_smem_sub(sub, g)];
+                            const __half2* xt = reinterpret_cast<const __half2*>(&xvt);
+                            bh[t]             = __hfma2(xt[0], w2[0], bh[t]);
+                            bh[t]             = __hfma2(xt[1], w2[1], bh[t]);
+                            bh[t]             = __hfma2(xt[2], w2[2], bh[t]);
+                            bh[t]             = __hfma2(xt[3], w2[3], bh[t]);
+                        }
                     }
                 }
-                const float2 sf0 = __half22float2(bh0);
-                acc0             = fmaf(sf0.x + sf0.y, sc, acc0);
-                if (has1) {
-                    const float2 sf1 = __half22float2(bh1);
-                    acc1             = fmaf(sf1.x + sf1.y, sc, acc1);
-                }
-            }
-            acc0 *= s_scale[0];
-            acc0 += __shfl_xor_sync(0xffffffffu, acc0, 4);
-            acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
-            acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1);
-            __half hv0 = __float2half_rn(0.0f);
-            __half hv1 = __float2half_rn(0.0f);
-            if (sub == 0) {
-                hv0 = __float2half_rn(mx::clamped_relu2_f32(acc0, dims::kClampedRelu2Max));
-                act_out[pair0 * inter_dim + row] = hv0;
-            }
-            if (has1) {
-                acc1 *= s_scale[1];
-                acc1 += __shfl_xor_sync(0xffffffffu, acc1, 4);
-                acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
-                acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1);
-                if (sub == 0) {
-                    hv1 = __float2half_rn(mx::clamped_relu2_f32(acc1, dims::kClampedRelu2Max));
-                    act_out[pair1 * inter_dim + row] = hv1;
-                }
-            }
-            if (act_mask != nullptr) {
-                const bool nz0    = (sub == 0) && ((__half_as_ushort(hv0) & 0x7FFFu) != 0u);
-                const unsigned b0 = __ballot_sync(0xffffffffu, nz0);
-                if ((tid & 31) == 0) {
-                    s_nib0[tid >> 5] = ((b0 >> 0) & 1u) | (((b0 >> 8) & 1u) << 1)
-                                     | (((b0 >> 16) & 1u) << 2) | (((b0 >> 24) & 1u) << 3);
-                }
-                if (has1) {
-                    const bool nz1    = (sub == 0) && ((__half_as_ushort(hv1) & 0x7FFFu) != 0u);
-                    const unsigned b1 = __ballot_sync(0xffffffffu, nz1);
-                    if ((tid & 31) == 0) {
-                        s_nib1[tid >> 5] = ((b1 >> 0) & 1u) | (((b1 >> 8) & 1u) << 1)
-                                         | (((b1 >> 16) & 1u) << 2) | (((b1 >> 24) & 1u) << 3);
-                    }
-                }
-                __syncthreads();
-                if (tid == 0) {
-                    const std::uint32_t live = (w2_live_mask != nullptr)
-                        ? w2_live_mask[static_cast<std::int64_t>(e) * k_blocks + tile] : 0xFFFFFFFFu;
-                    std::uint32_t m0 = 0u;
 #pragma unroll
-                    for (int w = 0; w < 8; ++w) m0 |= (s_nib0[w] << (w * 4));
-                    act_mask[static_cast<std::int64_t>(pair0) * k_blocks + tile] = m0 & live;
-                    if (has1) {
-                        std::uint32_t m1 = 0u;
-#pragma unroll
-                        for (int w = 0; w < 8; ++w) m1 |= (s_nib1[w] << (w * 4));
-                        act_mask[static_cast<std::int64_t>(pair1) * k_blocks + tile] = m1 & live;
+                for (int t = 0; t < 4; ++t) {
+                    if (t < n) {
+                        const float2 sft = __half22float2(bh[t]);
+                        acc[t]           = fmaf(sft.x + sft.y, sc, acc[t]);
                     }
                 }
             }
         }
-        if (t0 + 2 < cnt) __syncthreads();
+
+        __half hv[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            hv[t] = __float2half_rn(0.0f);
+            if (t < n) {
+                acc[t] *= s_scale[t];
+                acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 4);
+                acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 2);
+                acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 1);
+                if (sub == 0 && row < inter_dim) {
+                    hv[t] = __float2half_rn(mx::clamped_relu2_f32(acc[t], dims::kClampedRelu2Max));
+                    act_out[static_cast<std::int64_t>(pairs[t]) * inter_dim + row] = hv[t];
+                }
+            }
+        }
+
+        if (act_mask != nullptr) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < n) {
+                    const bool nz    = (sub == 0) && ((__half_as_ushort(hv[t]) & 0x7FFFu) != 0u);
+                    const unsigned b = __ballot_sync(0xffffffffu, nz);
+                    if ((tid & 31) == 0) {
+                        s_nib[t][tid >> 5] = ((b >> 0) & 1u) | (((b >> 8) & 1u) << 1)
+                                           | (((b >> 16) & 1u) << 2) | (((b >> 24) & 1u) << 3);
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const std::uint32_t live = (w2_live_mask != nullptr)
+                    ? w2_live_mask[static_cast<std::int64_t>(e) * k_blocks + tile] : 0xFFFFFFFFu;
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < n) {
+                        std::uint32_t m = 0u;
+#pragma unroll
+                        for (int w = 0; w < 8; ++w) m |= (s_nib[t][w] << (w * 4));
+                        act_mask[static_cast<std::int64_t>(pairs[t]) * k_blocks + tile] = m & live;
+                    }
+                }
+            }
+        }
+        if (t0 + 4 < cnt) __syncthreads();
     }
 }
 
@@ -1788,7 +1782,7 @@ void moe_up_decode(const __nv_bfloat16* h_lat, std::int32_t M, const std::int32_
     const std::uint32_t* live_mask = experts.has_sparse_w2() ? experts.w2_live_mask : nullptr;
     if (M >= 2 && ws != nullptr && ws->unique_e != nullptr) {
         const dim3 grid(static_cast<unsigned int>(div_up(experts.inter_dim, 32)),
-                        static_cast<unsigned int>(M * kTopK));
+                        static_cast<unsigned int>(M * kTopK < kE ? M * kTopK : kE));
         CUDA_CHECK(pdl_launch(moe_up_decode_grouped_kernel, grid, dim3(256), 0, stream, h_lat,
                               ws->unique_e, ws->group_off, ws->group_cnt, ws->group_pairs,
                               ws->num_unique, experts.w1, experts.w1_scale, experts.w1_scale_s2,
@@ -1860,7 +1854,7 @@ void moe_down_combine_decode(const __half* act, std::int32_t M, const std::int32
     }
     if (M >= 2 && ws != nullptr && ws->down_tmp != nullptr) {
         const dim3 grid(static_cast<unsigned int>(kLatent / 8),
-                        static_cast<unsigned int>(M * kTopK));
+                        static_cast<unsigned int>(M * kTopK < kE ? M * kTopK : kE));
         CUDA_CHECK(pdl_launch(moe_down_decode_grouped_kernel, grid, dim3(256), 0, stream, act,
                               ws->unique_e, ws->group_off, ws->group_cnt, ws->group_pairs,
                               ws->num_unique, experts.w2, experts.w2_scale, experts.inter_dim,

@@ -219,6 +219,8 @@ __global__ __launch_bounds__(256) void quantize_q6_kernel(const __nv_bfloat16* _
     const float row_scale = row_scale_e4m3(row_ptr, dst.k, 31.0f);
     if (tid == 0) const_cast<float*>(dst.row_scales)[row] = row_scale;
 
+    const unsigned sub_mask = 0xFu << (tid & 28);
+
     for (std::int32_t blk = tid >> 2; blk < k_blocks; blk += 64) {
         const uint4 raw             = *reinterpret_cast<const uint4*>(row_ptr + blk * 32 + sub * 8);
         const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
@@ -231,39 +233,43 @@ __global__ __launch_bounds__(256) void quantize_q6_kernel(const __nv_bfloat16* _
             vals[2 * i + 1] = f.y / row_scale;
             bmax            = fmaxf(bmax, fmaxf(fabsf(vals[2 * i]), fabsf(vals[2 * i + 1])));
         }
-        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
-        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 2));
+        bmax = fmaxf(bmax, __shfl_xor_sync(sub_mask, bmax, 1));
+        bmax = fmaxf(bmax, __shfl_xor_sync(sub_mask, bmax, 2));
 
-        // E4M3 has only 3 mantissa bits, so the nearest scale can clip the block maximum by 6%.
-        // Try its neighbours too and keep the one with the least squared error.
-        const int nearest = static_cast<int>(static_cast<std::uint8_t>(
-            __nv_cvt_float_to_fp8(bmax * (1.0f / 31.0f), __NV_SATFINITE, __NV_E4M3)));
-        int best_s8       = 0;
-        float best_err    = INFINITY;
-        std::uint32_t lo = 0u, hi = 0u;
+        // MSE-optimal per-block-32 E4M3 scale search across [nearest - 5, nearest + 4]:
+        // strictly covers the full shrink range {1.00, 0.96, 0.92, 0.88, 0.84, 0.80, 0.76}
+        // (max E4M3 drop <= 4 codes) plus upward grid-alignment neighbours (+1..+4), picking
+        // the exact minimum L2 error per 32-element block with zero duplicate evaluations.
+        int best_s8      = 0;
+        std::uint32_t lo = 0u, hi = 0xAAAAu;
+        if (bmax > 0.0f) {
+            const int nearest = static_cast<int>(static_cast<std::uint8_t>(
+                __nv_cvt_float_to_fp8(bmax * (1.0f / 31.0f), __NV_SATFINITE, __NV_E4M3)));
+            float best_err = INFINITY;
 #pragma unroll
-        for (int d = -2; d <= 2; ++d) {
-            const int s8 = min(max(nearest + d, 1), 0x7E);  // 0x7E = 448, the largest finite code
-            const std::uint32_t f2 = mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(s8));
-            const float scale      = __half22float2(*reinterpret_cast<const __half2*>(&f2)).x;
-            float err              = 0.0f;
-            std::uint32_t lo_d = 0u, hi_d = 0u;
+            for (int d = -5; d <= 4; ++d) {
+                const int s8 = min(max(nearest + d, 1), 0x7E);  // 0x7E = 448, largest finite E4M3
+                const std::uint32_t f2 = mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(s8));
+                const float scale      = __half22float2(*reinterpret_cast<const __half2*>(&f2)).x;
+                float err              = 0.0f;
+                std::uint32_t lo_d = 0u, hi_d = 0u;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float code = fmaxf(-31.0f, fminf(31.0f, nearbyintf(vals[i] / scale)));
-                const float e    = fmaf(-code, scale, vals[i]);
-                err              = fmaf(e, e, err);
-                const auto u     = static_cast<std::uint32_t>(static_cast<int>(code) + 32);
-                lo_d |= (u & 0xFu) << (i * 4);
-                hi_d |= (u >> 4) << (i * 2);
-            }
-            err += __shfl_xor_sync(0xffffffffu, err, 1);
-            err += __shfl_xor_sync(0xffffffffu, err, 2);
-            if (err < best_err) {
-                best_err = err;
-                best_s8  = s8;
-                lo       = lo_d;
-                hi       = hi_d;
+                for (int i = 0; i < 8; ++i) {
+                    const float code = fmaxf(-31.0f, fminf(31.0f, nearbyintf(vals[i] / scale)));
+                    const float e    = fmaf(-code, scale, vals[i]);
+                    err              = fmaf(e, e, err);
+                    const auto u     = static_cast<std::uint32_t>(static_cast<int>(code) + 32);
+                    lo_d |= (u & 0xFu) << (i * 4);
+                    hi_d |= (u >> 4) << (i * 2);
+                }
+                err += __shfl_xor_sync(sub_mask, err, 1);
+                err += __shfl_xor_sync(sub_mask, err, 2);
+                if (err < best_err) {
+                    best_err = err;
+                    best_s8  = s8;
+                    lo       = lo_d;
+                    hi       = hi_d;
+                }
             }
         }
         reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>(
