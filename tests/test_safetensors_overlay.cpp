@@ -228,8 +228,8 @@ int main() {
     {
         const std::filesystem::path trunk_ov_path = tmp_dir / "bad_trunk_overlay.safetensors";
         write_safetensors(trunk_ov_path, {
-            make_f32("mtp_norm_e.weight", {8}, ov_a_norm_e),
-            make_bf16("lm_head.weight", {4, 8}, ov_a_mtp_lin),
+            {"mtp_norm_e.weight", "F32", {8}, to_bytes(ov_a_norm_e)},
+            {"lm_head.weight", "BF16", {4, 8}, to_bytes(ov_a_mtp_lin)},
         });
         static constexpr std::array<std::string_view, 2> kMtpPrefixes{"mtp_", "eagle3_"};
 
