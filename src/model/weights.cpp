@@ -128,9 +128,28 @@ struct Bump {
         return w;
     }
 
+    void alloc_bf16_hot(k::Bf16Weight& w, std::int32_t n, std::int32_t col, bool lbf12) {
+        w.n = n;
+        w.k = col;
+        if (lbf12 && (col & 31) == 0) {
+            w.lbf12_sm    = alloc<std::uint8_t>(static_cast<std::size_t>(n) * col);
+            w.lbf12_ec    = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (col >> 1));
+            w.lbf12_ebase = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (col >> 5));
+        } else {
+            w.data = alloc<__nv_bfloat16>(static_cast<std::size_t>(n) * col);
+        }
+    }
+
+    void alloc_bf16_cold_raw(k::Bf16Weight& w, std::int32_t n, std::int32_t col, bool lbf12) {
+        if (lbf12 && (col & 31) == 0) {
+            w.data = alloc<__nv_bfloat16>(static_cast<std::size_t>(n) * col);
+        }
+    }
+
     DenseWeight alloc_dense(std::int32_t n, std::int32_t col, bool as_mxfp8,
                             WeightFormat lowbit = WeightFormat::Fp8,
-                            std::int32_t lowbit_max_t = kDraftLowbitMaxT) {
+                            std::int32_t lowbit_max_t = kDraftLowbitMaxT,
+                            bool split_q6 = false) {
         DenseWeight w;
         w.n = n;
         w.k = col;
@@ -143,8 +162,12 @@ struct Bump {
             w.bf16 = alloc_bf16(n, col);
         }
         if (as_mxfp8 && lowbit != WeightFormat::Fp8) {
-            if (lowbit == WeightFormat::Q6) w.q6 = alloc_q6(n, col);
-            else w.nvfp4 = alloc_nvfp4(n, col);
+            if (lowbit == WeightFormat::Q6) {
+                if (split_q6) w.q6_split = alloc_q6_split(n, col);
+                else w.q6 = alloc_q6(n, col);
+            } else {
+                w.nvfp4 = alloc_nvfp4(n, col);
+            }
             w.lowbit_max_t = lowbit_max_t;
         }
         return w;
@@ -154,6 +177,19 @@ struct Bump {
         k::Q6Weight w{};
         w.lo4        = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 1));
         w.hi2        = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 2));
+        w.scales     = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 5));
+        w.row_scales = alloc<float>(static_cast<std::size_t>(n));
+        w.n          = n;
+        w.k          = k;
+        return w;
+    }
+
+    k::Q6SplitWeight alloc_q6_split(std::int32_t n, std::int32_t k) {
+        k::Q6SplitWeight w{};
+        w.hi3_lo2    = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 2));
+        w.hi3_b2     = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 3));
+        w.lo3_lo2    = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 2));
+        w.lo3_b2     = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 3));
         w.scales     = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 5));
         w.row_scales = alloc<float>(static_cast<std::size_t>(n));
         w.n          = n;
@@ -272,6 +308,10 @@ void upload_dense_mat(const std::uint16_t* host_bf16, const float* host_qscale,
     }
     if (dst.is_q6()) {
         k::quantize_bf16_to_q6(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), dst.q6, stream);
+    }
+    if (dst.is_q6_split()) {
+        k::quantize_bf16_to_q6_split(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p),
+                                     dst.q6_split, stream);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
@@ -560,6 +600,7 @@ WeightSwitches WeightSwitches::from_env() {
             .trunk_dense      = format("CHONKENGINE_TRUNK_DENSE", "fp8"),
             .trunk_dsa        = format("CHONKENGINE_TRUNK_DSA", "fp8"),
             .trunk_head       = format("CHONKENGINE_TRUNK_HEAD", "q6", false),
+            .screened_head    = on("CHONKENGINE_SCREENED_HEAD"),
             .trunk_lowbit_max_t = max_t};
 }
 
@@ -577,7 +618,8 @@ std::string WeightSwitches::describe() const {
            item(" W2_SCALE_S2", w2_scale_s2) + format(" TRUNK_GDP_QKV", trunk_gdp_qkv) +
            format(" TRUNK_GDP_WO", trunk_gdp_wo) + format(" TRUNK_SHARED", trunk_shared) +
            format(" TRUNK_DENSE", trunk_dense) + format(" TRUNK_DSA", trunk_dsa) +
-           format(" TRUNK_HEAD", trunk_head) + item(" TRUNK_LOWBIT_MAX_T", trunk_lowbit_max_t);
+           format(" TRUNK_HEAD", trunk_head) + item(" SCREENED_HEAD", screened_head) +
+           item(" TRUNK_LOWBIT_MAX_T", trunk_lowbit_max_t);
 }
 
 ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stream,
@@ -607,26 +649,27 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         return (has_mtp && rows > 0 && rows < kVocab / tp) ? rows : kVocab / tp;
     }();
 
+    const bool use_screened_head =
+        use_mxfp8_head && sw.trunk_head == WeightFormat::Q6 && sw.screened_head != 0;
+
     ModelWeights w;
-    w.tp_size_ = tp;
-    w.tp_rank_ = r;
+    w.tp_size_       = tp;
+    w.tp_rank_       = r;
+    w.screened_head_ = use_screened_head;
 
     // Two-pass layout over dense_ and experts_ DeviceBuffers.
+    // Phase 1 groups all compact per-step-hot weights contiguously at the front of dense_
+    // for cache locality with zero extra VRAM.
     auto layout = [&](Bump& bd, Bump& be) {
-        const auto trunk = [&](std::int32_t n, std::int32_t k, bool mxfp8, WeightFormat f) {
-            return bd.alloc_dense(n, k, mxfp8, f, sw.trunk_lowbit_max_t);
+        const auto trunk = [&](std::int32_t n, std::int32_t k, bool mxfp8, WeightFormat f,
+                               bool split_q6 = false) {
+            return bd.alloc_dense(n, k, mxfp8, f, sw.trunk_lowbit_max_t, split_q6);
         };
+
+        // ---- Phase 1: Contiguous hot small weights for persisting L2 pinning (~17.7 MiB @ TP=2) ----
+        // Priority 1: All norms, WideResConn logits, GDP conv/gating, router biases (~6.1 MiB).
         w.readout_logit_ = bd.alloc_f32(kStreams);
         w.final_norm_    = bd.alloc_f32(kHidden);
-        w.lm_head_       = trunk(kVocab / tp, kHidden, use_mxfp8_head, sw.trunk_head);
-        w.mtp_vocab_local_ = mtp_vocab_local;
-        if (mtp_vocab_local < kVocab / tp) {
-            w.mtp_lm_head_ = bd.alloc_dense(mtp_vocab_local, kHidden, use_mxfp8_head, draft_format);
-        } else if (has_mtp && draft_format == WeightFormat::Nvfp4) {
-            w.mtp_lm_head_.nvfp4        = bd.alloc_nvfp4(kVocab / tp, kHidden);
-            w.mtp_lm_head_.lowbit_max_t = kDraftLowbitMaxT;
-        }
-
         for (int b = 0; b < kLayers; ++b) {
             BlockWeights& L = w.layers_[static_cast<std::size_t>(b)];
             L.spec          = kBlockSpecs[static_cast<std::size_t>(b)];
@@ -637,20 +680,13 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             L.attn_norm                 = bd.alloc_f32(kHidden);
 
             if (!L.spec.is_dsa) {
-                L.gdp.wqkv_gate    = trunk(kGdpQkvGateRows / tp, kHidden, use_mxfp8_gdp, sw.trunk_gdp_qkv);
-                L.gdp.w_decay_beta = bd.alloc_bf16(kGdpDecayBetaRows / tp, kHidden, use_lbf12);
-                L.gdp.conv         = bd.alloc_f32((kGdpConvChannels / tp) * kGdpConvWidth);
-                L.gdp.A_log        = bd.alloc_f32(kGdpValueHeads / tp);
-                L.gdp.dt_bias      = bd.alloc_f32(kGdpValueHeads / tp);
-                L.gdp.o_norm       = bd.alloc_f32(kGdpOutDim / tp);
-                L.gdp.wo           = trunk(kHidden, kGdpOutDim / tp, use_mxfp8_gdp, sw.trunk_gdp_wo);
+                L.gdp.conv    = bd.alloc_f32((kGdpConvChannels / tp) * kGdpConvWidth);
+                L.gdp.A_log   = bd.alloc_f32(kGdpValueHeads / tp);
+                L.gdp.dt_bias = bd.alloc_f32(kGdpValueHeads / tp);
+                L.gdp.o_norm  = bd.alloc_f32(kGdpOutDim / tp);
             } else {
-                L.dsa.qkv          = trunk(kDsaAttnOut / tp + 2 * kDsaKvDim, kHidden, use_mxfp8_scaled, sw.trunk_dsa);
-                L.dsa.wo           = trunk(kHidden, kDsaAttnOut / tp, use_mxfp8_scaled, sw.trunk_dsa);
                 L.dsa.idx_q_norm_w = bd.alloc_f32(kHidden);
                 L.dsa.idx_q_norm_b = bd.alloc_f32(kHidden);
-                L.dsa.idx_wq_b     = trunk(kIndexerQRows, kHidden, use_mxfp8_scaled, sw.trunk_dsa);
-                L.dsa.idx_kw       = bd.alloc_bf16(kIndexerKwRows, kHidden, use_lbf12);
                 L.dsa.idx_k_norm_w = bd.alloc_f32(kIndexerHeadDim);
                 L.dsa.idx_k_norm_b = bd.alloc_f32(kIndexerHeadDim);
             }
@@ -660,51 +696,97 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 L.ffn_conn.write_logit     = bd.alloc_f32(kStreams);
                 L.ffn_conn.retention_logit = bd.alloc_f32(kStreams);
                 L.ffn_norm                 = bd.alloc_f32(kHidden);
+                if (L.spec.ffn_kind == FfnKind::Moe) {
+                    L.moe.shortcut_read_logit = bd.alloc_f32(kStreams);
+                    L.moe.shortcut_norm       = bd.alloc_f32(kHidden);
+                    L.moe.router_biases       = bd.alloc_f32(kExperts);
+                    L.moe.latent_norm         = bd.alloc_f32(kExpertLatent);
+                }
+            }
+        }
+        if (has_mtp) {
+            w.mtp_.loaded            = true;
+            w.mtp_.norm_e            = bd.alloc_f32(kHidden);
+            w.mtp_.norm_h            = bd.alloc_f32(kHidden);
+            w.mtp_.attn_norm         = bd.alloc_f32(kHidden);
+            w.mtp_.dsa.idx_q_norm_w  = bd.alloc_f32(kHidden);
+            w.mtp_.dsa.idx_q_norm_b  = bd.alloc_f32(kHidden);
+            w.mtp_.dsa.idx_k_norm_w  = bd.alloc_f32(kIndexerHeadDim);
+            w.mtp_.dsa.idx_k_norm_b  = bd.alloc_f32(kIndexerHeadDim);
+            w.mtp_.ffn_norm          = bd.alloc_f32(kHidden);
+            w.mtp_.moe.shortcut_norm = bd.alloc_f32(kHidden);
+            w.mtp_.moe.router_biases = bd.alloc_f32(kExperts);
+            w.mtp_.moe.latent_norm   = bd.alloc_f32(kExpertLatent);
+            w.mtp_.final_norm        = bd.alloc_f32(kHidden);
+        }
+
+        // Priority 2: Compact decode-hot small projections (32x GDP w_decay_beta, 8x DSA idx_kw)
+        // placed right after norms for contiguous cache locality at the front of the dense arena.
+        for (int b = 0; b < kLayers; ++b) {
+            BlockWeights& L = w.layers_[static_cast<std::size_t>(b)];
+            if (!L.spec.is_dsa) {
+                bd.alloc_bf16_hot(L.gdp.w_decay_beta, kGdpDecayBetaRows / tp, kHidden, use_lbf12);
+            }
+        }
+        for (int b = 0; b < kLayers; ++b) {
+            BlockWeights& L = w.layers_[static_cast<std::size_t>(b)];
+            if (L.spec.is_dsa) {
+                bd.alloc_bf16_hot(L.dsa.idx_kw, kIndexerKwRows, kHidden, use_lbf12);
+            }
+        }
+
+        // ---- Phase 2: Streaming large dense weights & cold raw fallback slices ----
+        w.lm_head_ = trunk(kVocab / tp, kHidden, use_mxfp8_head, sw.trunk_head, use_screened_head);
+        w.mtp_vocab_local_ = mtp_vocab_local;
+        if (mtp_vocab_local < kVocab / tp) {
+            w.mtp_lm_head_ = bd.alloc_dense(mtp_vocab_local, kHidden, use_mxfp8_head, draft_format);
+        } else if (has_mtp && draft_format == WeightFormat::Nvfp4) {
+            w.mtp_lm_head_.nvfp4        = bd.alloc_nvfp4(kVocab / tp, kHidden);
+            w.mtp_lm_head_.lowbit_max_t = kDraftLowbitMaxT;
+        }
+
+        for (int b = 0; b < kLayers; ++b) {
+            BlockWeights& L = w.layers_[static_cast<std::size_t>(b)];
+            if (!L.spec.is_dsa) {
+                L.gdp.wqkv_gate = trunk(kGdpQkvGateRows / tp, kHidden, use_mxfp8_gdp, sw.trunk_gdp_qkv);
+                bd.alloc_bf16_cold_raw(L.gdp.w_decay_beta, kGdpDecayBetaRows / tp, kHidden, use_lbf12);
+                L.gdp.wo        = trunk(kHidden, kGdpOutDim / tp, use_mxfp8_gdp, sw.trunk_gdp_wo);
+            } else {
+                L.dsa.qkv      = trunk(kDsaAttnOut / tp + 2 * kDsaKvDim, kHidden, use_mxfp8_scaled, sw.trunk_dsa);
+                L.dsa.wo       = trunk(kHidden, kDsaAttnOut / tp, use_mxfp8_scaled, sw.trunk_dsa);
+                L.dsa.idx_wq_b = trunk(kIndexerQRows, kHidden, use_mxfp8_scaled, sw.trunk_dsa);
+                bd.alloc_bf16_cold_raw(L.dsa.idx_kw, kIndexerKwRows, kHidden, use_lbf12);
+            }
+
+            if (L.spec.ffn_kind != FfnKind::None) {
                 if (L.spec.ffn_kind == FfnKind::Dense) {
                     L.dense_ffn.w1 = trunk(kDenseFfnInter / tp, kHidden, use_mxfp8_scaled, sw.trunk_dense);
                     L.dense_ffn.w2 = trunk(kHidden, kDenseFfnInter / tp, use_mxfp8_scaled, sw.trunk_dense);
                 } else {
-                    L.moe.shortcut_read_logit = bd.alloc_f32(kStreams);
-                    L.moe.shortcut_norm       = bd.alloc_f32(kHidden);
-                    L.moe.gate                = bd.alloc_bf16(kExperts, kHidden, use_lbf12);
-                    L.moe.router_biases       = bd.alloc_f32(kExperts);
-                    L.moe.down_proj           = bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
-                    L.moe.latent_norm         = bd.alloc_f32(kExpertLatent);
-                    L.moe.up_proj             = bd.alloc_bf16(kHidden, kExpertLatent / tp, use_lbf12);
-                    L.moe.shared_w1           = trunk(kSharedInter / tp, kHidden, use_mxfp8_scaled, sw.trunk_shared);
-                    L.moe.shared_w2           = trunk(kHidden, kSharedInter / tp, use_mxfp8_scaled, sw.trunk_shared);
-                    L.moe.experts             = be.alloc_experts(kExpertInter / tp, use_sparse_w2,
-                                                                  use_w1_scale_s2, use_w2_scale_s2);
+                    L.moe.gate      = bd.alloc_bf16(kExperts, kHidden, use_lbf12);
+                    L.moe.down_proj = bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
+                    L.moe.up_proj   = bd.alloc_bf16(kHidden, kExpertLatent / tp, use_lbf12);
+                    L.moe.shared_w1 = trunk(kSharedInter / tp, kHidden, use_mxfp8_scaled, sw.trunk_shared);
+                    L.moe.shared_w2 = trunk(kHidden, kSharedInter / tp, use_mxfp8_scaled, sw.trunk_shared);
+                    L.moe.experts   = be.alloc_experts(kExpertInter / tp, use_sparse_w2,
+                                                       use_w1_scale_s2, use_w2_scale_s2);
                 }
             }
         }
 
         if (has_mtp) {
-            w.mtp_.loaded         = true;
-            w.mtp_.norm_e         = bd.alloc_f32(kHidden);
-            w.mtp_.norm_h         = bd.alloc_f32(kHidden);
-            w.mtp_.mtp_linear     = bd.alloc_dense(kHidden, (2 * kHidden) / tp, use_mxfp8_scaled, mtp_format);
-            w.mtp_.attn_norm      = bd.alloc_f32(kHidden);
-            w.mtp_.dsa.qkv        = bd.alloc_dense(kDsaAttnOut / tp + 2 * kDsaKvDim, kHidden, use_mxfp8_scaled, mtp_format);
-            w.mtp_.dsa.wo         = bd.alloc_dense(kHidden, kDsaAttnOut / tp, use_mxfp8_scaled, mtp_format);
-            w.mtp_.dsa.idx_q_norm_w = bd.alloc_f32(kHidden);
-            w.mtp_.dsa.idx_q_norm_b = bd.alloc_f32(kHidden);
-            w.mtp_.dsa.idx_wq_b   = bd.alloc_dense(kIndexerQRows, kHidden, use_mxfp8_scaled, mtp_format);
-            w.mtp_.dsa.idx_kw     = bd.alloc_bf16(kIndexerKwRows, kHidden, use_lbf12);
-            w.mtp_.dsa.idx_k_norm_w = bd.alloc_f32(kIndexerHeadDim);
-            w.mtp_.dsa.idx_k_norm_b = bd.alloc_f32(kIndexerHeadDim);
-            w.mtp_.ffn_norm       = bd.alloc_f32(kHidden);
-            w.mtp_.moe.shortcut_norm = bd.alloc_f32(kHidden);
-            w.mtp_.moe.gate       = bd.alloc_bf16(kExperts, kHidden, use_lbf12);
-            w.mtp_.moe.router_biases = bd.alloc_f32(kExperts);
-            w.mtp_.moe.down_proj  = bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
-            w.mtp_.moe.latent_norm = bd.alloc_f32(kExpertLatent);
-            w.mtp_.moe.up_proj    = bd.alloc_bf16(kHidden, kExpertLatent / tp, use_lbf12);
-            w.mtp_.moe.shared_w1  = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled, mtp_format);
-            w.mtp_.moe.shared_w2  = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled, mtp_format);
-            w.mtp_.moe.experts    = be.alloc_experts(kExpertInter / tp, use_sparse_w2,
-                                                     use_w1_scale_s2, use_w2_scale_s2);
-            w.mtp_.final_norm     = bd.alloc_f32(kHidden);
+            w.mtp_.mtp_linear   = bd.alloc_dense(kHidden, (2 * kHidden) / tp, use_mxfp8_scaled, mtp_format);
+            w.mtp_.dsa.qkv      = bd.alloc_dense(kDsaAttnOut / tp + 2 * kDsaKvDim, kHidden, use_mxfp8_scaled, mtp_format);
+            w.mtp_.dsa.wo       = bd.alloc_dense(kHidden, kDsaAttnOut / tp, use_mxfp8_scaled, mtp_format);
+            w.mtp_.dsa.idx_wq_b = bd.alloc_dense(kIndexerQRows, kHidden, use_mxfp8_scaled, mtp_format);
+            w.mtp_.dsa.idx_kw   = bd.alloc_bf16(kIndexerKwRows, kHidden, use_lbf12);
+            w.mtp_.moe.gate     = bd.alloc_bf16(kExperts, kHidden, use_lbf12);
+            w.mtp_.moe.down_proj = bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
+            w.mtp_.moe.up_proj  = bd.alloc_bf16(kHidden, kExpertLatent / tp, use_lbf12);
+            w.mtp_.moe.shared_w1 = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled, mtp_format);
+            w.mtp_.moe.shared_w2 = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled, mtp_format);
+            w.mtp_.moe.experts  = be.alloc_experts(kExpertInter / tp, use_sparse_w2,
+                                                   use_w1_scale_s2, use_w2_scale_s2);
         }
     };
 

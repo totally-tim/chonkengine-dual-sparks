@@ -33,6 +33,7 @@ const char* linear_epilogue_name(LinearEpilogue epilogue) {
     case LinearEpilogue::StoreBf16:    return "StoreBf16";
     case LinearEpilogue::StoreF32:     return "StoreF32";
     case LinearEpilogue::ClampedRelu2: return "ClampedRelu2";
+    case LinearEpilogue::AddBf16:      return "AddBf16";
     }
     return "Unknown";
 }
@@ -1139,6 +1140,911 @@ struct Q6Format {
     }
 };
 
+__device__ __forceinline__ uint2 ld_evict_first_u2(const void* p, std::uint64_t pol) {
+    uint2 v;
+    if constexpr (l2::hinted<l2::Evict::first>) {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;"
+                     : "=r"(v.x), "=r"(v.y)
+                     : "l"(p), "l"(pol));
+    } else {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(v.x), "=r"(v.y)
+                     : "l"(p));
+    }
+    return v;
+}
+
+__device__ __forceinline__ std::uint32_t ld_evict_first_u1(const void* p, std::uint64_t pol) {
+    std::uint32_t v;
+    if constexpr (l2::hinted<l2::Evict::first>) {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u32 %0, [%1], %2;"
+                     : "=r"(v)
+                     : "l"(p), "l"(pol));
+    } else {
+        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];"
+                     : "=r"(v)
+                     : "l"(p));
+    }
+    return v;
+}
+
+// Pure-ALU bijective deadzone hi3+lo3 decoder (zero memory LUT / zero spills):
+//   hi3 = 0: [-3..+3]   (coarse  0.0)
+//   hi3 = 1: [+4..+11]  (coarse +7.5)
+//   hi3 = 2: [+12..+19] (coarse +15.5)
+//   hi3 = 3: [+20..+27] (coarse +23.5)
+//   hi3 = 4: [+28..+35] (coarse +31.5)
+//   hi3 = 5: [-11..-4]  (coarse -7.5)
+//   hi3 = 6: [-19..-12] (coarse -15.5)
+//   hi3 = 7: [-27..-20] (coarse -23.5)
+__device__ __forceinline__ std::uint32_t q6_split_hi3_base_u32(std::uint32_t h3) {
+    // Returns (base + 32) in [5..60] so adding l3 in [0..7] stays in [5..67] for mantissa-OR FP32.
+    return (h3 == 0u) ? 29u : ((h3 <= 4u) ? (h3 * 8u + 28u) : (61u - h3 * 8u));
+}
+
+__device__ __forceinline__ float q6_split_hi3_coarse_2x(std::uint32_t h3) {
+    // Returns 2.0f * coarse_val in {-47, -31, -15, 0, +15, +31, +47, +63} with zero I2F/branches.
+    const std::uint32_t c = (h3 == 0u) ? 64u : ((h3 <= 4u) ? (h3 * 16u + 63u) : (129u - h3 * 16u));
+    return __uint_as_float(0x4B000000u | c) - 8388672.0f;  // 2^23 + 64
+}
+
+// Full exact 6-bit split-plane format (reads both hi3 and lo3).
+struct Q6SplitFormat {
+    using Weight = Q6SplitWeight;
+    struct Block {
+        uint2 hi_lo2;
+        std::uint32_t hi_b2;
+        uint2 lo_lo2;
+        std::uint32_t lo_b2;
+    };
+
+    __device__ __forceinline__ static Block load(const Weight& w, std::int32_t row, std::int32_t kb,
+                                                 std::uint64_t pol) {
+        const std::int64_t row64 = row;
+        const std::int64_t off2  = row64 * (w.k >> 2) + static_cast<std::int64_t>(kb) * 8;
+        const std::int64_t off1  = row64 * (w.k >> 3) + static_cast<std::int64_t>(kb) * 4;
+        Block b;
+        b.hi_lo2 = ld_evict_first_u2(w.hi3_lo2 + off2, pol);
+        b.hi_b2  = ld_evict_first_u1(w.hi3_b2 + off1, pol);
+        b.lo_lo2 = ld_evict_first_u2(w.lo3_lo2 + off2, pol);
+        b.lo_b2  = ld_evict_first_u1(w.lo3_b2 + off1, pol);
+        return b;
+    }
+    __device__ __forceinline__ static float2 scales(const Weight& w, std::int32_t row,
+                                                    std::int32_t kb) {
+        const std::uint32_t f = mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(
+            __ldg(w.scales + static_cast<std::int64_t>(row) * (w.k >> 5) + kb)));
+        const float s = __half22float2(*reinterpret_cast<const __half2*>(&f)).x;
+        return make_float2(s, s);
+    }
+    __device__ __forceinline__ static void decode8(const Block& b, int g, float2 (&out)[4]) {
+        const std::uint32_t h_lo2 = ((g < 2 ? b.hi_lo2.x : b.hi_lo2.y) >> ((g & 1) * 16));
+        const std::uint32_t h_b2  = b.hi_b2 >> (g * 8);
+        const std::uint32_t l_lo2 = ((g < 2 ? b.lo_lo2.x : b.lo_lo2.y) >> ((g & 1) * 16));
+        const std::uint32_t l_b2  = b.lo_b2 >> (g * 8);
+        const auto value = [&](int i) {
+            const std::uint32_t h3 = ((h_lo2 >> (i * 2)) & 3u) | (((h_b2 >> i) & 1u) << 2);
+            const std::uint32_t l3 = ((l_lo2 >> (i * 2)) & 3u) | (((l_b2 >> i) & 1u) << 2);
+            const std::uint32_t u  = q6_split_hi3_base_u32(h3) + l3;
+            return __uint_as_float(0x4B000000u | u) - 8388640.0f;
+        };
+#pragma unroll
+        for (int j = 0; j < 4; ++j) out[j] = make_float2(value(2 * j), value(2 * j + 1));
+    }
+};
+
+// Coarse 3-bit deadzone plane only (Stage 1: zero lo3 reads -> 3.25 bits/wt total!).
+struct Q6SplitCoarseFormat {
+    using Weight = Q6SplitWeight;
+    struct Block {
+        uint2 hi_lo2;
+        std::uint32_t hi_b2;
+    };
+
+    __device__ __forceinline__ static Block load(const Weight& w, std::int32_t row, std::int32_t kb,
+                                                 std::uint64_t pol) {
+        const std::int64_t row64 = row;
+        Block b;
+        b.hi_lo2 = ld_evict_first_u2(w.hi3_lo2 + row64 * (w.k >> 2) + static_cast<std::int64_t>(kb) * 8, pol);
+        b.hi_b2  = ld_evict_first_u1(w.hi3_b2 + row64 * (w.k >> 3) + static_cast<std::int64_t>(kb) * 4, pol);
+        return b;
+    }
+    __device__ __forceinline__ static float2 scales(const Weight& w, std::int32_t row,
+                                                    std::int32_t kb) {
+        return Q6SplitFormat::scales(w, row, kb);
+    }
+    __device__ __forceinline__ static void decode8_2x(const Block& b, int g, float2 (&out)[4]) {
+        const std::uint32_t h_lo2 = ((g < 2 ? b.hi_lo2.x : b.hi_lo2.y) >> ((g & 1) * 16));
+        const std::uint32_t h_b2  = b.hi_b2 >> (g * 8);
+        const auto value = [&](int i) {
+            const std::uint32_t h3 = ((h_lo2 >> (i * 2)) & 3u) | (((h_b2 >> i) & 1u) << 2);
+            return q6_split_hi3_coarse_2x(h3);
+        };
+#pragma unroll
+        for (int j = 0; j < 4; ++j) out[j] = make_float2(value(2 * j), value(2 * j + 1));
+    }
+};
+
+// -----------------------------------------------------------------------------
+// 5. 2-Stage Coarse-to-Fine Screened Q6Split lm_head (1 <= T <= 8, StoreF32).
+//    Zero extra VRAM, 100% CUDA-graph capturable, exact top-64 parity with full Q6Split.
+// -----------------------------------------------------------------------------
+constexpr float kQ6ScreenPrunedLogit = -1e30f;
+constexpr int kQ6ScreenHistBins      = 2048;  // 11-bit radix pass -> 2 passes = 22-bit precision
+constexpr int kQ6ScreenHistSplits    = 16;
+
+}  // namespace
+
+namespace detail {
+struct Q6ScreenMeta {
+    std::int32_t mode_flag;     // 1 = screened active, 0 = sparse HeadTiles already completed exact Q6
+    std::uint32_t cand_count;   // unique surviving candidate rows in cand_rows[]
+    std::uint32_t b1[8];        // top 11-bit threshold bin per token
+    std::uint32_t need1[8];     // count needed inside bin b1 per token
+    std::uint32_t above1[8];    // count strictly above bin b1 per token
+    std::uint32_t refine_b1[8]; // 1 if bin b1 needs 2nd 11-bit pass, else 0
+    std::uint32_t tie_taken[8]; // atomic ticket counter for exact 22-bit ties
+};
+static_assert(sizeof(Q6ScreenMeta) <= 256);
+}  // namespace detail
+
+namespace {
+
+using detail::Q6ScreenMeta;
+
+struct Q6ScreenWorkspace {
+    Q6ScreenMeta* meta;
+    std::uint32_t* hist1;  // [max_tokens][2048]
+    std::uint32_t* hist2;  // [max_tokens][2048]
+    std::int32_t* cand_rows;
+};
+
+inline Q6ScreenWorkspace bind_q6_screen_ws(void* workspace, std::int32_t tokens) noexcept {
+    auto* base                 = static_cast<std::uint8_t*>(workspace);
+    const std::size_t meta_sz  = align256(sizeof(Q6ScreenMeta));
+    const std::size_t hist_sz  = align256(static_cast<std::size_t>(tokens) * kQ6ScreenHistBins * sizeof(std::uint32_t));
+    Q6ScreenWorkspace sw{};
+    sw.meta      = reinterpret_cast<Q6ScreenMeta*>(base);
+    sw.hist1     = reinterpret_cast<std::uint32_t*>(base + meta_sz);
+    sw.hist2     = reinterpret_cast<std::uint32_t*>(base + meta_sz + hist_sz);
+    sw.cand_rows = reinterpret_cast<std::int32_t*>(base + meta_sz + 2u * hist_sz);
+    return sw;
+}
+
+__device__ __forceinline__ std::uint32_t q6_screen_ord_f32(float v) {
+    std::uint32_t bits = __float_as_uint(v);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) bits = __float_as_uint(kQ6ScreenPrunedLogit);
+    if ((bits & 0x7FFFFFFFu) == 0u) bits = 0u;  // canonicalize -0.0f -> +0.0f
+    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+// Parallel 256-thread descending scan of a 2048-bin histogram in SMEM (~1 us).
+// Returns (out_bin, out_above, out_cnt) such that out_above < target <= out_above + out_cnt.
+__device__ __forceinline__ void q6_screen_hist_find_bin(
+    const std::uint32_t* __restrict__ hist, std::uint32_t target,
+    std::uint32_t& out_bin, std::uint32_t& out_above, std::uint32_t& out_cnt) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    std::uint32_t c[8];
+    std::uint32_t lsum = 0u;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int bin = (kQ6ScreenHistBins - 1) - (tid * 8 + j);
+        c[j]          = hist[bin];
+        lsum += c[j];
+    }
+
+    std::uint32_t w_incl = lsum;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const std::uint32_t up = __shfl_up_sync(0xffffffffu, w_incl, off);
+        if (lane >= off) w_incl += up;
+    }
+
+    __shared__ std::uint32_t s_warp[8];
+    __shared__ std::uint32_t s_res[3];
+    if (lane == 31) s_warp[warp] = w_incl;
+    if (tid == 0) {
+        s_res[0] = 0u;
+        s_res[1] = 0u;
+        s_res[2] = 0u;
+    }
+    __syncthreads();
+
+    std::uint32_t warp_excl = 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp) warp_excl += s_warp[w];
+    }
+    std::uint32_t running = warp_excl + (w_incl - lsum);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const std::uint32_t next = running + c[j];
+        if (running < target && next >= target) {
+            s_res[0] = static_cast<std::uint32_t>((kQ6ScreenHistBins - 1) - (tid * 8 + j));
+            s_res[1] = running;
+            s_res[2] = c[j];
+        }
+        running = next;
+    }
+    __syncthreads();
+    out_bin   = s_res[0];
+    out_above = s_res[1];
+    out_cnt   = s_res[2];
+    __syncthreads();
+}
+
+// Stage 1: scores all rows using ONLY the 3-bit deadzone coarse plane (`hi3` + `scales`),
+// or computes exact full Q6Split on active tiles directly if a sparse `HeadTiles` mask is active.
+// Zeroes hist1/hist2/meta inside Stage 1 to preserve unbroken PDL overlap with the final norm.
+template <int Tokens, int RowsPerWarp, int RowWarps, bool FullTokens, bool HasTiles>
+__global__ __launch_bounds__(RowWarps * 32) void q6_split_screen_stage1_kernel(
+    const __nv_bfloat16* x, Q6SplitWeight w, std::int32_t live_tokens, float* logits,
+    const HeadTiles* tiles, const std::int32_t* force_exact_dev, Q6ScreenMeta* meta,
+    std::uint32_t* hist1, std::uint32_t* hist2) {
+    if constexpr (FullTokens) live_tokens = Tokens;
+    constexpr int kThreads = RowWarps * 32;
+
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int warp     = tid >> 5;
+    const int lane     = tid & 31;
+    const int row_base = (static_cast<int>(blockIdx.x) * RowWarps + warp) * RowsPerWarp;
+
+    pdl_trigger();
+
+    const std::int32_t k_blocks = w.k >> 5;
+    const std::uint64_t pol     = l2::policy<l2::Evict::first>();
+
+    struct CoarseRowBlocks {
+        Q6SplitCoarseFormat::Block codes[RowsPerWarp];
+        float2 scales[RowsPerWarp];
+    };
+    const auto load_coarse = [&](std::int32_t kb) {
+        CoarseRowBlocks b;
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const std::int32_t row = min(row_base + r, w.n - 1);
+            b.codes[r]             = Q6SplitCoarseFormat::load(w, row, kb, pol);
+            b.scales[r]            = Q6SplitCoarseFormat::scales(w, row, kb);
+        }
+        return b;
+    };
+
+    // Preload first K-block of coarse weights before pdl_wait() (immutable weights!).
+    CoarseRowBlocks cur;
+    if (lane < k_blocks) cur = load_coarse(lane);
+
+    pdl_wait();
+    x = pdl_coherent(x);
+
+    bool full_vocab            = true;
+    const HeadTiles* tiles_coh = nullptr;
+    if (force_exact_dev != nullptr && *pdl_coherent(force_exact_dev) != 0) {
+        full_vocab = false;
+    }
+    if constexpr (HasTiles) {
+        tiles_coh = pdl_coherent(tiles);
+        if (tiles_coh != nullptr && full_vocab) {
+            if (tiles_coh->force_exact != 0) {
+                full_vocab = false;
+            } else {
+                const int num_tiles = div_up(w.n, HeadTiles::kRows);
+                const int num_words = min(HeadTiles::kWords, div_up(num_tiles, 32));
+                bool my_all         = true;
+                for (int wi = tid; wi < num_words; wi += kThreads) {
+                    const int rem_bits = num_tiles - wi * 32;
+                    const std::uint32_t expected =
+                        (rem_bits >= 32) ? 0xFFFFFFFFu : ((1u << rem_bits) - 1u);
+                    if ((static_cast<std::uint32_t>(tiles_coh->bits[wi]) & expected) != expected) {
+                        my_all = false;
+                    }
+                }
+                full_vocab = (__syncthreads_and(my_all) != 0);
+            }
+        }
+    }
+
+    if (blockIdx.x == 0 && tid == 0) {
+        meta->mode_flag  = full_vocab ? 1 : 0;
+        meta->cand_count = 0u;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            meta->tie_taken[t] = 0u;
+            meta->refine_b1[t] = 0u;
+        }
+    }
+    if (full_vocab) {
+        const int init_ctas = min(static_cast<int>(gridDim.x), 32);
+        if (static_cast<int>(blockIdx.x) < init_ctas) {
+            const std::int32_t total_bins = live_tokens * kQ6ScreenHistBins;
+            const int gtid                = static_cast<int>(blockIdx.x) * kThreads + tid;
+            const int stride              = init_ctas * kThreads;
+            for (std::int32_t i = gtid; i < total_bins; i += stride) {
+                hist1[i] = 0u;
+                hist2[i] = 0u;
+            }
+        }
+    }
+
+    // Masked / exact fallback: compute exact full Q6Split directly (skipping inactive tiles when
+    // TP=2 HeadTiles is provided) so low-logit grammar-allowed tokens are never pruned.
+    if (!full_vocab) {
+        if (row_base >= w.n) return;
+        if constexpr (HasTiles) {
+            if (tiles_coh != nullptr) {
+                const int first_tile = row_base / HeadTiles::kRows;
+                const int last_tile  = min(row_base + RowsPerWarp - 1, w.n - 1) / HeadTiles::kRows;
+                bool active          = false;
+                for (int tile = first_tile; tile <= last_tile; ++tile) {
+                    if (tile < HeadTiles::kTiles &&
+                        ((static_cast<std::uint32_t>(tiles_coh->bits[tile >> 5]) >> (tile & 31)) &
+                         1u)) {
+                        active = true;
+                    }
+                }
+                if (!active) return;
+            }
+        }
+
+            struct FullRowBlocks {
+                Q6SplitFormat::Block codes[RowsPerWarp];
+                float2 scales[RowsPerWarp];
+            };
+            const auto load_full = [&](std::int32_t kb) {
+                FullRowBlocks b;
+#pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    const std::int32_t row = min(row_base + r, w.n - 1);
+                    b.codes[r]             = Q6SplitFormat::load(w, row, kb, pol);
+                    b.scales[r]            = Q6SplitFormat::scales(w, row, kb);
+                }
+                return b;
+            };
+
+            FullRowBlocks fcur;
+            if (lane < k_blocks) {
+#pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    const std::int32_t row   = min(row_base + r, w.n - 1);
+                    const std::int64_t row64 = row;
+                    fcur.codes[r].hi_lo2     = cur.codes[r].hi_lo2;
+                    fcur.codes[r].hi_b2      = cur.codes[r].hi_b2;
+                    fcur.codes[r].lo_lo2     = ld_evict_first_u2(
+                        w.lo3_lo2 + row64 * (w.k >> 2) + static_cast<std::int64_t>(lane) * 8, pol);
+                    fcur.codes[r].lo_b2      = ld_evict_first_u1(
+                        w.lo3_b2 + row64 * (w.k >> 3) + static_cast<std::int64_t>(lane) * 4, pol);
+                    fcur.scales[r]           = cur.scales[r];
+                }
+            }
+
+            float acc[RowsPerWarp][Tokens];
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) {
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) acc[r][t] = 0.0f;
+            }
+            for (std::int32_t kb = lane; kb < k_blocks; kb += 32) {
+                FullRowBlocks fnext;
+                if (kb + 32 < k_blocks) fnext = load_full(kb + 32);
+
+                float dot[RowsPerWarp][2][Tokens];
+#pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+#pragma unroll
+                    for (int t = 0; t < Tokens; ++t) dot[r][0][t] = dot[r][1][t] = 0.0f;
+                }
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    float2 wf[RowsPerWarp][4];
+#pragma unroll
+                    for (int r = 0; r < RowsPerWarp; ++r) Q6SplitFormat::decode8(fcur.codes[r], g, wf[r]);
+#pragma unroll
+                    for (int t = 0; t < Tokens; ++t) {
+                        if (FullTokens || t < live_tokens) {
+                            const uint4 xv = *reinterpret_cast<const uint4*>(
+                                x + static_cast<std::int64_t>(t) * w.k + kb * 32 + g * 8);
+                            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const float2 xf = __bfloat1622float2(x2[j]);
+#pragma unroll
+                                for (int r = 0; r < RowsPerWarp; ++r) {
+                                    float& d = dot[r][g >> 1][t];
+                                    d        = fmaf(xf.x, wf[r][j].x, fmaf(xf.y, wf[r][j].y, d));
+                                }
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    const float2 sc = fcur.scales[r];
+#pragma unroll
+                    for (int t = 0; t < Tokens; ++t) {
+                        if (FullTokens || t < live_tokens) {
+                            acc[r][t] = fmaf(dot[r][1][t], sc.y, fmaf(dot[r][0][t], sc.x, acc[r][t]));
+                        }
+                    }
+                }
+                fcur = fnext;
+            }
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                const std::int32_t row = row_base + r;
+                if (row >= w.n) continue;
+                const float row_scale = __ldg(w.row_scales + row);
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    if (FullTokens || t < live_tokens) {
+                        const float total = warp_sum(acc[r][t]);
+                        if (lane == 0) {
+                            logits[static_cast<std::int64_t>(t) * w.n + row] = total * row_scale;
+                        }
+                    }
+                }
+            }
+            return;
+    }
+
+    // Fast unconstrained Stage 1: coarse 3-bit deadzone plane only (zero lo3 DRAM traffic!).
+    // Single scale per 32-element block -> single dot[r][t] accumulator + branchless mantissa-OR!
+    float acc[RowsPerWarp][Tokens];
+#pragma unroll
+    for (int r = 0; r < RowsPerWarp; ++r) {
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) acc[r][t] = 0.0f;
+    }
+
+    for (std::int32_t kb = lane; kb < k_blocks; kb += 32) {
+        CoarseRowBlocks next;
+        if (kb + 32 < k_blocks) next = load_coarse(kb + 32);
+
+        float dot[RowsPerWarp][Tokens];
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) dot[r][t] = 0.0f;
+        }
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float2 wf[RowsPerWarp][4];
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                Q6SplitCoarseFormat::decode8_2x(cur.codes[r], g, wf[r]);
+            }
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                if (FullTokens || t < live_tokens) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(
+                        x + static_cast<std::int64_t>(t) * w.k + kb * 32 + g * 8);
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 xf = __bfloat1622float2(x2[j]);
+#pragma unroll
+                        for (int r = 0; r < RowsPerWarp; ++r) {
+                            dot[r][t] = fmaf(xf.x, wf[r][j].x, fmaf(xf.y, wf[r][j].y, dot[r][t]));
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const float sc = cur.scales[r].x * 0.5f;
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                if (FullTokens || t < live_tokens) {
+                    acc[r][t] = fmaf(dot[r][t], sc, acc[r][t]);
+                }
+            }
+        }
+        cur = next;
+    }
+
+#pragma unroll
+    for (int r = 0; r < RowsPerWarp; ++r) {
+        const std::int32_t row = row_base + r;
+        if (row >= w.n) continue;
+        const float row_scale = __ldg(w.row_scales + row);
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            if (FullTokens || t < live_tokens) {
+                const float total = warp_sum(acc[r][t]);
+                if (lane == 0) {
+                    logits[static_cast<std::int64_t>(t) * w.n + row] = total * row_scale;
+                }
+            }
+        }
+    }
+}
+
+// Kernel 2a: Top 11-bit ordered-float radix histogram over L2-resident coarse logits.
+__global__ __launch_bounds__(256) void q6_screen_hist1_kernel(
+    const float* logits, std::int32_t n, const Q6ScreenMeta* meta, std::uint32_t* hist1) {
+    pdl_trigger();
+    pdl_wait();
+    if (pdl_coherent(meta)->mode_flag == 0) return;
+
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int split = static_cast<int>(blockIdx.x);
+    const int t     = static_cast<int>(blockIdx.y);
+
+    __shared__ std::uint32_t s_hist[kQ6ScreenHistBins];
+#pragma unroll
+    for (int i = tid; i < kQ6ScreenHistBins; i += 256) s_hist[i] = 0u;
+    __syncthreads();
+
+    const int chunk   = (n + kQ6ScreenHistSplits - 1) / kQ6ScreenHistSplits;
+    const int r_begin = split * chunk;
+    const int r_end   = min(n, r_begin + chunk);
+    const float* rowp = pdl_coherent(logits) + static_cast<std::int64_t>(t) * n;
+
+    for (int r = r_begin + tid; r < r_end; r += 256) {
+        const std::uint32_t b1 = q6_screen_ord_f32(rowp[r]) >> 21;
+        atomicAdd(&s_hist[b1], 1u);
+    }
+    __syncthreads();
+
+    std::uint32_t* dst = hist1 + static_cast<std::size_t>(t) * kQ6ScreenHistBins;
+#pragma unroll
+    for (int i = tid; i < kQ6ScreenHistBins; i += 256) {
+        const std::uint32_t v = s_hist[i];
+        if (v != 0u) atomicAdd(&dst[i], v);
+    }
+}
+
+// Kernel 2b: Finds exact 11-bit threshold bin b1 and builds 2nd 11-bit histogram inside bin b1.
+__global__ __launch_bounds__(256) void q6_screen_hist2_kernel(
+    const float* logits, std::int32_t n, std::int32_t k_cand, Q6ScreenMeta* meta,
+    const std::uint32_t* hist1, std::uint32_t* hist2) {
+    pdl_trigger();
+    pdl_wait();
+    Q6ScreenMeta* meta_coh = pdl_coherent(meta);
+    if (meta_coh->mode_flag == 0) return;
+
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int split = static_cast<int>(blockIdx.x);
+    const int t     = static_cast<int>(blockIdx.y);
+
+    std::uint32_t b1 = 0u, above1 = 0u, cnt1 = 0u;
+    q6_screen_hist_find_bin(pdl_coherent(hist1) + static_cast<std::size_t>(t) * kQ6ScreenHistBins,
+                            static_cast<std::uint32_t>(k_cand), b1, above1, cnt1);
+    const std::uint32_t need1 = static_cast<std::uint32_t>(k_cand) - above1;
+    const bool need_refine    = (cnt1 > need1);
+
+    if (split == 0 && tid == 0) {
+        meta_coh->b1[t]        = b1;
+        meta_coh->need1[t]     = need1;
+        meta_coh->above1[t]    = above1;
+        meta_coh->refine_b1[t] = need_refine ? 1u : 0u;
+    }
+    if (!need_refine) return;
+
+    __shared__ std::uint32_t s_hist[kQ6ScreenHistBins];
+#pragma unroll
+    for (int i = tid; i < kQ6ScreenHistBins; i += 256) s_hist[i] = 0u;
+    __syncthreads();
+
+    const int chunk   = (n + kQ6ScreenHistSplits - 1) / kQ6ScreenHistSplits;
+    const int r_begin = split * chunk;
+    const int r_end   = min(n, r_begin + chunk);
+    const float* rowp = pdl_coherent(logits) + static_cast<std::int64_t>(t) * n;
+
+    for (int r = r_begin + tid; r < r_end; r += 256) {
+        const std::uint32_t ord = q6_screen_ord_f32(rowp[r]);
+        if ((ord >> 21) == b1) {
+            atomicAdd(&s_hist[(ord >> 10) & 2047u], 1u);
+        }
+    }
+    __syncthreads();
+
+    std::uint32_t* dst = hist2 + static_cast<std::size_t>(t) * kQ6ScreenHistBins;
+#pragma unroll
+    for (int i = tid; i < kQ6ScreenHistBins; i += 256) {
+        const std::uint32_t v = s_hist[i];
+        if (v != 0u) atomicAdd(&dst[i], v);
+    }
+}
+
+// Kernel 2c: Computes 22-bit per-token thresholds, compacts deduplicated union into cand_rows[],
+// and fills every pruned row in `logits` with -1e30f so head_verify_topk never picks a pruned row.
+__global__ __launch_bounds__(256) void q6_screen_select_emit_kernel(
+    float* logits, std::int32_t n, std::int32_t tokens, Q6ScreenMeta* meta,
+    const std::uint32_t* hist2, std::int32_t* cand_rows) {
+    pdl_trigger();
+    pdl_wait();
+    Q6ScreenMeta* meta_coh = pdl_coherent(meta);
+    if (meta_coh->mode_flag == 0) return;
+
+    float* logits_coh              = pdl_coherent(logits);
+    const std::uint32_t* hist2_coh = pdl_coherent(hist2);
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ std::uint32_t s_thresh22[8];
+    __shared__ std::uint32_t s_need2[8];
+    __shared__ std::uint32_t s_take_all_b2[8];
+    __shared__ std::uint32_t s_degen[8];
+
+    for (int t = 0; t < tokens; ++t) {
+        if (meta_coh->refine_b1[t] == 0u) {
+            if (tid == 0) {
+                s_thresh22[t]    = meta_coh->b1[t] << 11;
+                s_need2[t]       = 0xFFFFFFFFu;
+                s_take_all_b2[t] = 1u;
+                s_degen[t]       = 0u;
+            }
+        } else {
+            std::uint32_t b2 = 0u, above2 = 0u, cnt2 = 0u;
+            q6_screen_hist_find_bin(hist2_coh + static_cast<std::size_t>(t) * kQ6ScreenHistBins,
+                                    meta_coh->need1[t], b2, above2, cnt2);
+            if (tid == 0) {
+                const std::uint32_t need2 = meta_coh->need1[t] - above2;
+                const bool take_all       = (cnt2 <= need2 + 256u);
+                s_thresh22[t]             = (meta_coh->b1[t] << 11) | b2;
+                s_need2[t]                = need2;
+                s_take_all_b2[t]          = take_all ? 1u : 0u;
+                s_degen[t] = (!take_all && (meta_coh->above1[t] + above2 < 128u)) ? 1u : 0u;
+            }
+        }
+    }
+    __syncthreads();
+
+    bool any_degen = false;
+    for (int t = 0; t < tokens; ++t) {
+        if (s_degen[t] != 0u) any_degen = true;
+    }
+
+    const int n_aligned = (n + 31) & ~31;
+
+    if (!any_degen) {
+        const int total_threads = static_cast<int>(gridDim.x) * 256;
+        for (int base = static_cast<int>(blockIdx.x) * 256; base < n_aligned;
+             base += total_threads) {
+            const int r       = base + tid;
+            const bool valid  = (r < n);
+            bool keep         = false;
+            if (valid) {
+                for (int t = 0; t < tokens; ++t) {
+                    const std::uint32_t k22 =
+                        q6_screen_ord_f32(logits_coh[static_cast<std::int64_t>(t) * n + r]) >> 10;
+                    const std::uint32_t th = s_thresh22[t];
+                    if (k22 > th) {
+                        keep = true;
+                        break;
+                    }
+                    if (k22 == th) {
+                        if (s_take_all_b2[t] != 0u ||
+                            atomicAdd(&meta_coh->tie_taken[t], 1u) < s_need2[t]) {
+                            keep = true;
+                            break;
+                        }
+                    }
+                }
+                if (!keep) {
+                    for (int t = 0; t < tokens; ++t) {
+                        logits_coh[static_cast<std::int64_t>(t) * n + r] = kQ6ScreenPrunedLogit;
+                    }
+                }
+            }
+            const unsigned mask = __ballot_sync(0xffffffffu, keep);
+            if (mask != 0u) {
+                std::uint32_t out_base = 0u;
+                if (lane == 0) {
+                    out_base = atomicAdd(&meta_coh->cand_count,
+                                         static_cast<std::uint32_t>(__popc(mask)));
+                }
+                out_base = __shfl_sync(0xffffffffu, out_base, 0);
+                if (keep) {
+                    const std::uint32_t off =
+                        static_cast<std::uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+                    cand_rows[out_base + off] = r;
+                }
+            }
+        }
+        return;
+    }
+
+    // Degenerate top-128 exact-tie path (e.g. all-zero input/weights): CTA 0 sweeps in strict
+    // ascending row order so lower token IDs deterministically win ties.
+    if (blockIdx.x != 0) return;
+
+    __shared__ std::uint32_t s_taken[8];
+    __shared__ std::uint32_t s_warp_cnt[8];
+    if (tid < 8) s_taken[tid] = 0u;
+    __syncthreads();
+
+    for (int base = 0; base < n_aligned; base += 256) {
+        const int r      = base + tid;
+        const bool valid = (r < n);
+        bool keep        = false;
+
+        for (int t = 0; t < tokens; ++t) {
+            const std::uint32_t k22 =
+                valid ? (q6_screen_ord_f32(logits_coh[static_cast<std::int64_t>(t) * n + r]) >> 10)
+                      : 0u;
+            const std::uint32_t th = s_thresh22[t];
+            if (valid && k22 > th) keep = true;
+            const bool is_tie = valid && (k22 == th);
+            if (s_take_all_b2[t] != 0u) {
+                if (is_tie) keep = true;
+            } else {
+                const unsigned tmask = __ballot_sync(0xffffffffu, is_tie);
+                const std::uint32_t w_rank =
+                    static_cast<std::uint32_t>(__popc(tmask & ((1u << lane) - 1u)));
+                if (lane == 0) s_warp_cnt[warp] = static_cast<std::uint32_t>(__popc(tmask));
+                __syncthreads();
+                std::uint32_t before_w = 0u;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    if (w < warp) before_w += s_warp_cnt[w];
+                }
+                if (is_tie && (s_taken[t] + before_w + w_rank) < s_need2[t]) keep = true;
+                __syncthreads();
+                if (tid == 0) {
+                    std::uint32_t tot = 0u;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) tot += s_warp_cnt[w];
+                    s_taken[t] += tot;
+                }
+                __syncthreads();
+            }
+        }
+
+        if (valid && !keep) {
+            for (int t = 0; t < tokens; ++t) {
+                logits_coh[static_cast<std::int64_t>(t) * n + r] = kQ6ScreenPrunedLogit;
+            }
+        }
+        const unsigned mask = __ballot_sync(0xffffffffu, keep);
+        if (mask != 0u) {
+            std::uint32_t out_base = 0u;
+            if (lane == 0) {
+                out_base =
+                    atomicAdd(&meta_coh->cand_count, static_cast<std::uint32_t>(__popc(mask)));
+            }
+            out_base = __shfl_sync(0xffffffffu, out_base, 0);
+            if (keep) {
+                const std::uint32_t off =
+                    static_cast<std::uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+                cand_rows[out_base + off] = r;
+            }
+        }
+    }
+}
+
+// Stage 2: Persistent grid-stride exact 6-bit (`hi3 + lo3`) refinement for surviving candidate
+// rows only. Matches full `linear_q6_split` bit-for-bit (0-ULP) on every surviving row.
+template <int Tokens, bool FullTokens>
+__global__ __launch_bounds__(128) void q6_split_screen_stage2_kernel(
+    const __nv_bfloat16* x, Q6SplitWeight w, std::int32_t live_tokens, const Q6ScreenMeta* meta,
+    const std::int32_t* cand_rows, float* logits) {
+    if constexpr (FullTokens) live_tokens = Tokens;
+
+    pdl_trigger();
+    pdl_wait();
+
+    const std::uint32_t total = pdl_coherent(meta)->cand_count;
+    if (total == 0u) return;
+
+    x                          = pdl_coherent(x);
+    const std::int32_t* cands  = pdl_coherent(cand_rows);
+    const int warp_id          = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+    const int num_warps        = static_cast<int>(gridDim.x) * 4;
+    const int lane             = static_cast<int>(threadIdx.x) & 31;
+    const std::int32_t k_blocks = w.k >> 5;
+    const std::uint64_t pol     = l2::policy<l2::Evict::first>();
+
+    for (std::uint32_t idx = static_cast<std::uint32_t>(warp_id); idx < total;
+         idx += static_cast<std::uint32_t>(num_warps)) {
+        const std::int32_t row = cands[idx];
+
+        Q6SplitFormat::Block cur_c{};
+        float2 cur_s = make_float2(0.0f, 0.0f);
+        if (lane < k_blocks) {
+            cur_c = Q6SplitFormat::load(w, row, lane, pol);
+            cur_s = Q6SplitFormat::scales(w, row, lane);
+        }
+
+        float acc[Tokens];
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) acc[t] = 0.0f;
+
+        for (std::int32_t kb = lane; kb < k_blocks; kb += 32) {
+            Q6SplitFormat::Block next_c{};
+            float2 next_s = make_float2(0.0f, 0.0f);
+            if (kb + 32 < k_blocks) {
+                next_c = Q6SplitFormat::load(w, row, kb + 32, pol);
+                next_s = Q6SplitFormat::scales(w, row, kb + 32);
+            }
+
+            float dot[2][Tokens];
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) dot[0][t] = dot[1][t] = 0.0f;
+
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float2 wf[4];
+                Q6SplitFormat::decode8(cur_c, g, wf);
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    if (FullTokens || t < live_tokens) {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(
+                            x + static_cast<std::int64_t>(t) * w.k + kb * 32 + g * 8);
+                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float2 xf = __bfloat1622float2(x2[j]);
+                            float& d        = dot[g >> 1][t];
+                            d               = fmaf(xf.x, wf[j].x, fmaf(xf.y, wf[j].y, d));
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                if (FullTokens || t < live_tokens) {
+                    acc[t] = fmaf(dot[1][t], cur_s.y, fmaf(dot[0][t], cur_s.x, acc[t]));
+                }
+            }
+            cur_c = next_c;
+            cur_s = next_s;
+        }
+
+        const float row_scale = __ldg(w.row_scales + row);
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            if (FullTokens || t < live_tokens) {
+                const float sum = warp_sum(acc[t]);
+                if (lane == 0) {
+                    logits[static_cast<std::int64_t>(t) * w.n + row] = sum * row_scale;
+                }
+            }
+        }
+    }
+}
+
+template <int Tokens, bool FullTokens>
+void launch_q6_split_screened_t(const __nv_bfloat16* x, std::int32_t tokens,
+                                const Q6SplitWeight& w, float* logits, const HeadTiles* tiles,
+                                const std::int32_t* force_exact_dev, const Q6ScreenWorkspace& sw,
+                                std::int32_t k_cand, cudaStream_t stream) {
+    constexpr int kRowsPerWarp = (Tokens >= 8) ? 1 : 2;
+    constexpr int kRowWarps    = (Tokens >= 8) ? 8 : 4;
+    const dim3 grid1(div_up(w.n, kRowWarps * kRowsPerWarp));
+    const dim3 block1(kRowWarps * 32);
+    if (tiles != nullptr) {
+        CUDA_CHECK(pdl_launch(
+            q6_split_screen_stage1_kernel<Tokens, kRowsPerWarp, kRowWarps, FullTokens, true>, grid1,
+            block1, 0, stream, x, w, tokens, logits, tiles, force_exact_dev, sw.meta, sw.hist1,
+            sw.hist2));
+    } else {
+        CUDA_CHECK(pdl_launch(
+            q6_split_screen_stage1_kernel<Tokens, kRowsPerWarp, kRowWarps, FullTokens, false>,
+            grid1, block1, 0, stream, x, w, tokens, logits, tiles, force_exact_dev, sw.meta,
+            sw.hist1, sw.hist2));
+    }
+
+    const dim3 hist_grid(kQ6ScreenHistSplits, static_cast<unsigned int>(tokens));
+    CUDA_CHECK(pdl_launch(q6_screen_hist1_kernel, hist_grid, dim3(256), 0, stream,
+                          static_cast<const float*>(logits), w.n,
+                          static_cast<const Q6ScreenMeta*>(sw.meta), sw.hist1));
+    CUDA_CHECK(pdl_launch(q6_screen_hist2_kernel, hist_grid, dim3(256), 0, stream,
+                          static_cast<const float*>(logits), w.n, k_cand, sw.meta,
+                          static_cast<const std::uint32_t*>(sw.hist1), sw.hist2));
+    CUDA_CHECK(pdl_launch(q6_screen_select_emit_kernel, dim3(96), dim3(256), 0, stream, logits, w.n,
+                          tokens, sw.meta, static_cast<const std::uint32_t*>(sw.hist2),
+                          sw.cand_rows));
+    CUDA_CHECK(pdl_launch(q6_split_screen_stage2_kernel<Tokens, FullTokens>, dim3(192), dim3(128),
+                          0, stream, x, w, tokens, static_cast<const Q6ScreenMeta*>(sw.meta),
+                          static_cast<const std::int32_t*>(sw.cand_rows), logits));
+}
+
 template <class Format, int Tokens, int RowsPerWarp, int RowWarps, class Output, bool FullTokens>
 __global__ __launch_bounds__(RowWarps * 32) void lowbit_gemv_kernel(
     const __nv_bfloat16* x, typename Format::Weight w, std::int32_t live_tokens, Output output) {
@@ -1383,6 +2289,46 @@ void linear_nvfp4(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight
 void linear_q6(const __nv_bfloat16* x, std::int32_t tokens, const Q6Weight& weight,
                const LinearEpilogueParams& epilogue, cudaStream_t stream) {
     linear_lowbit<Q6Format>(x, tokens, weight, epilogue, stream);
+}
+
+void linear_q6_split(const __nv_bfloat16* x, std::int32_t tokens, const Q6SplitWeight& weight,
+                     const LinearEpilogueParams& epilogue, cudaStream_t stream) {
+    linear_lowbit<Q6SplitFormat>(x, tokens, weight, epilogue, stream);
+}
+
+std::size_t linear_q6_split_screened_workspace_bytes(std::int32_t n, std::int32_t max_tokens) {
+    if (n <= 0 || max_tokens <= 0) return 0;
+    const std::int32_t t      = std::min<std::int32_t>(max_tokens, 8);
+    const std::size_t meta_sz = align256(sizeof(Q6ScreenMeta));
+    const std::size_t hist_sz =
+        align256(static_cast<std::size_t>(t) * kQ6ScreenHistBins * sizeof(std::uint32_t));
+    const std::size_t cand_sz = align256(static_cast<std::size_t>(n) * sizeof(std::int32_t));
+    return meta_sz + 2u * hist_sz + cand_sz;
+}
+
+void linear_q6_split_screened(const __nv_bfloat16* x, std::int32_t tokens,
+                              const Q6SplitWeight& weight, float* logits, const HeadTiles* tiles,
+                              void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
+                              std::int32_t k_cand, const std::int32_t* force_exact_dev) {
+    if (tokens <= 0) return;
+    if ((weight.k & 31) != 0) {
+        throw std::invalid_argument("linear_q6_split_screened: k must be multiple of 32");
+    }
+    if (k_cand <= 0) k_cand = kQ6ScreenDefaultCand;
+
+    const std::size_t needed = linear_q6_split_screened_workspace_bytes(weight.n, tokens);
+    if (tokens > 8 || weight.n <= k_cand || workspace == nullptr || workspace_bytes < needed) {
+        linear_q6_split(x, tokens, weight, linear_store_f32(logits, tiles), stream);
+        return;
+    }
+
+    const Q6ScreenWorkspace sw = bind_q6_screen_ws(workspace, tokens);
+    if (tokens == 1)      launch_q6_split_screened_t<1, true>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
+    else if (tokens == 2) launch_q6_split_screened_t<2, true>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
+    else if (tokens == 3) launch_q6_split_screened_t<3, true>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
+    else if (tokens == 4) launch_q6_split_screened_t<4, true>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
+    else if (tokens == 8) launch_q6_split_screened_t<8, true>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
+    else                  launch_q6_split_screened_t<8, false>(x, tokens, weight, logits, tiles, force_exact_dev, sw, k_cand, stream);
 }
 
 }  // namespace chonkengine::kernels

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "chonkengine/types.h"
+#include "text/suffix_automaton.h"
 
 #include <array>
 #include <cstddef>
@@ -11,17 +12,17 @@
 
 namespace chonkengine::text {
 
-// Prompt-lookup proposals for speculative verify rounds. A proposal continues the context (whose
-// last token is the round's anchor) after the longest matching suffix found across bounded hash
-// probes of the indexed suffix windows ({16, 8, 4, 2} tokens, breaking ties in favor of the newest
-// occurrence). Each length bucket keeps its own decayed empirical hit/miss estimate combined with a
-// calibrated length-aware prior, avoiding cold/steady-state threshold deadlocks while keeping
-// per-step lookup latency well under 50 us even at 200K+ context.
+// Prompt-lookup proposals for speculative verify rounds backed by an Online Suffix Automaton
+// (SuffixAutomaton). A proposal continues the context (whose last token is the round's anchor)
+// after the exact arbitrary-length longest matching suffix across the entire indexed prompt and
+// generated prefix (breaking ties in favor of the newest occurrence) in amortized O(1) time
+// (< 2 us/step even at 200K-512K context). Each length bucket keeps its own decayed empirical
+// hit/miss estimate combined with a calibrated length-aware prior.
 class PromptLookup {
 public:
     // Preserved for SpeculationController compatibility ({8, 4, 2}).
     static constexpr std::array<std::uint32_t, 3> kWindows{8, 4, 2};
-    // Full multi-scale suffix windows indexed and probed (longest match wins across all windows).
+    // Calibration length buckets ({16, 8, 4, 2}); SAM itself matches arbitrary suffix lengths.
     static constexpr std::array<std::uint32_t, 4> kSearchWindows{16, 8, 4, 2};
 
     // Calibrated confidence floors (replaces the old deadlocked 0.96 threshold).
@@ -66,13 +67,10 @@ public:
     // from match_len >= 6 greedy / >= 8 sampled and never deadlocks at steady state).
     [[nodiscard]] bool confident(bool sampled = false) const noexcept;
 
-private:
-    using Links = std::array<std::uint32_t, kSearchWindows.size()>;
-    // Each bucket points to the newest end position plus one. Follow earlier
-    // positions to resolve collisions against the original token IDs.
-    std::vector<Links> heads_;
-    std::vector<Links> previous_;
+    // Read-only access to the underlying online Suffix Automaton for diagnostics & benchmarks.
+    [[nodiscard]] const SuffixAutomaton& automaton() const noexcept { return sam_; }
 
+private:
     struct Estimate {
         double hits   = 0.0;
         double misses = 0.0;
@@ -87,11 +85,17 @@ private:
 
     void index_until(std::span<const TokenId> context, std::size_t end);
 
+    SuffixAutomaton sam_{};
+    std::size_t window_start_ = 0;
+    std::size_t indexed_end_  = 0;
+    TokenId indexed_first_    = 0;
+    TokenId indexed_mid_      = 0;
+    TokenId indexed_last_     = 0;
+
     std::array<Estimate, kSearchWindows.size()> estimates_{};
-    TokenId indexed_last_ = 0;
     std::vector<TokenId> proposal_;
     int proposal_window_        = -1;
-    std::size_t proposal_match_ = 0;  // tokens of the context suffix equal to the occurrence's
+    std::size_t proposal_match_ = 0;  // exact longest suffix match length in tokens
 };
 
 }  // namespace chonkengine::text

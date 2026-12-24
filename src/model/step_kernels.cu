@@ -13,10 +13,20 @@
 namespace chonkengine::model {
 namespace {
 
+__device__ __forceinline__ std::uint64_t read_globaltimer_ns() noexcept {
+    unsigned long long ns;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
+    return static_cast<std::uint64_t>(ns);
+}
+
 __global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
                                      const BatchStepInDev* __restrict__ src, int32_t B,
-                                     int32_t T_per_seq) {
+                                     int32_t T_per_seq,
+                                     FusedStepTimingDev* __restrict__ timing_mapped) {
     const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0 && timing_mapped != nullptr) {
+        timing_mapped->t_start_ns = read_globaltimer_ns();
+    }
     const int M   = B * T_per_seq;
     for (int i = tid; i < M; i += static_cast<int>(blockDim.x)) {
         dst->tokens[i]       = src->tokens[i];
@@ -26,6 +36,9 @@ __global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
     }
     for (int i = tid; i < kernels::HeadTiles::kWords; i += static_cast<int>(blockDim.x)) {
         dst->head_tiles.bits[i] = src->head_tiles.bits[i];
+    }
+    if (tid == 0) {
+        dst->head_tiles.force_exact = src->head_tiles.force_exact;
     }
     for (int b = tid; b < B; b += static_cast<int>(blockDim.x)) {
         dst->active_slots[b]  = src->active_slots[b];
@@ -560,8 +573,8 @@ __global__ void save_committed_hidden_kernel(const __nv_bfloat16* __restrict__ t
 }  // namespace
 
 void step_copy_batch_in(BatchStepInDev* dst, const BatchStepInDev* src, int32_t B,
-                        int32_t T_per_seq, cudaStream_t s) {
-    copy_batch_in_kernel<<<1, 256, 0, s>>>(dst, src, B, T_per_seq);
+                        int32_t T_per_seq, cudaStream_t s, FusedStepTimingDev* timing_mapped) {
+    copy_batch_in_kernel<<<1, 256, 0, s>>>(dst, src, B, T_per_seq, timing_mapped);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -677,13 +690,122 @@ __global__ void mtp_finish_kernel(const int32_t* __restrict__ drafts_dev,
                                   const kernels::DraftDistribution* __restrict__ tmp_dists,
                                   const MtpStepInDev* __restrict__ in_dev,
                                   kernels::DraftDistribution* __restrict__ slot_dists_pool,
-                                  MtpStepOutDev* __restrict__ out_mapped) {
+                                  MtpStepOutDev* __restrict__ out_mapped,
+                                  FusedStepTimingDev* __restrict__ timing_mapped) {
     const int tid      = static_cast<int>(threadIdx.x);
     const int32_t slot = in_dev->slot;
     if (tid < kMtpDrafts) {
         out_mapped->drafts[tid] = drafts_dev[tid];
         if (slot >= 0 && slot_dists_pool != nullptr && tmp_dists != nullptr) {
             slot_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + tid] = tmp_dists[tid];
+        }
+    }
+    if (tid == 0 && timing_mapped != nullptr) {
+        timing_mapped->t_end_ns = read_globaltimer_ns();
+    }
+}
+
+__global__ void verify_to_mtp_bridge_kernel(
+    const BatchStepInDev* __restrict__ batch_in_dev,
+    const BatchStepOutDev* __restrict__ batch_out_dev,
+    const kernels::SamplingConfig* __restrict__ seq_cfgs,
+    const __nv_bfloat16* __restrict__ trunk_hidden,
+    const int32_t* __restrict__ state_block_tables, int32_t max_pages_per_seq, int32_t W,
+    int32_t depth, const uint32_t* __restrict__ draw_ctr_mapped,
+    MtpStepInDev* __restrict__ mtp_in_dev, int32_t* __restrict__ mtp_btable_out,
+    __nv_bfloat16* __restrict__ mtp_commit_h_out, kernels::SamplingConfig* __restrict__ mtp_cfg_out,
+    FusedStepTimingDev* __restrict__ timing_mapped) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        if (timing_mapped != nullptr) {
+            timing_mapped->t_mid_ns = read_globaltimer_ns();
+        }
+        const int32_t slot  = batch_in_dev->active_slots[0];
+        const int32_t start = batch_in_dev->pos0[0];
+        int32_t cnt         = (slot >= 0) ? batch_out_dev->licensed_count[0] : 0;
+        if (cnt < 0) cnt = 0;
+        if (cnt > W) cnt = W;
+
+        if (slot < 0 || start < 0 || cnt <= 0) {
+            mtp_in_dev->slot         = -1;
+            mtp_in_dev->commit_count = 0;
+            mtp_in_dev->draw_ctr     = 0u;
+            for (int32_t i = 0; i < kStepMaxTokens; ++i) {
+                mtp_in_dev->commit_toks[i] = 0;
+                mtp_in_dev->pos0[i]        = -1;
+            }
+            for (int32_t d = 0; d < kMtpDrafts; ++d) {
+                mtp_in_dev->dpos[d] = -1;
+            }
+            const kernels::SamplingConfig empty_cfg{};
+            mtp_in_dev->cfg = empty_cfg;
+            *mtp_cfg_out    = empty_cfg;
+        } else {
+            const int32_t pad_left   = W - cnt;
+            mtp_in_dev->slot         = slot;
+            mtp_in_dev->commit_count = cnt;
+            mtp_in_dev->draw_ctr     = draw_ctr_mapped != nullptr ? *draw_ctr_mapped : 0u;
+            for (int32_t i = 0; i < W; ++i) {
+                if (i < pad_left) {
+                    mtp_in_dev->commit_toks[i] = 0;
+                    mtp_in_dev->pos0[i]        = -1;
+                } else {
+                    const int32_t src          = i - pad_left;
+                    mtp_in_dev->commit_toks[i] = batch_out_dev->licensed[src];
+                    mtp_in_dev->pos0[i]        = start + src;
+                }
+            }
+            for (int32_t i = W; i < kStepMaxTokens; ++i) {
+                mtp_in_dev->commit_toks[i] = 0;
+                mtp_in_dev->pos0[i]        = -1;
+            }
+            const int32_t d0       = start + cnt - 1;
+            const int32_t last_pos = d0 + (depth > 0 ? (depth - 1) : 0);
+            for (int32_t d = 0; d < kMtpDrafts; ++d) {
+                const int32_t dp    = d0 + d;
+                mtp_in_dev->dpos[d] = (dp < last_pos) ? dp : last_pos;
+            }
+            // seq_cfgs[0] already has token_counts bound by step_batch_prep.
+            const kernels::SamplingConfig cf = seq_cfgs[0];
+            mtp_in_dev->cfg                  = cf;
+            *mtp_cfg_out                     = cf;
+        }
+    }
+    __syncthreads();
+
+    const int32_t slot = mtp_in_dev->slot;
+    const int32_t cnt  = mtp_in_dev->commit_count;
+
+    // Copy physical KV block table covering up to dpos[kMtpDrafts - 1].
+    if (slot >= 0 && state_block_tables != nullptr && mtp_btable_out != nullptr) {
+        int32_t pages = (mtp_in_dev->dpos[kMtpDrafts - 1] + 64) / 64;
+        if (pages < 0) pages = 0;
+        if (pages > max_pages_per_seq) pages = max_pages_per_seq;
+        const int32_t* src_bt =
+            state_block_tables +
+            static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
+        for (int i = tid; i < pages; i += static_cast<int>(blockDim.x)) {
+            mtp_btable_out[i] = src_bt[i];
+        }
+    }
+
+    // Populate right-aligned committed hidden rows [0..W-cnt) = 0, [W-cnt..W) = trunk_hidden[0..cnt).
+    if (mtp_commit_h_out != nullptr) {
+        constexpr int kVecCols = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
+        const int32_t pad_left = (slot >= 0 && cnt > 0) ? (W - cnt) : W;
+        const int pad_vecs     = pad_left * kVecCols;
+        const uint4 z          = make_uint4(0u, 0u, 0u, 0u);
+        uint4* dv              = reinterpret_cast<uint4*>(mtp_commit_h_out);
+        for (int i = tid; i < pad_vecs; i += static_cast<int>(blockDim.x)) {
+            dv[i] = z;
+        }
+        if (slot >= 0 && cnt > 0 && trunk_hidden != nullptr) {
+            const uint4* sv   = reinterpret_cast<const uint4*>(trunk_hidden);
+            uint4* dv_live    = dv + pad_vecs;
+            const int live_v  = cnt * kVecCols;
+            for (int i = tid; i < live_v; i += static_cast<int>(blockDim.x)) {
+                dv_live[i] = sv[i];
+            }
         }
     }
 }
@@ -822,8 +944,29 @@ void step_mtp_prep(const MtpStepInDev* in_mapped, MtpStepInDev* in_dev, int32_t*
 
 void step_mtp_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
                      const MtpStepInDev* in_dev, kernels::DraftDistribution* slot_dists_pool,
-                     MtpStepOutDev* out_mapped, cudaStream_t s) {
-    mtp_finish_kernel<<<1, 32, 0, s>>>(drafts_dev, tmp_dists, in_dev, slot_dists_pool, out_mapped);
+                     MtpStepOutDev* out_mapped, cudaStream_t s, FusedStepTimingDev* timing_mapped) {
+    mtp_finish_kernel<<<1, 32, 0, s>>>(drafts_dev, tmp_dists, in_dev, slot_dists_pool, out_mapped,
+                                       timing_mapped);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_verify_to_mtp_bridge(
+    const BatchStepInDev* batch_in_dev, const BatchStepOutDev* batch_out_dev,
+    const kernels::SamplingConfig* seq_cfgs, const __nv_bfloat16* trunk_hidden,
+    const int32_t* state_block_tables, int32_t max_pages_per_seq, int32_t W, int32_t depth,
+    const uint32_t* draw_ctr_mapped, MtpStepInDev* mtp_in_dev, int32_t* mtp_btable_out,
+    __nv_bfloat16* mtp_commit_h_out, kernels::SamplingConfig* mtp_cfg_out,
+    FusedStepTimingDev* timing_mapped, cudaStream_t s) {
+    if (W <= 0 || W > kStepMaxTokens) {
+        throw std::invalid_argument("step_verify_to_mtp_bridge: W out of range");
+    }
+    if (depth <= 0 || depth > kMtpDrafts) {
+        throw std::invalid_argument("step_verify_to_mtp_bridge: depth out of range");
+    }
+    verify_to_mtp_bridge_kernel<<<1, 256, 0, s>>>(
+        batch_in_dev, batch_out_dev, seq_cfgs, trunk_hidden, state_block_tables, max_pages_per_seq,
+        W, depth, draw_ctr_mapped, mtp_in_dev, mtp_btable_out, mtp_commit_h_out, mtp_cfg_out,
+        timing_mapped);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -418,8 +418,9 @@ void ModelRuntime::prefill_paged_chunk(
     io.cold_start       = cold_start;
     io.block_table      = state_->block_table_slot(active_slot);
     io.last_position    = start_pos + T - 1;
-    io.compute_logits   = need_logits;
-    io.last_row_only    = true;
+    io.compute_logits      = need_logits;
+    io.last_row_only       = true;
+    io.allow_screened_head = (local_logit_mask == nullptr);
     io.vision_embeds    = vis_count > 0 ? vision->vision_embeds : nullptr;
     io.vision_chunk_pos = vis_count > 0 ? ws.vision_chunk_pos : nullptr;
     io.vision_count     = vis_count;
@@ -603,7 +604,8 @@ void ModelRuntime::prefill_packed_batch(
                                    static_cast<std::size_t>(n_final) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream_));
 
-        forward_->lm_head(ws.out_a, n_final, ws.logits, stream_);
+        forward_->lm_head(ws.out_a, n_final, ws.logits, stream_, nullptr,
+                          /*allow_screened=*/mask_dev_ptr == nullptr);
         const int32_t v_local = kVocab / options_.tp_size;
         const int32_t v_off   = options_.tp_rank * v_local;
         k::head_local_topk_batched(ws.logits, n_final, v_local, v_off, k::kDraftSupport, sdev->cfgs,

@@ -7,6 +7,7 @@
 //   - 64-token paged KV and indexer caches (matching RadixTree page size = 64).
 
 #include "core/model_dims.h"
+#include "kernels/common/spec_tree.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -207,5 +208,40 @@ void dsa_attention_packed(const DsaKvCache& cache, const __nv_bfloat16* qkv, std
                           const std::int32_t* counts, const DsaPackedSeqTable& table,
                           void* workspace, std::size_t workspace_bytes, __nv_bfloat16* out,
                           cudaStream_t stream);
+
+// Computes the bitmask of tree nodes visible to `node` (bit j is 1 iff node j is an ancestor of
+// `node`, including root 0 and `node` itself; supports all M <= kSpecTreeMaxNodes = 16 trees).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline std::uint32_t spec_tree_ancestor_mask(const SpecTreeDesc& tree,
+                                             std::int32_t node) noexcept {
+    if (node < 0 || node >= tree.num_nodes || node >= kSpecTreeMaxNodes) return 0u;
+    std::uint32_t mask = 0u;
+    const std::int32_t d =
+        tree.depth[node] < 0
+            ? 0
+            : (tree.depth[node] >= kSpecTreeMaxDepth ? kSpecTreeMaxDepth - 1 : tree.depth[node]);
+    for (std::int32_t a = 0; a <= d; ++a) {
+        const std::int32_t anc = static_cast<std::int32_t>(tree.ancestors[node][a]);
+        if (anc >= 0 && anc < kSpecTreeMaxNodes) {
+            mask |= (1u << anc);
+        }
+    }
+    return mask;
+}
+
+// Speculative tree attention (M <= kSpecTreeMaxNodes = 16, NoPE):
+//   - Shared history resides at cache positions [0 .. tree->pos0 - 1] (always visible).
+//   - Tree nodes 0..M-1 reside at temporary cache positions [tree->pos0 .. tree->pos0 + M - 1].
+//   - Query node i attends to history keys (< tree->pos0) and tree key (tree->pos0 + j) iff
+//     `(spec_tree_ancestor_mask(*tree, i) & (1u << j)) != 0`.
+//   - `positions` may be nullptr (defaults to tree->pos0 + i) or an explicit device array of
+//     [tree->pos0 + 0 .. tree->pos0 + T - 1]. `tree` is a device pointer (CUDA-graph capturable).
+void dsa_attention_tree(const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_heads,
+                        const std::int32_t* positions, const std::int32_t* selected,
+                        const std::int32_t* counts, std::int32_t T, const SpecTreeDesc* tree,
+                        void* workspace, std::size_t workspace_bytes, __nv_bfloat16* out,
+                        cudaStream_t stream, const std::int32_t* block_table = nullptr);
 
 }  // namespace chonkengine::kernels

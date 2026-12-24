@@ -283,6 +283,130 @@ __global__ __launch_bounds__(256) void quantize_q6_kernel(const __nv_bfloat16* _
     }
 }
 
+// Zero-extra-VRAM split-plane block-32 Q6 (see Q6SplitWeight). 1 CTA per row, 4 threads/block.
+// Stores dominant-sign-aligned codes in [-27, +35] with the block sign flip encoded in bit 7 of
+// the signed E4M3FN block scale. Deadzone bin hi3=0 covers [-3..+3] with midpoint 0.
+__global__ __launch_bounds__(256) void quantize_q6_split_kernel(
+    const __nv_bfloat16* __restrict__ src, Q6SplitWeight dst) {
+    const std::int32_t row = static_cast<std::int32_t>(blockIdx.x);
+    if (row >= dst.n) return;
+    const int tid                = static_cast<int>(threadIdx.x);
+    const int sub                = tid & 3;
+    const std::int32_t k_blocks  = dst.k >> 5;
+    const std::int64_t row64     = row;
+    const __nv_bfloat16* row_ptr = src + row64 * dst.k;
+
+    // Normalize by max opposite-sign range (27) so req_sc / row_scale <= 448 for every block.
+    const float row_scale = row_scale_e4m3(row_ptr, dst.k, 27.0f);
+    if (tid == 0) const_cast<float*>(dst.row_scales)[row] = row_scale;
+
+    const unsigned sub_mask = 0xFu << (tid & 28);
+
+    for (std::int32_t blk = tid >> 2; blk < k_blocks; blk += 64) {
+        const uint4 raw             = *reinterpret_cast<const uint4*>(row_ptr + blk * 32 + sub * 8);
+        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        float vals[8];  // in units of row_scale
+        float pmax = 0.0f;
+        float nmax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f  = __bfloat1622float2(pairs[i]);
+            const float v0  = f.x / row_scale;
+            const float v1  = f.y / row_scale;
+            vals[2 * i]     = v0;
+            vals[2 * i + 1] = v1;
+            pmax            = fmaxf(pmax, fmaxf(v0, v1));
+            nmax            = fmaxf(nmax, fmaxf(-v0, -v1));
+        }
+        pmax = fmaxf(pmax, __shfl_xor_sync(sub_mask, pmax, 1));
+        pmax = fmaxf(pmax, __shfl_xor_sync(sub_mask, pmax, 2));
+        nmax = fmaxf(nmax, __shfl_xor_sync(sub_mask, nmax, 1));
+        nmax = fmaxf(nmax, __shfl_xor_sync(sub_mask, nmax, 2));
+
+        const float bmax   = fmaxf(pmax, nmax);
+        const bool neg_dom = (nmax > pmax);
+
+        std::uint8_t best_sb  = 0u;
+        std::uint32_t hi_lo2  = 0u;       // hi3 = 0 -> deadzone [-3..+3]
+        std::uint32_t hi_b2   = 0u;
+        std::uint32_t lo_lo2  = 0xFFFFu;  // lo3 = 3 (0b011) -> code = -3 + 3 = 0
+        std::uint32_t lo_b2   = 0u;
+
+        if (bmax > 0.0f) {
+            float svals[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                svals[i] = neg_dom ? -vals[i] : vals[i];
+            }
+            const float opp_max = neg_dom ? pmax : nmax;
+            const float req_sc  = fmaxf(bmax * (1.0f / 35.0f), opp_max * (1.0f / 27.0f));
+            const int nearest   = static_cast<int>(static_cast<std::uint8_t>(
+                __nv_cvt_float_to_fp8(req_sc, __NV_SATFINITE, __NV_E4M3)));
+            float best_err = INFINITY;
+            int best_s8    = 1;
+#pragma unroll
+            for (int d = -5; d <= 4; ++d) {
+                const int s8           = min(max(nearest + d, 1), 0x7E);
+                const std::uint32_t f2 = mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(s8));
+                const float scale      = __half22float2(*reinterpret_cast<const __half2*>(&f2)).x;
+                const float inv_scale  = 1.0f / scale;
+                float err              = 0.0f;
+                std::uint32_t h_lo2_d = 0u, h_b2_d = 0u, l_lo2_d = 0u, l_b2_d = 0u;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float qf = fmaxf(-27.0f, fminf(35.0f, nearbyintf(svals[i] * inv_scale)));
+                    const float e  = fmaf(-qf, scale, svals[i]);
+                    err            = fmaf(e, e, err);
+                    const int q    = static_cast<int>(qf);
+                    std::uint32_t h3, l3;
+                    if (q >= -3) {
+                        if (q <= 3)       { h3 = 0u; l3 = static_cast<std::uint32_t>(q + 3); }
+                        else if (q <= 11) { h3 = 1u; l3 = static_cast<std::uint32_t>(q - 4); }
+                        else if (q <= 19) { h3 = 2u; l3 = static_cast<std::uint32_t>(q - 12); }
+                        else if (q <= 27) { h3 = 3u; l3 = static_cast<std::uint32_t>(q - 20); }
+                        else              { h3 = 4u; l3 = static_cast<std::uint32_t>(q - 28); }
+                    } else {
+                        if (q >= -11)      { h3 = 5u; l3 = static_cast<std::uint32_t>(q + 11); }
+                        else if (q >= -19) { h3 = 6u; l3 = static_cast<std::uint32_t>(q + 19); }
+                        else               { h3 = 7u; l3 = static_cast<std::uint32_t>(q + 27); }
+                    }
+                    h_lo2_d |= (h3 & 3u) << (i * 2);
+                    h_b2_d  |= (h3 >> 2) << i;
+                    l_lo2_d |= (l3 & 3u) << (i * 2);
+                    l_b2_d  |= (l3 >> 2) << i;
+                }
+                err += __shfl_xor_sync(sub_mask, err, 1);
+                err += __shfl_xor_sync(sub_mask, err, 2);
+                if (err < best_err) {
+                    best_err = err;
+                    best_s8  = s8;
+                    hi_lo2   = h_lo2_d;
+                    hi_b2    = h_b2_d;
+                    lo_lo2   = l_lo2_d;
+                    lo_b2    = l_b2_d;
+                }
+            }
+            best_sb = static_cast<std::uint8_t>(best_s8) | (neg_dom ? 0x80u : 0x00u);
+        }
+
+        reinterpret_cast<std::uint16_t*>(const_cast<std::uint8_t*>(
+            dst.hi3_lo2 + row64 * (dst.k >> 2) + blk * 8))[sub] =
+            static_cast<std::uint16_t>(hi_lo2);
+        const_cast<std::uint8_t*>(
+            dst.hi3_b2 + row64 * (dst.k >> 3) + blk * 4)[sub] =
+            static_cast<std::uint8_t>(hi_b2);
+        reinterpret_cast<std::uint16_t*>(const_cast<std::uint8_t*>(
+            dst.lo3_lo2 + row64 * (dst.k >> 2) + blk * 8))[sub] =
+            static_cast<std::uint16_t>(lo_lo2);
+        const_cast<std::uint8_t*>(
+            dst.lo3_b2 + row64 * (dst.k >> 3) + blk * 4)[sub] =
+            static_cast<std::uint8_t>(lo_b2);
+        if (sub == 0) {
+            const_cast<std::uint8_t*>(dst.scales)[row64 * k_blocks + blk] = best_sb;
+        }
+    }
+}
+
 }  // namespace
 
 void quantize_bf16_with_qscale_to_mxfp8(const __nv_bfloat16* src, const float* qscale_f32,
@@ -324,6 +448,14 @@ void quantize_bf16_to_q6(const __nv_bfloat16* src, const Q6Weight& dst, cudaStre
     if (dst.n <= 0 || dst.k <= 0) return;
     if ((dst.k & 31) != 0) throw std::invalid_argument("quantize_bf16_to_q6: k % 32 != 0");
     quantize_q6_kernel<<<static_cast<unsigned int>(dst.n), 256, 0, stream>>>(src, dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void quantize_bf16_to_q6_split(const __nv_bfloat16* src, const Q6SplitWeight& dst,
+                               cudaStream_t stream) {
+    if (dst.n <= 0 || dst.k <= 0) return;
+    if ((dst.k & 31) != 0) throw std::invalid_argument("quantize_bf16_to_q6_split: k % 32 != 0");
+    quantize_q6_split_kernel<<<static_cast<unsigned int>(dst.n), 256, 0, stream>>>(src, dst);
     CUDA_CHECK(cudaGetLastError());
 }
 

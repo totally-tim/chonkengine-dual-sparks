@@ -114,8 +114,15 @@ public:
 
     // Runs one continuous-batching decode/verify step across `entries` (1..max_running),
     // commits GDP state, saves committed trunk hidden states, and refreshes multi-token MTP drafts
-    // for all MTP-enabled slots.
+    // for all MTP-enabled slots. For eligible B=1 steps with CHONKENGINE_FUSED_VERIFY_DRAFT=1,
+    // dispatches a single fused verify+accept+MTP CUDA graph with one host synchronization.
     std::vector<BatchDecodeOutput> step(std::span<const BatchDecodeEntry> entries);
+
+    // Single-sequence fused verify + accept + MTP draft in ONE CUDA graph launch (1 host sync).
+    // Automatically falls back to the 2-graph step path when CHONKENGINE_FUSED_VERIFY_DRAFT=0 or
+    // when the entry is ineligible (constrained masks, forced token, target filter, depth == 0,
+    // or crossing a DSA keys bucket / allocated page / output limit boundary).
+    BatchDecodeOutput run_single_verify_and_mtp_draft(const BatchDecodeEntry& entry);
 
     // Drops all captured CUDA graphs.
     void reset_graphs();
@@ -125,22 +132,30 @@ public:
     void warmup_graphs();
 
     [[nodiscard]] bool has_mtp() const noexcept { return rt_.has_mtp(); }
+    [[nodiscard]] bool fused_verify_draft_enabled() const noexcept { return fused_verify_draft_; }
+    void set_fused_verify_draft(bool enabled) noexcept { fused_verify_draft_ = enabled; }
     [[nodiscard]] std::size_t cached_step_graphs() const noexcept { return graphs_.size(); }
     [[nodiscard]] std::size_t cached_mtp_graphs() const noexcept { return mtp_graphs_.size(); }
     [[nodiscard]] std::size_t cached_mtp_batch_graphs() const noexcept {
         return mtp_batch_graphs_.size();
     }
+    [[nodiscard]] std::size_t cached_fused_graphs() const noexcept { return fused_graphs_.size(); }
 
 private:
     using GraphKey         = std::tuple<int32_t, int32_t, int32_t, bool>;     // (B, T, max_keys, compute_logits)
     using MtpGraphKey      = std::tuple<int32_t, int32_t, int32_t>;           // (commit_count, depth, max_keys_bucket)
     using MtpBatchGraphKey = std::tuple<int32_t, int32_t, int32_t, int32_t>;  // (B_bucket, nt_w, depth, max_keys_bucket)
+    using FusedGraphKey    = std::tuple<int32_t, int32_t, int32_t>;           // (verify_width, depth, max_keys_bucket)
 
     static int32_t select_batch_bucket(int32_t actual_b) noexcept;
     DecodeGraphExecutable& get_or_capture_graph(int32_t B_bucket, int32_t T_bucket,
                                                 int32_t max_keys, bool compute_logits = true);
     void enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int32_t max_keys,
                             bool compute_logits, cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_fused_graph(int32_t W, int32_t depth, int32_t max_keys);
+    void enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, int32_t max_keys, cudaStream_t s);
+    bool try_run_single_verify_and_mtp_draft(const BatchDecodeEntry& entry, BatchDecodeOutput& out);
+    std::vector<BatchDecodeOutput> step_two_graph(std::span<const BatchDecodeEntry> entries);
     DecodeGraphExecutable& get_or_capture_mtp_graph(int32_t commit_count, int32_t depth,
                                                     int32_t max_keys);
     void enqueue_mtp_graph(int32_t commit_count, int32_t depth, int32_t max_keys, cudaStream_t s);
@@ -223,8 +238,9 @@ private:
     };
 
     ModelRuntime& rt_;
-    bool use_graphs_     = true;
-    int32_t max_running_ = 1;
+    bool use_graphs_         = true;
+    bool fused_verify_draft_ = false;
+    int32_t max_running_     = 1;
 
     // Device & mapped host I/O for CUDA-graphed trunk steps.
     DeviceBuffer dev_buf_;
@@ -251,6 +267,8 @@ private:
     const MtpBatchInDev* mtp_batch_in_mapped_ = nullptr;
     MtpBatchOutDev* mtp_batch_out_host_     = nullptr;
     MtpBatchOutDev* mtp_batch_out_mapped_   = nullptr;
+    FusedStepTimingDev* fused_timing_host_   = nullptr;
+    FusedStepTimingDev* fused_timing_mapped_ = nullptr;
     int32_t* mtp_btable_dev_                = nullptr;  // [kMaxBatchSeqs * max_pages_per_seq]
     __nv_bfloat16* mtp_commit_h_dev_        = nullptr;  // [kStepMaxTokens][kHidden]
     __nv_bfloat16* mtp_prev_h_dev_          = nullptr;  // [kMaxBatchSeqs][kHidden]
@@ -278,6 +296,7 @@ private:
     LruGraphCache<GraphKey> graphs_{kMaxCachedGraphs};
     LruGraphCache<MtpGraphKey> mtp_graphs_{kMaxCachedGraphs};
     LruGraphCache<MtpBatchGraphKey> mtp_batch_graphs_{kMaxCachedGraphs};
+    LruGraphCache<FusedGraphKey> fused_graphs_{kMaxCachedGraphs};
 };
 
 }  // namespace chonkengine::model

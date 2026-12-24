@@ -108,7 +108,10 @@ void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w
                     const k::LinearEpilogueParams& ep, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
     if (w.reads_lowbit(T)) {
-        if (w.is_q6()) {
+        if (w.is_q6_split()) {
+            ++paths_.dense_q6;
+            k::linear_q6_split(x, T, w.q6_split, ep, s);
+        } else if (w.is_q6()) {
             ++paths_.dense_q6;
             k::linear_q6(x, T, w.q6, ep, s);
         } else {
@@ -782,17 +785,30 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
     // 3. Optional lm_head projection.
     if (io.compute_logits) {
         if (io.last_row_only) {
-            lm_head(ws.hidden + static_cast<std::int64_t>(T - 1) * kHidden, 1, ws.logits, s, tiles);
+            lm_head(ws.hidden + static_cast<std::int64_t>(T - 1) * kHidden, 1, ws.logits, s, tiles,
+                    io.allow_screened_head, io.force_exact_head_dev);
         } else {
-            lm_head(ws.hidden, T, ws.logits, s, tiles);
+            lm_head(ws.hidden, T, ws.logits, s, tiles, io.allow_screened_head,
+                    io.force_exact_head_dev);
         }
     }
 }
 
 void Forward::lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits,
-                      cudaStream_t s, const k::HeadTiles* tiles) {
+                      cudaStream_t s, const k::HeadTiles* tiles, bool allow_screened,
+                      const std::int32_t* force_exact_dev) {
     if (rows <= 0) return;
-    dense(hidden, rows, ctx_.weights->lm_head(), k::linear_store_f32(logits, tiles), s);
+    const DenseWeight& head = ctx_.weights->lm_head();
+    if (allow_screened && ctx_.weights->screened_head() && head.is_q6_split() &&
+        rows <= std::min<std::int32_t>(4, head.lowbit_max_t)) {
+        ++paths_.head_screened;
+        Workspace& ws = *ctx_.ws;
+        k::linear_q6_split_screened(hidden, rows, head.q6_split, logits, tiles, ws.linear_ws,
+                                    ws.linear_ws_bytes, s, k::kQ6ScreenDefaultCand,
+                                    force_exact_dev);
+        return;
+    }
+    dense(hidden, rows, head, k::linear_store_f32(logits, tiles), s);
 }
 
 void Forward::mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits,

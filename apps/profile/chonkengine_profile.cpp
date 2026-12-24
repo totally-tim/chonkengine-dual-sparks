@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
@@ -70,7 +71,15 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
 
     auto dense = [&](const __nv_bfloat16* x, int32_t rows, const model::DenseWeight& w,
                      const k::LinearEpilogueParams& ep) {
-        if (w.is_mxfp8()) {
+        if (w.reads_lowbit(rows)) {
+            if (w.is_q6_split()) {
+                k::linear_q6_split(x, rows, w.q6_split, ep, s);
+            } else if (w.is_q6()) {
+                k::linear_q6(x, rows, w.q6, ep, s);
+            } else {
+                k::linear_nvfp4(x, rows, w.nvfp4, ep, s);
+            }
+        } else if (w.is_mxfp8()) {
             k::linear_mxfp8(x, rows, w.mxfp8, ep, ws.linear_ws, ws.linear_ws_bytes, s);
         } else {
             k::linear_bf16(x, rows, w.bf16, ep, &cublas_ctx, ws.linear_ws, ws.linear_ws_bytes, s);
@@ -297,7 +306,7 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
         }
 
         us["07_lm_head"] += tm.measure_us(s, [&] {
-            dense(ws.hidden, T, wts.lm_head(), k::linear_store_f32(ws.logits));
+            rt.forward().lm_head(ws.hidden, T, ws.logits, s);
         });
         if (T > 1) {
             us["08_gdp_fold"] += tm.measure_us(s, [&] {
@@ -341,7 +350,15 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
 
     auto dense = [&](const __nv_bfloat16* x, int32_t rows, const model::DenseWeight& w,
                      const k::LinearEpilogueParams& ep) {
-        if (w.is_mxfp8()) {
+        if (w.reads_lowbit(rows)) {
+            if (w.is_q6_split()) {
+                k::linear_q6_split(x, rows, w.q6_split, ep, s);
+            } else if (w.is_q6()) {
+                k::linear_q6(x, rows, w.q6, ep, s);
+            } else {
+                k::linear_nvfp4(x, rows, w.nvfp4, ep, s);
+            }
+        } else if (w.is_mxfp8()) {
             k::linear_mxfp8(x, rows, w.mxfp8, ep, ws.linear_ws, ws.linear_ws_bytes, s);
         } else {
             k::linear_bf16(x, rows, w.bf16, ep, &cublas_ctx, ws.linear_ws, ws.linear_ws_bytes, s);
@@ -366,13 +383,13 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     CUDA_CHECK(cudaMemcpyAsync(d_cfg.p, &cfg, sizeof(cfg), cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
 
-    const int32_t v_local = kVocab / tp;
+    const int32_t v_local = wts.mtp_vocab_local();
     const int32_t v_off   = rt.tp_rank() * v_local;
 
-    // Warmup.
+    // Warmup (matching production BatchStepRunner::enqueue_mtp_graph).
     rt.forward().run_mtp_step(ws.tokens, ws.hidden, ws.positions, 1, st.block_table_slot(0),
                               pos0 + 1, false, 1, 1, nullptr, 0, s);
-    rt.forward().lm_head(ws.mtp_hid, 1, ws.logits, s);
+    rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
     CUDA_CHECK(cudaStreamSynchronize(s));
 
     EventTimer tm;
@@ -383,11 +400,10 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
         full_step_us += tm.measure_us(s, [&] {
             rt.forward().run_mtp_step(ws.tokens, ws.hidden, ws.positions, 1, st.block_table_slot(0),
                                       pos0 + 1, false, 1, 1, nullptr, 0, s);
-            rt.forward().lm_head(ws.mtp_hid, 1, ws.logits, s);
-            k::head_local_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
-                               static_cast<const k::SamplingConfig*>(d_cfg.p), nullptr,
-                               ws.local_topk, s, nullptr,
-                               static_cast<unsigned long long*>(ws.sample_ws));
+            rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
+            k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
+                                static_cast<const k::SamplingConfig*>(d_cfg.p),
+                                ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
             if (tp == 2) {
                 comm::launch_tp2_exchange_topk(
                     s, comm->device_handle(), 127u,
@@ -456,13 +472,12 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
             k::mtp_add_rms_norm(ws.mtp_res, ws.out_a, nullptr, mw.final_norm.data, 1, ws.mtp_hid, s);
         });
         us["08_lm_head"] += tm.measure_us(s, [&] {
-            dense(ws.mtp_hid, 1, wts.lm_head(), k::linear_store_f32(ws.logits));
+            rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
         });
         us["09_local_topk"] += tm.measure_us(s, [&] {
-            k::head_local_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
-                               static_cast<const k::SamplingConfig*>(d_cfg.p), nullptr,
-                               ws.local_topk, s, nullptr,
-                               static_cast<unsigned long long*>(ws.sample_ws));
+            k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
+                                static_cast<const k::SamplingConfig*>(d_cfg.p),
+                                ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
         });
         if (tp == 2) {
             us["10_exchange_topk"] += tm.measure_us(s, [&] {
@@ -478,7 +493,8 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
         double total = 0.0;
         for (const auto& [k_name, v] : us) total += v / kReps;
         std::cout << std::fixed << std::setprecision(3)
-                  << "\n=== MTP DRAFT BREAKDOWN (T=1, pos=" << pos0 << ", tp=" << tp << ") ===\n";
+                  << "\n=== MTP DRAFT BREAKDOWN (T=1, pos=" << pos0 << ", tp=" << tp
+                  << ", mtp_vlocal=" << v_local << ") ===\n";
         for (const auto& [k_name, v] : us) {
             const double ms = (v / kReps) / 1000.0;
             std::cout << "  " << std::left << std::setw(28) << k_name << std::right << std::setw(7)
@@ -846,6 +862,141 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
     }
 }
 
+bool run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runner,
+                          const std::vector<int32_t>& prompt, int32_t pos0_override,
+                          int32_t decode_steps, int32_t mtp_drafts,
+                          const kernels::SamplingConfig& sampling) {
+    if (!rt.has_mtp()) {
+        if (rt.tp_rank() == 0) {
+            std::cerr << "--fused-step-bench requires MTP weights (do not pass --no-mtp)\n";
+        }
+        return false;
+    }
+
+    const int32_t prefill_len  = static_cast<int32_t>(prompt.size());
+    const int32_t start_pos    = (pos0_override > prefill_len) ? pos0_override : prefill_len;
+    const int32_t warmup_steps = 4;
+    const int32_t max_step_w   = std::max<int32_t>(1, mtp_drafts + 1);
+    const int32_t n_pages =
+        (start_pos + (decode_steps + warmup_steps + 2) * max_step_w + 63) / 64;
+    std::vector<int32_t> btable(static_cast<std::size_t>(n_pages));
+    for (int32_t p = 0; p < n_pages; ++p) btable[static_cast<std::size_t>(p)] = p;
+
+    struct BenchModeResult {
+        double total_ms    = 0.0;
+        double verify_ms   = 0.0;
+        double draft_ms    = 0.0;
+        int32_t total_toks = 0;
+        int32_t total_acc  = 0;
+        int32_t total_off  = 0;
+        std::vector<int32_t> emitted;
+    };
+
+    const bool saved_fused = runner.fused_verify_draft_enabled();
+    auto run_mode = [&](bool fused) -> BenchModeResult {
+        runner.set_fused_verify_draft(fused);
+        rt.state().clear_active_slot(0, rt.stream());
+        runner.reset_slot(0);
+        int32_t anchor = 1000;
+        rt.prefill_paged_chunk(0, prompt, 0, btable, /*compute_last_logits=*/true, &sampling, 42,
+                               &anchor, nullptr, /*cold_start=*/true);
+        if (start_pos > prefill_len) {
+            seed_sparse_cache_from_first_chunk(
+                rt, start_pos, std::min<int32_t>(prefill_len, rt.options().prefill_chunk),
+                (decode_steps + warmup_steps + 2) * max_step_w);
+            rt.state().upload_block_table(0, btable, 0, rt.stream());
+        }
+        runner.draft_after_prefill(0, anchor, start_pos, sampling, 42, /*enable_mtp=*/true,
+                                   mtp_drafts);
+        CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
+
+        int32_t pos = start_pos;
+        auto exec_step = [&]() -> model::BatchDecodeOutput {
+            model::BatchDecodeEntry e{};
+            e.active_slot      = 0;
+            e.anchor           = anchor;
+            e.pos0             = pos;
+            e.sampling         = sampling;
+            e.seed             = 42;
+            e.enable_mtp       = true;
+            e.max_valid_drafts = mtp_drafts;
+            e.next_mtp_drafts  = mtp_drafts;
+            e.eos_token        = -1;
+            auto out           = runner.run_single_verify_and_mtp_draft(e);
+            anchor             = out.anchor;
+            pos += out.licensed_count;
+            return out;
+        };
+
+        for (int32_t w = 0; w < warmup_steps; ++w) (void)exec_step();
+        CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
+
+        BenchModeResult res{};
+        res.emitted.reserve(static_cast<std::size_t>(decode_steps * max_step_w));
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int32_t s = 0; s < decode_steps; ++s) {
+            const auto out = exec_step();
+            res.verify_ms += out.verify_ms;
+            res.draft_ms += out.draft_ms;
+            res.total_toks += out.licensed_count;
+            res.total_acc += out.accepted;
+            res.total_off += out.offered;
+            for (int32_t j = 0; j < out.licensed_count; ++j) {
+                res.emitted.push_back(out.licensed[static_cast<std::size_t>(j)]);
+            }
+        }
+        res.total_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return res;
+    };
+
+    const BenchModeResult two_g = run_mode(false);
+    const BenchModeResult one_g = run_mode(true);
+    runner.set_fused_verify_draft(saved_fused);
+
+    if (rt.tp_rank() == 0) {
+        const double ms_2g    = two_g.total_ms / decode_steps;
+        const double ms_1g    = one_g.total_ms / decode_steps;
+        const double save_ms  = ms_2g - ms_1g;
+        const double tps_2g   = two_g.total_toks / (two_g.total_ms * 1e-3);
+        const double tps_1g   = one_g.total_toks / (one_g.total_ms * 1e-3);
+        const double pct_gain = (ms_2g > 0.0) ? (100.0 * save_ms / ms_2g) : 0.0;
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "\n=== FUSED B=1 VERIFY+MTP STEP BENCH (tp=" << rt.tp_size()
+                  << ", pos0=" << start_pos << ", drafts=" << mtp_drafts
+                  << ", steps=" << decode_steps << ", temp=" << sampling.temperature << ") ===\n"
+                  << "  2-graph (separate): " << ms_2g << " ms/step"
+                  << " (verify=" << (two_g.verify_ms / decode_steps)
+                  << " ms, draft=" << (two_g.draft_ms / decode_steps) << " ms), "
+                  << std::setprecision(2) << tps_2g << " tok/s ("
+                  << (static_cast<double>(two_g.total_toks) / decode_steps) << " tok/step, acc="
+                  << (two_g.total_off > 0 ? 100.0 * two_g.total_acc / two_g.total_off : 0.0)
+                  << "%)\n"
+                  << std::setprecision(3)
+                  << "  1-graph (fused)   : " << ms_1g << " ms/step"
+                  << " (verify=" << (one_g.verify_ms / decode_steps)
+                  << " ms, draft=" << (one_g.draft_ms / decode_steps) << " ms), "
+                  << std::setprecision(2) << tps_1g << " tok/s ("
+                  << (static_cast<double>(one_g.total_toks) / decode_steps) << " tok/step, acc="
+                  << (one_g.total_off > 0 ? 100.0 * one_g.total_acc / one_g.total_off : 0.0)
+                  << "%)\n"
+                  << std::setprecision(3)
+                  << "  Delta             : " << (save_ms >= 0.0 ? "-" : "+")
+                  << std::abs(save_ms) << " ms/step (" << std::setprecision(2)
+                  << (pct_gain >= 0.0 ? "+" : "") << pct_gain << "% step latency reduction)\n";
+        if (sampling.temperature <= 0.0f) {
+            const bool exact = (two_g.emitted == one_g.emitted);
+            std::cout << "  Greedy parity     : "
+                      << (exact ? "BIT-EXACT" : "MISMATCH")
+                      << " (" << one_g.emitted.size() << "/" << two_g.emitted.size()
+                      << " tokens)\n";
+            return exact;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -863,6 +1014,7 @@ int main(int argc, char** argv) {
     float temperature  = 0.0f;
     bool breakdown         = false;
     bool prefill_breakdown = false;
+    bool fused_step_bench  = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -891,12 +1043,14 @@ int main(int argc, char** argv) {
         else if (a == "--temp") temperature = std::stof(next());
         else if (a == "--breakdown") breakdown = true;
         else if (a == "--prefill-breakdown") prefill_breakdown = true;
+        else if (a == "--fused-step-bench" || a == "--step-bench") fused_step_bench = true;
     }
 
     if (opts.model_dir.empty()) {
         std::cerr << "usage: chonkengine-profile --model-dir PATH [--tp-size 1|2 --tp-rank 0|1] "
                      "[--fp8-gdp] [--fp8-lm-head] [--no-mtp] [--prefill-len 512] [--ctx N] "
-                     "[--pos0 N] [--steps 32] [--batch 1] [--breakdown] [--prefill-breakdown]\n";
+                     "[--pos0 N] [--steps 32] [--batch 1] [--breakdown] [--prefill-breakdown] "
+                     "[--fused-step-bench | --step-bench]\n";
         return 1;
     }
 
@@ -911,10 +1065,12 @@ int main(int argc, char** argv) {
         opts.max_context        = std::max<int32_t>(opts.max_context, min_ctx);
         opts.max_running        = 2;
     } else {
-        const int32_t max_pos_need = std::max<int32_t>(prefill_len, std::max<int32_t>(0, pos0_override));
-        const int32_t min_ctx      = ((max_pos_need + decode_steps * 4 + 2048 + 63) / 64) * 64;
-        opts.max_context           = std::max<int32_t>(opts.max_context, min_ctx);
-        opts.prefill_chunk         = std::max<int32_t>(opts.prefill_chunk, prefill_len);
+        const int32_t max_pos_need  = std::max<int32_t>(prefill_len, std::max<int32_t>(0, pos0_override));
+        const int32_t max_step_toks = std::max<int32_t>(4, mtp_drafts + 1);
+        const int32_t min_ctx =
+            ((max_pos_need + (decode_steps + 8) * max_step_toks + 2048 + 63) / 64) * 64;
+        opts.max_context   = std::max<int32_t>(opts.max_context, min_ctx);
+        opts.prefill_chunk = std::max<int32_t>(opts.prefill_chunk, prefill_len);
     }
 
     opts.enable_vision = false;
@@ -970,6 +1126,12 @@ int main(int argc, char** argv) {
     greedy.top_p       = 1.0f;
     greedy.min_p       = (temperature > 0.0f) ? 0.005f : 0.0f;
     greedy.top_k       = 0;
+
+    if (fused_step_bench) {
+        const bool ok = run_fused_step_bench(rt, runner, prompt, pos0_override, decode_steps,
+                                             mtp_drafts, greedy);
+        return ok ? 0 : 1;
+    }
 
     const auto tp0 = std::chrono::steady_clock::now();
     for (int b = 0; b < batch_size; ++b) {

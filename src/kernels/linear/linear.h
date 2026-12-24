@@ -168,6 +168,45 @@ void linear_q6(const __nv_bfloat16* x, std::int32_t tokens, const Q6Weight& weig
 
 void quantize_bf16_to_q6(const __nv_bfloat16* src, const Q6Weight& dst, cudaStream_t stream);
 
+// Zero-extra-VRAM split-plane block-32 Q6 (6.25 bits/wt, signed E4M3 block-32 scales).
+// The 3-bit coarse plane (`hi3_lo2` + `hi3_b2`) uses a deadzone bin [-3..+3] -> 0 and 7 bins
+// covering [-27..+35] (sign-flipped via E4M3 bit 7 when the block's dominant extreme is negative).
+// Full reconstruction `code = hi3_base(hi3) + lo3` is 100% bijective and shares `scales` +
+// `row_scales` between Stage 1 (coarse) and Stage 2 (exact).
+struct Q6SplitWeight {
+    const std::uint8_t* hi3_lo2 = nullptr;  // [n][k/4] bits [1:0] of hi3 (2 bits/wt, 8B/blk32)
+    const std::uint8_t* hi3_b2  = nullptr;  // [n][k/8] bit  [2]   of hi3 (1 bit/wt,  4B/blk32)
+    const std::uint8_t* lo3_lo2 = nullptr;  // [n][k/4] bits [1:0] of lo3 (2 bits/wt, 8B/blk32)
+    const std::uint8_t* lo3_b2  = nullptr;  // [n][k/8] bit  [2]   of lo3 (1 bit/wt,  4B/blk32)
+    const std::uint8_t* scales  = nullptr;  // [n][k/32] signed FP8 E4M3FN block-32 scales
+    const float* row_scales     = nullptr;  // [n] FP32 per-row global scale
+    std::int32_t n              = 0;
+    std::int32_t k              = 0;
+    [[nodiscard]] bool valid() const noexcept { return hi3_lo2 != nullptr; }
+};
+
+inline constexpr std::int32_t kQ6ScreenDefaultCand = 2048;
+
+void quantize_bf16_to_q6_split(const __nv_bfloat16* src, const Q6SplitWeight& dst,
+                               cudaStream_t stream);
+
+void linear_q6_split(const __nv_bfloat16* x, std::int32_t tokens, const Q6SplitWeight& weight,
+                     const LinearEpilogueParams& epilogue, cudaStream_t stream);
+
+std::size_t linear_q6_split_screened_workspace_bytes(std::int32_t n, std::int32_t max_tokens);
+
+// 2-stage coarse-to-fine screened Q6Split lm_head (StoreF32, 1 <= tokens <= 8).
+// Stage 1 scores all rows from the 3-bit deadzone coarse plane (or computes exact full Q6 on
+// active tiles when `tiles` is sparse); radix-select keeps top `k_cand` rows per token
+// (deduplicated union across tokens) and fills pruned rows with -1e30f; Stage 2 computes exact
+// 6-bit (`hi3 + lo3`) FP32 logits for every surviving candidate row. 100% CUDA-graph capturable.
+void linear_q6_split_screened(const __nv_bfloat16* x, std::int32_t tokens,
+                              const Q6SplitWeight& weight, float* logits,
+                              const HeadTiles* tiles, void* workspace,
+                              std::size_t workspace_bytes, cudaStream_t stream,
+                              std::int32_t k_cand = kQ6ScreenDefaultCand,
+                              const std::int32_t* force_exact_dev = nullptr);
+
 // Bit-exact (0-ULP, memcmp == 0) LBF12 packer for BF16 weights [n][k] (k % 32 == 0).
 // Cuts BF16 DRAM reads by 23.4% (16 -> 12.25 bits/wt) on >99.5% of blocks with exact raw fallback.
 void pack_bf16_to_lbf12(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
