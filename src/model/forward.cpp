@@ -47,7 +47,9 @@ bool parse_env_bool(const char* name, bool default_val) noexcept {
 //     strictly disjoint from trunk b*3 / b*3+1, trailers 110/113/116/119, MTP 120..124, TopK 126..127).
 //   - MTP layer (kMtpCache = 8) -> slot 125 (strictly disjoint from all other collectives).
 constexpr std::int32_t dsa_exchange_small_slot(std::int32_t cache_idx) noexcept {
-    return (cache_idx == kMtpCache) ? 125 : (2 + cache_idx * 3);
+    return static_cast<std::int32_t>(
+        comm::dsa_exchange_small_slot(static_cast<std::uint32_t>(cache_idx),
+                                      static_cast<std::uint32_t>(kMtpCache)));
 }
 
 }  // namespace
@@ -361,7 +363,8 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
 void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t slot_id,
                       const __nv_bfloat16* x_in, __nv_bfloat16* out_buf, const StepIo& io,
                       cudaStream_t s, __nv_bfloat16* defer_ar_dst, bool prequant_a,
-                      bool reuse_selected_from_prev) {
+                      bool reuse_selected_from_prev, std::uint32_t* defer_ar_slot_out,
+                      std::size_t defer_ar_elems) {
     Workspace& ws              = *ctx_.ws;
     const auto& st             = ctx_.state->dsa(cache_idx);
     const std::int32_t T       = io.T;
@@ -443,6 +446,15 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
                          T, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s, io.block_table);
     }
 
+    if (defer_ar_slot_out != nullptr && tp > 1) {
+        // Allocate the mixer AllReduce slot AFTER any TP=2 sharded DSA top-K exchanges so
+        // large-slot alternation (128/129) strictly matches GPU stream execution order!
+        const std::uint32_t ar_slot = pick_ar_slot(slot_id, defer_ar_elems);
+        *defer_ar_slot_out          = ar_slot;
+        __nv_bfloat16* proj_dst     = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ar_slot);
+        dense(ws.dsa_attn_out, T, w.wo, k::linear_store_bf16(proj_dst), s);
+        return;
+    }
     if (defer_ar_dst != nullptr) {
         dense(ws.dsa_attn_out, T, w.wo, k::linear_store_bf16(defer_ar_dst), s);
         return;
@@ -618,20 +630,28 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
         }
 
         if (tp > 1) {
-            const auto& handle             = ctx_.comm->device_handle();
-            const std::uint32_t mixer_slot = pick_ar_slot(b * 3, ar_elems);
-            __nv_bfloat16* tx              = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
+            const auto& handle = ctx_.comm->device_handle();
+            const std::int32_t mixer_small_slot =
+                static_cast<std::int32_t>(comm::trunk_mixer_slot(static_cast<std::uint32_t>(b)));
             const comm::WideResWriteSpec attn_ws{L.attn_conn.write_logit.data,
                                                  L.attn_conn.retention_logit.data,
                                                  kWideResMaxForget};
             if (can_overlap) {
+                static_assert(
+                    static_cast<std::size_t>(k::kLinearBf16GemvMaxTokens) *
+                            (kHidden + kExpertLatent) * sizeof(__nv_bfloat16) <=
+                        comm::kSmallSlotBytes,
+                    "can_overlap early slot allocation must always fit a small slot");
+                const std::uint32_t mixer_slot = pick_ar_slot(mixer_small_slot, ar_elems);
+                __nv_bfloat16* tx              = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
                 CUDA_CHECK(cudaEventRecord(fork_ev_, s));
                 CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
                 run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass,
                                        ctx_.aux_stream);
                 CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
                 if (L.spec.is_dsa) {
-                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx, prequant_a);
+                    run_dsa(L.dsa, L.spec.dsa_idx, mixer_small_slot, ws.norm_a, ws.out_a, io, s, tx,
+                            prequant_a);
                 } else {
                     run_gdp(b, io, s, tx, prequant_a);
                 }
@@ -639,47 +659,52 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                 comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
                                                     to_comm_read(post_mixer_r1),
                                                     to_comm_read(post_mixer_r2), ws.y_lat);
-            } else if (is_moe && mixer_slot >= comm::kSmallSlots) {
-                // Early mixer publish (R1): transmit the ready [T][3072] mixer prefix over dual-rail
-                // RoCEv2 WHILE routed MoE prefill executes (~4.8 ms), then publish only the [T][768]
-                // latent suffix and consume both disjoint ranges in one fused WideRes reduction!
-                // Trailer slots 110/113 (slot 128) and 116/119 (slot 129) are % 3 == 2 and < 120,
-                // strictly disjoint from all trunk (b*3+0,+1), MTP (120..124), and TopK (126..127) slots.
-                const std::uint32_t mixer_bytes =
-                    static_cast<std::uint32_t>(mixer_elems * sizeof(__nv_bfloat16));
-                const std::uint32_t lat_bytes =
-                    static_cast<std::uint32_t>(static_cast<std::size_t>(T) * kExpertLatent * sizeof(__nv_bfloat16));
-                const std::uint32_t tr_mix = (mixer_slot == comm::kSmallSlots) ? 110u : 116u;
-                const std::uint32_t tr_lat = tr_mix + 3u;
-
-                if (L.spec.is_dsa) {
-                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx, prequant_a);
-                } else {
-                    run_gdp(b, io, s, tx, prequant_a);
-                }
-                comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, 0u, 1u, mixer_bytes,
-                                                      mixer_bytes, tr_mix);
-                run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
-                comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, mixer_bytes, 1u,
-                                                      lat_bytes, lat_bytes, tr_lat);
-                comm::launch_tp2_wait_stripe(s, handle, tr_mix, 1u, mixer_bytes);
-                comm::launch_tp2_wait_stripe(s, handle, tr_lat, 0u, lat_bytes);
-                comm::launch_tp2_wide_res_reduce_ready(s, handle, mixer_slot, ws.X, T, attn_ws,
-                                                       to_comm_read(post_mixer_r1),
-                                                       to_comm_read(post_mixer_r2), ws.y_lat);
             } else {
+                // Allocate mixer_slot in exact stream execution order: for DSA layers, run_dsa
+                // finishes all sharded top-K exchanges FIRST, then allocates mixer_slot and writes
+                // w.wo directly into tx so consecutive large ops strictly alternate 128 <-> 129.
+                std::uint32_t mixer_slot = 0u;
+                __nv_bfloat16* tx        = nullptr;
                 if (L.spec.is_dsa) {
-                    run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, tx, prequant_a);
+                    run_dsa(L.dsa, L.spec.dsa_idx, mixer_small_slot, ws.norm_a, ws.out_a, io, s,
+                            nullptr, prequant_a, false, &mixer_slot, ar_elems);
+                    tx = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
                 } else {
+                    mixer_slot = pick_ar_slot(mixer_small_slot, ar_elems);
+                    tx         = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
                     run_gdp(b, io, s, tx, prequant_a);
                 }
-                if (is_moe) {
+
+                if (is_moe && mixer_slot >= comm::kSmallSlots) {
+                    // Early mixer publish (R1): transmit the ready [T][3072] mixer prefix over
+                    // dual-rail RoCEv2 WHILE routed MoE prefill executes, then publish the
+                    // [T][768] latent suffix and consume both ranges in one fused WideRes kernel.
+                    const std::uint32_t mixer_bytes =
+                        static_cast<std::uint32_t>(mixer_elems * sizeof(__nv_bfloat16));
+                    const std::uint32_t lat_bytes = static_cast<std::uint32_t>(
+                        static_cast<std::size_t>(T) * kExpertLatent * sizeof(__nv_bfloat16));
+                    const std::uint32_t tr_mix = comm::r1_trailer_mixer(mixer_slot);
+                    const std::uint32_t tr_lat = comm::r1_trailer_latent(mixer_slot);
+
+                    comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, 0u, 1u,
+                                                          mixer_bytes, mixer_bytes, tr_mix);
                     run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
+                    comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, mixer_bytes, 1u,
+                                                          lat_bytes, lat_bytes, tr_lat);
+                    comm::launch_tp2_wait_stripe(s, handle, tr_mix, 1u, mixer_bytes);
+                    comm::launch_tp2_wait_stripe(s, handle, tr_lat, 0u, lat_bytes);
+                    comm::launch_tp2_wide_res_reduce_ready(s, handle, mixer_slot, ws.X, T, attn_ws,
+                                                           to_comm_read(post_mixer_r1),
+                                                           to_comm_read(post_mixer_r2), ws.y_lat);
+                } else {
+                    if (is_moe) {
+                        run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
+                    }
+                    comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
+                                                        to_comm_read(post_mixer_r1),
+                                                        to_comm_read(post_mixer_r2),
+                                                        is_moe ? ws.y_lat : nullptr);
                 }
-                comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
-                                                    to_comm_read(post_mixer_r1),
-                                                    to_comm_read(post_mixer_r2),
-                                                    is_moe ? ws.y_lat : nullptr);
             }
         } else {
             if (can_overlap) {
@@ -721,7 +746,9 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
 
         // FFN (Dense or Shortcut Latent MoE) + fused TP=2 AllReduce & WideRes write+read+norm!
         if (tp > 1) {
-            const std::uint32_t ffn_slot = pick_ar_slot(b * 3 + 1, mixer_elems);
+            const std::uint32_t ffn_slot = pick_ar_slot(
+                static_cast<std::int32_t>(comm::trunk_ffn_slot(static_cast<std::uint32_t>(b))),
+                mixer_elems);
             __nv_bfloat16* tx = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ffn_slot);
             if (L.spec.ffn_kind == FfnKind::Dense) {
                 dense_norm_a(T, L.dense_ffn.w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max),
@@ -854,16 +881,21 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
     auto* residual = ws.mtp_res + (lin_elems - mixer_elems);
     if (do_last_only) k::mtp_rms_norm(residual, mw.moe.shortcut_norm.data, 1, ws.norm_b, s);
 
-    const auto pass  = rows > k::kMoeDecodeMaxTokens ? Pass::Prefill : Pass::Decode;
-    const auto pslot = tp > 1 ? pick_ar_slot(122, packed_elems) : 0u;
-    auto* attn_dst   = tp > 1 ? handle.tx_buf_as<__nv_bfloat16>(pslot) : ws.out_a;
-    auto* lat_dst    = tp > 1 ? attn_dst + mixer_elems : ws.y_lat;
-
+    const auto pass    = rows > k::kMoeDecodeMaxTokens ? Pass::Prefill : Pass::Decode;
     // Gate and down_proj are workspace-free BF16 GEMVs here. Only DSA can
     // use linear_ws, and routed experts use their own moe_decode allocation.
     const bool overlap = ctx_.aux_stream && fork_ev_ && join_ev_ && pass != Pass::Prefill &&
                          rows <= k::kLinearBf16GemvMaxTokens;
+
+    std::uint32_t pslot      = 0u;
+    __nv_bfloat16* attn_dst  = ws.out_a;
+    __nv_bfloat16* lat_dst   = ws.y_lat;
     if (overlap) {
+        if (tp > 1) {
+            pslot    = pick_ar_slot(static_cast<std::int32_t>(comm::kMtpPackedSlot), packed_elems);
+            attn_dst = handle.tx_buf_as<__nv_bfloat16>(pslot);
+            lat_dst  = attn_dst + mixer_elems;
+        }
         CUDA_CHECK(cudaEventRecord(fork_ev_, s));
         CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
         run_moe_routed_partial(mw.moe, ws.norm_b, lat_dst, rows, pass, ctx_.aux_stream);
@@ -899,6 +931,11 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
 
         k::dsa_attention(st.kv, qkv_last, q_heads, pos_last, ws.dsa_selected, ws.dsa_counts, 1,
                          ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s, block_table);
+        if (!overlap && tp > 1) {
+            pslot    = pick_ar_slot(static_cast<std::int32_t>(comm::kMtpPackedSlot), packed_elems);
+            attn_dst = handle.tx_buf_as<__nv_bfloat16>(pslot);
+            lat_dst  = attn_dst + mixer_elems;
+        }
         dense(ws.dsa_attn_out, 1, mw.dsa.wo, k::linear_store_bf16(attn_dst), s);
     } else {
         StepIo dsa_io{};
@@ -912,8 +949,16 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
         dsa_io.T_per_seq         = T_per_seq;
         dsa_io.block_tables      = block_tables;
         dsa_io.max_pages_per_seq = max_pages_per_seq;
-        run_dsa(mw.dsa, kMtpCache, 122, ws.norm_a, ws.out_a, dsa_io, s, attn_dst, false,
-                reuse_selected_from_prev);
+        if (!overlap && tp > 1) {
+            run_dsa(mw.dsa, kMtpCache, static_cast<std::int32_t>(comm::kMtpPackedSlot), ws.norm_a,
+                    ws.out_a, dsa_io, s, nullptr, false, reuse_selected_from_prev, &pslot,
+                    packed_elems);
+            attn_dst = handle.tx_buf_as<__nv_bfloat16>(pslot);
+            lat_dst  = attn_dst + mixer_elems;
+        } else {
+            run_dsa(mw.dsa, kMtpCache, static_cast<std::int32_t>(comm::kMtpPackedSlot), ws.norm_a,
+                    ws.out_a, dsa_io, s, attn_dst, false, reuse_selected_from_prev);
+        }
     }
 
     if (overlap) {

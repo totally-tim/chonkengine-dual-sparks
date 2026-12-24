@@ -1850,12 +1850,12 @@ void dispatch_wide_res_impl(cudaStream_t stream,
         //   slot 128 -> {86, 89, 92, 95}, slot 129 -> {98, 101, 104, 107}
         // Pairwise disjoint from trunk (b*3, b*3+1 in 0..118), R1 (110/113/116/119),
         // MTP (120..124), TopK (126..127), and large slots (128..129).
-        constexpr std::uint32_t kStripes  = 4u;
-        constexpr std::uint32_t kTrStride = 3u;
+        constexpr std::uint32_t kStripes  = kR2TrailerStripes;
+        constexpr std::uint32_t kTrStride = kR2TrailerStride;
         const std::int32_t T_s            = T / static_cast<std::int32_t>(kStripes);
         const std::uint32_t stripe_bytes =
             static_cast<std::uint32_t>(static_cast<std::size_t>(T_s) * kWrHidden * sizeof(__nv_bfloat16));
-        const std::uint32_t tr_base = (slot == kSmallSlots) ? 86u : 98u;
+        const std::uint32_t tr_base = r2_trailer_base(slot);
         auto offset_read = [](const WideResReadSpec& rs, std::size_t row_off) -> WideResReadSpec {
             WideResReadSpec out = rs;
             if (out.out_bf16 != nullptr) out.out_bf16 += row_off * kWrHidden;

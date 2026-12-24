@@ -9,8 +9,10 @@
 
 #if defined(__CUDACC__)
 #define CHONKENGINE_COMM_HD __host__ __device__ __forceinline__
+#define CHONKENGINE_COMM_CONSTEXPR __host__ __device__ constexpr
 #else
 #define CHONKENGINE_COMM_HD constexpr
+#define CHONKENGINE_COMM_CONSTEXPR constexpr
 #endif
 
 namespace chonkengine::comm {
@@ -27,12 +29,38 @@ inline constexpr std::uint32_t kLargeSlots          = 2;
 inline constexpr std::size_t kLargeSlotBytes        = 16ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint32_t kTotalSlots          = kSmallSlots + kLargeSlots;
 
-// Compile-time RDMA slot map verification (130 slots total, 0..129):
-//   - Trunk blocks b=0..39: mixer=3b (0..117, %3==0), ffn=3b+1 (1..118, %3==1)
-//   - DSA TP=2 small top-2048 exchanges (layers 0..7): 2+3i (2..23, %3==2)
-//   - R2 4-stripe prefill trailers (slots 128/129): 86+3j (86..95), 98+3j (98..107) (%3==2)
-//   - R1 early-publish trailers (slots 128/129): 110, 113, 116, 119 (%3==2)
-//   - MTP ARs: 120..124; MTP DSA top-2048: 125; TopK exchange: 126..127; Large 16 MiB: 128..129
+// Canonical RDMA slot map (130 slots total, 0..129), shared by Forward, AllReduce, and
+// compile-time disjointness checks so no call site can drift into a slot collision.
+inline constexpr std::uint32_t kR2TrailerStripes    = 4u;
+inline constexpr std::uint32_t kR2TrailerStride     = 3u;
+inline constexpr std::uint32_t kMtpCacheOnlySlot    = 120u;
+inline constexpr std::uint32_t kMtpLinearSlot       = 121u;
+inline constexpr std::uint32_t kMtpPackedSlot       = 122u;
+inline constexpr std::uint32_t kMtpFfnSlot          = 124u;
+inline constexpr std::uint32_t kMtpDsaExchangeSlot  = 125u;
+inline constexpr std::uint32_t kTopKVerifySlot      = 126u;
+inline constexpr std::uint32_t kTopKMtpSlot         = 127u;
+
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t trunk_mixer_slot(std::uint32_t block_idx) noexcept {
+    return block_idx * 3u;
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t trunk_ffn_slot(std::uint32_t block_idx) noexcept {
+    return block_idx * 3u + 1u;
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t dsa_exchange_small_slot(std::uint32_t cache_idx,
+                                                                 std::uint32_t mtp_cache_idx = 8u) noexcept {
+    return (cache_idx == mtp_cache_idx) ? kMtpDsaExchangeSlot : (2u + cache_idx * 3u);
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t r2_trailer_base(std::uint32_t large_slot) noexcept {
+    return (large_slot == kSmallSlots) ? 86u : 98u;
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t r1_trailer_mixer(std::uint32_t large_slot) noexcept {
+    return (large_slot == kSmallSlots) ? 110u : 116u;
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t r1_trailer_latent(std::uint32_t large_slot) noexcept {
+    return r1_trailer_mixer(large_slot) + 3u;
+}
+
 inline constexpr bool verify_rdma_slot_map_disjoint() noexcept {
     bool used[kTotalSlots]{};
     auto claim = [&](std::uint32_t slot) noexcept -> bool {
@@ -41,16 +69,20 @@ inline constexpr bool verify_rdma_slot_map_disjoint() noexcept {
         return true;
     };
     for (std::uint32_t b = 0; b < 40; ++b) {
-        if (!claim(b * 3u) || !claim(b * 3u + 1u)) return false;
+        if (!claim(trunk_mixer_slot(b)) || !claim(trunk_ffn_slot(b))) return false;
     }
     for (std::uint32_t d = 0; d < 8; ++d) {
-        if (!claim(2u + d * 3u)) return false;
+        if (!claim(dsa_exchange_small_slot(d))) return false;
     }
-    for (std::uint32_t j = 0; j < 4; ++j) {
-        if (!claim(86u + j * 3u) || !claim(98u + j * 3u)) return false;
+    for (std::uint32_t ls = kSmallSlots; ls < kTotalSlots; ++ls) {
+        if (!claim(ls)) return false;
+        for (std::uint32_t j = 0; j < kR2TrailerStripes; ++j) {
+            if (!claim(r2_trailer_base(ls) + j * kR2TrailerStride)) return false;
+        }
+        if (!claim(r1_trailer_mixer(ls)) || !claim(r1_trailer_latent(ls))) return false;
     }
-    for (std::uint32_t s : {110u, 113u, 116u, 119u, 120u, 121u, 122u, 123u, 124u, 125u, 126u, 127u,
-                            128u, 129u}) {
+    for (std::uint32_t s : {kMtpCacheOnlySlot, kMtpLinearSlot, kMtpPackedSlot, 123u, kMtpFfnSlot,
+                            kMtpDsaExchangeSlot, kTopKVerifySlot, kTopKMtpSlot}) {
         if (!claim(s)) return false;
     }
     return true;

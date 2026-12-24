@@ -143,7 +143,8 @@ private:
     void run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t slot_id,
                  const __nv_bfloat16* x_in, __nv_bfloat16* out_buf, const StepIo& io,
                  cudaStream_t s, __nv_bfloat16* defer_ar_dst = nullptr, bool prequant_a = false,
-                 bool reuse_selected_from_prev = false);
+                 bool reuse_selected_from_prev = false,
+                 std::uint32_t* defer_ar_slot_out = nullptr, std::size_t defer_ar_elems = 0);
     void run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* shortcut_in,
                                 __nv_bfloat16* lat_partial_dst, std::int32_t T, Pass pass,
                                 cudaStream_t s);
