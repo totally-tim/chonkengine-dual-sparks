@@ -2,7 +2,7 @@
 
 A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`). It runs the model across two NVIDIA DGX Sparks with a 1M-token context and serves an OpenAI-compatible API. It also runs on one Blackwell GPU with enough memory.
 
-- **Fast on two Sparks:** about 117 tokens/s for one user, 324 tokens/s in total for eight.
+- **Fast on two Sparks:** about 129 tokens/s for one user (119 to 123 tokens/s even at 215K context), 336 tokens/s in total for eight.
 - **No conversion step:** it loads the official Hugging Face checkpoint directly.
 - **Complete API:** streaming, reasoning effort, tool calls, JSON schema, images and prefix caching.
 
@@ -17,20 +17,22 @@ A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-
 
 | Users at once | Total tokens/s | Per user |
 |---:|---:|---:|
-| 1 | 117 | 117 |
-| 2 | 147 | 74 |
-| 4 | 242 | 61 |
-| 8 | 324 | 41 |
+| 1 | 129 | 129 |
+| 2 | 168 | 84 |
+| 4 | 235 | 59 |
+| 8 | 336 | 42 |
 
-One user is the average of seven task types: prose, code, code editing, code review, incident reports, math and tool calls. Text that is easy to predict runs faster, because more drafts are accepted.
+One user is the average of seven task types: prose (113), code generation (138), code editing (127), code review (104), incident reports (124), math (151) and tool calls (205). Text that is easy to predict runs faster, because more drafts are accepted.
 
 | Other workloads, one user | Result |
 |---|---:|
-| Forced tool call, with thinking | 137 to 139 tokens/s |
-| First token, new 41K-token prompt | 7.9 s (about 5,200 tokens/s) |
-| Same 41K-token prompt again, from the prefix cache | 0.5 s in total |
+| Forced tool call, with thinking | 137 to 146 tokens/s |
+| 215K-token cold prefill | 45.5 s (about 4,750 tokens/s) |
+| 215K-token decode (cold / warm) | 119 to 123 / 116 to 118 tokens/s (`p95 ITL 25.5 ms`) |
+| 512K-token cold prefill / decode | 124 s (4,150 tokens/s) / 101 cold, 119 warm tokens/s |
+| Warm 215K-token prefix-cache hit (first token) | 0.11 to 0.15 s |
 
-**How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context, no other traffic. Output speeds are from 2026-12-24. The 2, 4 and 8 user rows were taken just before the last kernel setting changed (6-bit weights for steps of up to 4 tokens, now 8). The prompt rows are from 2026-12-18; a later check at 3K, 14K and 34K tokens found no change in time to first token.
+**How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`), no other traffic, measured on 2026-12-24 on the merged Wave A+B+C build (`51316ff`).
 
 ## Quality
 
@@ -39,7 +41,7 @@ The default weights save time by reading some layers in 6 or 8 bits. These check
 | Check | Result |
 |---|---|
 | Difference from the BF16 weights (mean KL, 9,000 tokens) | 0.0044 to 0.0047; it was 0.0049 to 0.0053 with 8-bit weights |
-| The same at 40K tokens of context | 0.0051 to 0.0053 |
+| The same at 40K tokens of context | 0.00495 (T=1), 0.00536 (T=4), 0.00509 (T=8); lower KL than pure 8-bit weights (0.00525 to 0.00543) |
 | Coding at high effort, 400 paired answers | 73.8% solved, against 73.2% with 8-bit weights (difference +0.5 points, 95% interval -2.9 to +3.9) |
 | Coding at low and high effort, 468 earlier paired answers | -1.1 points (95% interval -4.4 to +2.3) |
 
@@ -51,7 +53,7 @@ The coding runs rule out a large loss, not one of 2 or 3 points. They used one r
 
 - **Use the defaults.** They are the fastest settings that passed the quality checks: `--spec auto`, `--kv fp8`, `--fp8-gdp` and `--fp8-lm-head`, with 6-bit copies for short decode steps.
 - **Install the same build on both Sparks.** The message format between the ranks changes between versions. Both also need the same `CHONKENGINE_*` settings; they compare weight formats at startup and stop on a mismatch.
-- **Leave the cache sizes on auto.** The engine sizes them to keep about 24 GiB free on each Spark.
+- **Leave the cache sizes on auto.** With `--checkpoint-interval 4096`, the engine keeps about 40 GiB free on each Spark (target floor 24 GiB).
 - **Choose the effort per request.** Set `reasoning_effort` to `low` for quick answers, and `high` or `max` for hard problems.
 - **Set `--api-key`** when the server listens on more than localhost.
 - **Watch `/health`.** It returns 503 at once when the second Spark's process dies, and after about 10 s when it hangs.
@@ -131,6 +133,8 @@ Without the `--tp-*` flags the engine uses one GPU. The weights take about 76 Gi
 | `--spec auto\|mtp\|lookup\|none` | `auto` | Speculative decoding: the model's own drafts, prompt lookup, or both |
 | `--tp-size`, `--tp-rank`, `--tp-master` | 1, 0, 192.168.100.10 | Two-Spark setup |
 | `--tp-rail-a`, `--tp-rail-b`, `--tp-gid` | `rocep1s0f0`, `roceP2p1s0f0`, 3 | RDMA devices and GID index |
+| `--checkpoint-interval N` | 4096 | Token stride between GDP prefix-cache checkpoints |
+| `--mtp-overlay FILE` | off | Optional fine-tuned MTP safetensors overlay (supports EAGLE-3 L12/26/39 fusion) |
 | `--no-vision` | off | Skip the image encoder |
 
 For debugging against the original weights, use `--dense bf16 --bf16-gdp --bf16-lm-head --kv bf16`. That also turns the 6-bit copies off.
