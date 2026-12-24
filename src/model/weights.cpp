@@ -541,7 +541,7 @@ WeightSwitches WeightSwitches::from_env() {
         throw std::invalid_argument(std::string(name) + "=" + s + ": expected fp8, q6" +
                                     (allow_nvfp4 ? " or nvfp4" : ""));
     };
-    const std::int32_t max_t = value("CHONKENGINE_TRUNK_LOWBIT_MAX_T", 4);
+    const std::int32_t max_t = value("CHONKENGINE_TRUNK_LOWBIT_MAX_T", 8);
     if (max_t < 1 || max_t > 32) {
         throw std::invalid_argument("CHONKENGINE_TRUNK_LOWBIT_MAX_T must be in [1, 32]");
     }
