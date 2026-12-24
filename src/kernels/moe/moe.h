@@ -39,7 +39,7 @@ struct Mxfp4Experts {
     }
 };
 
-inline constexpr std::int32_t kMoeDecodeMaxTokens = 24;
+inline constexpr std::int32_t kMoeDecodeMaxTokens = 64;
 
 struct MoeDecodeWorkspace {
     std::int32_t* idx          = nullptr;  // [max_m][10]

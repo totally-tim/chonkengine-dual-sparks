@@ -126,9 +126,9 @@ __global__ __launch_bounds__(RowWarps * KSplit * 32) void mxfp8_gemv_kernel(
     const int lane      = static_cast<int>(threadIdx.x) & 31;
     const int row_warp  = warp / KSplit;
     const int k_slice   = warp % KSplit;
-    const int row_base  = (static_cast<int>(blockIdx.x) * RowWarps + row_warp) * RowsPerWarp;
-
-    if (detail::head_tile_inactive(output, row_base, RowsPerWarp)) return;
+    const int cta_row_base = static_cast<int>(blockIdx.x) * RowWarps * RowsPerWarp;
+    if (detail::head_tile_inactive(output, cta_row_base, RowWarps * RowsPerWarp)) return;
+    const int row_base = cta_row_base + row_warp * RowsPerWarp;
 
     pdl_trigger();
 
@@ -189,7 +189,37 @@ __global__ __launch_bounds__(RowWarps * KSplit * 32) void mxfp8_gemv_kernel(
             }
         }
 
-        if constexpr (Tokens <= 4) {
+        if constexpr (Tokens == 1) {
+            // Unpack x[16] from BF16 -> FP32 ONCE outside the RowsPerWarp loop (2x fewer unpacks!).
+            const __nv_bfloat16* xp  = x + k_off;
+            const uint4 xr0          = *reinterpret_cast<const uint4*>(xp);
+            const uint4 xr1          = *reinterpret_cast<const uint4*>(xp + 8);
+            const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&xr0);
+            const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&xr1);
+            float2 xf[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                xf[j]     = __bfloat1622float2(p0[j]);
+                xf[j + 4] = __bfloat1622float2(p1[j]);
+            }
+
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                const std::int32_t row = row_base + r;
+                if (row >= n) continue;
+
+                float dot0 = 0.0f, dot1 = 0.0f;
+                const std::uint16_t* h16 = reinterpret_cast<const std::uint16_t*>(&w_cur[r]);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const std::uint32_t f2 = mx::f16x2_from_e4m3x2(h16[j]);
+                    const float2 wf        = __half22float2(*reinterpret_cast<const __half2*>(&f2));
+                    dot0                   = fmaf(xf[j].x, wf.x, dot0);
+                    dot1                   = fmaf(xf[j].y, wf.y, dot1);
+                }
+                acc[r][0] = fmaf(dot0 + dot1, sc_cur[r], acc[r][0]);
+            }
+        } else if constexpr (Tokens <= 4) {
             uint4 x_raw[Tokens][2];
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
@@ -744,10 +774,10 @@ void launch_mxfp8_gemm_cfg(const std::uint8_t* a_codes, const std::uint8_t* a_sc
 }
 
 // -----------------------------------------------------------------------------
-// 3B. Direct-load register-B MXFP8 Tensor Core GEMM for small M (T <= 32):
-//     Zero B-SMEM cp.async, zero __syncthreads() in K-loop, 100% coalesced
-//     512B/warp weight bursts straight into mma.m16n8k32.kind::mxf8f6f4!
-//     80-byte warp-private SMEM stride hits banks {0,20,8,28,16,4,24,12} -> 0 conflicts!
+// 3B. Hybrid SMEM-sA + direct-load register-B MXFP8 Tensor Core GEMM (T <= 32):
+//     Cooperative double-buffered XOR-swizzled sA (2-4 KiB, 4x less L2 A-traffic,
+//     ldmatrix_x4) + zero B-SMEM cp.async (100% coalesced 512B/warp direct weight
+//     bursts via 80B bank-conflict-free warp SMEM straight into mma.m16n8k32!).
 // -----------------------------------------------------------------------------
 template <int MTiles, int RowWarps, int KSplit, class Output>
 __global__ __launch_bounds__(RowWarps * KSplit * 32) void mxfp8_gemm_small_m_kernel(
@@ -755,17 +785,22 @@ __global__ __launch_bounds__(RowWarps * KSplit * 32) void mxfp8_gemm_small_m_ker
     const std::uint8_t* __restrict__ b_codes, const std::uint8_t* __restrict__ b_scales,
     std::int32_t M, std::int32_t N, std::int32_t K, Output output) {
     constexpr int kWarps   = RowWarps * KSplit;
+    constexpr int kBM      = MTiles * 16;
     constexpr int kStrideB = 80;
+    static_assert(kBM <= RowWarps * 32, "cooperative sSA load requires kBM <= RowWarps * 32");
     const int tid          = static_cast<int>(threadIdx.x);
     const int warp         = tid >> 5;
     const int lane         = tid & 31;
     const int row_warp     = warp / KSplit;
     const int k_slice      = warp % KSplit;
+    const int tid_in_ks    = row_warp * 32 + lane;
     const int group_id     = lane >> 2;
     const int thr_in_g     = lane & 3;
 
-    const int n_base = (static_cast<int>(blockIdx.x) * RowWarps + row_warp) * 8;
-    if (detail::head_tile_inactive(output, n_base, 8)) return;
+    // Uniform CTA-level HeadTiles skip so __syncthreads() is 100% deadlock-free!
+    const int cta_n_base = static_cast<int>(blockIdx.x) * RowWarps * 8;
+    if (detail::head_tile_inactive(output, cta_n_base, RowWarps * 8)) return;
+    const int n_base = cta_n_base + row_warp * 8;
 
     pdl_trigger();
 
@@ -773,14 +808,15 @@ __global__ __launch_bounds__(RowWarps * KSplit * 32) void mxfp8_gemm_small_m_ker
     const bool b_valid          = (b_row < N);
     const std::int32_t k_blocks = K >> 5;
     const std::int32_t k_step   = KSplit * 64;
+    const std::int32_t num_iter = (K + k_step - 1) / k_step;
     const std::uint64_t pol     = l2::policy<l2::Evict::first>();
 
     const std::uint8_t* b_row_ptr = b_valid ? (b_codes + static_cast<std::int64_t>(b_row) * K) : b_codes;
     const std::uint8_t* bs_ptr    = b_valid ? (b_scales + static_cast<std::int64_t>(b_row) * k_blocks) : b_scales;
 
-    std::int32_t k0_init = k_slice * 64;
-    uint4 b_cur          = make_uint4(0u, 0u, 0u, 0u);
-    std::uint16_t sb_cur = 0u;
+    const std::int32_t k0_init = k_slice * 64;
+    uint4 b_cur                = make_uint4(0u, 0u, 0u, 0u);
+    std::uint16_t sb_cur       = 0u;
     if (b_valid && k0_init < K) {
         b_cur = ld_mxfp8_u4(b_row_ptr + k0_init + thr_in_g * 16, pol);
         if (thr_in_g == 0) {
@@ -793,11 +829,39 @@ __global__ __launch_bounds__(RowWarps * KSplit * 32) void mxfp8_gemm_small_m_ker
     a_scales = pdl_coherent(a_scales);
 
     union SmemSmallM {
-        alignas(16) std::uint8_t sB[kWarps][8 * kStrideB];
+        struct {
+            alignas(16) std::uint8_t sB[kWarps][8 * kStrideB];
+            alignas(16) std::uint8_t sA[2][KSplit][kBM][64];
+            alignas(4) std::uint8_t sSA[2][KSplit][kBM][2];
+        } k;
         float red[RowWarps][MTiles][16][8];
     };
     __shared__ SmemSmallM smem;
-    std::uint8_t* my_sB = &smem.sB[warp][0];
+    std::uint8_t* my_sB = &smem.k.sB[warp][0];
+
+    auto load_sa = [&](int buf, std::int32_t k0) {
+        const bool k_ok = (k0 < K);
+#pragma unroll
+        for (int i = tid_in_ks; i < kBM * 4; i += RowWarps * 32) {
+            const int r   = i >> 2;
+            const int c   = (i & 3) * 16;
+            const uint4 v = (k_ok && r < M)
+                                ? *reinterpret_cast<const uint4*>(
+                                      a_codes + static_cast<std::int64_t>(r) * K + k0 + c)
+                                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&smem.k.sA[buf][k_slice][r][mx_swiz16(r, c)]) = v;
+        }
+        if (tid_in_ks < kBM) {
+            const std::uint16_t sv = (k_ok && tid_in_ks < M)
+                                         ? *reinterpret_cast<const std::uint16_t*>(
+                                               a_scales + static_cast<std::int64_t>(tid_in_ks) * k_blocks + (k0 >> 5))
+                                         : 0u;
+            *reinterpret_cast<std::uint16_t*>(&smem.k.sSA[buf][k_slice][tid_in_ks][0]) = sv;
+        }
+    };
+
+    load_sa(0, k0_init);
+    __syncthreads();
 
     float acc[MTiles][4];
 #pragma unroll
@@ -805,56 +869,58 @@ __global__ __launch_bounds__(RowWarps * KSplit * 32) void mxfp8_gemm_small_m_ker
         acc[mt][0] = 0.0f; acc[mt][1] = 0.0f; acc[mt][2] = 0.0f; acc[mt][3] = 0.0f;
     }
 
-    for (std::int32_t k0 = k0_init; k0 < K; k0 += k_step) {
+    int buf = 0;
+    for (std::int32_t it = 0; it < num_iter; ++it) {
+        const std::int32_t k0   = it * k_step + k0_init;
+        const std::int32_t k_nx = k0 + k_step;
+        const bool has_next_it  = (it + 1 < num_iter);
+
         *reinterpret_cast<uint4*>(my_sB + group_id * kStrideB + thr_in_g * 16) = b_cur;
         __syncwarp();
 
-        const std::int32_t k_nx = k0 + k_step;
-        uint4 b_next            = make_uint4(0u, 0u, 0u, 0u);
-        std::uint16_t sb_next   = 0u;
+        uint4 b_next          = make_uint4(0u, 0u, 0u, 0u);
+        std::uint16_t sb_next = 0u;
         if (b_valid && k_nx < K) {
             b_next = ld_mxfp8_u4(b_row_ptr + k_nx + thr_in_g * 16, pol);
             if (thr_in_g == 0) {
                 sb_next = *reinterpret_cast<const std::uint16_t*>(bs_ptr + (k_nx >> 5));
             }
         }
+        if (has_next_it) {
+            load_sa(buf ^ 1, k_nx);
+        }
+
+        if (k0 < K) {
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const int k_sub = ks * 32;
+                const std::uint32_t b0 =
+                    *reinterpret_cast<const std::uint32_t*>(my_sB + group_id * kStrideB + k_sub + thr_in_g * 4);
+                const std::uint32_t b1 =
+                    *reinterpret_cast<const std::uint32_t*>(my_sB + group_id * kStrideB + k_sub + 16 + thr_in_g * 4);
+                const std::uint32_t sfb = (ks == 0) ? (sb_cur & 0xFFu) : (sb_cur >> 8);
 
 #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            const std::int32_t k_sub = k0 + ks * 32;
-            const std::int32_t kb    = k_sub >> 5;
-            const std::uint32_t b0 =
-                *reinterpret_cast<const std::uint32_t*>(my_sB + group_id * kStrideB + ks * 32 + thr_in_g * 4);
-            const std::uint32_t b1 =
-                *reinterpret_cast<const std::uint32_t*>(my_sB + group_id * kStrideB + ks * 32 + 16 + thr_in_g * 4);
-            const std::uint32_t sfb = (ks == 0) ? (sb_cur & 0xFFu) : (sb_cur >> 8);
-
-#pragma unroll
-            for (int mt = 0; mt < MTiles; ++mt) {
-                const int m0 = mt * 16 + group_id;
-                const int m1 = m0 + 8;
-                const std::uint32_t a0 = (m0 < M)
-                    ? *reinterpret_cast<const std::uint32_t*>(a_codes + static_cast<std::int64_t>(m0) * K + k_sub + thr_in_g * 4)
-                    : 0u;
-                const std::uint32_t a1 = (m1 < M)
-                    ? *reinterpret_cast<const std::uint32_t*>(a_codes + static_cast<std::int64_t>(m1) * K + k_sub + thr_in_g * 4)
-                    : 0u;
-                const std::uint32_t a2 = (m0 < M)
-                    ? *reinterpret_cast<const std::uint32_t*>(a_codes + static_cast<std::int64_t>(m0) * K + k_sub + 16 + thr_in_g * 4)
-                    : 0u;
-                const std::uint32_t a3 = (m1 < M)
-                    ? *reinterpret_cast<const std::uint32_t*>(a_codes + static_cast<std::int64_t>(m1) * K + k_sub + 16 + thr_in_g * 4)
-                    : 0u;
-                std::uint32_t sfa = 0u;
-                if (thr_in_g == 0 && m0 < M)      sfa = a_scales[static_cast<std::int64_t>(m0) * k_blocks + kb];
-                else if (thr_in_g == 1 && m1 < M) sfa = a_scales[static_cast<std::int64_t>(m1) * k_blocks + kb];
-
-                mx::mma_mxfp8_mxfp8_m16n8k32(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3],
-                                             a0, a1, a2, a3, b0, b1, sfa, sfb);
+                for (int mt = 0; mt < MTiles; ++mt) {
+                    const int m_base = mt * 16;
+                    const int a_r    = m_base + (lane & 15);
+                    const int a_c    = k_sub + (lane >> 4) * 16;
+                    std::uint32_t a0, a1, a2, a3;
+                    ldmatrix_x4(a0, a1, a2, a3,
+                                smem_addr(&smem.k.sA[buf][k_slice][a_r][mx_swiz16(a_r, a_c)]));
+                    const int sf_row        = m_base + group_id + ((thr_in_g & 1) ? 8 : 0);
+                    const std::uint32_t sfa = static_cast<std::uint32_t>(smem.k.sSA[buf][k_slice][sf_row][ks]);
+                    mx::mma_mxfp8_mxfp8_m16n8k32(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3],
+                                                 a0, a1, a2, a3, b0, b1, sfa, sfb);
+                }
             }
         }
         b_cur  = b_next;
         sb_cur = sb_next;
+        if (has_next_it) {
+            __syncthreads();
+            buf ^= 1;
+        }
     }
 
     if constexpr (KSplit == 1) {

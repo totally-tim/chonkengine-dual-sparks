@@ -20,7 +20,7 @@ struct DeviceCommHandle {
     SlotTrailer* d_rx_trailer_b             = nullptr;
     DeviceSeqState* d_seq                   = nullptr;
     SlabLayout layout{};
-    std::uint32_t dual_rail_threshold_bytes = 8192;
+    std::uint32_t dual_rail_threshold_bytes = 65536;
     std::uint32_t dual_rail_active          = 0;
     int rank                                = 0;
     int world_size                          = 1;
@@ -75,6 +75,11 @@ public:
     [[nodiscard]] const SlabLayout& layout() const noexcept;
 
     [[nodiscard]] DeviceCommHandle device_handle() const noexcept;
+
+    // Allocates the next alternating 16 MiB large RDMA slot (128 or 129) from a single
+    // transport-wide toggle so independent callers (Forward, VisionEncoder, etc.) never
+    // collide on consecutive large collectives.
+    [[nodiscard]] std::uint32_t alloc_large_ar_slot() noexcept;
 
     [[nodiscard]] void* device_tx_buf(std::uint32_t slot) const;
     [[nodiscard]] void* device_rx_buf(std::uint32_t slot) const;

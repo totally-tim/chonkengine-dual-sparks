@@ -492,17 +492,118 @@ void connect_rail_rtr_rts(RailContext& rail, const RailWireInfo& remote, int gid
     }
 }
 
+#if defined(__linux__)
+bool read_sysfs_u64(const char* path, std::uint64_t& out) noexcept {
+    FILE* f = std::fopen(path, "r");
+    if (f == nullptr) { return false; }
+    char buf[64]{};
+    const bool ok = (std::fgets(buf, sizeof(buf), f) != nullptr);
+    std::fclose(f);
+    if (!ok) { return false; }
+    char* end             = nullptr;
+    errno                 = 0;
+    const unsigned long long val = std::strtoull(buf, &end, 0);
+    if (errno != 0 || end == buf) { return false; }
+    out = static_cast<std::uint64_t>(val);
+    return true;
+}
+
+bool cpu_is_online(int cpu) noexcept {
+    char path[96];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/online", cpu);
+    std::uint64_t online = 1;
+    if (read_sysfs_u64(path, online)) { return online != 0; }
+    // cpu0 (and CPUs on kernels without hotplug) have no `online` file; check cpu dir exists.
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d", cpu);
+    return ::access(path, F_OK) == 0;
+}
+
+// Auto-detect a Cortex-X925 big core (ARM64 MIDR_EL1 implementer 0x41, part 0xd85) or
+// highest-capacity big core on heterogeneous ARM64 hosts (e.g. DGX Spark GB10), falling back
+// cleanly to `fallback_cpu` if absent or homogeneous.
+int resolve_proxy_cpu(int fallback_cpu) noexcept {
+    if (fallback_cpu < 0) { return fallback_cpu; }
+
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    const bool have_affinity = (sched_getaffinity(0, sizeof(cpu_set_t), &allowed) == 0);
+
+    long nprocs = ::sysconf(_SC_NPROCESSORS_CONF);
+    if (nprocs <= 0) { nprocs = 256; }
+    const int max_cpus = static_cast<int>(std::min<long>(nprocs, CPU_SETSIZE));
+
+    constexpr std::uint64_t kArmImplementer  = 0x41ull;
+    constexpr std::uint64_t kCortexX925Part  = 0xD85ull;
+
+    int best_x925          = -1;
+    bool fallback_is_x925  = false;
+    std::uint64_t min_cap  = ~0ull;
+    std::uint64_t max_cap  = 0ull;
+    std::uint64_t fb_cap   = 0ull;
+    bool fb_has_cap        = false;
+    int best_cap_cpu       = -1;
+
+    for (int cpu = 0; cpu < max_cpus; ++cpu) {
+        if (have_affinity && !CPU_ISSET(cpu, &allowed)) { continue; }
+        if (!cpu_is_online(cpu)) { continue; }
+
+        char path[128];
+        std::uint64_t midr = 0;
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%d/regs/identification/midr_el1", cpu);
+        if (read_sysfs_u64(path, midr)) {
+            const std::uint64_t impl = (midr >> 24) & 0xFFull;
+            const std::uint64_t part = (midr >> 4) & 0xFFFull;
+            if (impl == kArmImplementer && part == kCortexX925Part) {
+                if (cpu == fallback_cpu) { fallback_is_x925 = true; }
+                best_x925 = cpu;
+            }
+        }
+
+        std::uint64_t cap = 0;
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+        if (read_sysfs_u64(path, cap) && cap > 0) {
+            if (cap < min_cap) { min_cap = cap; }
+            if (cap >= max_cap) {
+                max_cap      = cap;
+                best_cap_cpu = cpu;
+            }
+            if (cpu == fallback_cpu) {
+                fb_cap     = cap;
+                fb_has_cap = true;
+            }
+        }
+    }
+
+    if (best_x925 >= 0) {
+        return fallback_is_x925 ? fallback_cpu : best_x925;
+    }
+    if (best_cap_cpu >= 0 && max_cap > min_cap) {
+        if (fb_has_cap && fb_cap == max_cap) { return fallback_cpu; }
+        return best_cap_cpu;
+    }
+    return fallback_cpu;
+}
+#endif
+
 void pin_current_thread_to_cpu(int cpu_id) noexcept {
 #if defined(__linux__)
     if (cpu_id < 0) { return; }
+    const int target_cpu = resolve_proxy_cpu(cpu_id);
+    if (target_cpu < 0 || target_cpu >= CPU_SETSIZE) { return; }
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
-    CPU_SET(cpu_id, &cpuset);
+    CPU_SET(target_cpu, &cpuset);
     const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
     if (rc != 0) {
         std::fprintf(stderr,
                      "[chonkengine::comm] warn: failed to pin proxy thread to cpu %d: %s\n",
-                     cpu_id, std::strerror(rc));
+                     target_cpu, std::strerror(rc));
+    } else if (target_cpu != cpu_id) {
+        std::fprintf(stderr,
+                     "[chonkengine::comm] info: auto-pinned RDMA proxy thread to big core cpu %d "
+                     "(config proxy_cpu=%d)\n",
+                     target_cpu, cpu_id);
     }
 #else
     static_cast<void>(cpu_id);
@@ -547,6 +648,7 @@ struct RdmaTransport::Impl {
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> proxy_ready{false};
     std::atomic<std::uint64_t> posted_proxy_seq{0};
+    std::atomic<std::uint32_t> large_ar_toggle{0};
     std::atomic<bool> fatal_error{false};
     mutable std::mutex fatal_mu;
     std::string fatal_msg;
@@ -998,6 +1100,10 @@ bool RdmaTransport::dual_rail_active() const noexcept { return impl_->dual_rail_
 const SlabLayout& RdmaTransport::layout() const noexcept { return impl_->layout; }
 
 DeviceCommHandle RdmaTransport::device_handle() const noexcept { return impl_->handle; }
+
+std::uint32_t RdmaTransport::alloc_large_ar_slot() noexcept {
+    return kSmallSlots + (impl_->large_ar_toggle.fetch_add(1u, std::memory_order_relaxed) & 1u);
+}
 
 void* RdmaTransport::device_tx_buf(std::uint32_t slot) const {
     if (!is_valid_slot(slot)) {
