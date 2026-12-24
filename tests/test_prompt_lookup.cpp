@@ -3,6 +3,7 @@
 #include "engine/constrained_round.h"
 #include "engine/spec_policy.h"
 #include "text/prompt_lookup.h"
+#include "text/suffix_automaton.h"
 
 #include <algorithm>
 #include <array>
@@ -386,6 +387,247 @@ void test_seeded_constrained_spec_invariants() {
     CHECK(ok.drafts == 2);
 }
 
+void test_sam_oracle_exactness_and_most_recent_endpos() {
+    // 1. Brute-force oracle check over diverse small-alphabet & multi-degree strings, exercising
+    //    both incremental extend(), extend_batch(), state cloning, hot-state promotion (> 8 extra
+    //    edges), and exact most-recent endpos tie-breaking.
+    auto check_against_oracle = [](const std::vector<TokenId>& seq, bool batch_first) {
+        SuffixAutomaton sam;
+        if (batch_first && seq.size() > 8) {
+            sam.extend_batch(std::span<const TokenId>(seq.data(), seq.size() - 8));
+        }
+        const std::size_t start = (batch_first && seq.size() > 8) ? (seq.size() - 8) : 0;
+        if (!batch_first) {
+            for (std::size_t i = 0; i < start; ++i) sam.extend(seq[i]);
+        }
+
+        for (std::size_t len = std::max<std::size_t>(start + 1, 3); len <= seq.size(); ++len) {
+            while (sam.size() < len - 1) {
+                sam.extend(seq[sam.size()]);
+            }
+            const TokenId anchor = seq[len - 1];
+
+            // Exact O(N^2) oracle: longest suffix of seq[0..len-1] occurring in seq[0..len-2],
+            // breaking ties by largest endpos.
+            std::size_t exp_len = 0;
+            std::size_t exp_end = 0;
+            for (std::size_t cand = 0; cand + 1 < len; ++cand) {
+                std::size_t m = 0;
+                while (m <= cand && seq[cand - m] == seq[len - 1 - m]) ++m;
+                if (m >= 2 && (m > exp_len || (m == exp_len && cand > exp_end))) {
+                    exp_len = m;
+                    exp_end = cand;
+                }
+            }
+
+            std::array<TokenId, 5> got_anchor{};
+            const SamMatch ma = sam.match_anchor_and_draft(anchor, got_anchor, 2);
+            CHECK(ma.match_len == exp_len);
+            if (exp_len >= 2) {
+                CHECK(ma.last_endpos == exp_end);
+                CHECK(ma.drafted == got_anchor.size());
+                const std::size_t period = (len - 1) - exp_end;
+                for (std::size_t j = 0; j < got_anchor.size(); ++j) {
+                    const std::size_t src = exp_end + 1 + j;
+                    const TokenId expected = src < len ? seq[src] : got_anchor[j - period];
+                    CHECK(got_anchor[j] == expected);
+                }
+            } else {
+                CHECK(ma.drafted == 0);
+            }
+
+            // Also verify general match_and_draft(recent_tail, max_drafts) on the full suffix!
+            const std::size_t tail_len = std::min<std::size_t>(len, 64);
+            const auto tail =
+                std::span<const TokenId>(seq.data() + (len - tail_len), tail_len);
+            SamMatch mg{};
+            const auto drafted = sam.match_and_draft(tail, 5, &mg, 2);
+            if (exp_len <= tail_len) {
+                CHECK(mg.match_len == exp_len);
+                if (exp_len >= 2) {
+                    CHECK(mg.last_endpos == exp_end);
+                    const std::size_t avail = std::min<std::size_t>(5, (len - 1) - (exp_end + 1));
+                    CHECK(drafted.size() == avail);
+                    for (std::size_t j = 0; j < avail; ++j) {
+                        CHECK(drafted[j] == seq[exp_end + 1 + j]);
+                    }
+                }
+            }
+        }
+    };
+
+    // Tiny alphabet (heavy cloning & suffix-link chains).
+    {
+        std::vector<TokenId> s;
+        std::uint32_t rng = 0xCAFEBABEu;
+        for (int i = 0; i < 180; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            s.push_back(static_cast<TokenId>(rng % 3u));
+        }
+        check_against_oracle(s, false);
+        check_against_oracle(s, true);
+    }
+
+    // High-branching state (> 12 outgoing transitions on same token -> exercises hot_table_ &
+    // cloning hot states!).
+    {
+        std::vector<TokenId> s;
+        for (int k = 0; k < 20; ++k) {
+            s.push_back(42);
+            s.push_back(100 + k);
+        }
+        for (int k = 0; k < 20; ++k) {
+            s.push_back(7);
+            s.push_back(42);
+            s.push_back(200 + (k % 5));
+        }
+        check_against_oracle(s, false);
+        check_against_oracle(s, true);
+    }
+
+    // 2. Multi-turn code editing: v1 of a 48-token function followed later by v2 with the same
+    //    48-token prefix and an updated continuation -> SAM MUST prefer v2!
+    //    Then a 64-token prefix from v1 -> SAM MUST prefer v1 (longer 64 > 48)!
+    {
+        std::vector<TokenId> doc;
+        // v1: header(16) + shared_body(48) + old_return(8)
+        for (int i = 0; i < 16; ++i) doc.push_back(10000 + i);
+        for (int i = 0; i < 48; ++i) doc.push_back(20000 + i);
+        for (int i = 0; i < 8; ++i) doc.push_back(30000 + i);
+        for (int i = 0; i < 20; ++i) doc.push_back(40000 + i);  // turn separator
+        // v2: different_header(16) + shared_body(48) + new_return(8)
+        for (int i = 0; i < 16; ++i) doc.push_back(50000 + i);
+        for (int i = 0; i < 48; ++i) doc.push_back(20000 + i);
+        for (int i = 0; i < 8; ++i) doc.push_back(60000 + i);
+
+        SuffixAutomaton sam;
+        sam.extend_batch(doc);
+
+        // Query shared_body(48) -> must pick v2's new_return (60000..60007)!
+        std::vector<TokenId> q_v2(48);
+        for (int i = 0; i < 48; ++i) q_v2[static_cast<std::size_t>(i)] = 20000 + i;
+        SamMatch m2{};
+        const auto d2 = sam.match_and_draft(q_v2, 8, &m2, 2);
+        CHECK(m2.match_len == 48);
+        CHECK(d2.size() == 8);
+        for (int i = 0; i < 8; ++i) CHECK(d2[static_cast<std::size_t>(i)] == 60000 + i);
+
+        // Query header(16) + shared_body(48) = 64 tokens -> must pick v1's old_return (30000..30007)!
+        std::vector<TokenId> q_v1;
+        for (int i = 0; i < 16; ++i) q_v1.push_back(10000 + i);
+        for (int i = 0; i < 48; ++i) q_v1.push_back(20000 + i);
+        SamMatch m1{};
+        const auto d1 = sam.match_and_draft(q_v1, 8, &m1, 2);
+        CHECK(m1.match_len == 64);
+        CHECK(d1.size() == 8);
+        for (int i = 0; i < 8; ++i) CHECK(d1[static_cast<std::size_t>(i)] == 30000 + i);
+    }
+
+    // 3. Pathological repetitive run A^4096 + B + noise + A + A -> verifies online dirty_max_len_
+    //    lazily propagates exact last_endpos (4095 -> continuation B, NOT 1 -> continuation A)!
+    {
+        SuffixAutomaton sam;
+        for (int i = 0; i < 4096; ++i) sam.extend(77);
+        sam.extend(888);  // pos 4096: continuation after the LAST '77' at pos 4095!
+        for (int i = 0; i < 10; ++i) sam.extend(900 + i);
+
+        std::array<TokenId, 2> tail{77, 77};
+        SamMatch meta{};
+        const auto d = sam.match_and_draft(tail, 2, &meta, 2);
+        CHECK(meta.match_len == 2);
+        CHECK(meta.last_endpos == 4095);
+        CHECK(d.size() == 2 && d[0] == 888 && d[1] == 900);
+    }
+}
+
+void test_sam_200k_build_query_speed_and_memory() {
+    constexpr std::size_t kPromptLen = 200000;
+    std::vector<TokenId> prompt;
+    prompt.reserve(kPromptLen + 1024);
+
+    // Realistic synthetic 200K code/text prompt (vocab ~50K + embedded repeated code blocks).
+    std::uint32_t rng = 0x87654321u;
+    for (std::size_t i = 0; i < kPromptLen; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        prompt.push_back(static_cast<TokenId>(100 + (rng % 50000u)));
+    }
+    // Embed an earlier version at pos 20000 and an updated version at pos 150000 (400 tokens each).
+    constexpr std::size_t kOldPos = 20000;
+    constexpr std::size_t kNewPos = 150000;
+    for (std::size_t i = 0; i < 400; ++i) {
+        prompt[kOldPos + i] = static_cast<TokenId>(160000 + i);
+        prompt[kNewPos + i] = static_cast<TokenId>(160000 + i);
+    }
+    // Diverge at offset 300 so v2 supersedes v1!
+    for (std::size_t i = 300; i < 400; ++i) {
+        prompt[kNewPos + i] = static_cast<TokenId>(170000 + i);
+    }
+
+    SuffixAutomaton sam;
+    const auto tb0 = std::chrono::steady_clock::now();
+    sam.extend_batch(prompt);
+    const double build_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+    const double bytes_per_tok =
+        static_cast<double>(sam.memory_bytes()) / static_cast<double>(kPromptLen);
+    std::printf("SuffixAutomaton 200K build: %.2f ms, states=%zu, mem=%.2f MB (%.1f B/tok)\n",
+                build_ms, sam.num_states(),
+                static_cast<double>(sam.memory_bytes()) / (1024.0 * 1024.0), bytes_per_tok);
+    CHECK(build_ms < 50.0);
+    CHECK(sam.memory_bytes() <= 20u * 1024u * 1024u);
+
+    // Seed 32-token tail matching offset 268..299 (shared prefix right before v2 divergence at 300).
+    for (std::size_t i = 268; i < 299; ++i) {
+        sam.extend(prompt[kNewPos + i]);
+    }
+    std::array<TokenId, 7> out{};
+    const SamMatch m0 = sam.match_anchor_and_draft(prompt[kNewPos + 299], out, 2);
+    CHECK(m0.match_len == 32);
+    CHECK(m0.last_endpos == kNewPos + 299);  // MUST pick v2 at 150299, NOT v1 at 20299!
+    CHECK(m0.drafted == 7);
+    for (std::size_t j = 0; j < 7; ++j) {
+        CHECK(out[j] == static_cast<TokenId>(170000 + 300 + j));
+    }
+
+    // Benchmark 2000 incremental extend + match_anchor_and_draft steps on the 200K SAM.
+    constexpr int kSteps = 2000;
+    const auto tq0       = std::chrono::steady_clock::now();
+    std::uint64_t sink   = 0;
+    for (int step = 0; step < kSteps; ++step) {
+        const TokenId next_tok = prompt[kNewPos + 299 + static_cast<std::size_t>(step % 90)];
+        const SamMatch m       = sam.match_anchor_and_draft(next_tok, out, 2);
+        sink += m.match_len + m.drafted;
+        sam.extend(next_tok);
+    }
+    const double query_us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tq0).count() /
+        static_cast<double>(kSteps);
+    std::printf("SuffixAutomaton 200K incremental query+extend: %.3f us/step (sink=%llu)\n",
+                query_us, static_cast<unsigned long long>(sink));
+    CHECK(query_us < 5.0);
+
+    // Bounded rolling cap test (> 300K tokens in PromptLookup stays bounded & accurate).
+    {
+        std::vector<TokenId> huge(310000);
+        for (std::size_t i = 0; i < huge.size(); ++i) {
+            rng     = rng * 1664525u + 1013904223u;
+            huge[i] = static_cast<TokenId>(100 + (rng % 50000u));
+        }
+        // Put a 20-token match inside the latest 262K window (at offset 200000) and repeat at end.
+        for (int i = 0; i < 20; ++i) huge[200000 + static_cast<std::size_t>(i)] = 190000 + i;
+        for (int i = 0; i < 7; ++i) huge[200020 + static_cast<std::size_t>(i)] = 195000 + i;
+        for (int i = 0; i < 20; ++i) huge.push_back(190000 + i);
+
+        PromptLookup pl;
+        const auto found = pl.propose(huge, out);
+        CHECK(found == 7);
+        CHECK(pl.proposal_match_length() == 20);
+        for (int i = 0; i < 7; ++i) CHECK(out[static_cast<std::size_t>(i)] == 195000 + i);
+        CHECK(pl.automaton().size() <= SuffixAutomaton::kDefaultMaxTokens + 32768);
+        CHECK(pl.automaton().memory_bytes() <= 24u * 1024u * 1024u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -394,6 +636,8 @@ int main() {
     test_rename_and_mode_switch_recovery();
     test_long_context_200k_latency_and_coverage();
     test_seeded_constrained_spec_invariants();
-    std::puts("[PASS] PromptLookup (deadlock-free EV, longest-match, 200K <50us) + constrained_round invariants");
+    test_sam_oracle_exactness_and_most_recent_endpos();
+    test_sam_200k_build_query_speed_and_memory();
+    std::puts("[PASS] Online SAM + PromptLookup (deadlock-free EV, arbitrary longest-match, 200K <50ms build & <5us/step) + constrained_round invariants");
     return 0;
 }

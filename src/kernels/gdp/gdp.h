@@ -220,6 +220,26 @@ void gdp_fold_batched(const GdpStatePool& pool, const GdpRecords& records, std::
                       const std::int32_t* commit_counts, cudaStream_t stream,
                       const std::int32_t* dst_slots = nullptr);
 
+// Speculative tree verify & fold (M <= kSpecTreeMaxNodes = 16, bit-exact FP32 recurrence with
+// 1 DRAM state load using <= 3 SMEM checkpoints via spec_tree_finalize()'s Heavy-Child-Last DFS):
+//   - `tree` and `commit` are device pointers (100% CUDA-graph capturable).
+//   - When `control` is nullptr, slot indices are read from `tree->active_slot` / `commit->active_slot`.
+void gdp_conv_tree_verify(const __nv_bfloat16* qkv_gate, const float* conv_w,
+                          const GdpStatePool& pool, std::int32_t layer,
+                          const SpecTreeDesc* tree, const GdpRecords& records,
+                          __nv_bfloat16* conv_out, cudaStream_t stream,
+                          const GdpStepControl* control = nullptr);
+
+void gdp_tree_verify(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                     const GdpStatePool& pool, std::int32_t layer,
+                     const SpecTreeDesc* tree, const GdpRecords& records,
+                     __nv_bfloat16* core_out, cudaStream_t stream,
+                     const GdpStepControl* control = nullptr);
+
+void gdp_tree_fold(const GdpStatePool& pool, const GdpRecords& records,
+                   const SpecTreeCommit* commit, cudaStream_t stream,
+                   const GdpStepControl* control = nullptr);
+
 void gdp_swap_slots(GdpStepControl* control, cudaStream_t stream);
 
 }  // namespace chonkengine::kernels
