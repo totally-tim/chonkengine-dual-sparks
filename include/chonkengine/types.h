@@ -102,7 +102,7 @@ struct EngineOptions {
 
     // Continuous batching, paged KV cache, and GDP state checkpointing.
     std::uint32_t max_running_requests = 32;
-    std::uint32_t checkpoint_interval  = 2048;
+    std::uint32_t checkpoint_interval  = 4096;
     // 0 = auto-size from free memory leaving headroom.
     std::uint32_t kv_cache_pages       = 0;
     // 0 = auto-size.

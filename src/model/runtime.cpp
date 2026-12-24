@@ -90,6 +90,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
 
     if (options_.enable_vision) {
         vision_encoder_ = VisionEncoder::try_load(sf, stream_, options_.tp_size, options_.tp_rank);
+        if (vision_encoder_ && comm_) vision_encoder_->set_comm(comm_.get());
     }
     vision_embed_bufs_.resize(static_cast<std::size_t>(options_.max_running));
 
