@@ -27,6 +27,36 @@ inline constexpr std::uint32_t kLargeSlots          = 2;
 inline constexpr std::size_t kLargeSlotBytes        = 16ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint32_t kTotalSlots          = kSmallSlots + kLargeSlots;
 
+// Compile-time RDMA slot map verification (130 slots total, 0..129):
+//   - Trunk blocks b=0..39: mixer=3b (0..117, %3==0), ffn=3b+1 (1..118, %3==1)
+//   - DSA TP=2 small top-2048 exchanges (layers 0..7): 2+3i (2..23, %3==2)
+//   - R2 4-stripe prefill trailers (slots 128/129): 86+3j (86..95), 98+3j (98..107) (%3==2)
+//   - R1 early-publish trailers (slots 128/129): 110, 113, 116, 119 (%3==2)
+//   - MTP ARs: 120..124; MTP DSA top-2048: 125; TopK exchange: 126..127; Large 16 MiB: 128..129
+inline constexpr bool verify_rdma_slot_map_disjoint() noexcept {
+    bool used[kTotalSlots]{};
+    auto claim = [&](std::uint32_t slot) noexcept -> bool {
+        if (slot >= kTotalSlots || used[slot]) return false;
+        used[slot] = true;
+        return true;
+    };
+    for (std::uint32_t b = 0; b < 40; ++b) {
+        if (!claim(b * 3u) || !claim(b * 3u + 1u)) return false;
+    }
+    for (std::uint32_t d = 0; d < 8; ++d) {
+        if (!claim(2u + d * 3u)) return false;
+    }
+    for (std::uint32_t j = 0; j < 4; ++j) {
+        if (!claim(86u + j * 3u) || !claim(98u + j * 3u)) return false;
+    }
+    for (std::uint32_t s : {110u, 113u, 116u, 119u, 120u, 121u, 122u, 123u, 124u, 125u, 126u, 127u,
+                            128u, 129u}) {
+        if (!claim(s)) return false;
+    }
+    return true;
+}
+static_assert(verify_rdma_slot_map_disjoint(), "RDMA slot assignments must be pairwise disjoint");
+
 // Lock-free GPU -> CPU proxy command ring. Power-of-two size strictly greater than kTotalSlots.
 inline constexpr std::uint32_t kRingSize            = 256;
 inline constexpr std::uint32_t kRingMask            = kRingSize - 1;

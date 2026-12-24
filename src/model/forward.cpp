@@ -59,8 +59,9 @@ std::uint32_t Forward::pick_ar_slot(std::int32_t slot_id, std::size_t elems) noe
     return pick_exchange_slot(slot_id, elems * sizeof(__nv_bfloat16));
 }
 
-std::uint32_t Forward::pick_exchange_slot(std::int32_t small_slot, std::size_t bytes) noexcept {
-    if (bytes <= comm::kSmallSlotBytes) {
+std::uint32_t Forward::pick_exchange_slot(std::int32_t small_slot, std::size_t bytes,
+                                          bool force_large) noexcept {
+    if (!force_large && bytes <= comm::kSmallSlotBytes) {
         return static_cast<std::uint32_t>(small_slot & 127);
     }
     if (ctx_.comm != nullptr) {
@@ -240,12 +241,14 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
     auto run_sharded_single = [&](const std::uint8_t* q_fp8, const float* w_eff,
                                   const std::int32_t* pos_ptr, std::int32_t rows,
                                   std::int32_t seq_max_k, const std::int32_t* bt,
-                                  std::int32_t* sel_out, std::int32_t* cnt_out) {
-        const auto handle = ctx_.comm->device_handle();
+                                  std::int32_t* sel_out, std::int32_t* cnt_out,
+                                  bool force_large = false) {
+        const auto handle       = ctx_.comm->device_handle();
+        const bool multi_chunk  = force_large || (rows > kLargeChunkRows);
         for (std::int32_t base = 0; base < rows;) {
             const std::int32_t chunk = std::min<std::int32_t>(rows - base, kLargeChunkRows);
             const std::size_t bytes  = static_cast<std::size_t>(chunk) * kRowPairBytes;
-            const std::uint32_t slot = pick_exchange_slot(small_slot, bytes);
+            const std::uint32_t slot = pick_exchange_slot(small_slot, bytes, multi_chunk);
             auto* tx_pairs           = handle.tx_buf_as<k::DsaScorePos>(slot);
             auto* rx_pairs           = handle.rx_buf_as<k::DsaScorePos>(slot);
 
@@ -272,6 +275,17 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
                                              ws.dsa_selected, ws.dsa_counts, s);
             return;
         }
+        // Back-to-back sharded exchanges across >1 packed sequences have no intervening AllReduce,
+        // so force alternating large slots (128/129) even for short <=64-row tails.
+        int sharded_seqs = 0;
+        for (int i = 0; i < dsa_packed.num_seqs; ++i) {
+            const k::DsaPackedSeqDesc& d = dsa_packed.seqs[i];
+            if (d.length > 0 &&
+                k::dsa_use_tp2_shard(tp, std::min(max_k, d.start_pos + d.length), dsa_tp_shard_)) {
+                ++sharded_seqs;
+            }
+        }
+        const bool packed_force_large = (sharded_seqs > 1);
         for (int i = 0; i < dsa_packed.num_seqs; ++i) {
             const k::DsaPackedSeqDesc& d = dsa_packed.seqs[i];
             if (d.length <= 0) continue;
@@ -282,7 +296,7 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
             auto* cnt_ptr      = ws.dsa_counts + d.offset;
             if (k::dsa_use_tp2_shard(tp, seq_max, dsa_tp_shard_)) {
                 run_sharded_single(q_ptr, w_ptr, positions + d.offset, d.length, seq_max,
-                                   d.block_table, sel_ptr, cnt_ptr);
+                                   d.block_table, sel_ptr, cnt_ptr, packed_force_large);
             } else {
                 k::dsa_indexer_score_topk(q_ptr, w_ptr, idx_cache, positions + d.offset, d.length,
                                           seq_max, ws.score_ws, ws.score_ws_bytes, sel_ptr, cnt_ptr,
@@ -302,14 +316,15 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
                                               ws.dsa_counts, s);
             return;
         }
-        const auto handle = ctx_.comm->device_handle();
+        const auto handle       = ctx_.comm->device_handle();
+        const std::int32_t max_b = std::max<std::int32_t>(1, kLargeChunkRows / T_per_seq);
+        const bool batch_multi  = (B > max_b);
         for (std::int32_t b0 = 0; b0 < B;) {
-            const std::int32_t max_b = std::max<std::int32_t>(1, kLargeChunkRows / T_per_seq);
             const std::int32_t b_cnt = std::min<std::int32_t>(B - b0, max_b);
             const std::int32_t row0  = b0 * T_per_seq;
             const std::int32_t rows  = b_cnt * T_per_seq;
             const std::size_t bytes  = static_cast<std::size_t>(rows) * kRowPairBytes;
-            const std::uint32_t slot = pick_exchange_slot(small_slot, bytes);
+            const std::uint32_t slot = pick_exchange_slot(small_slot, bytes, batch_multi);
             auto* tx_pairs           = handle.tx_buf_as<k::DsaScorePos>(slot);
             auto* rx_pairs           = handle.rx_buf_as<k::DsaScorePos>(slot);
 

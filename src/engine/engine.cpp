@@ -54,35 +54,7 @@
 
 namespace chonkengine {
 
-namespace engine_bridge {
-struct ExtendedRuntimeStats {
-    double gdp_cache_memory_gb              = 0.0;
-    std::uint64_t prefill_chunks_total      = 0;
-    std::uint64_t max_active_context_tokens = 0;
-};
-ExtendedRuntimeStats read_extended_runtime_stats(const Engine& engine) noexcept;
-void set_thread_single_tool_call(bool enabled) noexcept;
-bool get_thread_single_tool_call() noexcept;
-}  // namespace engine_bridge
-
 namespace {
-
-thread_local bool g_thread_single_tool_call = false;
-
-struct TelemetrySlot {
-    std::mutex* mu                                   = nullptr;
-    const engine_bridge::ExtendedRuntimeStats* stats = nullptr;
-};
-
-std::mutex& telemetry_registry_mutex() {
-    static std::mutex mu;
-    return mu;
-}
-
-std::unordered_map<const EngineOptions*, TelemetrySlot>& telemetry_registry() {
-    static std::unordered_map<const EngineOptions*, TelemetrySlot> map;
-    return map;
-}
 
 using Clock = std::chrono::steady_clock;
 
@@ -603,11 +575,6 @@ public:
             refresh_live_stats();
         }
 
-        {
-            std::lock_guard<std::mutex> lk(telemetry_registry_mutex());
-            telemetry_registry()[&options_] = TelemetrySlot{&stats_mu_, &ext_stats_};
-        }
-
         const auto& ws    = rt_->weights().stats();
         load_summary_.architecture        = "MistralLarge5ForConditionalGeneration";
         load_summary_.model_name          = options_.model_dir.filename().string();
@@ -636,10 +603,6 @@ public:
     }
 
     ~Impl() {
-        {
-            std::lock_guard<std::mutex> lk(telemetry_registry_mutex());
-            telemetry_registry().erase(&options_);
-        }
         request_stop();
     }
 
@@ -757,7 +720,7 @@ public:
         }
         st->draft_depth = engine::DraftDepthPolicy(st->sampling.temperature > 0.0f ? 2 : 3);
         st->single_tool_call =
-            engine_bridge::get_thread_single_tool_call() && st->options.output.parse_tool_calls;
+            !st->options.output.allow_parallel_tool_calls && st->options.output.parse_tool_calls;
         st->in_reasoning_scan = st->prompt_summary.starts_in_reasoning;
 
         {
@@ -1175,9 +1138,9 @@ private:
         stats_.used_gdp_slots                = gdp_pool_->used_slots();
         stats_.max_gdp_slots                 = gdp_pool_->capacity();
         stats_.kv_cache_memory_gb            = static_cast<double>(kv_cache_bytes_) / 1e9;
-        ext_stats_.gdp_cache_memory_gb       = static_cast<double>(gdp_cache_bytes_) / 1e9;
-        ext_stats_.prefill_chunks_total      = sm.prefill_steps;
-        ext_stats_.max_active_context_tokens = max_active_ctx;
+        stats_.gdp_cache_memory_gb           = static_cast<double>(gdp_cache_bytes_) / 1e9;
+        stats_.prefill_chunks_total          = sm.prefill_steps;
+        stats_.max_active_context_tokens     = max_active_ctx;
     }
 
     // Main continuous-batching scheduler loop (Rank 0 / TP=1).
@@ -2252,7 +2215,6 @@ private:
 
     mutable std::mutex stats_mu_;
     RuntimeStats stats_;
-    engine_bridge::ExtendedRuntimeStats ext_stats_;
 
     std::mutex rng_mu_;
     std::mt19937_64 rng_{std::random_device{}()};
@@ -2314,27 +2276,5 @@ void Engine::request_stop() {
 void Engine::reset_memory_peaks() noexcept {}
 void Engine::note_prepare_begin() const noexcept {}
 void Engine::note_prepare_end() const noexcept {}
-
-namespace engine_bridge {
-
-ExtendedRuntimeStats read_extended_runtime_stats(const Engine& engine) noexcept {
-    try {
-        std::lock_guard<std::mutex> lk(telemetry_registry_mutex());
-        const auto it = telemetry_registry().find(&engine.options());
-        if (it != telemetry_registry().end() && it->second.mu != nullptr &&
-            it->second.stats != nullptr) {
-            std::lock_guard<std::mutex> slk(*it->second.mu);
-            return *it->second.stats;
-        }
-    } catch (...) {
-    }
-    return {};
-}
-
-void set_thread_single_tool_call(bool enabled) noexcept { g_thread_single_tool_call = enabled; }
-
-bool get_thread_single_tool_call() noexcept { return g_thread_single_tool_call; }
-
-}  // namespace engine_bridge
 
 }  // namespace chonkengine

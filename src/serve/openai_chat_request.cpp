@@ -580,18 +580,10 @@ void parse_tools(const Json& body, GenerationRequest& output) {
                 bad_request("function strict must be a boolean", "tools");
             }
             if (function.at("strict").get<bool>()) {
-                ResponseFormat tool_schema;
-                tool_schema.type        = ResponseFormatType::JsonSchema;
-                tool_schema.name        = tool.name;
-                tool_schema.schema_json = tool.input_schema_json;
-                tool_schema.strict      = true;
-                try {
-                    chonkengine::text::CompiledSchema::validate_response_format(tool_schema);
-                } catch (const std::invalid_argument& error) {
-                    bad_request(std::string("invalid strict tool schema for '") + tool.name +
-                                    "': " + error.what(),
-                                "tools", "invalid_json_schema");
-                }
+                bad_request(
+                    "strict=true requires generated function arguments to satisfy the declared "
+                    "JSON Schema, which chonkengine cannot guarantee",
+                    "tools", "strict_tools_not_supported");
             }
         }
         output.tools.push_back(std::move(tool));

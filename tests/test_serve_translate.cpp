@@ -190,32 +190,29 @@ void test_json_depth_limit() {
 }
 
 void test_strict_tools_and_parallel_tool_calls() {
-    // 1. tools[].function.strict: true accepted cleanly with valid JSON Schema.
+    // 1. tools[].function.strict: true stays rejected with strict_tools_not_supported until
+    //    tool-call argument decoding is grammar-constrained to the declared JSON Schema.
     {
         Json body = final_round_body("auto");
         body["tools"][0]["function"]["strict"] = true;
         body["tools"][0]["function"]["parameters"]["additionalProperties"] = false;
-        const Translated translated = translate(body);
-        REQUIRE(translated.input.options.tool_jsons.size() == 1);
-        REQUIRE(translated.options.output.parse_tool_calls);
-    }
-
-    // 2. tools[].function.strict: true with invalid JSON Schema rejected with 400 invalid_json_schema.
-    {
-        Json body = final_round_body("auto");
-        body["tools"][0]["function"]["strict"] = true;
-        body["tools"][0]["function"]["parameters"] = {
-            {"type", "object"},
-            {"properties", {{"city", {{"type", "not_a_real_json_type"}}}}},
-        };
         bool rejected = false;
         try {
             (void)parse_chat_completion_request(body, RequestLimits{});
         } catch (const ApiException& e) {
-            rejected = (e.error().status == 400 && e.error().code == "invalid_json_schema" &&
+            rejected = (e.error().status == 400 && e.error().code == "strict_tools_not_supported" &&
                         e.error().param == "tools");
         }
         REQUIRE(rejected);
+    }
+
+    // 2. tools[].function.strict: false is accepted cleanly.
+    {
+        Json body = final_round_body("auto");
+        body["tools"][0]["function"]["strict"] = false;
+        const Translated translated = translate(body);
+        REQUIRE(translated.input.options.tool_jsons.size() == 1);
+        REQUIRE(translated.options.output.parse_tool_calls);
     }
 
     // 3. tools[].function.strict with non-boolean rejected with 400.

@@ -13,17 +13,6 @@
 #include <string>
 #include <utility>
 
-namespace chonkengine::engine_bridge {
-struct ExtendedRuntimeStats {
-    double gdp_cache_memory_gb              = 0.0;
-    std::uint64_t prefill_chunks_total      = 0;
-    std::uint64_t max_active_context_tokens = 0;
-};
-ExtendedRuntimeStats read_extended_runtime_stats(const Engine& engine) noexcept;
-void set_thread_single_tool_call(bool enabled) noexcept;
-bool get_thread_single_tool_call() noexcept;
-}  // namespace chonkengine::engine_bridge
-
 namespace chonkengine::serve {
 
 struct RequestCapacity {
@@ -104,20 +93,6 @@ private:
     const StreamSink* sink_ = nullptr;
 };
 
-class ScopedSingleToolCall {
-public:
-    explicit ScopedSingleToolCall(bool enabled) noexcept
-        : prev_(chonkengine::engine_bridge::get_thread_single_tool_call()) {
-        chonkengine::engine_bridge::set_thread_single_tool_call(enabled);
-    }
-    ~ScopedSingleToolCall() { chonkengine::engine_bridge::set_thread_single_tool_call(prev_); }
-    ScopedSingleToolCall(const ScopedSingleToolCall&)            = delete;
-    ScopedSingleToolCall& operator=(const ScopedSingleToolCall&) = delete;
-
-private:
-    bool prev_ = false;
-};
-
 bool resolve_parallel_tool_calls(const GenerationRequest& request,
                                  const ResolvedPromptSemantics& semantics) noexcept {
     if (!request.uses_tools() || semantics.chat_template_kwargs_json.empty()) {
@@ -135,15 +110,6 @@ bool resolve_parallel_tool_calls(const GenerationRequest& request,
 }
 
 } // namespace
-
-ExtendedRuntimeStats GenerationService::extended_runtime_stats() const {
-    const auto ext = chonkengine::engine_bridge::read_extended_runtime_stats(*engine_);
-    return ExtendedRuntimeStats{
-        .gdp_cache_memory_gb       = ext.gdp_cache_memory_gb,
-        .prefill_chunks_total      = ext.prefill_chunks_total,
-        .max_active_context_tokens = ext.max_active_context_tokens,
-    };
-}
 
 GenerationService::GenerationService(ServeOptions options) : options_(std::move(options)) {
     engine_ = std::make_unique<chonkengine::Engine>(options_.engine);
@@ -231,8 +197,9 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     PreparedRequest prepared;
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     chonkengine::RequestOptions request_options  = to_request_options(request, options_, semantics);
-    prepared.require_tool_call   = request_options.output.require_tool_call;
-    prepared.parallel_tool_calls = resolve_parallel_tool_calls(request, semantics);
+    prepared.require_tool_call                         = request_options.output.require_tool_call;
+    prepared.parallel_tool_calls                       = resolve_parallel_tool_calls(request, semantics);
+    request_options.output.allow_parallel_tool_calls   = prepared.parallel_tool_calls;
     prepared.thinking_budget     = request_options.execution.thinking.budget;
     prepared.reasoning_effort  = semantics.reasoning_effort;
     prepared.preserve_thinking = semantics.preserve_thinking;
@@ -260,7 +227,6 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         // Release ingress hint immediately before submit() so a lone c=1 request does not see its
         // own in_flight_prep > 0 when waking the engine thread.
         active_ingress->release();
-        ScopedSingleToolCall single_tool_guard(!prepared.parallel_tool_calls);
         prepared.generation = engine_->submit(std::move(prompt), std::move(request_options),
                                               consumer_mode == GenerationConsumerMode::Streaming
                                                   ? chonkengine::OutputConsumerMode::Streaming
