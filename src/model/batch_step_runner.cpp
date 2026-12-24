@@ -238,9 +238,13 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
                               &mtp_drafts_dev_[0], &mtp_tmp_dists_dev_[0], s);
 
     // Depths 1..depth-1: fast 1-token autoregressive MTP steps inside the SAME CUDA graph!
+    // Reuse d=0's sparse DSA top-2048 selection (patching newest local positions) to skip
+    // redundant long-context indexer scans on autoregressive draft tokens.
     for (int32_t d = 1; d < depth; ++d) {
         fwd.run_mtp_step(&mtp_drafts_dev_[d - 1], mtp_prev_h_dev_, &mtp_in_dev_->dpos[d], 1,
-                         mtp_btable_dev_, max_keys, /*batched=*/false, 1, 1, nullptr, 0, s);
+                         mtp_btable_dev_, max_keys, /*batched=*/false, 1, 1, nullptr, 0, s,
+                         /*cache_only=*/false, /*last_row_only=*/false,
+                         /*reuse_selected_from_prev=*/true);
         fwd.mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
         if (d + 1 < depth) {
             CUDA_CHECK(cudaMemcpyAsync(mtp_prev_h_dev_, ws.mtp_hid, kHidden * sizeof(__nv_bfloat16),
@@ -395,10 +399,13 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t nt_w, in
                               mtp_batch_in_dev_->draw_ctr, mtp_drafts_dev_, mtp_tmp_dists_dev_, s);
 
     // Depths 1..depth-1: ONE batched mtp_layers.0 + ONE batched lm_head per depth inside the graph!
+    // Reuse d=0's sparse DSA top-2048 selection per slot (patching newest local positions).
     for (int32_t d = 1; d < depth; ++d) {
         fwd.run_mtp_step(mtp_drafts_dev_ + static_cast<std::size_t>(d - 1) * B_bucket,
                          mtp_prev_h_dev_, mtp_batch_in_dev_->dpos[d], B_bucket, nullptr, max_keys,
-                         /*batched=*/true, B_bucket, 1, mtp_btable_dev_, max_pages, s);
+                         /*batched=*/true, B_bucket, 1, mtp_btable_dev_, max_pages, s,
+                         /*cache_only=*/false, /*last_row_only=*/false,
+                         /*reuse_selected_from_prev=*/true);
         fwd.mtp_lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
         if (d + 1 < depth) {
             CUDA_CHECK(cudaMemcpyAsync(

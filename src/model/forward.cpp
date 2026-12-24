@@ -63,6 +63,9 @@ std::uint32_t Forward::pick_exchange_slot(std::int32_t small_slot, std::size_t b
     if (bytes <= comm::kSmallSlotBytes) {
         return static_cast<std::uint32_t>(small_slot & 127);
     }
+    if (ctx_.comm != nullptr) {
+        return ctx_.comm->alloc_large_ar_slot();
+    }
     return 128u + (large_ar_toggle_++ & 1u);
 }
 
