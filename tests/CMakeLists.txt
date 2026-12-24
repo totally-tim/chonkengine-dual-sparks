@@ -32,6 +32,10 @@ if(TARGET chonkengine_text)
   add_test(NAME prompt_lookup COMMAND test_prompt_lookup)
 endif()
 
+add_executable(test_dsa_plan test_dsa_plan.cpp)
+chonkengine_internal_includes(test_dsa_plan)
+add_test(NAME dsa_plan COMMAND test_dsa_plan)
+
 if(TARGET chonkengine_constrained_round)
   add_executable(test_constrained_round test_constrained_round.cpp)
   chonkengine_internal_includes(test_constrained_round)

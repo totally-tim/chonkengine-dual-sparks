@@ -1,7 +1,7 @@
 #pragma once
 
 // NoPE DSA Sparse MQA + Per-Token FP8 Lightning Indexer kernels for Mistral 5 Nano:
-//   - 8 trunk DSA layers (fp8_ds_mla KV cache: 528 B/tok/layer) + 1 MTP DSA layer (BF16 KV: 1024 B/tok)
+//   - 8 trunk DSA layers + 1 MTP DSA layer (all default to fp8_ds_mla KV cache: 528 B/tok/layer)
 //   - 16 Q heads (8/rank at TP=2), 1 MQA KV head (replicated), head_dim = 256, scale = 1/16, NoPE
 //   - Per-token FP8 indexer: 4 heads x 128, LayerNorm on q_input (3072) and k (128), topk = 2048
 //   - 64-token paged KV and indexer caches (matching RadixTree page size = 64).
@@ -117,6 +117,14 @@ void dsa_indexer_prepare_packed(const __nv_bfloat16* q_bf16, const __nv_bfloat16
 // -----------------------------------------------------------------------------
 // 4. Indexer scoring + exact top-2048 selection (single, batched, packed, & TP=2 split).
 // -----------------------------------------------------------------------------
+// (score, global_pos) pair for rank-local even/odd page-sharded top-2048 exchange.
+// Binary- and alignment-compatible with comm::TopKPair ({float, int32_t}).
+struct alignas(8) DsaScorePos {
+    float score;
+    std::int32_t pos;
+};
+static_assert(sizeof(DsaScorePos) == 8 && alignof(DsaScorePos) == 8);
+
 std::size_t dsa_indexer_workspace_bytes(std::int32_t max_tokens, std::int32_t max_context);
 
 void dsa_indexer_score_topk(const std::uint8_t* q_fp8, const float* w_eff,
@@ -140,6 +148,41 @@ void dsa_indexer_score_topk_packed(const std::uint8_t* q_fp8, const float* w_eff
                                    void* workspace, std::size_t workspace_bytes,
                                    std::int32_t* selected_out, std::int32_t* counts_out,
                                    cudaStream_t stream);
+
+// Rank-local even/odd logical-page sharded scoring + exact local top-2048 extraction (tp_rank in {0, 1}).
+// Writes up to 2048 (score, global_pos) pairs per query row into `local_pairs_out` ([T][2048]).
+// Dense queries (pos + 1 <= 2048) are skipped; rows with 2048 < pos + 1 <= 4096 emit all local keys.
+void dsa_indexer_score_topk_sharded(const std::uint8_t* q_fp8, const float* w_eff,
+                                    const DsaIndexerCache& cache, const std::int32_t* positions,
+                                    std::int32_t T, std::int32_t max_keys, int tp_rank,
+                                    void* workspace, std::size_t workspace_bytes,
+                                    DsaScorePos* local_pairs_out, cudaStream_t stream,
+                                    const std::int32_t* block_table = nullptr);
+
+void dsa_indexer_score_topk_sharded_batched(const std::uint8_t* q_fp8, const float* w_eff,
+                                            const DsaIndexerCache& cache,
+                                            const std::int32_t* positions,
+                                            const std::int32_t* block_tables,
+                                            std::int32_t max_pages_per_seq, std::int32_t B,
+                                            std::int32_t T_per_seq, std::int32_t max_keys,
+                                            int tp_rank, void* workspace,
+                                            std::size_t workspace_bytes,
+                                            DsaScorePos* local_pairs_out, cudaStream_t stream);
+
+// Exact 2048 + 2048 -> 2048 merge of even-page (rank 0) and odd-page (rank 1) local top-K pairs
+// with deterministic smaller-pos tie-break. Uses cache-volatile loads so RDMA RX buffers can be
+// consumed zero-copy. Passing (even, odd) in canonical order yields bit-identical output on both ranks.
+void dsa_indexer_merge_topk_pairs(const DsaScorePos* even_pairs, const DsaScorePos* odd_pairs,
+                                  const std::int32_t* positions, std::int32_t T,
+                                  std::int32_t* selected_out, std::int32_t* counts_out,
+                                  cudaStream_t stream);
+
+// Update cached top-2048 `selected_inout` ([T][2048]) across autoregressive MTP steps (d >= 1):
+// ensures newest local positions [pos - 3 .. pos] are present without duplicates (evicting tail
+// cutoff slots) and updates `counts_out`.
+void dsa_indexer_reuse_update(const std::int32_t* positions, std::int32_t T,
+                              std::int32_t* selected_inout, std::int32_t* counts_out,
+                              cudaStream_t stream);
 
 // -----------------------------------------------------------------------------
 // 5. Sparse MQA Attention (H = 16 / tp, KV = 1, D = 256, scale = 1/16, NoPE).

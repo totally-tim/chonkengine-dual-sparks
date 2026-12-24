@@ -107,17 +107,21 @@ public:
     //   - cache_only: only populate MTP KV + indexer K cache (prompt warmup; skips attn+MoE!).
     //   - last_row_only: populate KV + indexer K for all T rows, then run attn+MoE+final_norm ONLY
     //     on row T-1 into ws.mtp_hid[0] (Depth 0 multi-token commit!).
+    //   - reuse_selected_from_prev: reuse ws.dsa_selected from d=0 (updating newest [pos-3..pos]
+    //     positions) to skip redundant long-context indexer scans on autoregressive drafts d >= 1.
     void run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev_hidden,
                       const std::int32_t* positions, std::int32_t T,
                       const std::int32_t* block_table, std::int32_t max_keys,
                       bool batched, std::int32_t B, std::int32_t T_per_seq,
                       const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
-                      cudaStream_t s, bool cache_only = false, bool last_row_only = false);
+                      cudaStream_t s, bool cache_only = false, bool last_row_only = false,
+                      bool reuse_selected_from_prev = false);
 
     [[nodiscard]] const PathCounts& path_counts() const noexcept { return paths_; }
 
 private:
     std::uint32_t pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept;
+    std::uint32_t pick_exchange_slot(std::int32_t small_slot, std::size_t bytes) noexcept;
     void dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
     void dense_norm_a(std::int32_t T, const DenseWeight& w,
@@ -129,9 +133,16 @@ private:
 
     void run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
                  __nv_bfloat16* defer_ar_dst = nullptr, bool prequant_a = false);
+    void run_dsa_score_topk(std::int32_t cache_idx, const kernels::DsaIndexerCache& idx_cache,
+                            const std::int32_t* positions, std::int32_t T, std::int32_t max_k,
+                            const std::int32_t* block_table, bool batched, std::int32_t B,
+                            std::int32_t T_per_seq, const std::int32_t* block_tables,
+                            std::int32_t max_pages_per_seq, bool packed,
+                            const kernels::DsaPackedSeqTable& dsa_packed, cudaStream_t s);
     void run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t slot_id,
                  const __nv_bfloat16* x_in, __nv_bfloat16* out_buf, const StepIo& io,
-                 cudaStream_t s, __nv_bfloat16* defer_ar_dst = nullptr, bool prequant_a = false);
+                 cudaStream_t s, __nv_bfloat16* defer_ar_dst = nullptr, bool prequant_a = false,
+                 bool reuse_selected_from_prev = false);
     void run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* shortcut_in,
                                 __nv_bfloat16* lat_partial_dst, std::int32_t T, Pass pass,
                                 cudaStream_t s);
@@ -145,6 +156,7 @@ private:
     cudaEvent_t fork_ev_           = nullptr;
     cudaEvent_t join_ev_           = nullptr;
     std::uint32_t large_ar_toggle_ = 0;
+    bool dsa_tp_shard_             = true;
 };
 
 }  // namespace chonkengine::model
