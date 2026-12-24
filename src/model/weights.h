@@ -20,6 +20,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 
 namespace chonkengine::model {
@@ -116,7 +117,8 @@ struct BlockWeights {
 };
 
 struct MtpWeights {
-    bool loaded = false;
+    bool loaded            = false;
+    bool has_eagle3_fusion = false;
     F32Weight norm_e;              // [3072]
     F32Weight norm_h;              // [3072]
     DenseWeight mtp_linear;        // [3072, 6144 / tp]
@@ -125,6 +127,8 @@ struct MtpWeights {
     F32Weight ffn_norm;            // [3072]
     MoeWeights moe;
     F32Weight final_norm;          // [3072] (mtp_norm)
+    std::array<F32Weight, dims::kEagle3Taps> eagle3_tap_norms{};  // 3 x [3072]
+    DenseWeight eagle3_fc_fuse;                                   // [3072, 9216] (replicated)
 };
 
 struct EmbeddingTable {
@@ -166,11 +170,15 @@ struct WeightsOptions {
     bool fp8_lm_head  = false;  // quantize unscaled BF16 lm_head to OCP MXFP8
     bool dense_bf16   = false;  // validation mode: keep all dense weights (incl. qscale) in BF16
     bool load_mtp     = true;
+    std::filesystem::path mtp_overlay;  // optional safetensors overlay (CHONKENGINE_MTP_OVERLAY fallback)
     int read_threads  = 8;
     int tp_size       = 1;
     int tp_rank       = 0;
     WeightSwitches switches = WeightSwitches::from_env();
 };
+
+// Returns `explicit_path` when non-empty, otherwise falls back to CHONKENGINE_MTP_OVERLAY.
+[[nodiscard]] std::filesystem::path resolve_mtp_overlay(const std::filesystem::path& explicit_path);
 
 struct WeightsLoadStats {
     double load_seconds          = 0.0;
@@ -201,6 +209,7 @@ public:
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
     [[nodiscard]] const EmbeddingTable& embedding() const noexcept { return embedding_; }
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.loaded; }
+    [[nodiscard]] bool has_eagle3_fusion() const noexcept { return mtp_.has_eagle3_fusion; }
     [[nodiscard]] bool screened_head() const noexcept { return screened_head_; }
     [[nodiscard]] int tp_size() const noexcept { return tp_size_; }
     [[nodiscard]] int tp_rank() const noexcept { return tp_rank_; }

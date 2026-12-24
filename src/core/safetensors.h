@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -130,9 +131,17 @@ public:
     [[nodiscard]] bool contains(std::string_view name) const { return static_cast<bool>(find(name)); }
     [[nodiscard]] std::vector<std::byte> read(std::string_view name) const;
 
+    // Applies a safetensors overlay file on top of the loaded base model, overriding matching
+    // tensors and inserting new ones while leaving untouched base tensors intact.
+    void apply_overlay(const std::filesystem::path& overlay_path);
+    [[nodiscard]] bool is_overlaid(std::string_view name) const;
+    [[nodiscard]] bool has_overlay() const noexcept { return overlay_count_ > 0; }
+
 private:
     std::vector<std::unique_ptr<SafetensorsFile>> files_;
     std::map<std::string, SafetensorsRef, std::less<>> index_;
+    std::set<std::string, std::less<>> overlaid_;
+    std::size_t overlay_count_ = 0;
 };
 
 // One host-to-device copy: `bytes` bytes at absolute offset `offset` of `file` to device `dst`.

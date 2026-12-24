@@ -281,11 +281,42 @@ void test_strict_tools_and_parallel_tool_calls() {
     }
 }
 
+void test_mtp_overlay_cli_flag() {
+    auto parse_vec = [](std::vector<std::string> args) {
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& s : args) argv.push_back(s.data());
+        return parse_serve_options(static_cast<int>(argv.size()), argv.data());
+    };
+
+    const ServeOptions opts =
+        parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5", "--mtp-overlay",
+                   "/tmp/eagle3_ttt.safetensors"});
+    REQUIRE(opts.engine.mtp_overlay == "/tmp/eagle3_ttt.safetensors");
+
+    bool rejected_empty = false;
+    try {
+        (void)parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5", "--mtp-overlay", ""});
+    } catch (const std::invalid_argument&) {
+        rejected_empty = true;
+    }
+    REQUIRE(rejected_empty);
+
+    bool rejected_missing = false;
+    try {
+        (void)parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5", "--mtp-overlay"});
+    } catch (const std::invalid_argument&) {
+        rejected_missing = true;
+    }
+    REQUIRE(rejected_missing);
+}
+
 } // namespace
 
 int main() {
     test_json_depth_limit();
     test_strict_tools_and_parallel_tool_calls();
+    test_mtp_overlay_cli_flag();
     const Translated with_auto     = translate(final_round_body("auto"));
     const Translated with_none     = translate(final_round_body("none"));
     const Translated without_tools = translate(final_round_body(nullptr));

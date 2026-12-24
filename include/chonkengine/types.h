@@ -77,6 +77,7 @@ struct EngineOptions {
     std::uint32_t prefill_chunk        = 2048;
     KvCacheStorage kv_cache            = KvCacheStorage::Fp8;
     SpeculativeOptions speculative;
+    std::filesystem::path mtp_overlay;  // optional fine-tuned MTP safetensors overlay (CHONKENGINE_MTP_OVERLAY)
     bool use_cuda_graph = true;
     int read_threads    = 8;  // parallel safetensors loader threads
 

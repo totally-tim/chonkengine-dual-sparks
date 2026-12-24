@@ -3,6 +3,7 @@
 #include "core/nvtx.h"
 
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -366,6 +367,38 @@ std::vector<std::byte> SafetensorsModel::read(std::string_view name) const {
     std::vector<std::byte> out(ref->bytes);
     ref.file->read(*ref.tensor, out.data());
     return out;
+}
+
+void SafetensorsModel::apply_overlay(const std::filesystem::path& overlay_path) {
+    if (overlay_path.empty()) {
+        throw std::runtime_error("safetensors overlay: path is empty");
+    }
+    if (std::filesystem::is_directory(overlay_path)) {
+        fail(overlay_path, "expected a .safetensors overlay file, got a directory");
+    }
+    auto file = std::make_unique<SafetensorsFile>(overlay_path);
+    const SafetensorsFile* fp = file.get();
+
+    std::size_t overridden = 0;
+    std::size_t added      = 0;
+    files_.push_back(std::move(file));
+    for (const SafetensorsTensor& t : fp->tensors()) {
+        const auto [it, inserted] = index_.insert_or_assign(t.name, SafetensorsRef{fp, &t});
+        (void)it;
+        if (inserted) {
+            ++added;
+        } else {
+            ++overridden;
+        }
+        overlaid_.insert(t.name);
+    }
+    ++overlay_count_;
+    spdlog::info("Applied safetensors overlay {}: {} overridden, {} added", overlay_path.string(),
+                 overridden, added);
+}
+
+bool SafetensorsModel::is_overlaid(std::string_view name) const {
+    return overlaid_.find(name) != overlaid_.end();
 }
 
 UploadRequest upload_request(const SafetensorsFile& file, const SafetensorsTensor& tensor,

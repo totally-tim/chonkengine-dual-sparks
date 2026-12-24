@@ -2657,6 +2657,229 @@ void test_tree_gdp_dsa(cudaStream_t stream) {
     }
 }
 
+void test_eagle3_fusion(cudaStream_t stream) {
+    constexpr int H  = dims::kHidden;           // 3072
+    constexpr int K  = dims::kEagle3Taps * H;   // 9216
+    constexpr int N  = H;                       // 3072
+    constexpr float kEps = dims::kRmsEps;       // 1e-5
+
+    std::mt19937 rng(20261224);
+    std::uniform_real_distribution<float> tap_dist(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> fin_dist(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> norm_dist(0.5f, 1.0f);
+    std::uniform_real_distribution<float> w_dist(-0.005f, 0.005f);
+
+    std::vector<float> h_norm0(H), h_norm1(H), h_norm2(H);
+    for (int i = 0; i < H; ++i) {
+        h_norm0[i] = norm_dist(rng);
+        h_norm1[i] = norm_dist(rng);
+        h_norm2[i] = norm_dist(rng);
+    }
+
+    std::vector<__nv_bfloat16> h_w(static_cast<std::size_t>(N) * K);
+    std::vector<float> h_w_f32(static_cast<std::size_t>(N) * K);
+    for (std::size_t i = 0; i < h_w.size(); ++i) {
+        h_w[i]     = f2bf(w_dist(rng));
+        h_w_f32[i] = bf2f(h_w[i]);
+    }
+
+    DeviceBuffer d_norm0(H * sizeof(float)), d_norm1(H * sizeof(float)), d_norm2(H * sizeof(float));
+    DeviceBuffer d_w(h_w.size() * sizeof(__nv_bfloat16));
+    DeviceBuffer d_w_zero(h_w.size() * sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpy(d_norm0.p, h_norm0.data(), d_norm0.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_norm1.p, h_norm1.data(), d_norm1.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_norm2.p, h_norm2.data(), d_norm2.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w.p, h_w.data(), d_w.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_w_zero.p, 0, d_w_zero.bytes));
+
+    // Also quantize W to MXFP8 and NVFP4 to test both dense paths used by ModelWeights.
+    DeviceBuffer d_mx_codes(static_cast<std::size_t>(N) * K);
+    DeviceBuffer d_mx_scales(static_cast<std::size_t>(N) * (K / 32));
+    quantize_bf16_to_mxfp8_auto(static_cast<const __nv_bfloat16*>(d_w.p), N, K,
+                                static_cast<std::uint8_t*>(d_mx_codes.p),
+                                static_cast<std::uint8_t*>(d_mx_scales.p), stream);
+
+    DeviceBuffer d_nv_codes(static_cast<std::size_t>(N) * (K / 2));
+    DeviceBuffer d_nv_scales(static_cast<std::size_t>(N) * (K / 16));
+    DeviceBuffer d_nv_rscales(static_cast<std::size_t>(N) * sizeof(float));
+    quantize_bf16_to_nvfp4_auto(static_cast<const __nv_bfloat16*>(d_w.p), N, K,
+                                static_cast<std::uint8_t*>(d_nv_codes.p),
+                                static_cast<std::uint8_t*>(d_nv_scales.p),
+                                static_cast<float*>(d_nv_rscales.p), stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    CublasLtContext cublas;
+    const std::size_t ws_bytes = std::max(
+        linear_bf16_workspace_bytes(N, K, LinearEpilogue::StoreBf16, 33),
+        linear_mxfp8_workspace_bytes(K, 33));
+    DeviceBuffer d_lin_ws(ws_bytes);
+
+    Bf16Weight w_bf16{static_cast<const __nv_bfloat16*>(d_w.p), N, K};
+    Bf16Weight w_zero{static_cast<const __nv_bfloat16*>(d_w_zero.p), N, K};
+    Mxfp8Weight w_mx{static_cast<const std::uint8_t*>(d_mx_codes.p),
+                     static_cast<const std::uint8_t*>(d_mx_scales.p), N, K};
+    Nvfp4Weight w_nv{static_cast<const std::uint8_t*>(d_nv_codes.p),
+                     static_cast<const std::uint8_t*>(d_nv_scales.p),
+                     static_cast<const float*>(d_nv_rscales.p), N, K};
+
+    // Test decode (T=1, T=4) and prefill (T=33 > 16 cuBLASLt + A8 MXFP8 MMA).
+    for (int T : {1, 4, 33}) {
+        std::vector<__nv_bfloat16> h_t0(T * H), h_t1(T * H), h_t2(T * H), h_fin(T * H);
+        for (int i = 0; i < T * H; ++i) {
+            h_t0[i]  = f2bf(tap_dist(rng));
+            h_t1[i]  = f2bf(tap_dist(rng));
+            h_t2[i]  = f2bf(tap_dist(rng));
+            h_fin[i] = f2bf(fin_dist(rng));
+        }
+
+        DeviceBuffer d_t0(T * H * 2), d_t1(T * H * 2), d_t2(T * H * 2), d_fin(T * H * 2);
+        DeviceBuffer d_cat(static_cast<std::size_t>(T) * K * 2), d_fused(T * H * 2);
+        CUDA_CHECK(cudaMemcpy(d_t0.p, h_t0.data(), d_t0.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_t1.p, h_t1.data(), d_t1.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_t2.p, h_t2.data(), d_t2.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_fin.p, h_fin.data(), d_fin.bytes, cudaMemcpyHostToDevice));
+
+        // 1. Fused 3x RMSNorm + concat.
+        mtp_eagle3_concat_rms_norm(
+            static_cast<const __nv_bfloat16*>(d_t0.p), static_cast<const __nv_bfloat16*>(d_t1.p),
+            static_cast<const __nv_bfloat16*>(d_t2.p), static_cast<const float*>(d_norm0.p),
+            static_cast<const float*>(d_norm1.p), static_cast<const float*>(d_norm2.p), T,
+            static_cast<__nv_bfloat16*>(d_cat.p), stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<__nv_bfloat16> got_cat(static_cast<std::size_t>(T) * K);
+        CUDA_CHECK(cudaMemcpy(got_cat.data(), d_cat.p, d_cat.bytes, cudaMemcpyDeviceToHost));
+
+        // Exact FP64 CPU oracle for concat RMSNorm.
+        std::vector<float> ref_cat(static_cast<std::size_t>(T) * K);
+        const std::vector<__nv_bfloat16>* taps[3] = {&h_t0, &h_t1, &h_t2};
+        const std::vector<float>* norms[3]        = {&h_norm0, &h_norm1, &h_norm2};
+        float max_cat_err                         = 0.0f;
+        for (int t = 0; t < T; ++t) {
+            for (int ti = 0; ti < 3; ++ti) {
+                double sq = 0.0;
+                for (int c = 0; c < H; ++c) {
+                    const double v = static_cast<double>(bf2f((*taps[ti])[t * H + c]));
+                    sq += v * v;
+                }
+                const double inv = 1.0 / std::sqrt(sq / H + kEps);
+                for (int c = 0; c < H; ++c) {
+                    const double v   = static_cast<double>(bf2f((*taps[ti])[t * H + c]));
+                    const float ref  = static_cast<float>(v * inv * (*norms[ti])[c]);
+                    const std::size_t idx = static_cast<std::size_t>(t) * K + ti * H + c;
+                    ref_cat[idx]     = bf2f(f2bf(ref));
+                    max_cat_err      = std::max(max_cat_err, std::fabs(bf2f(got_cat[idx]) - ref));
+                }
+            }
+        }
+        CHECK(max_cat_err < 1e-2f, "mtp_eagle3_concat_rms_norm exceeded BF16 tolerance");
+
+        // Exact FP64 CPU oracle for h_final + fc_fuse(cat) on sampled rows (all rows for T<=4,
+        // rows 0, 15, 32 for T=33 to keep test runtime fast).
+        std::vector<int> check_tokens;
+        if (T <= 4) {
+            for (int t = 0; t < T; ++t) check_tokens.push_back(t);
+        } else {
+            check_tokens = {0, 15, T - 1};
+        }
+        std::vector<float> ref_fused(static_cast<std::size_t>(check_tokens.size()) * N);
+        for (std::size_t ci = 0; ci < check_tokens.size(); ++ci) {
+            const int t = check_tokens[ci];
+            for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int c = 0; c < K; ++c) {
+                    acc += static_cast<double>(ref_cat[static_cast<std::size_t>(t) * K + c]) *
+                           static_cast<double>(h_w_f32[static_cast<std::size_t>(r) * K + c]);
+                }
+                const float delta = bf2f(f2bf(static_cast<float>(acc)));
+                ref_fused[ci * N + r] = bf2f(f2bf(bf2f(h_fin[t * N + r]) + delta));
+            }
+        }
+
+        // 2. BF16 fc_fuse + mtp_add_bf16 (in-place out == b).
+        linear_bf16(static_cast<const __nv_bfloat16*>(d_cat.p), T, w_bf16,
+                    linear_store_bf16(static_cast<__nv_bfloat16*>(d_fused.p)), &cublas, d_lin_ws.p,
+                    d_lin_ws.bytes, stream);
+        mtp_add_bf16(static_cast<const __nv_bfloat16*>(d_fin.p),
+                     static_cast<const __nv_bfloat16*>(d_fused.p),
+                     static_cast<__nv_bfloat16*>(d_fused.p), static_cast<std::int64_t>(T) * N,
+                     stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<__nv_bfloat16> got_fused(T * N), got_fin_after(T * N);
+        CUDA_CHECK(cudaMemcpy(got_fused.data(), d_fused.p, d_fused.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_fin_after.data(), d_fin.p, d_fin.bytes, cudaMemcpyDeviceToHost));
+        // Trunk h_final must remain bit-for-bit untouched!
+        CHECK(std::memcmp(got_fin_after.data(), h_fin.data(), d_fin.bytes) == 0,
+              "EAGLE-3 fusion mutated h_final!");
+
+        float max_bf16_err = 0.0f;
+        for (std::size_t ci = 0; ci < check_tokens.size(); ++ci) {
+            const int t = check_tokens[ci];
+            for (int r = 0; r < N; ++r) {
+                max_bf16_err = std::max(
+                    max_bf16_err, std::fabs(bf2f(got_fused[t * N + r]) - ref_fused[ci * N + r]));
+            }
+        }
+        CHECK(max_bf16_err < 1e-2f, "EAGLE-3 BF16 fc_fuse + residual add exceeded 1e-2 tolerance");
+
+        // 3. MXFP8 fc_fuse + mtp_add_bf16 (both A16 GEMV for T<=4 and A8 MMA for T=33).
+        linear_mxfp8(static_cast<const __nv_bfloat16*>(d_cat.p), T, w_mx,
+                     linear_store_bf16(static_cast<__nv_bfloat16*>(d_fused.p)), d_lin_ws.p,
+                     d_lin_ws.bytes, stream);
+        mtp_add_bf16(static_cast<const __nv_bfloat16*>(d_fin.p),
+                     static_cast<const __nv_bfloat16*>(d_fused.p),
+                     static_cast<__nv_bfloat16*>(d_fused.p), static_cast<std::int64_t>(T) * N,
+                     stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(got_fused.data(), d_fused.p, d_fused.bytes, cudaMemcpyDeviceToHost));
+        float max_mx_err = 0.0f;
+        for (std::size_t ci = 0; ci < check_tokens.size(); ++ci) {
+            const int t = check_tokens[ci];
+            for (int r = 0; r < N; ++r) {
+                max_mx_err = std::max(
+                    max_mx_err, std::fabs(bf2f(got_fused[t * N + r]) - ref_fused[ci * N + r]));
+            }
+        }
+        CHECK(max_mx_err < 0.08f, "EAGLE-3 MXFP8 fc_fuse + residual add exceeded tolerance");
+
+        // 4. NVFP4 fc_fuse + mtp_add_bf16 on decode widths (T <= 4).
+        if (T <= 4) {
+            linear_nvfp4(static_cast<const __nv_bfloat16*>(d_cat.p), T, w_nv,
+                         linear_store_bf16(static_cast<__nv_bfloat16*>(d_fused.p)), stream);
+            mtp_add_bf16(static_cast<const __nv_bfloat16*>(d_fin.p),
+                         static_cast<const __nv_bfloat16*>(d_fused.p),
+                         static_cast<__nv_bfloat16*>(d_fused.p), static_cast<std::int64_t>(T) * N,
+                         stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(got_fused.data(), d_fused.p, d_fused.bytes, cudaMemcpyDeviceToHost));
+            float max_nv_err = 0.0f;
+            for (std::size_t ci = 0; ci < check_tokens.size(); ++ci) {
+                const int t = check_tokens[ci];
+                for (int r = 0; r < N; ++r) {
+                    max_nv_err = std::max(
+                        max_nv_err, std::fabs(bf2f(got_fused[t * N + r]) - ref_fused[ci * N + r]));
+                }
+            }
+            CHECK(max_nv_err < 0.25f, "EAGLE-3 NVFP4 fc_fuse + residual add exceeded tolerance");
+        }
+
+        // 5. Zero-init fc_fuse -> bit-exact mtp_fused_hidden == h_final!
+        linear_bf16(static_cast<const __nv_bfloat16*>(d_cat.p), T, w_zero,
+                    linear_store_bf16(static_cast<__nv_bfloat16*>(d_fused.p)), &cublas, d_lin_ws.p,
+                    d_lin_ws.bytes, stream);
+        mtp_add_bf16(static_cast<const __nv_bfloat16*>(d_fin.p),
+                     static_cast<const __nv_bfloat16*>(d_fused.p),
+                     static_cast<__nv_bfloat16*>(d_fused.p), static_cast<std::int64_t>(T) * N,
+                     stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(got_fused.data(), d_fused.p, d_fused.bytes, cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(got_fused.data(), h_fin.data(), d_fin.bytes) == 0,
+              "Zero-init EAGLE-3 fusion did not preserve h_final bit-exactly!");
+    }
+    std::cout << "[PASS] EAGLE-3 3-layer concat RMSNorm + fc_fuse[3072x9216] + residual add (T=1,4,33; BF16/MXFP8/NVFP4 + zero-init bit-exact!)\n";
+}
+
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
@@ -2684,6 +2907,7 @@ int main(int argc, char** argv) {
     test_moe_w2_col_s2(stream);
         test_gdp_parity(stream);
         test_tree_gdp_dsa(stream);
+        test_eagle3_fusion(stream);
     }
     test_dsa_oracles(stream, mode != "--dsa-quick");
     if (mode != "--dsa-quick") test_dsa_sparse_and_dense(stream);

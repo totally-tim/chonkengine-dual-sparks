@@ -387,8 +387,8 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     const int32_t v_off   = rt.tp_rank() * v_local;
 
     // Warmup (matching production BatchStepRunner::enqueue_mtp_graph).
-    rt.forward().run_mtp_step(ws.tokens, ws.hidden, ws.positions, 1, st.block_table_slot(0),
-                              pos0 + 1, false, 1, 1, nullptr, 0, s);
+    rt.forward().run_mtp_step(ws.tokens, ws.mtp_trunk_hidden(), ws.positions, 1,
+                              st.block_table_slot(0), pos0 + 1, false, 1, 1, nullptr, 0, s);
     rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
     CUDA_CHECK(cudaStreamSynchronize(s));
 
@@ -398,8 +398,8 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     double full_step_us = 0.0;
     for (int rep = 0; rep < kReps; ++rep) {
         full_step_us += tm.measure_us(s, [&] {
-            rt.forward().run_mtp_step(ws.tokens, ws.hidden, ws.positions, 1, st.block_table_slot(0),
-                                      pos0 + 1, false, 1, 1, nullptr, 0, s);
+            rt.forward().run_mtp_step(ws.tokens, ws.mtp_trunk_hidden(), ws.positions, 1,
+                                      st.block_table_slot(0), pos0 + 1, false, 1, 1, nullptr, 0, s);
             rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
             k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
                                 static_cast<const k::SamplingConfig*>(d_cfg.p),
@@ -419,8 +419,8 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     for (int rep = 0; rep < kReps; ++rep) {
         us["01_embed_prep_linear"] += tm.measure_us(s, [&] {
             k::wide_res_embed_gather(wts.embedding().device, ws.tokens, 1, nullptr, ws.mtp_emb, s);
-            k::mtp_prepare_input(ws.mtp_emb, ws.hidden, mw.norm_e.data, mw.norm_h.data, 1, tp,
-                                 rt.tp_rank(), ws.mtp_in, s);
+            k::mtp_prepare_input(ws.mtp_emb, ws.mtp_trunk_hidden(), mw.norm_e.data, mw.norm_h.data,
+                                 1, tp, rt.tp_rank(), ws.mtp_in, s);
             __nv_bfloat16* dst0 =
                 (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(121u) : ws.mtp_res;
             dense(ws.mtp_in, 1, mw.mtp_linear, k::linear_store_bf16(dst0));
@@ -1034,6 +1034,7 @@ int main(int argc, char** argv) {
         else if (a == "--fp8-lm-head" || a == "--fp8-head") opts.fp8_lm_head = true;
         else if (a == "--dense-bf16") opts.dense_bf16 = true;
         else if (a == "--no-mtp") opts.mtp = false;
+        else if (a == "--mtp-overlay") opts.mtp_overlay = next();
         else if (a == "--prefill-len") { prefill_len = std::stoi(next()); prefill_len_set = true; }
         else if (a == "--ctx") ctx_override = std::stoi(next());
         else if (a == "--pos0") pos0_override = std::stoi(next());
@@ -1048,9 +1049,9 @@ int main(int argc, char** argv) {
 
     if (opts.model_dir.empty()) {
         std::cerr << "usage: chonkengine-profile --model-dir PATH [--tp-size 1|2 --tp-rank 0|1] "
-                     "[--fp8-gdp] [--fp8-lm-head] [--no-mtp] [--prefill-len 512] [--ctx N] "
-                     "[--pos0 N] [--steps 32] [--batch 1] [--breakdown] [--prefill-breakdown] "
-                     "[--fused-step-bench | --step-bench]\n";
+                     "[--fp8-gdp] [--fp8-lm-head] [--no-mtp] [--mtp-overlay PATH] "
+                     "[--prefill-len 512] [--ctx N] [--pos0 N] [--steps 32] [--batch 1] "
+                     "[--breakdown] [--prefill-breakdown] [--fused-step-bench | --step-bench]\n";
         return 1;
     }
 

@@ -79,22 +79,44 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
     if (ctx_.tp_size > 1 && !ctx_.comm) {
         throw std::invalid_argument("Forward: TP=2 requires RdmaTransport");
     }
+    if (ctx_.weights->has_eagle3_fusion()) {
+        const Workspace& ws = *ctx_.ws;
+        if (!ws.eagle_taps[0] || !ws.eagle_taps[1] || !ws.eagle_taps[2] || !ws.eagle_cat ||
+            !ws.mtp_fused_hidden) {
+            throw std::invalid_argument(
+                "Forward: EAGLE-3 fusion weights require WorkspaceOptions::has_eagle3_fusion");
+        }
+    }
     if (ctx_.aux_stream != nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming));
     }
     dsa_tp_shard_ = parse_env_bool("CHONKENGINE_DSA_TP_SHARD", true);
     if (ctx_.tp_size > 1 && ctx_.comm != nullptr) {
-        const std::uint8_t local = dsa_tp_shard_ ? 1u : 0u;
-        std::uint8_t peer        = local;
+        struct StartupFlags {
+            std::uint8_t dsa_tp_shard;
+            std::uint8_t eagle3_fusion;
+        };
+        const StartupFlags local{
+            dsa_tp_shard_ ? std::uint8_t{1} : std::uint8_t{0},
+            ctx_.weights->has_eagle3_fusion() ? std::uint8_t{1} : std::uint8_t{0},
+        };
+        StartupFlags peer = local;
         if (ctx_.tp_rank == 0) ctx_.comm->send_control(&local, sizeof(local));
         ctx_.comm->recv_control(&peer, sizeof(peer));
         if (ctx_.tp_rank != 0) ctx_.comm->send_control(&local, sizeof(local));
-        if (peer != local) {
+        if (peer.dsa_tp_shard != local.dsa_tp_shard) {
             throw std::runtime_error(
                 "CHONKENGINE_DSA_TP_SHARD differs between TP ranks (rank " +
-                std::to_string(ctx_.tp_rank) + "=" + std::to_string(local) +
-                ", peer=" + std::to_string(peer) + ")");
+                std::to_string(ctx_.tp_rank) + "=" + std::to_string(local.dsa_tp_shard) +
+                ", peer=" + std::to_string(peer.dsa_tp_shard) + ")");
+        }
+        if (peer.eagle3_fusion != local.eagle3_fusion) {
+            throw std::runtime_error(
+                "EAGLE-3 fusion state differs between TP ranks (rank " +
+                std::to_string(ctx_.tp_rank) + "=" + std::to_string(local.eagle3_fusion) +
+                ", peer=" + std::to_string(peer.eagle3_fusion) +
+                "); ensure both ranks load the same --mtp-overlay");
         }
     }
 }
@@ -594,8 +616,20 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
     k::wide_res_read_norm(ws.X, T, r1, r2, s);
 
     // 2. All 40 decoder blocks.
+    const bool eagle3 = ctx_.weights->has_eagle3_fusion();
     for (std::int32_t b = 0; b < kLayers; ++b) {
         const auto& L = ctx_.weights->layer(b);
+
+        if (eagle3) {
+            for (int ti = 0; ti < kEagle3Taps; ++ti) {
+                if (b == kEagle3TapLayers[static_cast<std::size_t>(ti)]) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        ws.eagle_taps[static_cast<std::size_t>(ti)], ws.norm_a,
+                        static_cast<std::size_t>(T) * kHidden * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, s));
+                }
+            }
+        }
 
         // On TP=2, fuse ALL 76 RoCEv2 AllReduces directly with 3-stream WideRes write + next
         // read + RMSNorm (+ optional MXFP8 pre-quant + packed y_lat reduction on MoE layers)!
@@ -780,6 +814,18 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                                         L.ffn_conn.retention_logit.data, kWideResMaxForget};
             k::wide_res_write_read_norm(ws.X, T, ffn_w, r1, r2, s);
         }
+    }
+
+    // 2B. Optional EAGLE-3 3-layer trunk feature fusion for MTP (leaves ws.hidden untouched).
+    if (eagle3) {
+        const auto& mw = ctx_.weights->mtp();
+        k::mtp_eagle3_concat_rms_norm(
+            ws.eagle_taps[0], ws.eagle_taps[1], ws.eagle_taps[2],
+            mw.eagle3_tap_norms[0].data, mw.eagle3_tap_norms[1].data, mw.eagle3_tap_norms[2].data,
+            T, ws.eagle_cat, s);
+        dense(ws.eagle_cat, T, mw.eagle3_fc_fuse, k::linear_store_bf16(ws.mtp_fused_hidden), s);
+        k::mtp_add_bf16(ws.hidden, ws.mtp_fused_hidden, ws.mtp_fused_hidden,
+                        static_cast<std::int64_t>(T) * kHidden, s);
     }
 
     // 3. Optional lm_head projection.

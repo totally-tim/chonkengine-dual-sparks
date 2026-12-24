@@ -93,6 +93,11 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.speculative.backend = parse_spec_backend(value("--spec"));
     } else if (arg == "--mtp-drafts") {
         options.speculative.max_mtp_drafts = parse_u32(value("--mtp-drafts"), "mtp-drafts");
+    } else if (arg == "--mtp-overlay") {
+        options.mtp_overlay = value("--mtp-overlay");
+        if (options.mtp_overlay.empty()) {
+            throw std::invalid_argument("--mtp-overlay must not be empty");
+        }
     } else if (arg == "--kv") {
         options.kv_cache = parse_kv_storage(value("--kv"));
     } else if (arg == "--dense") {
@@ -205,6 +210,7 @@ std::string engine_flags_usage() {
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 2048)\n"
            "  --spec auto|mtp|lookup|none  speculative decoding source (default auto)\n"
            "  --mtp-drafts N            cap built-in MTP drafts per step [1,5] (default auto)\n"
+           "  --mtp-overlay PATH        fine-tuned MTP safetensors overlay (or CHONKENGINE_MTP_OVERLAY)\n"
            "  --kv fp8|bf16             DSA KV cache storage (default fp8 = fp8_ds_mla)\n"
            "  --dense fp8|bf16          scaled dense weights (bf16 = validation mode; default fp8)\n"
            "  --fp8-gdp / --bf16-gdp    OCP MXFP8 (default) vs checkpoint-native BF16 GDP layers\n"

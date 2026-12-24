@@ -42,6 +42,7 @@ struct RuntimeOptions {
     bool dense_bf16                  = false;
     kernels::Mxfp8LinearPath mxfp8_path = kernels::Mxfp8LinearPath::Auto;
     bool mtp                         = true;
+    std::filesystem::path mtp_overlay;
     int32_t logit_rows               = 32;
     int read_threads                 = 8;
 
@@ -101,6 +102,7 @@ public:
     [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
     [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] bool has_mtp() const noexcept { return weights_.has_mtp(); }
+    [[nodiscard]] bool has_eagle3_fusion() const noexcept { return weights_.has_eagle3_fusion(); }
     [[nodiscard]] bool has_vision() const noexcept { return vision_encoder_ != nullptr; }
     [[nodiscard]] std::size_t vision_vram_bytes() const noexcept {
         return vision_encoder_ ? vision_encoder_->vram_bytes() : 0;

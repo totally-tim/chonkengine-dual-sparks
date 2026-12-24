@@ -99,13 +99,25 @@ std::size_t bind_workspace(const WorkspaceOptions& opt, void* memory, Workspace&
     ws.mtp_res = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
     ws.mtp_hid = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
 
+    if (opt.has_eagle3_fusion) {
+        for (int i = 0; i < kEagle3Taps; ++i) {
+            ws.eagle_taps[static_cast<std::size_t>(i)] =
+                b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
+        }
+        ws.eagle_cat =
+            b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * (kEagle3Taps * kHidden));
+        ws.mtp_fused_hidden = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
+    }
+
     // Head & Top-K.
     ws.logits     = b.alloc<float>(static_cast<std::size_t>(l_r) * (kVocab / tp));
     ws.local_topk = b.alloc<k::LocalTopKEntry>(static_cast<std::size_t>(l_r) * 32u);
     ws.peer_topk  = b.alloc<k::LocalTopKEntry>(static_cast<std::size_t>(l_r) * 32u);
 
     // Scratch pools (linear_ws covers both MXFP8 act quant and cuBLASLt 32 MiB + ClampedRelu2 FP32).
-    const std::size_t max_k = static_cast<std::size_t>(kDenseFfnInter / tp);
+    const std::size_t max_k = std::max<std::size_t>(
+        static_cast<std::size_t>(kDenseFfnInter / tp),
+        opt.has_eagle3_fusion ? static_cast<std::size_t>(kEagle3Taps * kHidden) : 0u);
     const std::size_t mx_ws = k::linear_mxfp8_workspace_bytes(static_cast<std::int32_t>(max_k), T);
     const std::size_t bf_ws = k::linear_bf16_workspace_bytes(kDenseFfnInter / tp, kHidden,
                                                              k::LinearEpilogue::ClampedRelu2, T);

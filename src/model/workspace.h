@@ -10,6 +10,7 @@
 
 #include <cuda_bf16.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -22,6 +23,7 @@ struct WorkspaceOptions {
     std::int32_t tp_size           = 1;
     std::int32_t max_running       = 32;
     std::int32_t max_decode_tokens = 32;
+    bool has_eagle3_fusion         = false;
 };
 
 struct Workspace {
@@ -78,6 +80,19 @@ struct Workspace {
     __nv_bfloat16* mtp_in         = nullptr;  // [T][6144 / tp]
     __nv_bfloat16* mtp_res        = nullptr;  // [T][3072]
     __nv_bfloat16* mtp_hid        = nullptr;  // [T][3072]
+
+    // Optional EAGLE-3 trunk feature fusion scratch (null & 0 VRAM when disabled).
+    std::array<__nv_bfloat16*, dims::kEagle3Taps> eagle_taps{};  // 3 x [T][3072]
+    __nv_bfloat16* eagle_cat        = nullptr;                   // [T][9216]
+    __nv_bfloat16* mtp_fused_hidden = nullptr;                   // [T][3072]
+
+    // Trunk hidden states feeding MTP: fused when EAGLE-3 is active, else raw post-final-norm hidden.
+    [[nodiscard]] __nv_bfloat16* mtp_trunk_hidden() noexcept {
+        return mtp_fused_hidden ? mtp_fused_hidden : hidden;
+    }
+    [[nodiscard]] const __nv_bfloat16* mtp_trunk_hidden() const noexcept {
+        return mtp_fused_hidden ? mtp_fused_hidden : hidden;
+    }
 
     // Head & sampling.
     float* logits                       = nullptr;  // [logit_rows][262144 / tp]

@@ -766,14 +766,14 @@ void BatchStepRunner::enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, i
                             out_dev_->licensed_count, s);
     }
 
-    step_save_committed_hidden(ws.hidden, 1, W, in_dev_->active_slots, out_dev_->licensed_count,
-                               slot_mtp_hidden_dev_, s);
+    step_save_committed_hidden(ws.mtp_trunk_hidden(), 1, W, in_dev_->active_slots,
+                               out_dev_->licensed_count, slot_mtp_hidden_dev_, s);
     step_copy_batch_out(out_mapped_, out_dev_, 1, W, s);
 
     // --- Stage 2: Device Bridge Verify -> Multi-Token MTP Draft (Zero Inter-Graph Host Sync) ---
-    step_verify_to_mtp_bridge(in_dev_, out_dev_, seq_cfgs_dev_, ws.hidden, st.block_tables_dev(),
-                              max_pages, W, depth, &mtp_in_mapped_->draw_ctr, mtp_in_dev_,
-                              mtp_btable_dev_, mtp_commit_h_dev_, mtp_cfg_dev_,
+    step_verify_to_mtp_bridge(in_dev_, out_dev_, seq_cfgs_dev_, ws.mtp_trunk_hidden(),
+                              st.block_tables_dev(), max_pages, W, depth, &mtp_in_mapped_->draw_ctr,
+                              mtp_in_dev_, mtp_btable_dev_, mtp_commit_h_dev_, mtp_cfg_dev_,
                               fused_timing_mapped_, s);
 
     // Committed rows are right-aligned across [0..W-1] with pos0 == -1 on left padding so
@@ -939,7 +939,7 @@ void BatchStepRunner::enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int
 
     // 7. Save committed trunk hidden states into per-slot MTP buffer (when MTP is loaded).
     if (rt_.has_mtp()) {
-        step_save_committed_hidden(ws.hidden, B_bucket, T_bucket, in_dev_->active_slots,
+        step_save_committed_hidden(ws.mtp_trunk_hidden(), B_bucket, T_bucket, in_dev_->active_slots,
                                    out_dev_->licensed_count, slot_mtp_hidden_dev_, s);
     }
 

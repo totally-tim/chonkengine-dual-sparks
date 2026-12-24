@@ -78,15 +78,45 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
 
     config_ = ModelConfig::from_model_dir(options_.model_dir);
     SafetensorsModel sf(options_.model_dir);
+    const std::filesystem::path overlay = resolve_mtp_overlay(options_.mtp_overlay);
+    if (!overlay.empty()) {
+        sf.apply_overlay(overlay);
+    }
 
     wopt.fp8_gdp      = options_.fp8_gdp;
     wopt.fp8_lm_head  = options_.fp8_lm_head;
     wopt.dense_bf16   = options_.dense_bf16;
     wopt.load_mtp     = options_.mtp;
+    wopt.mtp_overlay  = overlay;
     wopt.tp_size      = options_.tp_size;
     wopt.tp_rank      = options_.tp_rank;
     wopt.read_threads = options_.read_threads;
     weights_          = ModelWeights::load(sf, stream_, wopt);
+
+    if (comm_) {
+        struct OverlayFlags {
+            std::uint8_t has_overlay;
+            std::uint8_t has_eagle3;
+        };
+        const OverlayFlags local{
+            sf.has_overlay() ? std::uint8_t{1} : std::uint8_t{0},
+            weights_.has_eagle3_fusion() ? std::uint8_t{1} : std::uint8_t{0},
+        };
+        OverlayFlags peer = local;
+        if (options_.tp_rank == 0) comm_->send_control(&local, sizeof(local));
+        comm_->recv_control(&peer, sizeof(peer));
+        if (options_.tp_rank != 0) comm_->send_control(&local, sizeof(local));
+        if (peer.has_overlay != local.has_overlay || peer.has_eagle3 != local.has_eagle3) {
+            throw std::runtime_error(
+                "MTP overlay / EAGLE-3 state differs between TP ranks (rank " +
+                std::to_string(options_.tp_rank) + ": overlay=" +
+                std::to_string(local.has_overlay) + ", eagle3=" +
+                std::to_string(local.has_eagle3) + "; peer: overlay=" +
+                std::to_string(peer.has_overlay) + ", eagle3=" +
+                std::to_string(peer.has_eagle3) +
+                "); ensure both ranks load the same --mtp-overlay");
+        }
+    }
 
     if (options_.enable_vision) {
         vision_encoder_ = VisionEncoder::try_load(sf, stream_, options_.tp_size, options_.tp_rank);
@@ -101,6 +131,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
     wsopt.tp_size           = options_.tp_size;
     wsopt.max_running       = options_.max_running;
     wsopt.max_decode_tokens = kMaxBatchTokens;
+    wsopt.has_eagle3_fusion = weights_.has_eagle3_fusion();
     workspace_              = std::make_unique<WorkspaceBuffer>(wsopt);
 
     cublas_ = std::make_unique<k::CublasLtContext>();
@@ -464,7 +495,7 @@ void ModelRuntime::prefill_paged_chunk(
 
     // Warm up MTP KV cache for this prompt chunk (and save last trunk hidden state).
     const bool had_prev = (slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] != 0u);
-    warmup_mtp_for_chunk(active_slot, ws.tokens, ws.positions, ws.hidden, start_pos, T,
+    warmup_mtp_for_chunk(active_slot, ws.tokens, ws.positions, ws.mtp_trunk_hidden(), start_pos, T,
                          state_->block_table_slot(active_slot), had_prev);
 
     CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -637,8 +668,9 @@ void ModelRuntime::prefill_packed_batch(
             const int32_t len = static_cast<int32_t>(r.tokens.size());
             const bool had_prev = (slot_has_last_hidden_[static_cast<std::size_t>(r.active_slot)] != 0u);
             warmup_mtp_for_chunk(r.active_slot, ws.tokens + off, ws.positions + off,
-                                 ws.hidden + static_cast<std::size_t>(off) * kHidden, r.start_pos,
-                                 len, state_->block_table_slot(r.active_slot), had_prev);
+                                 ws.mtp_trunk_hidden() + static_cast<std::size_t>(off) * kHidden,
+                                 r.start_pos, len, state_->block_table_slot(r.active_slot),
+                                 had_prev);
             off += len;
         }
     }
@@ -660,7 +692,8 @@ std::string ModelRuntime::summary() const {
         << " kv=" << (options_.kv == k::DsaKvFormat::Fp8 ? "fp8_ds_mla" : "bf16")
         << " kv_pages=" << state_->kv_pages()
         << " gdp_ckpts=" << state_->gdp_ckpt_slots()
-        << " mtp=" << (weights_.has_mtp() ? "on(3)" : "off")
+        << " mtp=" << (weights_.has_eagle3_fusion() ? "on(3,eagle3)"
+                                                    : (weights_.has_mtp() ? "on(3)" : "off"))
         << " vision=" << (vision_encoder_ ? "pixtral-30L" : "off")
         << " fp8_gdp=" << (options_.fp8_gdp ? "on" : "off")
         << " fp8_head=" << (options_.fp8_lm_head ? "on" : "off")

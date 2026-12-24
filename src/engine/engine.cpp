@@ -504,6 +504,7 @@ public:
         ropt.dense_bf16     = options_.dense_bf16;
         ropt.mtp            = (options_.speculative.backend != SpeculativeBackend::None &&
                                options_.speculative.backend != SpeculativeBackend::Lookup);
+        ropt.mtp_overlay    = options_.mtp_overlay;
         ropt.read_threads   = options_.read_threads;
         ropt.tp_size        = options_.tp_size;
         ropt.tp_rank        = options_.tp_rank;

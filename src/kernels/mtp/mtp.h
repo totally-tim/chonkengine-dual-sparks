@@ -33,4 +33,18 @@ void mtp_prepare_input(const __nv_bfloat16* embed, const __nv_bfloat16* hidden,
                        std::int32_t tp_size, std::int32_t tp_rank, __nv_bfloat16* out,
                        cudaStream_t stream);
 
+// Fused 3x RMSNorm(3072, eps=1e-5) + concat -> [T][9216] BF16 for EAGLE-3 trunk feature fusion:
+//   out_cat[t][0..3071]    = bf16(rmsnorm(tap0[t]) * norm0)
+//   out_cat[t][3072..6143] = bf16(rmsnorm(tap1[t]) * norm1)
+//   out_cat[t][6144..9215] = bf16(rmsnorm(tap2[t]) * norm2)
+void mtp_eagle3_concat_rms_norm(const __nv_bfloat16* tap0, const __nv_bfloat16* tap1,
+                                const __nv_bfloat16* tap2, const float* norm0, const float* norm1,
+                                const float* norm2, std::int32_t T, __nv_bfloat16* out_cat,
+                                cudaStream_t stream);
+
+// Elementwise BF16 add: out[i] = bf16(fp32(a[i]) + fp32(b[i])) for i in [0, elems).
+// Supports aliasing (out == a or out == b); elems must be a multiple of 8.
+void mtp_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
+                  std::int64_t elems, cudaStream_t stream);
+
 }  // namespace chonkengine::kernels
