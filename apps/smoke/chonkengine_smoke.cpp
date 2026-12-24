@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -48,6 +49,7 @@ int main(int argc, char** argv) {
     bool use_mtp            = false;
     bool bf16_kv            = false;
     int max_ctx             = 8192;
+    std::filesystem::path mtp_overlay;
     std::string eval_logits_path;
     std::string ref_logits_path;
     score::Options score_opt;
@@ -74,6 +76,7 @@ int main(int argc, char** argv) {
         else if (a == "--fp8-head") fp8_head = true;
         else if (a == "--dense-bf16") dense_bf16 = true;
         else if (a == "--mtp") use_mtp = true;
+        else if (a == "--mtp-overlay") mtp_overlay = next();
         else if (a == "--kv-bf16") bf16_kv = true;
         else if (a == "--eval-logits") eval_logits_path = next();
         else if (a == "--ref-logits") ref_logits_path = next();
@@ -98,7 +101,8 @@ int main(int argc, char** argv) {
 
     if (model_dir.empty()) {
         std::cerr << "Usage: chonkengine-smoke --model-dir <path> [--tp-size 1|2 --tp-rank 0|1] "
-                     "[--prompt ...] [--effort low|high|max] [--max-tokens 64] [--fp8-gdp] [--fp8-head] [--mtp]\n";
+                     "[--prompt ...] [--effort low|high|max] [--max-tokens 64] [--fp8-gdp] "
+                     "[--fp8-head] [--mtp] [--mtp-overlay <path.safetensors>]\n";
         return 1;
     }
 
@@ -123,12 +127,18 @@ int main(int argc, char** argv) {
     auto cfg = model::ModelConfig::from_model_dir(model_dir);
     auto frontend = text::Frontend::load(model_dir);
     SafetensorsModel sf(model_dir);
+    const std::filesystem::path resolved_overlay = model::resolve_mtp_overlay(mtp_overlay);
+    if (!resolved_overlay.empty()) {
+        static constexpr std::array<std::string_view, 2> kMtpOverlayPrefixes{"mtp_", "eagle3_"};
+        sf.apply_overlay(resolved_overlay, kMtpOverlayPrefixes);
+    }
 
     if (tp_rank == 0) {
         std::cout << "Loading Mistral 5 Nano from " << model_dir.string()
                   << " (tp=" << tp_size << ", fp8_gdp=" << fp8_gdp
-                  << ", fp8_head=" << fp8_head << ", dense_bf16=" << dense_bf16 << ")..."
-                  << std::endl;
+                  << ", fp8_head=" << fp8_head << ", dense_bf16=" << dense_bf16
+                  << (resolved_overlay.empty() ? "" : ", mtp_overlay=" + resolved_overlay.string())
+                  << ")..." << std::endl;
     }
 
     model::WeightsOptions wopt{};
@@ -136,6 +146,7 @@ int main(int argc, char** argv) {
     wopt.fp8_lm_head = fp8_head;
     wopt.dense_bf16  = dense_bf16;
     wopt.load_mtp    = use_mtp;
+    wopt.mtp_overlay = resolved_overlay;
     wopt.tp_size     = tp_size;
     wopt.tp_rank     = tp_rank;
     auto weights     = model::ModelWeights::load(sf, stream, wopt);
@@ -145,7 +156,8 @@ int main(int argc, char** argv) {
         std::cout << "Loaded in " << weights.stats().load_seconds << " s"
                   << " (dense=" << (weights.dense_vram_bytes() / 1e9) << " GB"
                   << ", experts=" << (weights.experts_vram_bytes() / 1e9) << " GB"
-                  << ", embed_host=" << (weights.host_bytes() / 1e9) << " GB)\n";
+                  << ", embed_host=" << (weights.host_bytes() / 1e9) << " GB"
+                  << (weights.has_eagle3_fusion() ? ", eagle3=on" : "") << ")\n";
     }
 
     model::StateOptions sopt{};
@@ -164,6 +176,7 @@ int main(int argc, char** argv) {
     wsopt.tp_size           = tp_size;
     wsopt.max_running       = 1;
     wsopt.max_decode_tokens = 8;
+    wsopt.has_eagle3_fusion = weights.has_eagle3_fusion();
     model::WorkspaceBuffer ws_buf(wsopt);
     kernels::CublasLtContext cublas;
 
@@ -458,8 +471,8 @@ int main(int argc, char** argv) {
     if (use_mtp && weights.has_mtp()) {
         // Warm up MTP KV cache for prompt positions [0 .. P-2] using (tok[1..P-1], hidden[0..P-2]).
         if (P > 1) {
-            fwd.run_mtp_step(ws.tokens + 1, ws.hidden, ws.positions, P - 1, nullptr, P - 1,
-                             false, 1, P - 1, nullptr, 0, stream);
+            fwd.run_mtp_step(ws.tokens + 1, ws.mtp_trunk_hidden(), ws.positions, P - 1, nullptr,
+                             P - 1, false, 1, P - 1, nullptr, 0, stream);
         }
         DeviceBuffer d_h_saved(static_cast<std::size_t>(dims::kMtpDepth + 1) * dims::kHidden * 2);
         DeviceBuffer d_mtp_tok(16), d_mtp_pos(16);
@@ -467,9 +480,10 @@ int main(int argc, char** argv) {
         auto* mtp_tok = static_cast<std::int32_t*>(d_mtp_tok.p);
         auto* mtp_pos = static_cast<std::int32_t*>(d_mtp_pos.p);
 
-        // Save anchor hidden state ws.hidden[P-1] -> h_saved[0].
-        CUDA_CHECK(cudaMemcpyAsync(h_saved, ws.hidden + static_cast<std::size_t>(P - 1) * dims::kHidden,
-                                   dims::kHidden * 2, cudaMemcpyDeviceToDevice, stream));
+        // Save anchor hidden state ws.mtp_trunk_hidden()[P-1] -> h_saved[0].
+        CUDA_CHECK(cudaMemcpyAsync(
+            h_saved, ws.mtp_trunk_hidden() + static_cast<std::size_t>(P - 1) * dims::kHidden,
+            dims::kHidden * 2, cudaMemcpyDeviceToDevice, stream));
         int prev_commit = 1;
         std::vector<std::int32_t> prev_accepted_toks = {cur_tok};
         std::int32_t prev_mtp_start_pos = P - 1;
@@ -552,8 +566,8 @@ int main(int argc, char** argv) {
                                        cudaMemcpyHostToDevice, stream));
             kernels::gdp_fold(state.gdp_pool(), state.gdp_records(), state.gdp_control(), W, stream);
 
-            // Save true trunk hidden states ws.hidden[0..commit-1] for next step's MTP KV refresh!
-            CUDA_CHECK(cudaMemcpyAsync(h_saved, ws.hidden,
+            // Save true trunk hidden states for next step's MTP KV refresh!
+            CUDA_CHECK(cudaMemcpyAsync(h_saved, ws.mtp_trunk_hidden(),
                                        static_cast<std::size_t>(commit) * dims::kHidden * 2,
                                        cudaMemcpyDeviceToDevice, stream));
 

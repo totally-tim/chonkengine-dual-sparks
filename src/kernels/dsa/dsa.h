@@ -133,7 +133,8 @@ void dsa_indexer_score_topk(const std::uint8_t* q_fp8, const float* w_eff,
                             std::int32_t T, std::int32_t max_keys, void* workspace,
                             std::size_t workspace_bytes, std::int32_t* selected_out,
                             std::int32_t* counts_out, cudaStream_t stream,
-                            const std::int32_t* block_table = nullptr);
+                            const std::int32_t* block_table = nullptr,
+                            const SpecTreeDesc* tree = nullptr);
 
 void dsa_indexer_score_topk_batched(const std::uint8_t* q_fp8, const float* w_eff,
                                     const DsaIndexerCache& cache, const std::int32_t* positions,
@@ -158,7 +159,8 @@ void dsa_indexer_score_topk_sharded(const std::uint8_t* q_fp8, const float* w_ef
                                     std::int32_t T, std::int32_t max_keys, int tp_rank,
                                     void* workspace, std::size_t workspace_bytes,
                                     DsaScorePos* local_pairs_out, cudaStream_t stream,
-                                    const std::int32_t* block_table = nullptr);
+                                    const std::int32_t* block_table = nullptr,
+                                    const SpecTreeDesc* tree = nullptr);
 
 void dsa_indexer_score_topk_sharded_batched(const std::uint8_t* q_fp8, const float* w_eff,
                                             const DsaIndexerCache& cache,
@@ -184,6 +186,13 @@ void dsa_indexer_merge_topk_pairs(const DsaScorePos* even_pairs, const DsaScoreP
 void dsa_indexer_reuse_update(const std::int32_t* positions, std::int32_t T,
                               std::int32_t* selected_inout, std::int32_t* counts_out,
                               cudaStream_t stream);
+
+// Tree-aware MTP reuse update: ensures recent history (< tree->pos0) and ancestor tree slots of
+// query `t` are present in `selected_inout[t]` without duplicates, while scrubbing any non-ancestor
+// tree slots (>= tree->pos0) so sibling branches never pollute each other's top-2048.
+void dsa_indexer_reuse_update_tree(const std::int32_t* positions, std::int32_t T,
+                                   const SpecTreeDesc* tree, std::int32_t* selected_inout,
+                                   std::int32_t* counts_out, cudaStream_t stream);
 
 // -----------------------------------------------------------------------------
 // 5. Sparse MQA Attention (H = 16 / tp, KV = 1, D = 256, scale = 1/16, NoPE).
@@ -243,5 +252,19 @@ void dsa_attention_tree(const DsaKvCache& cache, const __nv_bfloat16* qkv, std::
                         const std::int32_t* counts, std::int32_t T, const SpecTreeDesc* tree,
                         void* workspace, std::size_t workspace_bytes, __nv_bfloat16* out,
                         cudaStream_t stream, const std::int32_t* block_table = nullptr);
+
+// Descriptor of trunk DSA KV + Indexer caches passed by value to `dsa_tree_commit_kv`.
+struct DsaTreeCommitCaches {
+    DsaKvCache kv[dims::kDsaLayers];
+    DsaIndexerCache indexer[dims::kDsaLayers];
+    std::int32_t num_layers = 0;  // 1..dims::kDsaLayers
+};
+
+// Post-verify single-launch DSA KV + Indexer K compaction across all trunk DSA layers:
+// copies temporary tree slots `pos0 + commit->path[k]` -> `pos0 + k` for k = 1..commit->count - 1
+// (strict no-op whenever path[k] == k, e.g. branch A win). Handles paged block tables across
+// 64-token page boundaries and both FP8 and BF16 KV formats. CUDA-graph capturable.
+void dsa_tree_commit_kv(const DsaTreeCommitCaches& caches, const std::int32_t* block_table,
+                        const SpecTreeCommit* commit, cudaStream_t stream);
 
 }  // namespace chonkengine::kernels

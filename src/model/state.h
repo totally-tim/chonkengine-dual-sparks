@@ -72,6 +72,17 @@ public:
     [[nodiscard]] const DsaLayerState& dsa(std::int32_t cache) const {
         return dsa_.at(static_cast<std::size_t>(cache));
     }
+    [[nodiscard]] kernels::DsaTreeCommitCaches trunk_dsa_commit_caches() const noexcept {
+        kernels::DsaTreeCommitCaches c{};
+        const std::int32_t n =
+            (num_dsa_caches_ < dims::kDsaLayers) ? num_dsa_caches_ : dims::kDsaLayers;
+        c.num_layers = n;
+        for (std::int32_t i = 0; i < n; ++i) {
+            c.kv[i]      = dsa_[static_cast<std::size_t>(i)].kv;
+            c.indexer[i] = dsa_[static_cast<std::size_t>(i)].indexer;
+        }
+        return c;
+    }
     [[nodiscard]] std::int32_t* block_tables_dev() const noexcept { return block_tables_dev_; }
     [[nodiscard]] std::int32_t* block_table_slot(std::int32_t active_slot) const;
     [[nodiscard]] std::int32_t slot_valid_pages(std::int32_t active_slot) const noexcept;

@@ -45,6 +45,13 @@ if(TARGET chonkengine_constrained_round)
 endif()
 
 if(NOT CHONKENGINE_CPU_ONLY)
+  if(TARGET chonkengine_core)
+    add_executable(test_safetensors_overlay test_safetensors_overlay.cpp)
+    chonkengine_internal_includes(test_safetensors_overlay)
+    target_link_libraries(test_safetensors_overlay PRIVATE chonkengine_core chonkengine::json)
+    add_test(NAME safetensors_overlay COMMAND test_safetensors_overlay)
+  endif()
+
   if(TARGET chonkengine_comm)
     add_executable(test_comm_cpu test_comm_cpu.cpp)
     chonkengine_internal_includes(test_comm_cpu)

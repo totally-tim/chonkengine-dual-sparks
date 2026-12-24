@@ -142,10 +142,13 @@ inline constexpr std::int32_t kSharedInter    = 4096;
 inline constexpr float kRoutedScale           = 3.16f;
 
 // -----------------------------------------------------------------------------
-// Built-in 3-token MTP speculative drafter.
+// Built-in 3-token MTP speculative drafter + optional EAGLE-3 trunk feature fusion.
 // -----------------------------------------------------------------------------
-inline constexpr std::int32_t kMtpLayers = 1;
-inline constexpr std::int32_t kMtpDepth  = 3;
+inline constexpr std::int32_t kMtpLayers  = 1;
+inline constexpr std::int32_t kMtpDepth   = 3;
+inline constexpr std::int32_t kEagle3Taps = 3;
+// Entry block indices where post-WideRes + attention_norm hidden states (ws.norm_a) are tapped.
+inline constexpr std::array<std::int32_t, kEagle3Taps> kEagle3TapLayers = {12, 26, 39};
 
 // -----------------------------------------------------------------------------
 // Pixtral Vision Encoder (30-layer ViT, 2D RoPE, 2x2 patch merger).

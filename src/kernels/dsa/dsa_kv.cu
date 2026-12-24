@@ -217,6 +217,91 @@ __global__ __launch_bounds__(128) void dsa_kv_append_packed_kernel(
                  static_cast<int>(threadIdx.x));
 }
 
+// Single-launch post-verify DSA KV + Indexer K compaction across all trunk DSA layers.
+// One CTA per layer processes k = 1..L-1 sequentially with __syncthreads() between iterations so
+// overlapping src/dst positions (path[k] >= k) can never race.
+__global__ __launch_bounds__(256) void dsa_tree_commit_kv_kernel(
+    DsaTreeCommitCaches caches, const std::int32_t* __restrict__ block_table,
+    const SpecTreeCommit* __restrict__ commit) {
+    const int layer = static_cast<int>(blockIdx.x);
+    if (layer >= caches.num_layers) return;
+
+    const SpecTreeCommit cm = *commit;
+    if (cm.active_slot < 0 || cm.pos0 < 0 || cm.count <= 1) return;
+    const int L = min(cm.count, kSpecTreeMaxDepth);
+
+    const DsaKvCache kv       = caches.kv[layer];
+    const DsaIndexerCache idx = caches.indexer[layer];
+    const int tid             = static_cast<int>(threadIdx.x);
+
+    for (int k = 1; k < L; ++k) {
+        const int src_node = cm.path[k];
+        if (src_node == k || src_node < 0) continue;  // strict no-op when already in place
+
+        const int src_pos = cm.pos0 + src_node;
+        const int dst_pos = cm.pos0 + k;
+        if (src_pos < 0 || dst_pos < 0) continue;
+
+        const int src_lp = src_pos / kDsaPageTokens;
+        const int src_po = src_pos % kDsaPageTokens;
+        const int src_pp = block_table ? block_table[src_lp] : src_lp;
+
+        const int dst_lp = dst_pos / kDsaPageTokens;
+        const int dst_po = dst_pos % kDsaPageTokens;
+        const int dst_pp = block_table ? block_table[dst_lp] : dst_lp;
+
+        if (src_pp < 0 || dst_pp < 0 || src_pp >= kv.num_pages || dst_pp >= kv.num_pages) {
+            continue;
+        }
+
+        const std::int64_t src_slot = static_cast<std::int64_t>(src_pp) * kDsaPageTokens + src_po;
+        const std::int64_t dst_slot = static_cast<std::int64_t>(dst_pp) * kDsaPageTokens + dst_po;
+
+        if (kv.format == DsaKvFormat::BF16) {
+            auto* k_base = static_cast<__nv_bfloat16*>(kv.k);
+            auto* v_base = static_cast<__nv_bfloat16*>(kv.v);
+            if (tid < 128) {
+                const int d = tid * 2;
+                *reinterpret_cast<std::uint32_t*>(k_base + dst_slot * kD + d) =
+                    *reinterpret_cast<const std::uint32_t*>(k_base + src_slot * kD + d);
+            } else {
+                const int d = (tid - 128) * 2;
+                *reinterpret_cast<std::uint32_t*>(v_base + dst_slot * kD + d) =
+                    *reinterpret_cast<const std::uint32_t*>(v_base + src_slot * kD + d);
+            }
+        } else {
+            auto* k_base = static_cast<std::uint8_t*>(kv.k);
+            auto* v_base = static_cast<std::uint8_t*>(kv.v);
+            if (tid < 64) {
+                const int d = tid * 4;
+                *reinterpret_cast<std::uint32_t*>(k_base + dst_slot * kD + d) =
+                    *reinterpret_cast<const std::uint32_t*>(k_base + src_slot * kD + d);
+            } else if (tid < 128) {
+                const int d = (tid - 64) * 4;
+                *reinterpret_cast<std::uint32_t*>(v_base + dst_slot * kD + d) =
+                    *reinterpret_cast<const std::uint32_t*>(v_base + src_slot * kD + d);
+            } else if (tid < 130) {
+                const int g                  = tid - 128;
+                kv.k_scale[dst_slot * 2 + g] = kv.k_scale[src_slot * 2 + g];
+                kv.v_scale[dst_slot * 2 + g] = kv.v_scale[src_slot * 2 + g];
+            }
+        }
+
+        if (idx.k_fp8 != nullptr && src_pp < idx.num_pages && dst_pp < idx.num_pages) {
+            if (tid >= 160 && tid < 192) {
+                const int d = (tid - 160) * 4;
+                *reinterpret_cast<std::uint32_t*>(idx.k_fp8 + dst_slot * dims::kIndexerHeadDim + d) =
+                    *reinterpret_cast<const std::uint32_t*>(
+                        idx.k_fp8 + src_slot * dims::kIndexerHeadDim + d);
+            } else if (tid == 192 && idx.k_scale != nullptr) {
+                idx.k_scale[dst_slot] = idx.k_scale[src_slot];
+            }
+        }
+
+        __syncthreads();
+    }
+}
+
 }  // namespace
 
 std::size_t dsa_kv_bytes_per_token(DsaKvFormat format) {
@@ -312,6 +397,14 @@ void dsa_kv_append_packed(const DsaKvCache& cache, const __nv_bfloat16* qkv, std
     if (max_len <= 0) return;
     const dim3 grid(static_cast<unsigned int>(max_len), static_cast<unsigned int>(table.num_seqs));
     dsa_kv_append_packed_kernel<<<grid, 128, 0, stream>>>(cache, qkv, q_dim, positions, table);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dsa_tree_commit_kv(const DsaTreeCommitCaches& caches, const std::int32_t* block_table,
+                        const SpecTreeCommit* commit, cudaStream_t stream) {
+    if (caches.num_layers <= 0 || commit == nullptr) return;
+    dsa_tree_commit_kv_kernel<<<static_cast<unsigned int>(caches.num_layers), 256, 0, stream>>>(
+        caches, block_table, commit);
     CUDA_CHECK(cudaGetLastError());
 }
 

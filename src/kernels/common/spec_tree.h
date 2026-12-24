@@ -346,6 +346,84 @@ QW_HD inline SpecTreeDesc spec_tree_make_linear(std::int32_t anchor, const std::
     return t;
 }
 
+// Builds a finalized depth-1 top-2 speculative tree:
+//   [0: root, 1..len_a: branch_a[0..len_a-1], len_a+1..len_a+len_b: branch_b[0..len_b-1]]
+// Supports primary shapes M=5 (2+2), M=6 (3+2), and M=7 (3+3) with dist_slot[u] = u for every
+// non-leaf node when !point_mass (and -1 for leaves or point-mass proposals).
+QW_HD inline SpecTreeDesc spec_tree_make_depth1_top2(std::int32_t root_token,
+                                                     const std::int32_t* branch_a,
+                                                     std::int32_t len_a,
+                                                     const std::int32_t* branch_b,
+                                                     std::int32_t len_b,
+                                                     bool point_mass) {
+    SpecTreeDesc t;
+    spec_tree_init_root(t, root_token);
+    if (len_a < 0) len_a = 0;
+    if (len_b < 0) len_b = 0;
+    if (len_a > kSpecTreeMaxDepth - 1) len_a = kSpecTreeMaxDepth - 1;
+    if (len_b > kSpecTreeMaxDepth - 1) len_b = kSpecTreeMaxDepth - 1;
+    if (1 + len_a + len_b > kSpecTreeMaxNodes) {
+        len_b = kSpecTreeMaxNodes - 1 - len_a;
+        if (len_b < 0) len_b = 0;
+    }
+
+    int next_id = 1;
+    if (len_a > 0 && branch_a != nullptr) {
+        int parent_u = 0;
+        for (int i = 0; i < len_a; ++i) {
+            const int u                      = next_id++;
+            t.tokens[u]                      = branch_a[i];
+            t.parent[u]                      = parent_u;
+            const int ci                     = t.num_children[parent_u]++;
+            t.children[parent_u][ci]         = u;
+            t.child_is_point_mass[parent_u][ci] = point_mass ? 1u : 0u;
+            if (!point_mass) t.dist_slot[parent_u] = static_cast<std::int8_t>(parent_u);
+            parent_u = u;
+        }
+    }
+    if (len_b > 0 && branch_b != nullptr) {
+        int parent_u = 0;
+        for (int i = 0; i < len_b; ++i) {
+            const int u                      = next_id++;
+            t.tokens[u]                      = branch_b[i];
+            t.parent[u]                      = parent_u;
+            const int ci                     = t.num_children[parent_u]++;
+            t.children[parent_u][ci]         = u;
+            t.child_is_point_mass[parent_u][ci] = point_mass ? 1u : 0u;
+            if (!point_mass) t.dist_slot[parent_u] = static_cast<std::int8_t>(parent_u);
+            parent_u = u;
+        }
+    }
+    t.num_nodes = next_id;
+    spec_tree_finalize(t);
+    return t;
+}
+
+// Builds the DSA-only tree visibility descriptor for parallel T=2 MTP branch drafting at
+// `branch_depth` >= 1 (Pass 1: [a1, b1] at [d0+1, d0+2]; Pass 2: [a2, b2] at [d0+3, d0+4]):
+//   - History keys [0..d0] (< pos0 = d0 + 1) are visible to both branches.
+//   - Row 0 (branch A) sees only even temporary slots {0, 2, ...} = {d0+1, d0+3, ...}.
+//   - Row 1 (branch B) sees only odd  temporary slots {1, 3, ...} = {d0+2, d0+4, ...}.
+// Consumed only by DSA attention/indexer (MTP has no GDP layers); do not pass to spec_tree_finalize.
+QW_HD inline SpecTreeDesc spec_tree_make_mtp_dual_branch(std::int32_t d0,
+                                                         std::int32_t branch_depth) {
+    SpecTreeDesc t;
+    spec_tree_init_root(t, 0);
+    if (branch_depth < 1) branch_depth = 1;
+    if (branch_depth > kSpecTreeMaxDepth) branch_depth = kSpecTreeMaxDepth;
+    if (branch_depth * 2 > kSpecTreeMaxNodes) branch_depth = kSpecTreeMaxNodes / 2;
+    t.pos0      = d0 + 1;
+    t.num_nodes = branch_depth * 2;
+    t.max_depth = branch_depth - 1;
+    t.depth[0]  = branch_depth - 1;
+    t.depth[1]  = branch_depth - 1;
+    for (int j = 0; j < branch_depth; ++j) {
+        t.ancestors[0][j] = static_cast<std::int8_t>(2 * j);
+        t.ancestors[1][j] = static_cast<std::int8_t>(2 * j + 1);
+    }
+    return t;
+}
+
 // Grafts a PromptLookup chain onto an existing priority-ordered SpecTreeDesc (host helper).
 // Reuses any matching prefix nodes in the tree; for the remaining suffix, adds deterministic
 // point-mass edges (evicting lowest-priority leaves not on the matched path if at max_nodes).

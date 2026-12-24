@@ -27,8 +27,8 @@ using RequireValue = std::function<const char*(const char* flag)>;
 
 // Engine startup flags shared by all apps:
 //   --model-dir PATH (alias --pack) --ctx N --prefill-chunk N --spec auto|mtp|lookup|none
-//   --kv fp8|bf16 --dense fp8|bf16 --fp8-gdp --fp8-lm-head --no-cuda-graph --no-vision
-//   --read-threads N --device N
+//   --mtp-drafts N --mtp-overlay PATH --kv fp8|bf16 --dense fp8|bf16 --fp8-gdp --fp8-lm-head
+//   --no-cuda-graph --no-vision --read-threads N --device N
 // Returns false when `arg` is not one of them.
 bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOptions& options);
 

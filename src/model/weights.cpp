@@ -248,12 +248,26 @@ struct DenseStaging {
 
 void upload_f32(const std::vector<float>& src, const F32Weight& dst, cudaStream_t stream,
                 WeightsLoadStats& stats) {
+    if (src.size() != static_cast<std::size_t>(dst.count)) {
+        throw std::runtime_error("weights: F32 tensor element count mismatch (got " +
+                                 std::to_string(src.size()) + ", expected " +
+                                 std::to_string(dst.count) + ")");
+    }
     const std::size_t bytes = src.size() * sizeof(float);
     CUDA_CHECK(cudaMemcpyAsync(const_cast<float*>(dst.data), src.data(), bytes,
                                cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     stats.bytes_read += bytes;
     stats.h2d_bytes += bytes;
+}
+
+bool has_matching_qscale(const SafetensorsModel& sf, const std::string& weight_name,
+                         const std::string& qscale_name) {
+    if (!sf.contains(qscale_name)) return false;
+    // Never pair an overlaid fine-tuned weight with a stale base-checkpoint qscale_weight;
+    // auto-quantize the overlaid weight into fresh block-32 MXFP8 scales instead.
+    if (sf.is_overlaid(weight_name) && !sf.is_overlaid(qscale_name)) return false;
+    return true;
 }
 
 void upload_bf16_mat(const std::uint16_t* host, const k::Bf16Weight& dst, cudaStream_t stream,
@@ -324,40 +338,68 @@ void load_mxfp4_experts(const SafetensorsModel& sf, const std::string& prefix,
     const std::int32_t w2_cb0  = rank * (inter / 2);
     const std::int32_t w2_sb0  = rank * (inter / 32);
 
+    const auto validate_mxfp4_expert = [&](const std::string& w_name, const std::string& s_name,
+                                           std::int64_t exp_rows, std::int64_t exp_w_cols,
+                                           std::int64_t exp_s_cols) {
+        if (sf.is_overlaid(w_name) != sf.is_overlaid(s_name)) {
+            throw std::runtime_error("load_mxfp4_experts: mismatched overlay provenance between '" +
+                                     w_name + "' and '" + s_name + "'");
+        }
+        const auto check_u8 = [&](const std::string& name, std::int64_t r, std::int64_t c) {
+            const SafetensorsRef ref = sf.at(name);
+            const std::uint64_t want = static_cast<std::uint64_t>(r) * static_cast<std::uint64_t>(c);
+            if (ref->dtype != "U8" || ref->shape.size() != 2 || ref->shape[0] != r ||
+                ref->shape[1] != c || ref->bytes != want) {
+                throw std::runtime_error("load_mxfp4_experts: '" + name + "' expected U8 [" +
+                                         std::to_string(r) + ", " + std::to_string(c) + "] (" +
+                                         std::to_string(want) + " bytes), got " + ref->dtype +
+                                         " (" + std::to_string(ref->bytes) + " bytes)");
+            }
+            return ref;
+        };
+        return std::pair<SafetensorsRef, SafetensorsRef>{
+            check_u8(w_name, exp_rows, exp_w_cols),
+            check_u8(s_name, exp_rows, exp_s_cols),
+        };
+    };
+
     std::vector<UploadRequest> reqs;
     reqs.reserve(tp == 1 ? kExperts * 4 : kExperts * 2);
 
     for (int e = 0; e < kExperts; ++e) {
         const std::string ep = prefix + ".experts." + std::to_string(e);
+        const auto [rw1, rw1s] = validate_mxfp4_expert(
+            ep + ".w1.weight", ep + ".w1.weight_scale", kExpertInter, kExpertLatent / 2,
+            kExpertLatent / 32);
+        const auto [rw2, rw2s] = validate_mxfp4_expert(
+            ep + ".w2.weight", ep + ".w2.weight_scale", kExpertLatent, kExpertInter / 2,
+            kExpertInter / 32);
+
         // w1: [4096, 384] -> contiguous row slice [r0 .. r0+inter)
         {
-            const SafetensorsRef ref      = sf.at(ep + ".w1.weight");
             const std::uint64_t row_bytes = kExpertLatent / 2;
             const std::uint64_t bytes     = static_cast<std::uint64_t>(inter) * row_bytes;
             reqs.push_back(UploadRequest{
-                ref.file, ref->offset + static_cast<std::uint64_t>(r0) * row_bytes, bytes,
+                rw1.file, rw1->offset + static_cast<std::uint64_t>(r0) * row_bytes, bytes,
                 const_cast<std::uint8_t*>(dst.w1) + static_cast<std::size_t>(e) * bytes});
         }
         // w1_scale: [4096, 24] -> contiguous row slice [r0 .. r0+inter)
         {
-            const SafetensorsRef ref      = sf.at(ep + ".w1.weight_scale");
             const std::uint64_t row_bytes = kExpertLatent / 32;
             const std::uint64_t bytes     = static_cast<std::uint64_t>(inter) * row_bytes;
             reqs.push_back(UploadRequest{
-                ref.file, ref->offset + static_cast<std::uint64_t>(r0) * row_bytes, bytes,
+                rw1s.file, rw1s->offset + static_cast<std::uint64_t>(r0) * row_bytes, bytes,
                 const_cast<std::uint8_t*>(dst.w1_scale) + static_cast<std::size_t>(e) * bytes});
         }
         if (tp == 1) {
-            const SafetensorsRef r2  = sf.at(ep + ".w2.weight");
-            const std::uint64_t b2   = static_cast<std::uint64_t>(kExpertLatent) * (inter / 2);
+            const std::uint64_t b2  = static_cast<std::uint64_t>(kExpertLatent) * (inter / 2);
             reqs.push_back(UploadRequest{
-                r2.file, r2->offset, b2,
+                rw2.file, rw2->offset, b2,
                 const_cast<std::uint8_t*>(dst.w2) + static_cast<std::size_t>(e) * b2});
 
-            const SafetensorsRef r2s = sf.at(ep + ".w2.weight_scale");
-            const std::uint64_t b2s  = static_cast<std::uint64_t>(kExpertLatent) * (inter / 32);
+            const std::uint64_t b2s = static_cast<std::uint64_t>(kExpertLatent) * (inter / 32);
             reqs.push_back(UploadRequest{
-                r2s.file, r2s->offset, b2s,
+                rw2s.file, rw2s->offset, b2s,
                 const_cast<std::uint8_t*>(dst.w2_scale) + static_cast<std::size_t>(e) * b2s});
         }
     }
@@ -463,7 +505,15 @@ void load_dsa_weights(const SafetensorsModel& sf, const std::string& prefix,
                     stg.host_bf16.data() + static_cast<std::size_t>(q_local) * kHidden);
     read_bf16_slice(sf, prefix + ".attention.wv.weight", 0, kDsaKvDim, 0, kHidden,
                     stg.host_bf16.data() + static_cast<std::size_t>(q_local + kDsaKvDim) * kHidden);
-    if (use_mxfp8) {
+    const bool qkv_use_qscale =
+        use_mxfp8 &&
+        has_matching_qscale(sf, prefix + ".attention.wq.weight",
+                            prefix + ".attention.wq.qscale_weight") &&
+        has_matching_qscale(sf, prefix + ".attention.wk.weight",
+                            prefix + ".attention.wk.qscale_weight") &&
+        has_matching_qscale(sf, prefix + ".attention.wv.weight",
+                            prefix + ".attention.wv.qscale_weight");
+    if (qkv_use_qscale) {
         const std::int32_t kb = kHidden >> 5;
         read_f32_slice(sf, prefix + ".attention.wq.qscale_weight", rank * q_local, q_local, 0, kb,
                        stg.host_qscale.data());
@@ -472,18 +522,21 @@ void load_dsa_weights(const SafetensorsModel& sf, const std::string& prefix,
         read_f32_slice(sf, prefix + ".attention.wv.qscale_weight", 0, kDsaKvDim, 0, kb,
                        stg.host_qscale.data() + static_cast<std::size_t>(q_local + kDsaKvDim) * kb);
     }
-    upload_dense_mat(stg.host_bf16.data(), use_mxfp8 ? stg.host_qscale.data() : nullptr, dst.qkv,
-                     stg, stream, stats);
+    upload_dense_mat(stg.host_bf16.data(), qkv_use_qscale ? stg.host_qscale.data() : nullptr,
+                     dst.qkv, stg, stream, stats);
 
     // wo: [3072, 4096] -> col slice [rank * q_local .. +q_local)
     stg.ensure(static_cast<std::size_t>(kHidden) * q_local);
     read_bf16_slice(sf, prefix + ".attention.wo.weight", 0, kHidden, rank * q_local, q_local,
                     stg.host_bf16.data());
-    if (use_mxfp8) {
+    const bool wo_use_qscale =
+        use_mxfp8 && has_matching_qscale(sf, prefix + ".attention.wo.weight",
+                                         prefix + ".attention.wo.qscale_weight");
+    if (wo_use_qscale) {
         read_f32_slice(sf, prefix + ".attention.wo.qscale_weight", 0, kHidden, (rank * q_local) >> 5,
                        q_local >> 5, stg.host_qscale.data());
     }
-    upload_dense_mat(stg.host_bf16.data(), use_mxfp8 ? stg.host_qscale.data() : nullptr, dst.wo,
+    upload_dense_mat(stg.host_bf16.data(), wo_use_qscale ? stg.host_qscale.data() : nullptr, dst.wo,
                      stg, stream, stats);
 
     // Indexer (replicated):
@@ -495,11 +548,14 @@ void load_dsa_weights(const SafetensorsModel& sf, const std::string& prefix,
     stg.ensure(static_cast<std::size_t>(kIndexerQRows) * kHidden);
     read_bf16_slice(sf, prefix + ".attention.indexer.wq_b.weight", 0, kIndexerQRows, 0, kHidden,
                     stg.host_bf16.data());
-    if (use_mxfp8) {
+    const bool idx_use_qscale =
+        use_mxfp8 && has_matching_qscale(sf, prefix + ".attention.indexer.wq_b.weight",
+                                         prefix + ".attention.indexer.wq_b.qscale_weight");
+    if (idx_use_qscale) {
         read_f32_slice(sf, prefix + ".attention.indexer.wq_b.qscale_weight", 0, kIndexerQRows, 0,
                        kHidden >> 5, stg.host_qscale.data());
     }
-    upload_dense_mat(stg.host_bf16.data(), use_mxfp8 ? stg.host_qscale.data() : nullptr,
+    upload_dense_mat(stg.host_bf16.data(), idx_use_qscale ? stg.host_qscale.data() : nullptr,
                      dst.idx_wq_b, stg, stream, stats);
 
     stg.ensure(static_cast<std::size_t>(kIndexerKwRows) * kHidden);
@@ -545,20 +601,26 @@ void load_moe_weights(const SafetensorsModel& sf, const std::string& prefix, boo
     stg.ensure(static_cast<std::size_t>(sh_local) * kHidden);
     read_bf16_slice(sf, prefix + ".shared_experts.w1.weight", rank * sh_local, sh_local, 0, kHidden,
                     stg.host_bf16.data());
-    if (use_mxfp8) {
+    const bool sh1_use_qscale =
+        use_mxfp8 && has_matching_qscale(sf, prefix + ".shared_experts.w1.weight",
+                                         prefix + ".shared_experts.w1.qscale_weight");
+    if (sh1_use_qscale) {
         read_f32_slice(sf, prefix + ".shared_experts.w1.qscale_weight", rank * sh_local, sh_local,
                        0, kHidden >> 5, stg.host_qscale.data());
     }
-    upload_dense_mat(stg.host_bf16.data(), use_mxfp8 ? stg.host_qscale.data() : nullptr,
+    upload_dense_mat(stg.host_bf16.data(), sh1_use_qscale ? stg.host_qscale.data() : nullptr,
                      dst.shared_w1, stg, stream, stats);
 
     read_bf16_slice(sf, prefix + ".shared_experts.w2.weight", 0, kHidden, rank * sh_local, sh_local,
                     stg.host_bf16.data());
-    if (use_mxfp8) {
+    const bool sh2_use_qscale =
+        use_mxfp8 && has_matching_qscale(sf, prefix + ".shared_experts.w2.weight",
+                                         prefix + ".shared_experts.w2.qscale_weight");
+    if (sh2_use_qscale) {
         read_f32_slice(sf, prefix + ".shared_experts.w2.qscale_weight", 0, kHidden,
                        (rank * sh_local) >> 5, sh_local >> 5, stg.host_qscale.data());
     }
-    upload_dense_mat(stg.host_bf16.data(), use_mxfp8 ? stg.host_qscale.data() : nullptr,
+    upload_dense_mat(stg.host_bf16.data(), sh2_use_qscale ? stg.host_qscale.data() : nullptr,
                      dst.shared_w2, stg, stream, stats);
 
     load_mxfp4_experts(sf, prefix, dst.experts, tp, rank, uploader, stream, stats);
@@ -622,6 +684,13 @@ std::string WeightSwitches::describe() const {
            item(" TRUNK_LOWBIT_MAX_T", trunk_lowbit_max_t);
 }
 
+std::filesystem::path resolve_mtp_overlay(const std::filesystem::path& explicit_path) {
+    if (!explicit_path.empty()) return explicit_path;
+    const char* env = std::getenv("CHONKENGINE_MTP_OVERLAY");
+    if (env != nullptr && *env != '\0') return std::filesystem::path(env);
+    return {};
+}
+
 ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stream,
                                 const WeightsOptions& options) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -629,6 +698,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     const int r   = options.tp_rank;
     if (tp != 1 && tp != 2) throw std::invalid_argument("ModelWeights: tp_size must be 1 or 2");
     if (r < 0 || r >= tp) throw std::invalid_argument("ModelWeights: invalid tp_rank");
+    if (!options.mtp_overlay.empty() && !model.has_overlay()) {
+        throw std::logic_error(
+            "ModelWeights::load: options.mtp_overlay is set, call SafetensorsModel::apply_overlay first");
+    }
 
     const bool use_mxfp8_scaled = !options.dense_bf16;
     const bool use_mxfp8_gdp    = !options.dense_bf16 && options.fp8_gdp;
@@ -642,6 +715,19 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     const bool use_w1_scale_s2  = sw.w1_scale_s2;
     const bool use_w2_scale_s2  = sw.w2_scale_s2;
     const bool has_mtp          = options.load_mtp && model.contains("mtp_linear.weight");
+
+    const bool has_eagle3_fc = model.contains("eagle3_fc_fuse.weight");
+    const bool has_eagle3_t0 = model.contains("eagle3_tap_norms.0.weight");
+    const bool has_eagle3_t1 = model.contains("eagle3_tap_norms.1.weight");
+    const bool has_eagle3_t2 = model.contains("eagle3_tap_norms.2.weight");
+    if (has_eagle3_fc || has_eagle3_t0 || has_eagle3_t1 || has_eagle3_t2) {
+        if (!(has_eagle3_fc && has_eagle3_t0 && has_eagle3_t1 && has_eagle3_t2)) {
+            throw std::runtime_error(
+                "ModelWeights: incomplete EAGLE-3 fusion tensors (expected "
+                "eagle3_fc_fuse.weight and eagle3_tap_norms.{0,1,2}.weight)");
+        }
+    }
+    const bool has_eagle3 = has_mtp && has_eagle3_fc;
     // Draft-head rows per rank. BPE ids are ordered by merge rank, so the low ids are the common
     // tokens. A token outside the shortlist is never drafted, but verification can still emit it.
     const std::int32_t mtp_vocab_local = [&]() -> std::int32_t {
@@ -718,6 +804,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_.moe.router_biases = bd.alloc_f32(kExperts);
             w.mtp_.moe.latent_norm   = bd.alloc_f32(kExpertLatent);
             w.mtp_.final_norm        = bd.alloc_f32(kHidden);
+            if (has_eagle3) {
+                w.mtp_.has_eagle3_fusion = true;
+                for (int i = 0; i < kEagle3Taps; ++i) {
+                    w.mtp_.eagle3_tap_norms[static_cast<std::size_t>(i)] = bd.alloc_f32(kHidden);
+                }
+            }
         }
 
         // Priority 2: Compact decode-hot small projections (32x GDP w_decay_beta, 8x DSA idx_kw)
@@ -787,6 +879,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_.moe.shared_w2 = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled, mtp_format);
             w.mtp_.moe.experts  = be.alloc_experts(kExpertInter / tp, use_sparse_w2,
                                                    use_w1_scale_s2, use_w2_scale_s2);
+            if (has_eagle3) {
+                w.mtp_.eagle3_fc_fuse =
+                    bd.alloc_dense(kHidden, kEagle3Taps * kHidden, use_mxfp8_scaled, mtp_format);
+            }
         }
     };
 
@@ -937,22 +1033,30 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 stg.ensure(static_cast<std::size_t>(inter_l) * kHidden);
                 read_bf16_slice(model, fpref + ".ffn.ffn.w1.weight", r * inter_l, inter_l, 0,
                                 kHidden, stg.host_bf16.data());
-                if (use_mxfp8_scaled) {
+                const bool w1_use_qscale =
+                    use_mxfp8_scaled &&
+                    has_matching_qscale(model, fpref + ".ffn.ffn.w1.weight",
+                                        fpref + ".ffn.ffn.w1.qscale_weight");
+                if (w1_use_qscale) {
                     read_f32_slice(model, fpref + ".ffn.ffn.w1.qscale_weight", r * inter_l, inter_l,
                                    0, kHidden >> 5, stg.host_qscale.data());
                 }
                 upload_dense_mat(stg.host_bf16.data(),
-                                 use_mxfp8_scaled ? stg.host_qscale.data() : nullptr,
+                                 w1_use_qscale ? stg.host_qscale.data() : nullptr,
                                  L.dense_ffn.w1, stg, stream, w.stats_);
 
                 read_bf16_slice(model, fpref + ".ffn.ffn.w2.weight", 0, kHidden, r * inter_l,
                                 inter_l, stg.host_bf16.data());
-                if (use_mxfp8_scaled) {
+                const bool w2_use_qscale =
+                    use_mxfp8_scaled &&
+                    has_matching_qscale(model, fpref + ".ffn.ffn.w2.weight",
+                                        fpref + ".ffn.ffn.w2.qscale_weight");
+                if (w2_use_qscale) {
                     read_f32_slice(model, fpref + ".ffn.ffn.w2.qscale_weight", 0, kHidden,
                                    (r * inter_l) >> 5, inter_l >> 5, stg.host_qscale.data());
                 }
                 upload_dense_mat(stg.host_bf16.data(),
-                                 use_mxfp8_scaled ? stg.host_qscale.data() : nullptr,
+                                 w2_use_qscale ? stg.host_qscale.data() : nullptr,
                                  L.dense_ffn.w2, stg, stream, w.stats_);
             } else {
                 load_moe_weights(model, fpref, /*is_trunk=*/true, L.moe, tp, r, use_mxfp8_scaled,
@@ -971,12 +1075,15 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         stg.ensure(static_cast<std::size_t>(kHidden) * lin_k);
         read_bf16_slice(model, "mtp_linear.weight", 0, kHidden, r * lin_k, lin_k,
                         stg.host_bf16.data());
-        if (use_mxfp8_scaled) {
+        const bool mtp_lin_use_qscale =
+            use_mxfp8_scaled &&
+            has_matching_qscale(model, "mtp_linear.weight", "mtp_linear.qscale_weight");
+        if (mtp_lin_use_qscale) {
             read_f32_slice(model, "mtp_linear.qscale_weight", 0, kHidden, (r * lin_k) >> 5,
                            lin_k >> 5, stg.host_qscale.data());
         }
         upload_dense_mat(stg.host_bf16.data(),
-                         use_mxfp8_scaled ? stg.host_qscale.data() : nullptr, w.mtp_.mtp_linear,
+                         mtp_lin_use_qscale ? stg.host_qscale.data() : nullptr, w.mtp_.mtp_linear,
                          stg, stream, w.stats_);
 
         upload_f32(read_as_f32(model, "mtp_layers.0.attention_norm.weight"), w.mtp_.attn_norm,
@@ -987,6 +1094,33 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                          w.stats_);
         load_moe_weights(model, "mtp_layers.0", /*is_trunk=*/false, w.mtp_.moe, tp, r,
                          use_mxfp8_scaled, stg, uploader, stream, w.stats_);
+
+        if (has_eagle3) {
+            for (int i = 0; i < kEagle3Taps; ++i) {
+                const std::string tname = "eagle3_tap_norms." + std::to_string(i) + ".weight";
+                upload_f32(read_as_f32(model, tname),
+                           w.mtp_.eagle3_tap_norms[static_cast<std::size_t>(i)], stream, w.stats_);
+            }
+            const SafetensorsRef fc_ref = model.at("eagle3_fc_fuse.weight");
+            if (fc_ref->shape.size() != 2 || fc_ref->shape[0] != kHidden ||
+                fc_ref->shape[1] != kEagle3Taps * kHidden) {
+                throw std::runtime_error(
+                    "weights: eagle3_fc_fuse.weight must have shape [3072, 9216]");
+            }
+            const bool fc_use_qscale =
+                use_mxfp8_scaled &&
+                has_matching_qscale(model, "eagle3_fc_fuse.weight", "eagle3_fc_fuse.qscale_weight");
+            stg.ensure(static_cast<std::size_t>(kHidden) * (kEagle3Taps * kHidden));
+            read_bf16_slice(model, "eagle3_fc_fuse.weight", 0, kHidden, 0, kEagle3Taps * kHidden,
+                            stg.host_bf16.data());
+            if (fc_use_qscale) {
+                read_f32_slice(model, "eagle3_fc_fuse.qscale_weight", 0, kHidden, 0,
+                               (kEagle3Taps * kHidden) >> 5, stg.host_qscale.data());
+            }
+            upload_dense_mat(stg.host_bf16.data(),
+                             fc_use_qscale ? stg.host_qscale.data() : nullptr,
+                             w.mtp_.eagle3_fc_fuse, stg, stream, w.stats_);
+        }
     }
 
     w.stats_.dense_vram   = w.dense_.bytes;

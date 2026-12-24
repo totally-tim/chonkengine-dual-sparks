@@ -79,22 +79,44 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
     if (ctx_.tp_size > 1 && !ctx_.comm) {
         throw std::invalid_argument("Forward: TP=2 requires RdmaTransport");
     }
+    if (ctx_.weights->has_eagle3_fusion()) {
+        const Workspace& ws = *ctx_.ws;
+        if (!ws.eagle_taps[0] || !ws.eagle_taps[1] || !ws.eagle_taps[2] || !ws.eagle_cat ||
+            !ws.mtp_fused_hidden) {
+            throw std::invalid_argument(
+                "Forward: EAGLE-3 fusion weights require WorkspaceOptions::has_eagle3_fusion");
+        }
+    }
     if (ctx_.aux_stream != nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming));
     }
     dsa_tp_shard_ = parse_env_bool("CHONKENGINE_DSA_TP_SHARD", true);
     if (ctx_.tp_size > 1 && ctx_.comm != nullptr) {
-        const std::uint8_t local = dsa_tp_shard_ ? 1u : 0u;
-        std::uint8_t peer        = local;
+        struct StartupFlags {
+            std::uint8_t dsa_tp_shard;
+            std::uint8_t eagle3_fusion;
+        };
+        const StartupFlags local{
+            dsa_tp_shard_ ? std::uint8_t{1} : std::uint8_t{0},
+            ctx_.weights->has_eagle3_fusion() ? std::uint8_t{1} : std::uint8_t{0},
+        };
+        StartupFlags peer = local;
         if (ctx_.tp_rank == 0) ctx_.comm->send_control(&local, sizeof(local));
         ctx_.comm->recv_control(&peer, sizeof(peer));
         if (ctx_.tp_rank != 0) ctx_.comm->send_control(&local, sizeof(local));
-        if (peer != local) {
+        if (peer.dsa_tp_shard != local.dsa_tp_shard) {
             throw std::runtime_error(
                 "CHONKENGINE_DSA_TP_SHARD differs between TP ranks (rank " +
-                std::to_string(ctx_.tp_rank) + "=" + std::to_string(local) +
-                ", peer=" + std::to_string(peer) + ")");
+                std::to_string(ctx_.tp_rank) + "=" + std::to_string(local.dsa_tp_shard) +
+                ", peer=" + std::to_string(peer.dsa_tp_shard) + ")");
+        }
+        if (peer.eagle3_fusion != local.eagle3_fusion) {
+            throw std::runtime_error(
+                "EAGLE-3 fusion state differs between TP ranks (rank " +
+                std::to_string(ctx_.tp_rank) + "=" + std::to_string(local.eagle3_fusion) +
+                ", peer=" + std::to_string(peer.eagle3_fusion) +
+                "); ensure both ranks load the same --mtp-overlay");
         }
     }
 }
@@ -200,7 +222,12 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
         }
     } else {
         // Verify: non-mutating record for rollback.
-        if (io.batched) {
+        if (io.tree != nullptr) {
+            k::gdp_conv_tree_verify(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi, io.tree,
+                                    st.gdp_records(), ws.gdp_conv_out, s);
+            k::gdp_tree_verify(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta, st.gdp_pool(), gi, io.tree,
+                               st.gdp_records(), ws.gdp_core, s);
+        } else if (io.batched) {
             k::gdp_conv_record_batched(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi, io.B,
                                        io.T_per_seq, io.active_slots, st.gdp_records(),
                                        ws.gdp_conv_out, s);
@@ -233,7 +260,8 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
                                  const std::int32_t* block_table, bool batched, std::int32_t B,
                                  std::int32_t T_per_seq, const std::int32_t* block_tables,
                                  std::int32_t max_pages_per_seq, bool packed,
-                                 const k::DsaPackedSeqTable& dsa_packed, cudaStream_t s) {
+                                 const k::DsaPackedSeqTable& dsa_packed, cudaStream_t s,
+                                 const k::SpecTreeDesc* tree) {
     Workspace& ws              = *ctx_.ws;
     const std::int32_t tp      = ctx_.tp_size;
     const std::int32_t tp_rank = ctx_.tp_rank;
@@ -247,7 +275,8 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
                                   const std::int32_t* pos_ptr, std::int32_t rows,
                                   std::int32_t seq_max_k, const std::int32_t* bt,
                                   std::int32_t* sel_out, std::int32_t* cnt_out,
-                                  bool force_large = false) {
+                                  bool force_large = false,
+                                  const k::SpecTreeDesc* seq_tree = nullptr) {
         const auto handle       = ctx_.comm->device_handle();
         const bool multi_chunk  = force_large || (rows > kLargeChunkRows);
         for (std::int32_t base = 0; base < rows;) {
@@ -261,7 +290,7 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
                 q_fp8 + static_cast<std::int64_t>(base) * kIndexerQRows,
                 w_eff + static_cast<std::int64_t>(base) * kIndexerHeads, idx_cache,
                 pos_ptr + base, chunk, seq_max_k, tp_rank, ws.score_ws, ws.score_ws_bytes,
-                tx_pairs, s, bt);
+                tx_pairs, s, bt, seq_tree);
             comm::launch_tp2_exchange_bytes(s, handle, slot, tx_pairs, rx_pairs, bytes);
 
             const k::DsaScorePos* even_pairs = (tp_rank == 0) ? tx_pairs : rx_pairs;
@@ -355,11 +384,11 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
 
     if (k::dsa_use_tp2_shard(tp, max_k, dsa_tp_shard_)) {
         run_sharded_single(ws.idx_q_fp8, ws.idx_w_eff, positions, T, max_k, block_table,
-                           ws.dsa_selected, ws.dsa_counts);
+                           ws.dsa_selected, ws.dsa_counts, false, tree);
     } else {
         k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, idx_cache, positions, T, max_k,
                                   ws.score_ws, ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts, s,
-                                  block_table);
+                                  block_table, tree);
     }
 }
 
@@ -430,9 +459,14 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
     if (run_indexer) {
         run_dsa_score_topk(cache_idx, st.indexer, io.positions, T, max_k, io.block_table,
                            io.batched, io.B, io.T_per_seq, io.block_tables, io.max_pages_per_seq,
-                           io.packed, io.dsa_packed, s);
+                           io.packed, io.dsa_packed, s, io.tree);
     } else if (need_sparse && reuse_selected_from_prev) {
-        k::dsa_indexer_reuse_update(io.positions, T, ws.dsa_selected, ws.dsa_counts, s);
+        if (io.tree != nullptr) {
+            k::dsa_indexer_reuse_update_tree(io.positions, T, io.tree, ws.dsa_selected,
+                                             ws.dsa_counts, s);
+        } else {
+            k::dsa_indexer_reuse_update(io.positions, T, ws.dsa_selected, ws.dsa_counts, s);
+        }
     }
 
     // 3. Sparse MQA Attention + output projection + TP=2 AllReduce.
@@ -444,6 +478,10 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
         k::dsa_attention_batched(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
                                  ws.dsa_counts, io.block_tables, io.max_pages_per_seq, io.B,
                                  io.T_per_seq, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s);
+    } else if (io.tree != nullptr) {
+        k::dsa_attention_tree(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
+                              ws.dsa_counts, T, io.tree, ws.attn_ws, ws.attn_ws_bytes,
+                              ws.dsa_attn_out, s, io.block_table);
     } else {
         k::dsa_attention(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected, ws.dsa_counts,
                          T, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s, io.block_table);
@@ -594,8 +632,20 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
     k::wide_res_read_norm(ws.X, T, r1, r2, s);
 
     // 2. All 40 decoder blocks.
+    const bool eagle3 = ctx_.weights->has_eagle3_fusion();
     for (std::int32_t b = 0; b < kLayers; ++b) {
         const auto& L = ctx_.weights->layer(b);
+
+        if (eagle3) {
+            for (int ti = 0; ti < kEagle3Taps; ++ti) {
+                if (b == kEagle3TapLayers[static_cast<std::size_t>(ti)]) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        ws.eagle_taps[static_cast<std::size_t>(ti)], ws.norm_a,
+                        static_cast<std::size_t>(T) * kHidden * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, s));
+                }
+            }
+        }
 
         // On TP=2, fuse ALL 76 RoCEv2 AllReduces directly with 3-stream WideRes write + next
         // read + RMSNorm (+ optional MXFP8 pre-quant + packed y_lat reduction on MoE layers)!
@@ -782,6 +832,18 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
         }
     }
 
+    // 2B. Optional EAGLE-3 3-layer trunk feature fusion for MTP (leaves ws.hidden untouched).
+    if (eagle3) {
+        const auto& mw = ctx_.weights->mtp();
+        k::mtp_eagle3_concat_rms_norm(
+            ws.eagle_taps[0], ws.eagle_taps[1], ws.eagle_taps[2],
+            mw.eagle3_tap_norms[0].data, mw.eagle3_tap_norms[1].data, mw.eagle3_tap_norms[2].data,
+            T, ws.eagle_cat, s);
+        dense(ws.eagle_cat, T, mw.eagle3_fc_fuse, k::linear_store_bf16(ws.mtp_fused_hidden), s);
+        k::mtp_add_bf16(ws.hidden, ws.mtp_fused_hidden, ws.mtp_fused_hidden,
+                        static_cast<std::int64_t>(T) * kHidden, s);
+    }
+
     // 3. Optional lm_head projection.
     if (io.compute_logits) {
         if (io.last_row_only) {
@@ -828,7 +890,7 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
                            std::int32_t B, std::int32_t T_per_seq,
                            const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
                            cudaStream_t s, bool cache_only, bool last_row_only,
-                           bool reuse_selected_from_prev) {
+                           bool reuse_selected_from_prev, const k::SpecTreeDesc* tree) {
     if (T <= 0 || !ctx_.weights->has_mtp()) return;
     Workspace& ws           = *ctx_.ws;
     const auto& mw          = ctx_.weights->mtp();
@@ -965,6 +1027,7 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
         dsa_io.T_per_seq         = T_per_seq;
         dsa_io.block_tables      = block_tables;
         dsa_io.max_pages_per_seq = max_pages_per_seq;
+        dsa_io.tree              = tree;
         if (!overlap && tp > 1) {
             run_dsa(mw.dsa, kMtpCache, static_cast<std::int32_t>(comm::kMtpPackedSlot), ws.norm_a,
                     ws.out_a, dsa_io, s, nullptr, false, reuse_selected_from_prev, &pslot,
