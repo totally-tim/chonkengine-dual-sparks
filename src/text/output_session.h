@@ -80,10 +80,10 @@ public:
     OutputSession& operator=(const OutputSession&) = delete;
 
     [[nodiscard]] TokenFilter next_token_filter() const;
-    // Advance only through header tokens shared by every remaining tool.
-    [[nodiscard]] TokenFilter tool_header_filter(std::size_t advance) const;
-    // First column that needs the header constraint after a reasoning close.
-    [[nodiscard]] std::optional<std::size_t> tool_header_start(std::span<const TokenId> drafts) const;
+    // The next_token_filter() of every column while verifying `drafts`: entry i applies after
+    // drafts[0..i). The list ends after the first draft its own filter rejects. Empty when the
+    // request has no required tool call left to constrain.
+    [[nodiscard]] std::vector<TokenFilter> verify_filters(std::span<const TokenId> drafts) const;
     [[nodiscard]] OutputDecision preview_model(std::span<const TokenId> tokens,
                                                         std::uint32_t total_budget_remaining,
                                                         FinishReason limit_reason);
