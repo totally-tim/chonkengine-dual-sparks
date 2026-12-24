@@ -369,7 +369,8 @@ std::vector<std::byte> SafetensorsModel::read(std::string_view name) const {
     return out;
 }
 
-void SafetensorsModel::apply_overlay(const std::filesystem::path& overlay_path) {
+void SafetensorsModel::apply_overlay(const std::filesystem::path& overlay_path,
+                                     std::span<const std::string_view> allowed_prefixes) {
     if (overlay_path.empty()) {
         throw std::runtime_error("safetensors overlay: path is empty");
     }
@@ -378,6 +379,38 @@ void SafetensorsModel::apply_overlay(const std::filesystem::path& overlay_path) 
     }
     auto file = std::make_unique<SafetensorsFile>(overlay_path);
     const SafetensorsFile* fp = file.get();
+
+    if (!allowed_prefixes.empty()) {
+        for (const SafetensorsTensor& t : fp->tensors()) {
+            const bool ok = std::any_of(allowed_prefixes.begin(), allowed_prefixes.end(),
+                                        [&](std::string_view pfx) {
+                                            return t.name.size() >= pfx.size() &&
+                                                   std::string_view(t.name).substr(0, pfx.size()) == pfx;
+                                        });
+            if (!ok) {
+                fail(overlay_path, "disallowed overlay tensor '" + t.name + "'");
+            }
+        }
+    }
+
+    // Compute a deterministic 64-bit FNV-1a content digest over the entire overlay file so TP ranks
+    // verify exact byte-level overlay identity rather than mere presence.
+    std::uint64_t digest = overlay_count_ == 0 ? 14695981039346656037ull : overlay_digest_;
+    {
+        constexpr std::uint64_t kFnvPrime = 1099511628211ull;
+        constexpr std::size_t kChunk      = 1u << 20;
+        std::vector<std::uint8_t> buf(std::min<std::size_t>(kChunk, static_cast<std::size_t>(fp->file_size())));
+        std::uint64_t off = 0;
+        while (off < fp->file_size()) {
+            const std::uint64_t n = std::min<std::uint64_t>(buf.size(), fp->file_size() - off);
+            fp->read_range(off, n, buf.data());
+            for (std::uint64_t i = 0; i < n; ++i) {
+                digest ^= static_cast<std::uint64_t>(buf[static_cast<std::size_t>(i)]);
+                digest *= kFnvPrime;
+            }
+            off += n;
+        }
+    }
 
     std::size_t overridden = 0;
     std::size_t added      = 0;
@@ -393,8 +426,9 @@ void SafetensorsModel::apply_overlay(const std::filesystem::path& overlay_path) 
         overlaid_.insert(t.name);
     }
     ++overlay_count_;
-    spdlog::info("Applied safetensors overlay {}: {} overridden, {} added", overlay_path.string(),
-                 overridden, added);
+    overlay_digest_ = digest;
+    spdlog::info("Applied safetensors overlay {}: {} overridden, {} added (digest={:016x})",
+                 overlay_path.string(), overridden, added, digest);
 }
 
 bool SafetensorsModel::is_overlaid(std::string_view name) const {

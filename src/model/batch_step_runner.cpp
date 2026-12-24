@@ -973,7 +973,7 @@ int32_t BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) 
         const int32_t vp   = st.slot_valid_pages(j.slot);
         const int32_t mpos = (vp > 0) ? std::min(cap, vp * k::kDsaPageTokens) : cap;
         if (d0 >= mpos || d0 + 1 >= cap) {
-            slot_mtp_count_[static_cast<std::size_t>(j.slot)] = 0;
+            clear_slot_drafts(j.slot);
             continue;
         }
         const int32_t dep = std::min({j.depth, kMtpDrafts, mpos - d0});
@@ -1119,7 +1119,7 @@ void BatchStepRunner::draft_after_prefill_batch(std::span<const PrefillDraftItem
             note_slot_tokens(item.active_slot, toks);
         }
         if (!item.enable_mtp || !rt_.has_mtp() || item.prompt_len <= 0) {
-            slot_mtp_count_[static_cast<std::size_t>(item.active_slot)] = 0;
+            clear_slot_drafts(item.active_slot);
             continue;
         }
         CUDA_CHECK(cudaMemcpyAsync(
@@ -1741,7 +1741,7 @@ bool BatchStepRunner::try_run_single_tree_verify_and_draft(const BatchDecodeEntr
                            /*allow_tree=*/rem_after >= 7, e.eos_token);
         drafted_dep = slot_mtp_count_[static_cast<std::size_t>(e.active_slot)];
     } else {
-        slot_mtp_count_[static_cast<std::size_t>(e.active_slot)] = 0;
+        clear_slot_drafts(e.active_slot);
     }
     const auto t_end      = std::chrono::steady_clock::now();
     const double draft_ms = refresh

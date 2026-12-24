@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cmath>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -222,6 +223,37 @@ int main() {
         expect_throw(corrupt_path);
     }
 
-    std::cout << "PASS: SafetensorsModel::apply_overlay (override, insert, preserve, error paths)\n";
+    // 4. Prefix guard rejects trunk keys (e.g. layers.*, lm_head.weight) without mutating state,
+    //    and overlay_digest() tracks exact file content.
+    {
+        const std::filesystem::path trunk_ov_path = tmp_dir / "bad_trunk_overlay.safetensors";
+        write_safetensors(trunk_ov_path, {
+            make_f32("mtp_norm_e.weight", {8}, ov_a_norm_e),
+            make_bf16("lm_head.weight", {4, 8}, ov_a_mtp_lin),
+        });
+        static constexpr std::array<std::string_view, 2> kMtpPrefixes{"mtp_", "eagle3_"};
+
+        SafetensorsModel m_bad(base_path);
+        bool threw = false;
+        try {
+            m_bad.apply_overlay(trunk_ov_path, kMtpPrefixes);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+        REQUIRE(!m_bad.has_overlay());
+        REQUIRE(m_bad.overlay_digest() == 0);
+        REQUIRE(m_bad.size() == 4);
+
+        SafetensorsModel m_a(base_path);
+        m_a.apply_overlay(ov_stock_path, kMtpPrefixes);
+        SafetensorsModel m_b(base_path);
+        m_b.apply_overlay(ov_eagle3_path, kMtpPrefixes);
+        REQUIRE(m_a.overlay_digest() != 0);
+        REQUIRE(m_b.overlay_digest() != 0);
+        REQUIRE(m_a.overlay_digest() != m_b.overlay_digest());
+    }
+
+    std::cout << "PASS: SafetensorsModel::apply_overlay (override, insert, preserve, prefix guard, digest, error paths)\n";
     return 0;
 }

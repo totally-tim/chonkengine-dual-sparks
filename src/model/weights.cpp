@@ -338,40 +338,68 @@ void load_mxfp4_experts(const SafetensorsModel& sf, const std::string& prefix,
     const std::int32_t w2_cb0  = rank * (inter / 2);
     const std::int32_t w2_sb0  = rank * (inter / 32);
 
+    const auto validate_mxfp4_expert = [&](const std::string& w_name, const std::string& s_name,
+                                           std::int64_t exp_rows, std::int64_t exp_w_cols,
+                                           std::int64_t exp_s_cols) {
+        if (sf.is_overlaid(w_name) != sf.is_overlaid(s_name)) {
+            throw std::runtime_error("load_mxfp4_experts: mismatched overlay provenance between '" +
+                                     w_name + "' and '" + s_name + "'");
+        }
+        const auto check_u8 = [&](const std::string& name, std::int64_t r, std::int64_t c) {
+            const SafetensorsRef ref = sf.at(name);
+            const std::uint64_t want = static_cast<std::uint64_t>(r) * static_cast<std::uint64_t>(c);
+            if (ref->dtype != "U8" || ref->shape.size() != 2 || ref->shape[0] != r ||
+                ref->shape[1] != c || ref->bytes != want) {
+                throw std::runtime_error("load_mxfp4_experts: '" + name + "' expected U8 [" +
+                                         std::to_string(r) + ", " + std::to_string(c) + "] (" +
+                                         std::to_string(want) + " bytes), got " + ref->dtype +
+                                         " (" + std::to_string(ref->bytes) + " bytes)");
+            }
+            return ref;
+        };
+        return std::pair<SafetensorsRef, SafetensorsRef>{
+            check_u8(w_name, exp_rows, exp_w_cols),
+            check_u8(s_name, exp_rows, exp_s_cols),
+        };
+    };
+
     std::vector<UploadRequest> reqs;
     reqs.reserve(tp == 1 ? kExperts * 4 : kExperts * 2);
 
     for (int e = 0; e < kExperts; ++e) {
         const std::string ep = prefix + ".experts." + std::to_string(e);
+        const auto [rw1, rw1s] = validate_mxfp4_expert(
+            ep + ".w1.weight", ep + ".w1.weight_scale", kExpertInter, kExpertLatent / 2,
+            kExpertLatent / 32);
+        const auto [rw2, rw2s] = validate_mxfp4_expert(
+            ep + ".w2.weight", ep + ".w2.weight_scale", kExpertLatent, kExpertInter / 2,
+            kExpertInter / 32);
+
         // w1: [4096, 384] -> contiguous row slice [r0 .. r0+inter)
         {
-            const SafetensorsRef ref      = sf.at(ep + ".w1.weight");
             const std::uint64_t row_bytes = kExpertLatent / 2;
             const std::uint64_t bytes     = static_cast<std::uint64_t>(inter) * row_bytes;
             reqs.push_back(UploadRequest{
-                ref.file, ref->offset + static_cast<std::uint64_t>(r0) * row_bytes, bytes,
+                rw1.file, rw1->offset + static_cast<std::uint64_t>(r0) * row_bytes, bytes,
                 const_cast<std::uint8_t*>(dst.w1) + static_cast<std::size_t>(e) * bytes});
         }
         // w1_scale: [4096, 24] -> contiguous row slice [r0 .. r0+inter)
         {
-            const SafetensorsRef ref      = sf.at(ep + ".w1.weight_scale");
             const std::uint64_t row_bytes = kExpertLatent / 32;
             const std::uint64_t bytes     = static_cast<std::uint64_t>(inter) * row_bytes;
             reqs.push_back(UploadRequest{
-                ref.file, ref->offset + static_cast<std::uint64_t>(r0) * row_bytes, bytes,
+                rw1s.file, rw1s->offset + static_cast<std::uint64_t>(r0) * row_bytes, bytes,
                 const_cast<std::uint8_t*>(dst.w1_scale) + static_cast<std::size_t>(e) * bytes});
         }
         if (tp == 1) {
-            const SafetensorsRef r2  = sf.at(ep + ".w2.weight");
-            const std::uint64_t b2   = static_cast<std::uint64_t>(kExpertLatent) * (inter / 2);
+            const std::uint64_t b2  = static_cast<std::uint64_t>(kExpertLatent) * (inter / 2);
             reqs.push_back(UploadRequest{
-                r2.file, r2->offset, b2,
+                rw2.file, rw2->offset, b2,
                 const_cast<std::uint8_t*>(dst.w2) + static_cast<std::size_t>(e) * b2});
 
-            const SafetensorsRef r2s = sf.at(ep + ".w2.weight_scale");
-            const std::uint64_t b2s  = static_cast<std::uint64_t>(kExpertLatent) * (inter / 32);
+            const std::uint64_t b2s = static_cast<std::uint64_t>(kExpertLatent) * (inter / 32);
             reqs.push_back(UploadRequest{
-                r2s.file, r2s->offset, b2s,
+                rw2s.file, rw2s->offset, b2s,
                 const_cast<std::uint8_t*>(dst.w2_scale) + static_cast<std::size_t>(e) * b2s});
         }
     }

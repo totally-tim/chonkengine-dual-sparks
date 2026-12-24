@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -80,7 +81,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
     SafetensorsModel sf(options_.model_dir);
     const std::filesystem::path overlay = resolve_mtp_overlay(options_.mtp_overlay);
     if (!overlay.empty()) {
-        sf.apply_overlay(overlay);
+        static constexpr std::array<std::string_view, 2> kMtpOverlayPrefixes{"mtp_", "eagle3_"};
+        sf.apply_overlay(overlay, kMtpOverlayPrefixes);
     }
 
     wopt.fp8_gdp      = options_.fp8_gdp;
@@ -95,26 +97,33 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
 
     if (comm_) {
         struct OverlayFlags {
+            std::uint64_t overlay_digest;
             std::uint8_t has_overlay;
             std::uint8_t has_eagle3;
+            std::uint8_t pad[6];
         };
         const OverlayFlags local{
+            sf.overlay_digest(),
             sf.has_overlay() ? std::uint8_t{1} : std::uint8_t{0},
             weights_.has_eagle3_fusion() ? std::uint8_t{1} : std::uint8_t{0},
+            {},
         };
         OverlayFlags peer = local;
         if (options_.tp_rank == 0) comm_->send_control(&local, sizeof(local));
         comm_->recv_control(&peer, sizeof(peer));
         if (options_.tp_rank != 0) comm_->send_control(&local, sizeof(local));
-        if (peer.has_overlay != local.has_overlay || peer.has_eagle3 != local.has_eagle3) {
+        if (peer.has_overlay != local.has_overlay || peer.has_eagle3 != local.has_eagle3 ||
+            peer.overlay_digest != local.overlay_digest) {
             throw std::runtime_error(
                 "MTP overlay / EAGLE-3 state differs between TP ranks (rank " +
                 std::to_string(options_.tp_rank) + ": overlay=" +
                 std::to_string(local.has_overlay) + ", eagle3=" +
-                std::to_string(local.has_eagle3) + "; peer: overlay=" +
+                std::to_string(local.has_eagle3) + ", digest=" +
+                std::to_string(local.overlay_digest) + "; peer: overlay=" +
                 std::to_string(peer.has_overlay) + ", eagle3=" +
-                std::to_string(peer.has_eagle3) +
-                "); ensure both ranks load the same --mtp-overlay");
+                std::to_string(peer.has_eagle3) + ", digest=" +
+                std::to_string(peer.overlay_digest) +
+                "); ensure both ranks load the identical --mtp-overlay file");
         }
     }
 

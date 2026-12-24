@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -128,7 +129,8 @@ int main(int argc, char** argv) {
     SafetensorsModel sf(model_dir);
     const std::filesystem::path resolved_overlay = model::resolve_mtp_overlay(mtp_overlay);
     if (!resolved_overlay.empty()) {
-        sf.apply_overlay(resolved_overlay);
+        static constexpr std::array<std::string_view, 2> kMtpOverlayPrefixes{"mtp_", "eagle3_"};
+        sf.apply_overlay(resolved_overlay, kMtpOverlayPrefixes);
     }
 
     if (tp_rank == 0) {

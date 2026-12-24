@@ -893,6 +893,8 @@ bool run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runne
     };
 
     const bool saved_fused = runner.fused_verify_draft_enabled();
+    const auto saved_tree  = runner.spec_tree_mode();
+    runner.set_spec_tree_mode(kernels::SpecTreeMode::Off);
     auto run_mode = [&](bool fused) -> BenchModeResult {
         runner.set_fused_verify_draft(fused);
         rt.state().clear_active_slot(0, rt.stream());
@@ -953,6 +955,7 @@ bool run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runne
     const BenchModeResult two_g = run_mode(false);
     const BenchModeResult one_g = run_mode(true);
     runner.set_fused_verify_draft(saved_fused);
+    runner.set_spec_tree_mode(saved_tree);
 
     if (rt.tp_rank() == 0) {
         const double ms_2g    = two_g.total_ms / decode_steps;
