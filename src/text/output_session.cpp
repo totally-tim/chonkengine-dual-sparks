@@ -417,53 +417,50 @@ OutputSession::OutputSession(
           std::move(tokenizer), std::move(policy), output, starts_in_reasoning, thinking,
           std::move(thinking_control_tokens), std::move(tool_call_output))) {}
 
-TokenFilter OutputSession::tool_header_filter(std::size_t advance) const {
-    if (!impl_ || impl_->tool_headers.empty()) return {};
-    const auto pos = impl_->header_position + advance;
-    TokenFilter filter;
-    for (const auto& header : impl_->tool_headers) {
-        if (pos >= header.size()) return {};
-        filter.ids.push_back(header.at(pos));
-    }
-    std::sort(filter.ids.begin(), filter.ids.end());
-    filter.ids.erase(std::unique(filter.ids.begin(), filter.ids.end()), filter.ids.end());
-    return filter;
-}
-
-TokenFilter OutputSession::next_token_filter() const {
-    if (!impl_ || impl_->tool_headers.empty()) return {};
-    if (impl_->state.in_reasoning) return {impl_->policy.token_ids, true};
-    TokenFilter filter = tool_header_filter(0);
-    if (impl_->state.awaiting_think_open && !filter.ids.empty() && !filter.exclude) {
-        if (std::find(filter.ids.begin(), filter.ids.end(), dims::kTokBeginThink) ==
-            filter.ids.end()) {
-            filter.ids.push_back(dims::kTokBeginThink);
-            std::sort(filter.ids.begin(), filter.ids.end());
-        }
-    }
-    return filter;
-}
-
-std::optional<std::size_t> OutputSession::tool_header_start(std::span<const TokenId> drafts) const {
-    if (!impl_ || impl_->tool_headers.empty()) return std::nullopt;
-    if (!impl_->state.in_reasoning && !impl_->state.awaiting_think_open) return 0;
+std::vector<TokenFilter> OutputSession::verify_filters(std::span<const TokenId> drafts) const {
+    std::vector<TokenFilter> filters;
+    if (!impl_ || impl_->tool_headers.empty()) return filters;
     auto scratch = impl_->state;
     PublishedOutput ignored;
-    for (std::size_t i = 0; i < drafts.size(); ++i) {
+    auto headers = impl_->tool_headers;
+    auto pos     = impl_->header_position;
+    while (true) {
+        TokenFilter filter;
+        if (scratch.in_reasoning) {
+            filter = {impl_->policy.token_ids, true};
+        } else if (!headers.empty()) {
+            for (const auto& header : headers) filter.ids.push_back(header.at(pos));
+            if (scratch.awaiting_think_open) filter.ids.push_back(dims::kTokBeginThink);
+            std::sort(filter.ids.begin(), filter.ids.end());
+            filter.ids.erase(std::unique(filter.ids.begin(), filter.ids.end()), filter.ids.end());
+        }
+        const auto col = filters.size();
+        filters.push_back(std::move(filter));
+        if (col == drafts.size() || !filters.back().allows(drafts[col])) return filters;
+
+        const TokenId token = drafts[col];
+        const auto decoded  = impl_->tokenizer->decoded_token(token);
         if (scratch.awaiting_think_open) {
             scratch.awaiting_think_open = false;
-            if (drafts[i] == dims::kTokBeginThink) {
+            if (token == dims::kTokBeginThink || decoded.bytes == kThinkOpen) {
                 scratch.in_reasoning = true;
                 continue;
             }
-            return i;
         }
-        const auto token = impl_->tokenizer->decoded_token(drafts[i]);
-        feed_token_bytes(scratch, impl_->visible_bytes(token, true), {}, ignored,
-                         static_cast<std::uint32_t>(i + 1), nullptr);
-        if (!scratch.in_reasoning) return i + 1;
+        if (scratch.in_reasoning) {
+            feed_token_bytes(scratch, impl_->visible_bytes(decoded, true), {}, ignored,
+                             static_cast<std::uint32_t>(col + 1), nullptr);
+        } else if (!headers.empty()) {
+            std::erase_if(headers, [&](const auto& header) { return header.at(pos) != token; });
+            // A header ends with [ARGS], so none is a prefix of another.
+            if (headers.front().size() == ++pos) headers.clear();
+        }
     }
-    return std::nullopt;
+}
+
+TokenFilter OutputSession::next_token_filter() const {
+    auto filters = verify_filters({});
+    return filters.empty() ? TokenFilter{} : std::move(filters.front());
 }
 
 OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,

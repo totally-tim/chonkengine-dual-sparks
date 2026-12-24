@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -215,6 +217,10 @@ struct TokenFilter {
     std::vector<TokenId> ids;
     bool exclude = false;
     bool operator==(const TokenFilter&) const = default;
+    // No ids means no restriction.
+    [[nodiscard]] bool allows(TokenId id) const {
+        return ids.empty() || (std::find(ids.begin(), ids.end(), id) != ids.end()) != exclude;
+    }
 };
 
 struct OutputOptions {
@@ -477,6 +483,17 @@ struct GenerationTimings {
     double total_seconds           = 0.0;
 };
 
+// Why a sequence decoded one token without verifying a draft.
+enum class PlainCause : std::uint8_t {
+    Forced,      // the next token was forced and there was no room to verify past it
+    Constraint,  // the output constraint rejected the first draft
+    Width,       // checkpoint boundary, output limit, thinking budget or context end
+    NoDraft,     // nothing was drafted in the round before
+    Off,         // speculation is off for this batch or request
+};
+inline constexpr std::array<std::string_view, 5> kPlainCauseNames = {"forced", "constraint", "width",
+                                                                     "no_draft", "off"};
+
 struct SpeculativeStats {
     SpeculativeBackend backend     = SpeculativeBackend::None;
     std::uint64_t rounds           = 0;
@@ -546,6 +563,9 @@ struct RuntimeStats {
     std::uint64_t lookup_rounds              = 0;
     std::uint64_t lookup_drafted_tokens      = 0;
     std::uint64_t lookup_accepted_tokens     = 0;
+    std::uint64_t forced_draft_rounds        = 0;  // rounds that verified past forced tokens
+    std::uint64_t forced_draft_tokens        = 0;
+    std::array<std::uint64_t, kPlainCauseNames.size()> plain_rounds{};  // by PlainCause
     double accepted_tokens_per_round_mtp     = 0.0;
     double accepted_tokens_per_round_lookup  = 0.0;
     std::uint64_t snapshot_restores      = 0;

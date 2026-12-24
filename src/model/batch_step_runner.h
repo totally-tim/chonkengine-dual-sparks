@@ -28,13 +28,12 @@ struct BatchDecodeEntry {
     int32_t pos0        = 0;
     int32_t forced_token = -1;  // >= 0 forces exact token output (e.g. thinking budget </THINK>)
     std::span<const int32_t> override_drafts;  // non-empty => prompt lookup / forced prefix drafts
-    int32_t forced_count = 0;                  // prefix of override_drafts accepted unconditionally
+    int32_t forced_count = 0;                  // draft prefix accepted unconditionally
     int32_t max_valid_drafts = -1;             // Current verify cap. -1 accepts all cached drafts.
     kernels::SamplingConfig sampling{};
     uint64_t seed = 0;
     bool enable_mtp = false;  // Maintain the MTP cache, including on temporarily forced rows.
-    const uint32_t* local_logit_mask = nullptr;
-    std::span<const uint32_t* const> local_logit_masks;  // per verify column when T > 1
+    std::span<const uint32_t* const> local_logit_masks;  // per verify column; null = unmasked
     int32_t eos_token = dims::kTokEos;
     int32_t next_mtp_drafts = -1;  // 0 appends cache only. -1 follows the caller's verify cap.
     int32_t remaining_output_tokens = -1;  // Before this step, or -1 if unbounded.
@@ -45,6 +44,7 @@ struct BatchDecodeOutput {
     int32_t licensed_count = 0;
     int32_t accepted       = 0;
     int32_t offered        = 0;
+    int32_t forced         = 0;  // drafts accepted unconditionally, part of offered
     int32_t anchor         = -1;
     bool used_mtp          = false;
     bool used_override     = false;

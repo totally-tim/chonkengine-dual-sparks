@@ -12,6 +12,7 @@
 #include "comm/rdma_transport.h"
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "engine/constrained_round.h"
 #include "engine/pool_sizing.h"
 #include "engine/spec_policy.h"
 #include "engine/speculation.h"
@@ -72,44 +73,6 @@ struct Event {
     OutputDelta delta;
 };
 
-// Apply optional TokenFilter (allowed/denied token IDs from OutputSession, e.g. forced tool_choice)
-// onto a full-vocab bitmask [mask_words].
-void apply_token_filter_to_mask(const TokenFilter& filter, std::uint32_t* mask,
-                                std::size_t mask_words, std::size_t vocab_size,
-                                bool mask_already_initialized) {
-    if (filter.ids.empty()) return;
-    if (!mask_already_initialized) {
-        std::fill_n(mask, mask_words, filter.exclude ? 0xFFFFFFFFu : 0u);
-        if (filter.exclude) {
-            const std::size_t tail = vocab_size & 31u;
-            if (tail != 0u) mask[mask_words - 1] &= (1u << tail) - 1u;
-        }
-    }
-    if (filter.exclude) {
-        for (TokenId id : filter.ids) {
-            if (id >= 0 && static_cast<std::size_t>(id) < vocab_size) {
-                mask[static_cast<std::size_t>(id) >> 5] &= ~(1u << (id & 31));
-            }
-        }
-    } else {
-        if (mask_already_initialized) {
-            std::vector<std::uint32_t> allow(mask_words, 0u);
-            for (TokenId id : filter.ids) {
-                if (id >= 0 && static_cast<std::size_t>(id) < vocab_size) {
-                    allow[static_cast<std::size_t>(id) >> 5] |= 1u << (id & 31);
-                }
-            }
-            for (std::size_t w = 0; w < mask_words; ++w) mask[w] &= allow[w];
-        } else {
-            for (TokenId id : filter.ids) {
-                if (id >= 0 && static_cast<std::size_t>(id) < vocab_size) {
-                    mask[static_cast<std::size_t>(id) >> 5] |= 1u << (id & 31);
-                }
-            }
-        }
-    }
-}
-
 // Switches for comparing one feature at a time. Rank 0 alone reads them: their effect reaches
 // rank 1 inside the sampling config and draft counts of each command.
 bool env_on(const char* name) {
@@ -138,7 +101,7 @@ kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& s,
         return sharp > 0.0f ? 1.0f / sharp : 1.0f;
     }();
     std::fill(std::begin(cfg.draft_temp_scale), std::end(cfg.draft_temp_scale), draft_temp_scale);
-    if (!filter.ids.empty() && filter.ids.size() <= 4) {
+    if (!filter.ids.empty()) {
         cfg.target_filter.size    = static_cast<int>(filter.ids.size());
         cfg.target_filter.exclude = filter.exclude;
         for (std::size_t i = 0; i < filter.ids.size(); ++i) {
@@ -178,6 +141,10 @@ struct BinWriter {
         if (n == 0) return;
         const auto* p = static_cast<const std::uint8_t*>(data);
         buf.insert(buf.end(), p, p + n);
+    }
+    void put_masks(const std::vector<text::CompactBitmask>& masks) {
+        put(static_cast<std::uint32_t>(masks.size()));
+        for (const auto& cm : masks) put_mask(cm);
     }
     void put_mask(const text::CompactBitmask& cm) {
         const std::uint8_t m = static_cast<std::uint8_t>(cm.mode);
@@ -368,14 +335,12 @@ struct RequestState {
             static_cast<std::uint32_t>(remaining_output_tokens())));
     }
     std::size_t control_cursor = 0;
-    [[nodiscard]] TokenId next_forced_token() {
-        const auto control = output_session->pending_control_tokens();
-        if (!control.empty()) return control[control_cursor];
-        if (structured.valid() && structured.is_active()) {
-            const auto forced = structured.compute_forced_tokens(1);
-            if (!forced.empty()) return forced.front();
-        }
-        return -1;
+    [[nodiscard]] engine::ConstraintState constraints() const {
+        return {*output_session, structured, control_cursor};
+    }
+    [[nodiscard]] TokenId next_forced_token() const {
+        const auto run = engine::forced_run(constraints(), 1);
+        return run.empty() ? -1 : run.front();
     }
     std::string content_accum;
     std::string reasoning_accum;
@@ -832,38 +797,36 @@ private:
         const kernels::SamplingConfig& sampling, std::size_t batch, bool finished) const {
         const bool cache = rt_->has_mtp() && !finished && req.remaining_output_tokens() > 0;
         const int32_t room = req.remaining_model_tokens();
-        const bool structured = req.structured.valid() && req.structured.is_active();
-        const int32_t depth = cache && !structured && room > 1
-                                  ? std::min(mtp_depth(batch, req), room - 1)
-                                  : 0;
+        int32_t depth = cache && room > 1 ? std::min(mtp_depth(batch, req), room - 1) : 0;
+        if (depth > 0 && req.constraints().active()) {
+            // The next round takes a longer forced run instead of these drafts.
+            const auto run = engine::forced_run(req.constraints(), static_cast<std::size_t>(depth));
+            if (!constrained_spec() || run.size() == static_cast<std::size_t>(depth)) depth = 0;
+        }
         req.ready_drafts = depth;
         return {slot, first, end_len, sampling, req.sampling.seed, cache, depth};
     }
 
-    // Build full-vocab bitmask for current token if constrained (structured output or tool filter).
-    // Returns pointer to local shard [mask_words_], and optionally encodes Rank 1's compact mask.
+    static bool constrained_spec() {
+        static const bool on = env_on("CHONKENGINE_CONSTRAINED_SPEC");
+        return on;
+    }
+
+    // Mask for one prefill sample, or null. Rank 0 reads the first mask_words_ words of the
+    // full-vocabulary mask; rank 1 gets its half in compact form.
     const std::uint32_t* build_constraint_mask(const RequestState& req,
                                                std::vector<std::uint32_t>& full_mask,
-                                               text::CompactBitmask* rank1_mask = nullptr) const {
-        const TokenFilter tf = req.output_session->next_token_filter();
-        const bool has_struct = req.structured.valid() && req.structured.needs_token_mask();
-        const bool has_filter = !tf.ids.empty();
-        if (!has_struct && !has_filter) {
-            if (rank1_mask) rank1_mask->mode = text::CompactBitmask::Mode::Unconstrained;
-            return nullptr;
-        }
-        const std::size_t full_words = (dims::kVocab + 31u) / 32u;
-        full_mask.assign(full_words, 0u);
-        if (has_struct) {
-            req.structured.fill_token_mask(full_mask.data(), full_words);
-        }
-        if (has_filter) {
-            apply_token_filter_to_mask(tf, full_mask.data(), full_words, dims::kVocab, has_struct);
-        }
-        if (rank1_mask && options_.tp_size == 2) {
-            *rank1_mask = text::CompactBitmask::encode_shard(full_mask.data(), v_local_, v_local_);
-        }
-        return full_mask.data();  // Rank 0 always uses words [0 .. mask_words_)
+                                               text::CompactBitmask& rank1_mask) const {
+        auto round = engine::constrain_round(req.constraints(), {}, 0, req.sampling, false);
+        if (round.masks.empty()) return nullptr;
+        full_mask = std::move(round.masks.front());
+        if (options_.tp_size == 2) rank1_mask = rank1_shard(full_mask);
+        return full_mask.data();
+    }
+
+    text::CompactBitmask rank1_shard(const std::vector<std::uint32_t>& full_mask) const {
+        if (full_mask.empty()) return {};
+        return text::CompactBitmask::encode_shard(full_mask.data(), v_local_, v_local_);
     }
 
     void execute_checkpoint_ops(const std::vector<cache::StepPlan::CheckpointOp>& ops) {
@@ -928,29 +891,10 @@ private:
         const auto limit = req.prompt_summary.prompt_tokens + req.output_limit >= capacity
                                ? FinishReason::ContextCapacity
                                : FinishReason::OutputLimit;
-        const auto control = req.output_session->pending_control_tokens();
-        text::OutputDecision dec;
+        const bool in_control = !req.output_session->pending_control_tokens().empty();
         text::PublishedOutput published;
-        if (control.empty()) {
-            dec = req.output_session->preview_model(new_toks, remaining, limit);
-            published = req.output_session->commit_preview();
-        } else {
-            // The device and scheduler consume one forced token per step. The
-            // frontend accepts the entire control span in a single transaction.
-            if (new_toks.size() != 1 || new_toks.front() != control[req.control_cursor]) {
-                throw std::logic_error("unexpected forced thinking token");
-            }
-            dec.accepted_tokens = 1;
-            if (req.control_cursor + 1 == control.size()) {
-                const auto budget = remaining + static_cast<std::uint32_t>(req.control_cursor);
-                (void)req.output_session->preview_control(control, budget);
-                published = req.output_session->commit_preview();
-                req.control_cursor = 0;
-            } else {
-                ++req.control_cursor;
-                dec.continuation = text::ContinuationAction::ApplyTargetControl;
-            }
-        }
+        auto dec = engine::publish_round(*req.output_session, req.control_cursor, new_toks,
+                                         remaining, limit, published);
 
         const std::uint32_t kept = dec.accepted_tokens;
 
@@ -974,7 +918,7 @@ private:
 
         // A generated [THINK] can start reasoning after admission. The suffix
         // must fit in full and leave at least one post-close model token.
-        if (control.empty() && dec.continuation == text::ContinuationAction::ApplyTargetControl &&
+        if (!in_control && dec.continuation == text::ContinuationAction::ApplyTargetControl &&
             req.output_session->pending_control_tokens().size() >= remaining - kept) {
             dec.finish_reason = limit;
         }
@@ -1260,7 +1204,7 @@ private:
         if (pf.is_final_chunk) {
             forced_first = req.next_forced_token();
             if (forced_first < 0) {
-                local_mask = build_constraint_mask(req, full_mask, &r1_mask);
+                local_mask = build_constraint_mask(req, full_mask, r1_mask);
             }
         }
 
@@ -1418,7 +1362,7 @@ private:
             if (item.is_final_chunk) {
                 pr.known_token = req.next_forced_token();
                 if (pr.known_token < 0) {
-                    pr.local_logit_mask = build_constraint_mask(req, full_masks[i], &r1_masks[i]);
+                    pr.local_logit_mask = build_constraint_mask(req, full_masks[i], r1_masks[i]);
                 }
             }
             preqs.push_back(pr);
@@ -1513,8 +1457,10 @@ private:
 
         std::vector<model::BatchDecodeEntry> entries(B);
         std::vector<std::vector<TokenId>> lookup_drafts(B);
-        std::vector<std::vector<std::uint32_t>> full_masks(B);
-        std::vector<text::CompactBitmask> r1_masks(B);
+        std::vector<std::vector<TokenId>> forced_drafts(B);
+        std::vector<engine::RoundConstraints> rounds(B);
+        std::vector<std::vector<const std::uint32_t*>> mask_ptrs(B);
+        std::vector<PlainCause> plain_cause(B, PlainCause::Width);
 
         for (std::size_t b = 0; b < B; ++b) {
             const auto& de = decode_entries[b];
@@ -1534,19 +1480,18 @@ private:
             e.max_valid_drafts = 0;
             e.next_mtp_drafts = 0;
 
-            e.forced_token = req.next_forced_token();
-            if (e.forced_token >= 0) continue;
-
-            const bool structured = req.structured.valid() && req.structured.is_active();
-            e.local_logit_mask = build_constraint_mask(req, full_masks[b], &r1_masks[b]);
-            if (structured || e.local_logit_mask != nullptr) continue;
-
+            const auto constraints = req.constraints();
+            const auto control     = constraints.control();
+            const bool may_draft   = constrained_spec() || !constraints.active();
             const int32_t model_tokens = req.remaining_model_tokens();
-            const int32_t room = std::max(0, std::min(rt_->state().capacity() - e.pos0,
-                                                      model_tokens) - 1);
-            const int32_t max_sched_drafts = std::clamp(de.spec_width - 1, 0, room);
+            const int32_t budget = control.empty() ? model_tokens : e.remaining_output_tokens;
+            const int32_t room =
+                std::max(0, std::min(rt_->state().capacity() - e.pos0, budget) - 1);
+            const int32_t max_sched_drafts =
+                may_draft ? std::clamp(de.spec_width - 1, 0, room) : 0;
             // A disabled batch policy suppresses new drafts but keeps KV warm.
-            const int32_t depth = e.enable_mtp && de.enable_dflash ? mtp_depth(B, req) : 0;
+            const int32_t depth =
+                e.enable_mtp && de.enable_dflash && may_draft ? mtp_depth(B, req) : 0;
             // A fully accepted round can enter forced control. Keep the MTP cache continuous even
             // when no new draft fits.
             const auto next_drafts = [&](int32_t verified) {
@@ -1554,6 +1499,53 @@ private:
                            ? std::min(depth, std::max(0, model_tokens - verified - 2))
                            : depth;
             };
+            // Constrains the columns of this round and returns how many drafts to verify.
+            const auto constrain = [&](std::span<const TokenId> drafts, std::size_t forced) {
+                rounds[b] = engine::constrain_round(constraints, drafts, forced, req.sampling);
+                e.sampling = to_sampling_config(req.sampling, rounds[b].filter);
+                for (const auto& mask : rounds[b].masks) {
+                    mask_ptrs[b].push_back(mask.empty() ? nullptr : mask.data());
+                }
+                e.local_logit_masks = mask_ptrs[b];
+                return static_cast<int32_t>(rounds[b].drafts);
+            };
+            const auto cached = runner_->peek_slot_drafts(de.active_slot);
+            const auto ready  = cached.first(std::min<std::size_t>(
+                cached.size(), static_cast<std::size_t>(std::min(max_sched_drafts, depth))));
+
+            // One token more than fits shows whether the run goes on after this round.
+            const auto run = engine::forced_run(constraints,
+                                                static_cast<std::size_t>(max_sched_drafts) + 1);
+            if (!run.empty()) {
+                const auto fits  = static_cast<std::size_t>(max_sched_drafts);
+                const bool ends  = control.empty() ? run.size() <= fits : run.size() == control.size();
+                // The round samples one token past its drafts. The last control token takes that
+                // place, and nothing follows an end of message.
+                const auto count = control.empty() ? std::min(run.size(), fits) : run.size() - 1;
+                if (count == 0 || run.front() == dims::kTokEos) {
+                    e.forced_token  = run.front();
+                    e.next_mtp_drafts = !ends || run.front() == dims::kTokEos ? 0
+                                        : control.empty() ? next_drafts(0)
+                                                          : depth;
+                    plain_cause[b] = PlainCause::Forced;
+                    continue;
+                }
+                e.forced_count = static_cast<int32_t>(count);
+                if (control.empty() && ready.size() > run.size() &&
+                    std::equal(run.begin(), run.end(), ready.begin())) {
+                    // The model predicted the forced tokens, so its later drafts are usable too.
+                    e.max_valid_drafts = constrain(ready, count);
+                    e.next_mtp_drafts  = next_drafts(e.max_valid_drafts);
+                } else {
+                    forced_drafts[b].assign(run.begin(), run.begin() + static_cast<std::ptrdiff_t>(count));
+                    (void)constrain(forced_drafts[b], count);
+                    e.override_drafts = forced_drafts[b];
+                    e.next_mtp_drafts = !ends ? 0
+                                        : control.empty() ? next_drafts(e.forced_count)
+                                                          : depth;
+                }
+                continue;
+            }
 
             if (req.lookup && max_sched_drafts > 0) {
                 const auto configured = options_.speculative.max_lookup_drafts;
@@ -1582,21 +1574,29 @@ private:
                         req.draft_depth.acceptance(), depth);
                     if (choice.tokens > 0) {
                         proposal.resize(static_cast<std::size_t>(choice.tokens));
+                        proposal.resize(static_cast<std::size_t>(constrain(proposal, 0)));
                         e.override_drafts = proposal;
                         if (choice.draft_mtp) e.next_mtp_drafts = next_drafts(choice.tokens);
+                        plain_cause[b] = PlainCause::Constraint;
                         continue;
                     }
                 } else if (found > 0 && (!e.enable_mtp ||
                                          (found >= kAutoLookupMin && req.lookup->confident()))) {
                     proposal.resize(std::min<std::size_t>(found, max_sched_drafts));
+                    proposal.resize(static_cast<std::size_t>(constrain(proposal, 0)));
                     e.override_drafts = proposal;
+                    plain_cause[b]    = PlainCause::Constraint;
                     continue;
                 }
             }
 
             // A width-one checkpoint boundary caps only the current verify.
-            e.max_valid_drafts = std::min(max_sched_drafts, depth);
+            e.max_valid_drafts = constrain(ready, 0);
             e.next_mtp_drafts  = next_drafts(e.max_valid_drafts);
+            plain_cause[b]     = !ready.empty()         ? PlainCause::Constraint
+                                 : depth == 0           ? PlainCause::Off
+                                 : max_sched_drafts > 0 ? PlainCause::NoDraft
+                                                        : PlainCause::Width;
         }
 
         if (options_.tp_size == 2) {
@@ -1619,7 +1619,9 @@ private:
                 const std::uint32_t no = static_cast<std::uint32_t>(e.override_drafts.size());
                 w.put(no);
                 w.put_bytes(e.override_drafts.data(), e.override_drafts.size() * sizeof(int32_t));
-                w.put_mask(r1_masks[b]);
+                std::vector<text::CompactBitmask> r1_masks;
+                for (const auto& mask : rounds[b].masks) r1_masks.push_back(rank1_shard(mask));
+                w.put_masks(r1_masks);
             }
             send_frame(rt_->comm(), TpCmd::DecodeStep, w);
         }
@@ -1639,25 +1641,29 @@ private:
             req.decode_seconds += o.seconds;
             req.ready_drafts = entries[b].next_mtp_drafts;
 
+            // Forced tokens say nothing about how well drafts are accepted.
+            const auto offered  = static_cast<std::uint64_t>(o.offered - o.forced);
+            const auto accepted = static_cast<std::uint64_t>(std::max(0, o.accepted - o.forced));
+            if (o.used_mtp || o.used_override) {
+                req.spec_stats.rounds += 1;
+                req.spec_stats.drafted_tokens += offered;
+                req.spec_stats.accepted_tokens += accepted;
+            }
             if (o.used_mtp) {
                 req.spec_stats.backend = SpeculativeBackend::Mtp;
-                req.spec_stats.rounds += 1;
                 req.spec_stats.mtp_rounds += 1;
                 // Larger batches draft one token, which says nothing about deeper drafts.
-                if (B < 3) req.draft_depth.observe(o.accepted, o.offered);
-                req.spec_stats.drafted_tokens += static_cast<std::uint64_t>(o.offered);
-                req.spec_stats.accepted_tokens += static_cast<std::uint64_t>(o.accepted);
-                req.spec_stats.mtp_drafted += static_cast<std::uint64_t>(o.offered);
-                req.spec_stats.mtp_accepted += static_cast<std::uint64_t>(o.accepted);
-            } else if (o.used_override) {
+                if (B < 3 && offered > 0) {
+                    req.draft_depth.observe(static_cast<int>(accepted), static_cast<int>(offered));
+                }
+                req.spec_stats.mtp_drafted += offered;
+                req.spec_stats.mtp_accepted += accepted;
+            } else if (o.used_override && o.forced == 0) {
                 req.spec_stats.backend = SpeculativeBackend::Lookup;
-                req.spec_stats.rounds += 1;
                 req.spec_stats.lookup_rounds += 1;
-                req.spec_stats.drafted_tokens += static_cast<std::uint64_t>(o.offered);
-                req.spec_stats.accepted_tokens += static_cast<std::uint64_t>(o.accepted);
-                req.spec_stats.lookup_drafted += static_cast<std::uint64_t>(o.offered);
-                req.spec_stats.lookup_accepted += static_cast<std::uint64_t>(o.accepted);
-            } else {
+                req.spec_stats.lookup_drafted += offered;
+                req.spec_stats.lookup_accepted += accepted;
+            } else if (!o.used_override) {
                 req.spec_stats.plain_steps += 1;
             }
 
@@ -1688,15 +1694,24 @@ private:
         stats_.decode_steps += 1;
         stats_.committed_decode_tokens += total_committed;
         stats_.decode_seconds += step_secs;
-        for (const auto& o : outs) {
+        for (std::size_t b = 0; b < B; ++b) {
+            const auto& o       = outs[b];
+            const auto offered  = static_cast<std::uint64_t>(o.offered - o.forced);
+            const auto accepted = static_cast<std::uint64_t>(std::max(0, o.accepted - o.forced));
+            if (o.forced > 0) {
+                stats_.forced_draft_rounds += 1;
+                stats_.forced_draft_tokens += static_cast<std::uint64_t>(o.forced);
+            }
             if (o.used_mtp) {
                 stats_.mtp_rounds += 1;
-                stats_.mtp_drafted_tokens += static_cast<std::uint64_t>(o.offered);
-                stats_.mtp_accepted_tokens += static_cast<std::uint64_t>(o.accepted);
-            } else if (o.used_override) {
+                stats_.mtp_drafted_tokens += offered;
+                stats_.mtp_accepted_tokens += accepted;
+            } else if (o.used_override && o.forced == 0) {
                 stats_.lookup_rounds += 1;
-                stats_.lookup_drafted_tokens += static_cast<std::uint64_t>(o.offered);
-                stats_.lookup_accepted_tokens += static_cast<std::uint64_t>(o.accepted);
+                stats_.lookup_drafted_tokens += offered;
+                stats_.lookup_accepted_tokens += accepted;
+            } else if (!o.used_override) {
+                stats_.plain_rounds[static_cast<std::size_t>(plain_cause[b])] += 1;
             }
         }
     }
@@ -1878,7 +1893,8 @@ private:
                 const auto B = rd.get<std::uint32_t>();
                 std::vector<model::BatchDecodeEntry> entries(B);
                 std::vector<std::vector<int32_t>> overrides(B);
-                std::vector<std::vector<std::uint32_t>> masks(B);
+                std::vector<std::vector<std::vector<std::uint32_t>>> masks(B);
+                std::vector<std::vector<const std::uint32_t*>> mask_ptrs(B);
                 for (std::uint32_t b = 0; b < B; ++b) {
                     auto& e            = entries[b];
                     e.active_slot      = rd.get<int32_t>();
@@ -1897,12 +1913,16 @@ private:
                     overrides[b].resize(no);
                     rd.get_bytes(overrides[b].data(), overrides[b].size() * sizeof(int32_t));
                     e.override_drafts = overrides[b];
-                    const auto cm     = rd.get_mask();
-                    if (cm.mode != text::CompactBitmask::Mode::Unconstrained) {
-                        masks[b].assign(mask_words_, 0u);
-                        cm.decode_into(masks[b].data(), v_local_);
-                        e.local_logit_mask = masks[b].data();
+                    masks[b].resize(rd.get<std::uint32_t>());
+                    for (auto& mask : masks[b]) {
+                        const auto cm = rd.get_mask();
+                        if (cm.mode != text::CompactBitmask::Mode::Unconstrained) {
+                            mask.assign(mask_words_, 0u);
+                            cm.decode_into(mask.data(), v_local_);
+                        }
+                        mask_ptrs[b].push_back(mask.empty() ? nullptr : mask.data());
                     }
+                    e.local_logit_masks = mask_ptrs[b];
                 }
                 (void)runner_->step(entries);
                 break;

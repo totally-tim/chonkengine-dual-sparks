@@ -18,8 +18,10 @@ namespace {
 using namespace chonkengine::dims;
 namespace k = chonkengine::kernels;
 
-// The NVFP4 GEMV beats MXFP8 only while the row count is small.
-constexpr std::int32_t kNvfp4DraftMaxRows = 4;
+// Whether `w` can take norm_a as MXFP8 activations. Its low-bit copy needs them in BF16.
+bool reads_prequantized(const DenseWeight& w, std::int32_t T) noexcept {
+    return w.is_mxfp8() && !w.reads_lowbit(T);
+}
 
 }  // namespace
 
@@ -55,11 +57,15 @@ Forward::~Forward() {
 void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
                     const k::LinearEpilogueParams& ep, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
-    if (w.is_nvfp4() && T <= kNvfp4DraftMaxRows) {
-        k::linear_nvfp4(x, T, w.nvfp4, ep, s);
-        return;
-    }
-    if (w.is_mxfp8()) {
+    if (w.reads_lowbit(T)) {
+        if (w.is_q6()) {
+            ++paths_.dense_q6;
+            k::linear_q6(x, T, w.q6, ep, s);
+        } else {
+            ++paths_.dense_nvfp4;
+            k::linear_nvfp4(x, T, w.nvfp4, ep, s);
+        }
+    } else if (w.is_mxfp8()) {
         ++paths_.dense_mxfp8;
         k::linear_mxfp8(x, T, w.mxfp8, ep, ws.linear_ws, ws.linear_ws_bytes, s, ctx_.mxfp8_path);
     } else {
@@ -71,7 +77,7 @@ void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w
 void Forward::dense_norm_a(std::int32_t T, const DenseWeight& w, const k::LinearEpilogueParams& ep,
                            bool prequant_a, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
-    if (prequant_a && w.is_mxfp8()) {
+    if (prequant_a && reads_prequantized(w, T)) {
         ++paths_.dense_mxfp8;
         k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.mxfp8, ep, s);
     } else {
@@ -186,7 +192,7 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
     ++(need_sparse ? paths_.dsa_sparse : paths_.dsa_dense);
 
     // 1. QKV projection + KV cache append.
-    if (prequant_a && x_in == ws.norm_a && w.qkv.is_mxfp8()) {
+    if (prequant_a && x_in == ws.norm_a && reads_prequantized(w.qkv, T)) {
         ++paths_.dense_mxfp8;
         k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.qkv.mxfp8,
                                      k::linear_store_bf16(ws.dsa_qkv), s);
@@ -310,7 +316,7 @@ void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
     }
 
     auto run_shared_w1 = [&]() {
-        if (prequant_a && ffn_in == ws.norm_a && w.shared_w1.is_mxfp8()) {
+        if (prequant_a && ffn_in == ws.norm_a && reads_prequantized(w.shared_w1, T)) {
             ++paths_.dense_mxfp8;
             k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.mxfp8,
                                          k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
@@ -424,8 +430,8 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
             // (keeps exact BF16 rounding before MXFP8 quantization; saves 32 * 12 MiB = 384 MiB at T=2048).
             const bool ffn_uses_prequant =
                 prequant_a &&
-                ((L.spec.ffn_kind == FfnKind::Dense && L.dense_ffn.w1.is_mxfp8()) ||
-                 (L.spec.ffn_kind == FfnKind::Moe && L.moe.shared_w1.is_mxfp8()));
+                reads_prequantized(L.spec.ffn_kind == FfnKind::Dense ? L.dense_ffn.w1
+                                                                     : L.moe.shared_w1, T);
             post_mixer_r1 = k::WideResReadParams{
                 L.ffn_conn.read_logit.data, L.ffn_norm.data,
                 ffn_uses_prequant ? nullptr : ws.norm_a};
@@ -587,7 +593,7 @@ void Forward::mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float*
                           cudaStream_t s) {
     if (rows <= 0) return;
     const DenseWeight& head = ctx_.weights->mtp_lm_head();
-    if (head.valid() || (head.is_nvfp4() && rows <= kNvfp4DraftMaxRows)) {
+    if (head.valid() || head.reads_lowbit(rows)) {
         dense(hidden, rows, head, k::linear_store_f32(logits), s);
     } else {
         lm_head(hidden, rows, logits, s);

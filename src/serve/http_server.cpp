@@ -425,6 +425,17 @@ void HttpServer::handle_metrics(const httplib::Request&, httplib::Response& res)
              "Total prompt-lookup drafted tokens.", "", s.lookup_drafted_tokens);
     emit_u64("chonkengine_lookup_accepted_tokens_total", "counter",
              "Total prompt-lookup accepted tokens.", "", s.lookup_accepted_tokens);
+    emit_u64("chonkengine_forced_draft_rounds_total", "counter",
+             "Rounds that emitted grammar, tool-header or thinking-control tokens as drafts.", "",
+             s.forced_draft_rounds);
+    emit_u64("chonkengine_forced_draft_tokens_total", "counter",
+             "Forced tokens emitted as drafts.", "", s.forced_draft_tokens);
+    out << "# HELP chonkengine_plain_rounds_total Sequence rounds without a verified draft, by cause.\n"
+           "# TYPE chonkengine_plain_rounds_total counter\n";
+    for (std::size_t i = 0; i < s.plain_rounds.size(); ++i) {
+        out << "chonkengine_plain_rounds_total{cause=\"" << kPlainCauseNames[i] << "\"} "
+            << s.plain_rounds[i] << '\n';
+    }
     emit_u64("chonkengine_snapshot_restores_total", "counter", "Total state snapshot restores.", "",
              s.snapshot_restores);
     emit_u64("chonkengine_used_kv_tokens", "gauge", "KV cache tokens in use.", "", s.used_kv_tokens);

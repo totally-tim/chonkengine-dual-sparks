@@ -23,6 +23,14 @@ add_executable(test_spec_policy test_spec_policy.cpp)
 chonkengine_internal_includes(test_spec_policy)
 add_test(NAME spec_policy COMMAND test_spec_policy)
 
+if(TARGET chonkengine_constrained_round)
+  add_executable(test_constrained_round test_constrained_round.cpp)
+  chonkengine_internal_includes(test_constrained_round)
+  target_link_libraries(test_constrained_round PRIVATE chonkengine_constrained_round)
+  add_test(NAME constrained_round COMMAND test_constrained_round)
+  set_tests_properties(constrained_round PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 if(NOT CHONKENGINE_CPU_ONLY)
   if(TARGET chonkengine_comm)
     add_executable(test_comm_cpu test_comm_cpu.cpp)
@@ -48,6 +56,13 @@ if(NOT CHONKENGINE_CPU_ONLY)
       chonkengine_core
       CUDA::cudart)
     add_test(NAME superkernels COMMAND test_superkernels)
+  endif()
+
+  if(TARGET chonkengine_kernels_linear)
+    add_executable(test_lowbit test_lowbit.cu)
+    chonkengine_internal_includes(test_lowbit)
+    target_link_libraries(test_lowbit PRIVATE chonkengine_kernels_linear chonkengine_core CUDA::cudart)
+    add_test(NAME lowbit COMMAND test_lowbit)
   endif()
 
   if(TARGET chonkengine_model)

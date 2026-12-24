@@ -153,6 +153,21 @@ void quantize_bf16_to_nvfp4_auto(const __nv_bfloat16* src, std::int32_t n, std::
                                  std::uint8_t* codes_out, std::uint8_t* scales_out,
                                  float* row_scales_out, cudaStream_t stream);
 
+// Block-32 symmetric INT6, 6.25 bits per weight: w = (code - 32) * scale * row_scale.
+struct Q6Weight {
+    const std::uint8_t* lo4    = nullptr;  // [n][k/2] low 4 bits of the code (low nibble = even col)
+    const std::uint8_t* hi2    = nullptr;  // [n][k/4] high 2 bits of the code
+    const std::uint8_t* scales = nullptr;  // [n][k/32] FP8 E4M3FN block-32 scales
+    const float* row_scales    = nullptr;  // [n] FP32 per-row global scale
+    std::int32_t n             = 0;
+    std::int32_t k             = 0;
+};
+
+void linear_q6(const __nv_bfloat16* x, std::int32_t tokens, const Q6Weight& weight,
+               const LinearEpilogueParams& epilogue, cudaStream_t stream);
+
+void quantize_bf16_to_q6(const __nv_bfloat16* src, const Q6Weight& dst, cudaStream_t stream);
+
 // Bit-exact (0-ULP, memcmp == 0) LBF12 packer for BF16 weights [n][k] (k % 32 == 0).
 // Cuts BF16 DRAM reads by 23.4% (16 -> 12.25 bits/wt) on >99.5% of blocks with exact raw fallback.
 void pack_bf16_to_lbf12(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
