@@ -37,15 +37,17 @@ struct DenseWeight {
     std::int32_t n = 0;
     std::int32_t k = 0;
 
-    // Optional low-bit copy, at most one of the two, read instead of the base for T <= lowbit_max_t.
+    // Optional low-bit copy, at most one of the three, read instead of the base for T <= lowbit_max_t.
     kernels::Nvfp4Weight nvfp4{};
     kernels::Q6Weight q6{};
+    kernels::Q6SplitWeight q6_split{};
     std::int32_t lowbit_max_t = 0;
     [[nodiscard]] bool is_mxfp8() const noexcept { return mxfp8.codes != nullptr; }
     [[nodiscard]] bool is_nvfp4() const noexcept { return nvfp4.codes != nullptr; }
     [[nodiscard]] bool is_q6() const noexcept { return q6.lo4 != nullptr; }
+    [[nodiscard]] bool is_q6_split() const noexcept { return q6_split.valid(); }
     [[nodiscard]] bool reads_lowbit(std::int32_t T) const noexcept {
-        return (is_nvfp4() || is_q6()) && T <= lowbit_max_t;
+        return (is_nvfp4() || is_q6() || is_q6_split()) && T <= lowbit_max_t;
     }
     [[nodiscard]] bool valid() const noexcept { return mxfp8.codes != nullptr || bf16.data != nullptr; }
 };
@@ -151,6 +153,7 @@ struct WeightSwitches {
     WeightFormat trunk_dense;       // CHONKENGINE_TRUNK_DENSE, dense FFN w1 and w2
     WeightFormat trunk_dsa;         // CHONKENGINE_TRUNK_DSA, qkv, wo and the indexer query
     WeightFormat trunk_head;        // CHONKENGINE_TRUNK_HEAD, fp8 or q6
+    std::int32_t screened_head;     // CHONKENGINE_SCREENED_HEAD, 1 = 2-stage hi3 screened Q6 lm_head
     std::int32_t trunk_lowbit_max_t;  // CHONKENGINE_TRUNK_LOWBIT_MAX_T, 1..32, widest step reading them
 
     static WeightSwitches from_env();
@@ -198,6 +201,10 @@ public:
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
     [[nodiscard]] const EmbeddingTable& embedding() const noexcept { return embedding_; }
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.loaded; }
+    [[nodiscard]] bool screened_head() const noexcept { return screened_head_; }
+    [[nodiscard]] const void* hot_l2_base() const noexcept { return dense_.p; }
+    [[nodiscard]] std::size_t hot_l2_bytes() const noexcept { return hot_l2_bytes_; }
+    [[nodiscard]] cudaStream_t load_stream() const noexcept { return load_stream_; }
     [[nodiscard]] int tp_size() const noexcept { return tp_size_; }
     [[nodiscard]] int tp_rank() const noexcept { return tp_rank_; }
 
@@ -224,6 +231,9 @@ private:
     EmbeddingTable embedding_;
     int tp_size_ = 1;
     int tp_rank_ = 0;
+    bool screened_head_       = false;
+    std::size_t hot_l2_bytes_ = 0;
+    cudaStream_t load_stream_ = nullptr;
     WeightsLoadStats stats_;
 };
 
