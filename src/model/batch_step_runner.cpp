@@ -835,6 +835,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
             const auto& cached = slot_mtp_drafts_[static_cast<std::size_t>(e.active_slot)];
             for (int32_t j = 0; j < n; ++j) p.drafts[static_cast<std::size_t>(j)] = cached[static_cast<std::size_t>(j)];
             p.draft_count = n;
+            p.forced_cnt  = std::clamp(e.forced_count, 0, n);
             p.use_mtp     = (n > 0);
         }
         // A verify round can license every draft plus a terminal.
@@ -898,12 +899,9 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
                 in_host_->drafts[base + j] =
                     (j < p.draft_count) ? p.drafts[static_cast<std::size_t>(j)] : 0;
 
-                const uint32_t* m = nullptr;
-                if (!e.local_logit_masks.empty() && static_cast<std::size_t>(j) < e.local_logit_masks.size()) {
-                    m = e.local_logit_masks[static_cast<std::size_t>(j)];
-                } else if (j == 0) {
-                    m = e.local_logit_mask;
-                }
+                const uint32_t* m = static_cast<std::size_t>(j) < e.local_logit_masks.size()
+                                        ? e.local_logit_masks[static_cast<std::size_t>(j)]
+                                        : nullptr;
                 if (m != nullptr) {
                     std::memcpy(static_cast<uint32_t*>(mask_stage_->data()) +
                                     static_cast<std::size_t>(mask_count) * mask_words_,
@@ -974,6 +972,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step(std::span<const BatchDecode
         r.licensed_count  = cnt;
         r.accepted        = out_host_->accepted[b];
         r.offered         = p.draft_count;
+        r.forced          = p.forced_cnt;
         r.anchor          = out_host_->anchor[b];
         r.used_mtp        = p.use_mtp;
         r.used_override   = p.use_override;

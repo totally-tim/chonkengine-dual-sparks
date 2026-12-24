@@ -26,7 +26,8 @@ struct DeviceBuffer {
         }                                                                             \
     } while (0)
 
-static void run_mc_check(int32_t gamma, int num_trials, cudaStream_t s) {
+// The first `forced` drafts are accepted whatever the model says. The rest must stay exact.
+static void run_mc_check(int32_t gamma, int num_trials, cudaStream_t s, int32_t forced = 0) {
     // 4-token vocabulary test with intentionally skewed M_b vs M_s where block verification
     // gains ~8-15% accepted tokens over token verification while remaining 100% distribution-exact.
     constexpr int V = 4;
@@ -104,12 +105,12 @@ static void run_mc_check(int32_t gamma, int num_trials, cudaStream_t s) {
                 h_in.active_slots[b]  = b;
                 h_in.pos0[b]          = 10 + r * 3;
                 h_in.forced_tokens[b] = -1;
-                h_in.forced_count[b]  = 0;
+                h_in.forced_count[b]  = forced;
                 h_in.draft_counts[b]  = gamma;
                 h_in.draft_kind[b]    = 1;
                 h_in.seq_steps[b]     = static_cast<uint32_t>(r * 37 + b + 1);
                 for (int j = 0; j < gamma; ++j) {
-                    h_in.drafts[b * T + j] = draw_ms(rng);
+                    h_in.drafts[b * T + j] = j < forced ? 1000 + j : draw_ms(rng);
                 }
             }
             CUDA_CHECK(cudaMemcpyAsync(d_in.p, &h_in, sizeof(h_in), cudaMemcpyHostToDevice, s));
@@ -125,21 +126,22 @@ static void run_mc_check(int32_t gamma, int num_trials, cudaStream_t s) {
             for (int b = 0; b < B; ++b) {
                 const int acc = h_out.accepted[b];
                 const int cnt = h_out.licensed_count[b];
-                CHECK(cnt == acc + 1 && acc >= 0 && acc <= gamma, "invalid accepted/licensed_count");
-                total_acc += acc;
+                CHECK(cnt == acc + 1 && acc >= forced && acc <= gamma, "invalid accepted/licensed_count");
+                total_acc += acc - forced;
                 int seq[8];
                 for (int j = 0; j < cnt; ++j) seq[j] = h_out.licensed[b * T + j];
                 for (int j = cnt; j <= gamma; ++j) seq[j] = draw_mb(rng);
-                for (int j = 0; j <= gamma; ++j) {
+                for (int j = 0; j < forced; ++j) CHECK(seq[j] == 1000 + j, "forced draft changed");
+                for (int j = forced; j <= gamma; ++j) {
                     CHECK(seq[j] >= 0 && seq[j] < V, "out of range token");
                     pos_cnt[j][seq[j]] += 1.0;
                 }
-                pair_cnt[seq[0]][seq[1]] += 1.0;
+                pair_cnt[seq[forced]][seq[forced + 1]] += 1.0;
             }
         }
         mean_acc[mode] = total_acc / N;
         double max_marg_err = 0.0;
-        for (int j = 0; j <= gamma; ++j) {
+        for (int j = forced; j <= gamma; ++j) {
             for (int v = 0; v < V; ++v) {
                 max_marg_err = std::max(max_marg_err, std::abs(pos_cnt[j][v] / N - Mb[v]));
             }
@@ -150,7 +152,7 @@ static void run_mc_check(int32_t gamma, int num_trials, cudaStream_t s) {
                 max_pair_err = std::max(max_pair_err, std::abs(pair_cnt[u][v] / N - Mb[u] * Mb[v]));
             }
         }
-        std::cout << "[gamma=" << gamma << " mode=" << (mode ? "block" : "token")
+        std::cout << "[gamma=" << gamma << " forced=" << forced << " mode=" << (mode ? "block" : "token")
                   << "] E[acc]=" << mean_acc[mode]
                   << " max_marg_err=" << max_marg_err
                   << " max_pair_err=" << max_pair_err << "\n";
@@ -167,6 +169,7 @@ int main() {
     CUDA_CHECK(cudaStreamCreate(&s));
     run_mc_check(3, 64000, s);
     run_mc_check(2, 64000, s);
+    run_mc_check(3, 64000, s, /*forced=*/1);
     CUDA_CHECK(cudaStreamDestroy(s));
     std::cout << "ALL BLOCK VERIFICATION GPU TESTS PASSED!\n";
     return 0;
