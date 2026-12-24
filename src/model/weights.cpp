@@ -532,9 +532,9 @@ WeightSwitches WeightSwitches::from_env() {
         return (v && *v) ? static_cast<std::int32_t>(std::atoi(v)) : fallback;
     };
     const auto on = [&](const char* name) { return static_cast<std::int32_t>(value(name, 1) != 0); };
-    const auto format = [](const char* name, bool allow_nvfp4 = true) {
+    const auto format = [](const char* name, const char* fallback, bool allow_nvfp4 = true) {
         const char* v = std::getenv(name);
-        const std::string s = (v && *v) ? v : "fp8";
+        const std::string s = (v && *v) ? v : fallback;
         if (s == "fp8") return WeightFormat::Fp8;
         if (s == "q6") return WeightFormat::Q6;
         if (s == "nvfp4" && allow_nvfp4) return WeightFormat::Nvfp4;
@@ -552,12 +552,14 @@ WeightSwitches WeightSwitches::from_env() {
             .sparse_w2        = on("CHONKENGINE_SPARSE_W2"),
             .w1_scale_s2      = on("CHONKENGINE_W1_SCALE_S2"),
             .w2_scale_s2      = on("CHONKENGINE_W2_SCALE_S2"),
-            .trunk_gdp_qkv    = format("CHONKENGINE_TRUNK_GDP_QKV"),
-            .trunk_gdp_wo     = format("CHONKENGINE_TRUNK_GDP_WO"),
-            .trunk_shared     = format("CHONKENGINE_TRUNK_SHARED"),
-            .trunk_dense      = format("CHONKENGINE_TRUNK_DENSE"),
-            .trunk_dsa        = format("CHONKENGINE_TRUNK_DSA"),
-            .trunk_head       = format("CHONKENGINE_TRUNK_HEAD", false),
+            // The checkpoint ships GDP and the head in BF16, where Q6 is closer than MXFP8. It ships
+            // the other groups in MXFP8, so a copy in any other format only adds error.
+            .trunk_gdp_qkv    = format("CHONKENGINE_TRUNK_GDP_QKV", "q6"),
+            .trunk_gdp_wo     = format("CHONKENGINE_TRUNK_GDP_WO", "fp8"),
+            .trunk_shared     = format("CHONKENGINE_TRUNK_SHARED", "fp8"),
+            .trunk_dense      = format("CHONKENGINE_TRUNK_DENSE", "fp8"),
+            .trunk_dsa        = format("CHONKENGINE_TRUNK_DSA", "fp8"),
+            .trunk_head       = format("CHONKENGINE_TRUNK_HEAD", "q6", false),
             .trunk_lowbit_max_t = max_t};
 }
 
@@ -593,18 +595,6 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     const auto nvfp4_if         = [](bool on) { return on ? WeightFormat::Nvfp4 : WeightFormat::Fp8; };
     const WeightFormat draft_format = nvfp4_if(use_mxfp8_head && sw.nvfp4_draft_head);
     const WeightFormat mtp_format   = nvfp4_if(use_mxfp8_scaled && sw.nvfp4_mtp_layer);
-    const auto needs_base = [](bool mxfp8, WeightFormat f, const char* what) {
-        if (!mxfp8 && f != WeightFormat::Fp8) {
-            throw std::invalid_argument(std::string("ModelWeights: ") + what +
-                                        " needs the MXFP8 base weight, which is off");
-        }
-    };
-    needs_base(use_mxfp8_gdp, sw.trunk_gdp_qkv, "CHONKENGINE_TRUNK_GDP_QKV");
-    needs_base(use_mxfp8_gdp, sw.trunk_gdp_wo, "CHONKENGINE_TRUNK_GDP_WO");
-    needs_base(use_mxfp8_scaled, sw.trunk_shared, "CHONKENGINE_TRUNK_SHARED");
-    needs_base(use_mxfp8_scaled, sw.trunk_dense, "CHONKENGINE_TRUNK_DENSE");
-    needs_base(use_mxfp8_scaled, sw.trunk_dsa, "CHONKENGINE_TRUNK_DSA");
-    needs_base(use_mxfp8_head, sw.trunk_head, "CHONKENGINE_TRUNK_HEAD");
     const bool use_lbf12        = sw.lbf12;
     const bool use_sparse_w2    = sw.sparse_w2;
     const bool use_w1_scale_s2  = sw.w1_scale_s2;

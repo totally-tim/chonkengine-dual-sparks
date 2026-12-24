@@ -143,8 +143,8 @@ struct WeightSwitches {
     std::int32_t w1_scale_s2;       // CHONKENGINE_W1_SCALE_S2
     std::int32_t w2_scale_s2;       // CHONKENGINE_W2_SCALE_S2
 
-    // Trunk weights read by decode: fp8 (default), q6 or nvfp4. Each adds a copy beside the MXFP8
-    // weight, which prefill still needs.
+    // Trunk weights read by decode: fp8, q6 or nvfp4. q6 and nvfp4 add a copy beside the MXFP8
+    // weight, which prefill still needs, and are ignored for a group that is loaded in BF16.
     WeightFormat trunk_gdp_qkv;     // CHONKENGINE_TRUNK_GDP_QKV
     WeightFormat trunk_gdp_wo;      // CHONKENGINE_TRUNK_GDP_WO
     WeightFormat trunk_shared;      // CHONKENGINE_TRUNK_SHARED, shared experts w1 and w2
