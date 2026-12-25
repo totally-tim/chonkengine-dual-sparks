@@ -126,6 +126,13 @@ public:
     // Per-slot last committed trunk hidden state [max_running][3072] (used to bridge chunked prefill
     // into MTP KV warmup and initial 3-token MTP drafting).
     [[nodiscard]] __nv_bfloat16* slot_last_hidden(int32_t active_slot) const;
+    // Reserves the last `max_running` physical KV pages for per-slot private boundary-page CoW
+    // during post-restore MTP warmup (`warmup_mtp_for_chunk`), preventing concurrent branching
+    // sessions from mutating shared RadixTree KV pages at `start_pos - 1`. Returns the usable
+    // KV page count for KvBlockAllocator (both TP ranks call this identically at startup).
+    [[nodiscard]] int32_t reserve_mtp_bridge_pages() noexcept;
+    void upload_block_table(int32_t active_slot, std::span<const int32_t> pages,
+                            int32_t start_logical_page);
     void save_checkpoint(int32_t active_slot, int32_t ckpt_slot);
     void restore_checkpoint(int32_t ckpt_slot, int32_t active_slot);
     void clear_active_slot(int32_t active_slot);
@@ -158,10 +165,11 @@ public:
     [[nodiscard]] std::string summary() const;
 
 private:
+    void cow_boundary_page_for_mtp(int32_t active_slot, int32_t bridge_logical_page);
     void warmup_mtp_for_chunk(int32_t active_slot, const int32_t* d_tokens,
                               const int32_t* d_positions, const __nv_bfloat16* d_hidden,
                               int32_t start_pos, int32_t T, const int32_t* d_block_table,
-                              bool had_prev_hidden);
+                              bool had_prev_hidden, int32_t pos_stage_off = 0);
 
     RuntimeOptions options_;
     ModelConfig config_;
@@ -179,6 +187,8 @@ private:
     DeviceBuffer slot_last_hidden_;    // [max_running][3072] BF16
     DeviceBuffer mtp_prev_hidden_buf_; // [prefill_chunk][3072] BF16 (chunk bridge)
     DeviceBuffer mtp_pos_buf_;         // [prefill_chunk] I32
+    std::unique_ptr<PinnedHostBuffer> mtp_pos_stage_;
+    std::unique_ptr<PinnedHostBuffer> cow_patch_stage_;
     DeviceBuffer prefill_sample_dev_;
     DeviceBuffer prefill_mask_dev_;
     std::unique_ptr<PinnedHostBuffer> prefill_mask_stage_;
@@ -186,6 +196,9 @@ private:
     std::unique_ptr<Forward> forward_;
     std::vector<uint8_t> slot_has_last_hidden_;
     std::vector<uint8_t> ckpt_has_last_hidden_;
+    int32_t cow_page_base_ = -1;
+    std::vector<uint8_t> slot_needs_mtp_cow_;
+    std::vector<std::vector<int32_t>> slot_bt_shadow_;
     uint32_t seq_ = 0;
 };
 

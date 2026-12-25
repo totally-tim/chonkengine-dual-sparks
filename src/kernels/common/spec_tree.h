@@ -38,12 +38,58 @@ enum class SpecTreeMode : std::uint8_t {
 
 inline constexpr float kSpecTreeAutoMaxTemp = 0.35f;
 
+// 0-KL q_0 distribution-stat thresholds for dynamic B=1 speculative tree topology selection
+// and confidence-gated MTP early exit. All decisions depend strictly on fixed proposal
+// distribution statistics (top1_prob, top2_prob, top1_id, top2_id), NEVER on sampled draws.
+struct SpecTreeGateConfig {
+    float tree4_min_top2_prob   = 0.16f;
+    float tree4_max_top1_prob   = 0.72f;
+    float tree56_min_top2_prob  = 0.22f;
+    float tree56_max_top1_prob  = 0.78f;
+    float tree7_min_top2_prob   = 0.26f;
+    float early_exit_min_reach  = 0.22f;
+};
+
+// Selects lossless B=1 tree size M from Pass-0 distribution statistics `q_0`:
+//   0 : keep linear drafting (Lin-1..Lin-5)
+//   4 : Tree-4 (2+1) [root, a1->a2, b1] — hits T<=4 screened head & saves Pass 2!
+//   5 : Tree-5 (2+2) [root, a1->a2, b1->b2]
+//   6 : Tree-6 (3+2) [root, a1->a2->a3, b1->b2]
+//   7 : Tree-7 (3+3) [root, a1->a2->a3, b1->b2->b3]
+QW_HD inline std::int32_t spec_tree_select_width_from_q0(
+    SpecTreeMode mode, float top1_prob, float top2_prob, std::int32_t max_depth,
+    std::int32_t max_nodes_allowed, bool ids_valid, bool screened_t5_plus,
+    const SpecTreeGateConfig& cfg = SpecTreeGateConfig{}) noexcept {
+    if (mode == SpecTreeMode::Off || !ids_valid || max_depth < 2 || max_nodes_allowed < 4) {
+        return 0;
+    }
+    const bool all_mode = (mode == SpecTreeMode::All);
+    const float t7_p2   = all_mode ? 0.20f : cfg.tree7_min_top2_prob;
+    const float t56_p2  = all_mode ? 0.14f : cfg.tree56_min_top2_prob;
+    const float t56_p1  = all_mode ? 0.90f : cfg.tree56_max_top1_prob;
+    const float t4_p2   = all_mode ? 0.08f : cfg.tree4_min_top2_prob;
+    const float t4_p1   = all_mode ? 0.92f : cfg.tree4_max_top1_prob;
+
+    if (screened_t5_plus && top2_prob >= t7_p2 && top1_prob <= t56_p1 && max_depth >= 3 &&
+        max_nodes_allowed >= 7) {
+        return 7;
+    }
+    if (screened_t5_plus && top2_prob >= t56_p2 && top1_prob <= t56_p1) {
+        if (max_depth >= 3 && max_nodes_allowed >= 6) return 6;
+        if (max_nodes_allowed >= 5) return 5;
+    }
+    if (top2_prob >= t4_p2 && top1_prob <= t4_p1 && max_nodes_allowed >= 4) {
+        return 4;
+    }
+    return 0;
+}
+
 QW_HD inline bool spec_tree_should_dispatch(SpecTreeMode mode, float temperature,
                                             bool lookup_confident,
                                             std::int32_t lookup_count) noexcept {
     if (mode == SpecTreeMode::Off) return false;
     if (mode == SpecTreeMode::All) return true;
-    return (temperature <= kSpecTreeAutoMaxTemp) || (lookup_confident && lookup_count >= 4);
+    return (temperature <= kSpecTreeAutoMaxTemp) || (lookup_confident && lookup_count >= 3);
 }
 
 // Per-sequence speculative tree descriptor.
@@ -325,7 +371,9 @@ QW_HD inline SpecTreeDesc spec_tree_truncate(const SpecTreeDesc& src, std::int32
     return dst;
 }
 
-// Builds a purely linear chain tree [anchor, d_0, d_1, ..., d_{k-1}] (point-mass or DFlash2).
+// Builds a purely linear chain tree [anchor, d_0, d_1, ..., d_{k-1}] (point-mass or stochastic).
+// Sets dist_slot[i] = i for non-leaf nodes when !point_mass so grafted lookup chains preserve
+// exact SpecInfer verification against slot_tree_dists[0..k-1].
 QW_HD inline SpecTreeDesc spec_tree_make_linear(std::int32_t anchor, const std::int32_t* drafts,
                                                 std::int32_t draft_count, bool point_mass) {
     SpecTreeDesc t;
@@ -334,12 +382,13 @@ QW_HD inline SpecTreeDesc spec_tree_make_linear(std::int32_t anchor, const std::
     if (k < 0) k = 0;
     if (k > kSpecTreeMaxDepth - 1) k = kSpecTreeMaxDepth - 1;
     for (int i = 0; i < k; ++i) {
-        const int u             = i + 1;
-        t.tokens[u]             = drafts[i];
-        t.parent[u]             = i;
-        t.num_children[i]       = 1;
-        t.children[i][0]        = u;
+        const int u                 = i + 1;
+        t.tokens[u]                 = drafts[i];
+        t.parent[u]                 = i;
+        t.num_children[i]           = 1;
+        t.children[i][0]            = u;
         t.child_is_point_mass[i][0] = point_mass ? 1u : 0u;
+        if (!point_mass) t.dist_slot[i] = static_cast<std::int8_t>(i);
     }
     t.num_nodes = 1 + k;
     spec_tree_finalize(t);
@@ -348,8 +397,8 @@ QW_HD inline SpecTreeDesc spec_tree_make_linear(std::int32_t anchor, const std::
 
 // Builds a finalized depth-1 top-2 speculative tree:
 //   [0: root, 1..len_a: branch_a[0..len_a-1], len_a+1..len_a+len_b: branch_b[0..len_b-1]]
-// Supports primary shapes M=5 (2+2), M=6 (3+2), and M=7 (3+3) with dist_slot[u] = u for every
-// non-leaf node when !point_mass (and -1 for leaves or point-mass proposals).
+// Supports primary shapes M=4 (2+1), M=5 (2+2), M=6 (3+2), and M=7 (3+3) with dist_slot[u] = u
+// for every non-leaf node when !point_mass (and -1 for leaves or point-mass proposals).
 QW_HD inline SpecTreeDesc spec_tree_make_depth1_top2(std::int32_t root_token,
                                                      const std::int32_t* branch_a,
                                                      std::int32_t len_a,
@@ -429,7 +478,8 @@ QW_HD inline SpecTreeDesc spec_tree_make_mtp_dual_branch(std::int32_t d0,
 // point-mass edges (evicting lowest-priority leaves not on the matched path if at max_nodes).
 inline void spec_tree_graft_lookup(SpecTreeDesc& tree, const std::int32_t* lookup_toks,
                                    std::int32_t lookup_len,
-                                   std::int32_t max_nodes = kSpecTreeMaxNodes) {
+                                   std::int32_t max_nodes = kSpecTreeMaxNodes,
+                                   bool protect_primary_child0 = true) {
     if (lookup_toks == nullptr || lookup_len <= 0) return;
     if (max_nodes < 1) max_nodes = 1;
     if (max_nodes > kSpecTreeMaxNodes) max_nodes = kSpecTreeMaxNodes;
@@ -458,13 +508,17 @@ inline void spec_tree_graft_lookup(SpecTreeDesc& tree, const std::int32_t* looku
     if (matched >= k) return;  // entire lookup chain already in tree.
     if (tree.num_children[cur] >= kSpecTreeMaxChildren) return;
 
-    // Protect cur and all its ancestors (plus node 0's primary child-0 if cur == 0).
+    // Protect cur and all its ancestors (plus node 0's primary child-0 if cur == 0 and requested).
     bool protected_node[kSpecTreeMaxNodes] = {};
     {
         int x = cur;
         while (x >= 0) {
             protected_node[x] = true;
             x = tree.parent[x];
+        }
+        if (protect_primary_child0 && cur == 0 && tree.num_children[0] > 0) {
+            const int ch0 = tree.children[0][0];
+            if (ch0 > 0 && ch0 < tree.num_nodes) protected_node[ch0] = true;
         }
     }
 

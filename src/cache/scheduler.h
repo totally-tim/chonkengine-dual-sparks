@@ -17,10 +17,18 @@
 
 namespace chonkengine::cache {
 
+enum class RequestPriority : std::uint8_t {
+    Interactive = 0,
+    Normal = 1,
+    Batch = 2,
+};
+
 struct SchedulerConfig {
     int max_running = 32;
     int max_pending = 128;
     int prefill_chunk_size = 1024;
+    // Optional wider chunk cap when decoding_ is completely empty (0 = use prefill_chunk_size).
+    int cold_prefill_chunk_size = 0;
     // Adaptive chunk cap for multi-chunk long prefills while decoding_ is active (0 = disabled).
     int mixed_prefill_chunk_size = 0;
     // Optional tighter mixed chunk cap when decoding_.size() >= high_load_decode_threshold (0 = use mixed_prefill_chunk_size).
@@ -163,6 +171,7 @@ struct RequestSpec {
     std::int32_t rope_delta = 0;
     bool has_vision = false;
     bool enable_lookup = false;  // Can verify proposals without a draft model or its checkpoint.
+    RequestPriority priority = RequestPriority::Normal;
 };
 
 struct PrefillChunkResult {
@@ -294,6 +303,8 @@ private:
         std::vector<TokenId> generated_tokens;
         bool resumed_from_preemption = false;
         std::uint32_t initial_matched_tokens = 0;
+        RequestPriority priority = RequestPriority::Normal;
+        std::uint32_t hol_skip_count = 0;
     };
 
     enum class PrefillClass { Regular, Short, Warm };
@@ -313,6 +324,7 @@ private:
         bool enable_lookup = false;
         std::int32_t rope_delta = 0;
         bool has_vision = false;
+        RequestPriority priority = RequestPriority::Normal;
         int max_spec_width_override = 0;
 
         // Full token stream: prompt_tokens + generated_tokens.
@@ -379,7 +391,8 @@ private:
     bool commit_segment_to_radix(RunningRequest& req, std::uint32_t end_pos,
                                  std::int32_t ckpt_slot, bool attach_dflash_tip,
                                  std::int32_t* out_tip_slot);
-    std::uint32_t shared_prefill_end(const RunningRequest& owner, std::uint32_t end) const;
+    std::uint32_t shared_prefill_end(const RunningRequest& owner, std::uint32_t end,
+                                     bool& out_shared_boundary) const;
     void share_prefill_checkpoint(const RunningRequest& owner, RadixNodeId base);
     void commit_single_prefill_result(const PrefillChunkResult& result);
     void release_running_request(std::uint64_t request_id, FinishReason reason);

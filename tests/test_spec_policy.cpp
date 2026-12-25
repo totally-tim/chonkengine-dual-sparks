@@ -1,6 +1,7 @@
 // Host checks for the dynamic MTP draft depth policy, live EMA SpecPolicy cost model,
-// and batch-aware PromptLookup EV gate.
+// batch-aware PromptLookup EV gate, and lossless SpecTree / Tree-4 (2+1) / SAM grafting helpers.
 #include "engine/spec_policy.h"
+#include "kernels/common/spec_tree.h"
 
 #include <algorithm>
 #include <array>
@@ -212,6 +213,158 @@ int main() {
         CHECK(policy.choose_lookup_for_batch(1, 4096, 7, 0.80, 2, 0.60, 2, -1, 6, false).tokens >= 4);
         CHECK(policy.choose_lookup_for_batch(1, 4096, 7, 0.83, 2, 0.60, 2, -1, 7, true).tokens == 0);
         CHECK(policy.choose_lookup_for_batch(1, 4096, 7, 0.86, 2, 0.60, 2, -1, 8, true).tokens >= 5);
+    }
+
+    // 5. SpecPolicy v2: 10 fine batch buckets, d=0 at B>=8, cache_only EMA isolation,
+    //    screened_head T=4->5 cliff, per-position acceptance decay, hysteresis, and slope probes.
+    {
+        static_assert(SpecPolicy::kBatchBuckets == 10);
+        CHECK(SpecPolicy::batch_bucket_size(SpecPolicy::batch_bucket_index(3)) == 3);
+        CHECK(SpecPolicy::batch_bucket_size(SpecPolicy::batch_bucket_index(6)) == 6);
+        CHECK(SpecPolicy::batch_bucket_size(SpecPolicy::batch_bucket_index(12)) == 12);
+        CHECK(SpecPolicy::batch_bucket_size(SpecPolicy::batch_bucket_index(24)) == 24);
+
+        SpecPolicy policy;
+        // At B = 8, low prose acceptance picks d = 0 (M=8, avoiding M=16 MoE/Q6 cliff!),
+        // whereas high repetitive acceptance picks d >= 1.
+        CHECK(policy.choose_depth(8, 4096, 0.35, 5) == 0);
+        CHECK(policy.choose_depth(8, 4096, 0.78, 5) >= 1);
+        CHECK(policy.choose_depth(16, 4096, 0.25, 5) == 0);
+        // Explicit allow_zero on B=1 chooses d=0 only at near-zero acceptance.
+        CHECK(policy.choose_depth(1, 4096, 0.05, 5, /*allow_zero=*/true) == 0);
+        CHECK(policy.choose_depth(1, 4096, 0.40, 5, /*allow_zero=*/true) >= 1);
+
+        // Observing drafted_depth == 0 updates cache_only_draft_ms WITHOUT polluting draft_ms!
+        const double draft_before = policy.cost(8, 4096).draft_ms;
+        for (int i = 0; i < 20; ++i) {
+            policy.observe_timing(8, 4096, 18.5, 0.16, /*drafted_depth=*/0, /*verified_drafts=*/0);
+        }
+        CHECK(std::abs(policy.cost(8, 4096).draft_ms - draft_before) < 1e-9);
+        CHECK(std::abs(policy.cost(8, 4096).cache_only_draft_ms - 0.16) < 0.03);
+
+        // Legacy T=4->5 screened-head cliff penalizes M > 4 when screened_head_max_t == 4.
+        SpecPolicy legacy_screen;
+        legacy_screen.set_screened_head_max_t(4);
+        CHECK(std::abs(legacy_screen.cost(1, 4096).cliff_ms(3) - 0.0) < 1e-9);
+        CHECK(std::abs(legacy_screen.cost(1, 4096).cliff_ms(4) - kDefaultScreenedCliffMs) < 1e-9);
+        // Right at the 3->4 boundary, the +0.61ms cliff keeps depth at 3 instead of jumping to 4.
+        CHECK(policy.choose_depth(1, 4096, 0.74, 5) == 4);
+        CHECK(legacy_screen.choose_depth(1, 4096, 0.74, 5) == 3);
+
+        // Per-position acceptance decay: stream where pos 0 hits ~75% but pos 1/2 always miss
+        // (simulating steep prose decay) -> a[0] > a[1] and expected_tokens_for(3) stays below
+        // naive geometric p^k overestimate!
+        DraftDepthPolicy steep(3);
+        for (int i = 0; i < 32; ++i) {
+            steep.observe((i % 4 == 0) ? 0 : 1, 3);  // pos 0: 24/32=0.75, pos 1: 0/24=0.0
+        }
+        CHECK(steep.acceptance_at(0) > 0.65);
+        CHECK(steep.acceptance_at(1) < 0.20);
+        CHECK(steep.optimal_depth(StepCostModel{}, 5) == 1);
+
+        // Per-position tracker catches hard depth-2 cliff (pos 0 & 1 = 100%, pos 2 = 0%):
+        // pooled p = 40/60 = 0.67 would falsely stay at d=3, while per-position drops to d=2!
+        DraftDepthPolicy hard_cliff(3);
+        for (int i = 0; i < 20; ++i) hard_cliff.observe(2, 3);
+        CHECK(hard_cliff.acceptance_at(0) > 0.90);
+        CHECK(hard_cliff.acceptance_at(1) > 0.90);
+        CHECK(hard_cliff.acceptance_at(2) < 0.15);
+        CHECK(policy.choose_depth(1, 4096, hard_cliff, 5) == 2);
+
+        // Hysteresis holds current depth inside the 1% boundary band around the 2<->3 break-even
+        // (p ~ 0.614), while switching immediately on a large batch jump (B=1 -> B=8).
+        DraftDepthPolicy hold_2(2);
+        DraftDepthPolicy hold_3(3);
+        // Balanced 8-round pattern {0, 3, 0, 1, 3, 0, 1, 2} (pos0=20/32=0.625, pos1=12/20=0.60,
+        // pos2=8/12=0.667) never spikes past the 1% hysteresis band around the 2<->3 break-even:
+        // hold_2 stays at 2 AND hold_3 stays at 3 (zero boundary thrashing)!
+        constexpr std::array<int, 8> kBoundaryPattern{0, 3, 0, 1, 3, 0, 1, 2};
+        for (int i = 0; i < 32; ++i) {
+            const int acc = kBoundaryPattern[static_cast<std::size_t>(i % 8)];
+            hold_2.observe(std::min(acc, 2), 2);
+            hold_3.observe(acc, 3);
+        }
+        CHECK(policy.choose_depth(1, 4096, hold_2, 5) == 2);
+        CHECK(policy.choose_depth(1, 4096, hold_3, 5) == 3);
+        DraftDepthPolicy weak_prose(2);
+        for (int i = 0; i < 32; ++i) weak_prose.observe((i % 3 == 0) ? 1 : 0, 2);  // ~0.33
+        CHECK(policy.choose_depth(8, 4096, weak_prose, 5) == 0);
+
+        // Periodic width probe fires after 64 flat rounds so verify_slope_ms stays identifiable.
+        SpecPolicy prober;
+        for (int i = 0; i < 65; ++i) {
+            prober.observe_timing(1, 4096, 14.65, 1.65, 3, 3);
+        }
+        const int probed = prober.maybe_probe_depth(1, 4096, 3, 5);
+        CHECK(probed == 2 || probed == 4);
+        // Immediately after probing, counter resets so next round stays on chosen depth.
+        CHECK(prober.maybe_probe_depth(1, 4096, 3, 5) == 3);
+    }
+
+    // 6. SpecTree: Tree-4 (2+1), 0-KL q_0 topology selector, linear dist_slot, and SAM grafting.
+    {
+        using namespace chonkengine::kernels;
+
+        // Tree-4 (2+1): [0:root, 1:a1, 2:a2, 3:b1], M=4, dist_slot=[0, 1, -1, -1].
+        const std::int32_t br_a[2] = {101, 102};
+        const std::int32_t br_b[1] = {201};
+        const SpecTreeDesc t4 =
+            spec_tree_make_depth1_top2(42, br_a, 2, br_b, 1, /*point_mass=*/false);
+        CHECK(t4.num_nodes == 4);
+        CHECK(t4.max_depth == 2);
+        CHECK(t4.linear_depth == 2);
+        CHECK(t4.num_children[0] == 2 && t4.children[0][0] == 1 && t4.children[0][1] == 3);
+        CHECK(t4.num_children[1] == 1 && t4.children[1][0] == 2);
+        CHECK(t4.dist_slot[0] == 0 && t4.dist_slot[1] == 1 && t4.dist_slot[2] == -1 &&
+              t4.dist_slot[3] == -1);
+        CHECK(t4.child_is_point_mass[0][0] == 0 && t4.child_is_point_mass[0][1] == 0);
+
+        // 0-KL q_0 topology selector:
+        CHECK(spec_tree_select_width_from_q0(SpecTreeMode::Off, 0.48f, 0.30f, 3, 7, true, true) == 0);
+        // High-confidence token stays linear!
+        CHECK(spec_tree_select_width_from_q0(SpecTreeMode::Auto, 0.85f, 0.08f, 3, 7, true, true) == 0);
+        // Split-2 without T>=5 screened head selects Tree-4 (2+1) (M=4)!
+        CHECK(spec_tree_select_width_from_q0(SpecTreeMode::Auto, 0.48f, 0.24f, 3, 7, true, false) == 4);
+        // Flat prose (p1=0.35, p2=0.18) selects Tree-4 (2+1) even with T>=5 screened head!
+        CHECK(spec_tree_select_width_from_q0(SpecTreeMode::Auto, 0.35f, 0.18f, 3, 7, true, true) == 4);
+        // Strong split-2 with T>=5 screened head selects Tree-6 or Tree-7!
+        CHECK(spec_tree_select_width_from_q0(SpecTreeMode::Auto, 0.48f, 0.23f, 3, 7, true, true) == 6);
+        CHECK(spec_tree_select_width_from_q0(SpecTreeMode::Auto, 0.46f, 0.28f, 3, 7, true, true) == 7);
+        // Respects max_nodes_allowed == 4 clamp!
+        CHECK(spec_tree_select_width_from_q0(SpecTreeMode::Auto, 0.46f, 0.28f, 3, 4, true, true) == 4);
+
+        // spec_tree_make_linear preserves dist_slot[i] = i for stochastic trees!
+        const std::int32_t lin_drafts[3] = {10, 20, 30};
+        SpecTreeDesc lin = spec_tree_make_linear(5, lin_drafts, 3, /*point_mass=*/false);
+        CHECK(lin.num_nodes == 4);
+        CHECK(lin.dist_slot[0] == 0 && lin.dist_slot[1] == 1 && lin.dist_slot[2] == 2 &&
+              lin.dist_slot[3] == -1);
+
+        // Hybrid SAM+MTP graft onto linear MTP chain at max_nodes=4:
+        // Evicts lowest-priority leaf (30), keeps primary a1 (10) protected, grafts SAM [99]!
+        const std::int32_t sam_diff[2] = {99, 100};
+        SpecTreeDesc grafted_m4        = lin;
+        spec_tree_graft_lookup(grafted_m4, sam_diff, 2, /*max_nodes=*/4,
+                               /*protect_primary_child0=*/true);
+        CHECK(grafted_m4.num_nodes == 4);
+        CHECK(grafted_m4.num_children[0] == 2);
+        CHECK(grafted_m4.tokens[grafted_m4.children[0][0]] == 10);   // primary MTP a1 preserved!
+        CHECK(grafted_m4.child_is_point_mass[0][0] == 0);
+        CHECK(grafted_m4.tokens[grafted_m4.children[0][1]] == 99);   // SAM branch grafted!
+        CHECK(grafted_m4.child_is_point_mass[0][1] == 1);
+        CHECK(grafted_m4.dist_slot[0] == 0);
+        CHECK(grafted_m4.dist_slot[grafted_m4.children[0][1]] == -1);
+
+        // Hybrid SAM+MTP graft when SAM agrees on prefix token 10 -> extends under node 1 (10)!
+        const std::int32_t sam_agree[3] = {10, 88, 89};
+        SpecTreeDesc grafted_agree      = lin;
+        spec_tree_graft_lookup(grafted_agree, sam_agree, 3, /*max_nodes=*/6, true);
+        CHECK(grafted_agree.num_nodes == 6);
+        CHECK(grafted_agree.num_children[0] == 1);  // shared a1=10!
+        const int a1_node = grafted_agree.children[0][0];
+        CHECK(grafted_agree.num_children[a1_node] == 2);  // branches to MTP 20 and SAM 88->89!
+        CHECK(grafted_agree.child_is_point_mass[a1_node][0] == 0);
+        CHECK(grafted_agree.child_is_point_mass[a1_node][1] == 1);
     }
 
     double first = 1.0;

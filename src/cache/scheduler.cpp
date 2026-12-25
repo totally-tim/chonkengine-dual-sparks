@@ -15,6 +15,8 @@ namespace {
 constexpr std::uint32_t kStepPlanMagic = 0x51575350u;  // "QWSP"
 constexpr std::uint32_t kStepPlanVersion = 5u;
 constexpr std::uint32_t kPackedShortPrefillMaxTokens = 512u;
+constexpr std::uint32_t kMinBranchCheckpointTokens = 256u;
+constexpr std::uint32_t kMaxWaitingHolSkips = 8u;
 constexpr std::size_t kPackedShortPrefillMaxReqs = 32u;
 
 enum class BatchSpecMode : std::uint8_t {
@@ -613,6 +615,7 @@ std::uint64_t Scheduler::submit_request(RequestSpec spec) {
     pending.enable_lookup = spec.enable_lookup;
     pending.rope_delta = spec.rope_delta;
     pending.has_vision = spec.has_vision || !pending.page_vision_hashes.empty();
+    pending.priority = spec.priority;
 
     waiting_.push_back(std::move(pending));
     ++metrics_.submitted_requests;
@@ -720,118 +723,187 @@ void Scheduler::admit_waiting() {
         if (active_pool_.free_slots() == 0) {
             break;
         }
-        PendingRequest& pending = waiting_.front();
 
-        MatchResult match;
-        if (pending.allow_prefix_reuse) {
-            // Reserve the last prompt token so at least 1 token is always prefilled for logits.
-            // Delay recording metrics until admission actually succeeds.
-            match = radix_.match_prefix(pending.prompt_tokens, pending.page_vision_hashes,
-                                        /*reserve_last_token=*/true, /*record_metrics=*/false);
-        }
-
-        const std::uint32_t prompt_len = static_cast<std::uint32_t>(pending.prompt_tokens.size());
-        const std::uint32_t remaining = prompt_len - match.matched_tokens;
-        const bool is_short =
-            config_.short_prefill_threshold > 0 &&
-            remaining <= static_cast<std::uint32_t>(config_.short_prefill_threshold);
-        const std::uint32_t admit_chunk_cap = effective_long_prefill_chunk_size();
-        const std::uint32_t first_chunk = std::min<std::uint32_t>(remaining, admit_chunk_cap);
-        const std::size_t matched_pages =
-            match.matched_tokens / static_cast<std::size_t>(kPageSize);
-        const std::size_t target_pages =
-            (static_cast<std::size_t>(match.matched_tokens) + first_chunk +
-             static_cast<std::size_t>(kPageSize) - 1u) /
-            static_cast<std::size_t>(kPageSize);
-        const std::size_t first_chunk_pages =
-            (target_pages > matched_pages) ? (target_pages - matched_pages) : 0u;
-        const std::size_t headroom =
-            running_.empty()
-                ? 0u
-                : static_cast<std::size_t>(config_.reserve_pages_per_running);
-        const std::size_t required_free = first_chunk_pages + headroom;
-
-        if (kv_alloc_.free_pages() < required_free) {
-            radix_.evict_kv_pages(required_free);
-        }
-        if (kv_alloc_.free_pages() < required_free) {
-            if (match.locked_node_id != kInvalidNodeId) {
-                radix_.unlock_path(match.locked_node_id);
+        // Order waiting indices by priority (Interactive < Normal < Batch), keeping preempted
+        // resumes ahead of fresh requests within the same priority and preserving FIFO order.
+        std::vector<std::size_t> order(waiting_.size());
+        for (std::size_t i = 0; i < waiting_.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            const auto& pa = waiting_[a];
+            const auto& pb = waiting_[b];
+            if (pa.priority != pb.priority) {
+                return static_cast<std::uint8_t>(pa.priority) <
+                       static_cast<std::uint8_t>(pb.priority);
             }
-            if (running_.empty()) {
-                // Eviction exhausted the available pages and no running owner can release more.
-                release_waiting_request(waiting_.begin(), FinishReason::ContextCapacity);
-                ++metrics_.context_capacity_aborts;
+            if (pa.resumed_from_preemption != pb.resumed_from_preemption) {
+                return pa.resumed_from_preemption;
+            }
+            return false;
+        });
+
+        const std::size_t head_idx = order.front();
+        const bool allow_bypass =
+            !running_.empty() && waiting_[head_idx].hol_skip_count < kMaxWaitingHolSkips;
+
+        bool admitted = false;
+        bool aborted_head = false;
+        for (std::size_t pos = 0; pos < order.size(); ++pos) {
+            if (pos > 0 && !allow_bypass) break;
+            const std::size_t idx = order[pos];
+            PendingRequest& pending = waiting_[idx];
+
+            MatchResult match;
+            if (pending.allow_prefix_reuse) {
+                // Reserve the last prompt token so at least 1 token is always prefilled for logits.
+                // Delay recording metrics until admission actually succeeds.
+                match = radix_.match_prefix(pending.prompt_tokens, pending.page_vision_hashes,
+                                            /*reserve_last_token=*/true, /*record_metrics=*/false);
+            }
+
+            const std::uint32_t prompt_len =
+                static_cast<std::uint32_t>(pending.prompt_tokens.size());
+            const std::uint32_t remaining = prompt_len - match.matched_tokens;
+            const bool is_short =
+                config_.short_prefill_threshold > 0 &&
+                remaining <= static_cast<std::uint32_t>(config_.short_prefill_threshold);
+            const std::uint32_t admit_chunk_cap = effective_long_prefill_chunk_size();
+            const std::uint32_t first_chunk = std::min<std::uint32_t>(remaining, admit_chunk_cap);
+            const std::size_t matched_pages =
+                match.matched_tokens / static_cast<std::size_t>(kPageSize);
+            const std::size_t target_pages =
+                (static_cast<std::size_t>(match.matched_tokens) + first_chunk +
+                 static_cast<std::size_t>(kPageSize) - 1u) /
+                static_cast<std::size_t>(kPageSize);
+            const std::size_t first_chunk_pages =
+                (target_pages > matched_pages) ? (target_pages - matched_pages) : 0u;
+            const std::size_t headroom =
+                running_.empty()
+                    ? 0u
+                    : static_cast<std::size_t>(config_.reserve_pages_per_running);
+            const std::size_t required_free = first_chunk_pages + headroom;
+
+            if (kv_alloc_.free_pages() < required_free) {
+                radix_.evict_kv_pages(required_free);
+            }
+            if (kv_alloc_.free_pages() < required_free) {
+                if (match.locked_node_id != kInvalidNodeId) {
+                    radix_.unlock_path(match.locked_node_id);
+                }
+                if (running_.empty() && pos == 0) {
+                    // Eviction exhausted the available pages and no running owner can release more.
+                    release_waiting_request(
+                        waiting_.begin() + static_cast<std::ptrdiff_t>(idx),
+                        FinishReason::ContextCapacity);
+                    ++metrics_.context_capacity_aborts;
+                    aborted_head = true;
+                    break;
+                }
                 continue;
             }
-            break;
-        }
 
-        const std::int32_t active_slot = active_pool_.alloc();
-        if (active_slot < 0) {
-            if (match.locked_node_id != kInvalidNodeId) {
-                radix_.unlock_path(match.locked_node_id);
+            const std::int32_t active_slot = active_pool_.alloc();
+            if (active_slot < 0) {
+                if (match.locked_node_id != kInvalidNodeId) {
+                    radix_.unlock_path(match.locked_node_id);
+                }
+                break;
             }
+
+            if (pos > 0) {
+                ++waiting_[head_idx].hol_skip_count;
+            }
+
+            // Record prefix cache metrics once per original request admission (not double-counted
+            // on preemption resume).
+            if (!pending.resumed_from_preemption) {
+                radix_.record_match_metrics(pending.original_prompt_tokens, match.matched_tokens);
+            }
+
+            RunningRequest req;
+            req.request_id = pending.request_id;
+            req.active_slot = active_slot;
+            req.original_prompt_tokens = pending.original_prompt_tokens;
+            req.max_new_tokens = pending.max_new_tokens;
+            req.sampling = pending.sampling;
+            req.stop_tokens = std::move(pending.stop_tokens);
+            req.allow_prefix_reuse = pending.allow_prefix_reuse;
+            req.enable_dflash = pending.enable_dflash;
+            req.enable_lookup = pending.enable_lookup;
+            req.rope_delta = pending.rope_delta;
+            req.has_vision = pending.has_vision;
+            req.priority = pending.priority;
+            req.prompt_tokens = std::move(pending.prompt_tokens);
+            req.page_vision_hashes = std::move(pending.page_vision_hashes);
+            req.all_tokens = req.prompt_tokens;
+            req.generated_tokens = std::move(pending.generated_tokens);
+            req.resumed_from_preemption = pending.resumed_from_preemption;
+            req.initial_matched_tokens = pending.initial_matched_tokens;
+            // Classify once. Following a live request to a shared checkpoint
+            // must never give its unstarted siblings priority over the producer.
+            if (is_short) {
+                req.prefill_class = PrefillClass::Short;
+            } else if (config_.short_prefill_threshold > 0 && match.matched_tokens > 0 &&
+                       remaining <= static_cast<std::uint32_t>(config_.prefill_chunk_size) &&
+                       !req.resumed_from_preemption && !req.has_vision && req.rope_delta == 0) {
+                req.prefill_class = PrefillClass::Warm;
+            }
+            req.common_tokens = match.common_tokens;
+            req.block_table = std::move(match.matched_kv_pages);
+            req.start_at(match.locked_node_id, match.matched_tokens, match.gdn_ckpt_slot);
+            req.needs_full_block_table_sync = true;
+            req.admit_seq = ++admit_clock_;
+
+            const std::uint64_t req_id = req.request_id;
+            waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(idx));
+            running_.emplace(req_id, std::move(req));
+            prefilling_.push_back(req_id);
+            admitted = true;
             break;
         }
-
-        // Record prefix cache metrics once per original request admission (not double-counted on
-        // preemption resume).
-        if (!pending.resumed_from_preemption) {
-            radix_.record_match_metrics(pending.original_prompt_tokens, match.matched_tokens);
+        if (!admitted && !aborted_head) {
+            break;
         }
-
-        RunningRequest req;
-        req.request_id = pending.request_id;
-        req.active_slot = active_slot;
-        req.original_prompt_tokens = pending.original_prompt_tokens;
-        req.max_new_tokens = pending.max_new_tokens;
-        req.sampling = pending.sampling;
-        req.stop_tokens = std::move(pending.stop_tokens);
-        req.allow_prefix_reuse = pending.allow_prefix_reuse;
-        req.enable_dflash = pending.enable_dflash;
-        req.enable_lookup = pending.enable_lookup;
-        req.rope_delta = pending.rope_delta;
-        req.has_vision = pending.has_vision;
-        req.prompt_tokens = std::move(pending.prompt_tokens);
-        req.page_vision_hashes = std::move(pending.page_vision_hashes);
-        req.all_tokens = req.prompt_tokens;
-        req.generated_tokens = std::move(pending.generated_tokens);
-        req.resumed_from_preemption = pending.resumed_from_preemption;
-        req.initial_matched_tokens = pending.initial_matched_tokens;
-        // Classify once. Following a live request to a shared checkpoint
-        // must never give its unstarted siblings priority over the producer.
-        if (is_short) {
-            req.prefill_class = PrefillClass::Short;
-        } else if (config_.short_prefill_threshold > 0 && match.matched_tokens > 0 &&
-                   remaining <= static_cast<std::uint32_t>(config_.prefill_chunk_size) &&
-                   !req.resumed_from_preemption && !req.has_vision && req.rope_delta == 0) {
-            req.prefill_class = PrefillClass::Warm;
-        }
-        req.common_tokens = match.common_tokens;
-        req.block_table = std::move(match.matched_kv_pages);
-        req.start_at(match.locked_node_id, match.matched_tokens, match.gdn_ckpt_slot);
-        req.needs_full_block_table_sync = true;
-        req.admit_seq = ++admit_clock_;
-
-        const std::uint64_t req_id = req.request_id;
-        waiting_.pop_front();
-        running_.emplace(req_id, std::move(req));
-        prefilling_.push_back(req_id);
     }
 }
 
 std::uint32_t Scheduler::effective_long_prefill_chunk_size() const noexcept {
     std::uint32_t limit = static_cast<std::uint32_t>(config_.prefill_chunk_size);
-    if (!decoding_.empty()) {
-        if (static_cast<int>(decoding_.size()) >= config_.high_load_decode_threshold &&
-            config_.high_load_mixed_prefill_chunk_size > 0) {
-            limit = std::min<std::uint32_t>(
-                limit, static_cast<std::uint32_t>(config_.high_load_mixed_prefill_chunk_size));
-        } else if (config_.mixed_prefill_chunk_size > 0) {
-            limit = std::min<std::uint32_t>(
-                limit, static_cast<std::uint32_t>(config_.mixed_prefill_chunk_size));
+    if (decoding_.empty()) {
+        if (config_.cold_prefill_chunk_size > config_.prefill_chunk_size) {
+            limit = static_cast<std::uint32_t>(config_.cold_prefill_chunk_size);
         }
+        return limit;
+    }
+
+    bool interactive_vs_batch = false;
+    if (!prefilling_.empty()) {
+        const auto hit = running_.find(prefilling_.front());
+        if (hit != running_.end() && hit->second.priority == RequestPriority::Batch) {
+            for (std::uint64_t did : decoding_) {
+                const auto dit = running_.find(did);
+                if (dit != running_.end() && dit->second.priority == RequestPriority::Interactive) {
+                    interactive_vs_batch = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if ((static_cast<int>(decoding_.size()) >= config_.high_load_decode_threshold ||
+         interactive_vs_batch) &&
+        config_.high_load_mixed_prefill_chunk_size > 0) {
+        limit = std::min<std::uint32_t>(
+            limit, static_cast<std::uint32_t>(config_.high_load_mixed_prefill_chunk_size));
+    } else if (interactive_vs_batch) {
+        const std::uint32_t batch_cap =
+            (config_.mixed_prefill_chunk_size > 0)
+                ? std::min<std::uint32_t>(
+                      static_cast<std::uint32_t>(config_.mixed_prefill_chunk_size), 256u)
+                : 256u;
+        limit = std::min<std::uint32_t>(limit, batch_cap);
+    } else if (config_.mixed_prefill_chunk_size > 0) {
+        limit = std::min<std::uint32_t>(
+            limit, static_cast<std::uint32_t>(config_.mixed_prefill_chunk_size));
     }
     return limit;
 }
@@ -846,6 +918,14 @@ int Scheduler::effective_decode_priority_ratio() const noexcept {
         return base;
     }
     const RunningRequest& head = it->second;
+    if (head.priority == RequestPriority::Batch) {
+        for (std::uint64_t did : decoding_) {
+            const auto dit = running_.find(did);
+            if (dit != running_.end() && dit->second.priority == RequestPriority::Interactive) {
+                return config_.max_decode_priority_ratio;
+            }
+        }
+    }
     const std::uint32_t prompt_len = static_cast<std::uint32_t>(head.prompt_tokens.size());
     const std::uint32_t remaining =
         (prompt_len > head.prefill_pos) ? (prompt_len - head.prefill_pos) : 0u;
@@ -1006,6 +1086,7 @@ void Scheduler::preempt_request(std::uint64_t victim_id, StepPlan* active_decode
     resumed.enable_lookup = req.enable_lookup;
     resumed.rope_delta = req.rope_delta;
     resumed.has_vision = req.has_vision;
+    resumed.priority = req.priority;
     resumed.generated_tokens = std::move(req.generated_tokens);
     resumed.resumed_from_preemption = true;
     resumed.initial_matched_tokens = req.initial_matched_tokens;
@@ -1078,29 +1159,46 @@ bool Scheduler::ensure_kv_pages_for_request(RunningRequest& requester, std::size
 // A branch just before a checkpoint can strand almost a full interval.
 // Check only the suffix beyond the pinned prefix. Keep one private token
 // for each request and avoid an extra save for short or fully shared work.
-std::uint32_t Scheduler::shared_prefill_end(const RunningRequest& owner, std::uint32_t end) const {
+std::uint32_t Scheduler::shared_prefill_end(const RunningRequest& owner, std::uint32_t end,
+                                            bool& out_shared_boundary) const {
+    out_shared_boundary = false;
     const auto start = owner.committed_tokens;
-    if (owner.has_vision || owner.rope_delta != 0 ||
-        end - start <= kPackedShortPrefillMaxTokens) {
+    if (owner.has_vision || owner.rope_delta != 0) {
         return end;
     }
     constexpr auto page = static_cast<std::uint32_t>(kPageSize);
-    auto shared = owner.common_tokens < end ? std::max(start, owner.common_tokens) : start;
-    for (auto id : prefilling_) {
-        const auto& dst = running_.at(id);
-        if (id == owner.request_id || !dst.can_follow(owner, owner.locked_node_id) ||
-            dst.prompt_tokens.size() <= owner.prefill_pos) continue;
-        const auto limit = std::min({end, static_cast<std::uint32_t>(owner.prompt_tokens.size() - 1),
-                                     static_cast<std::uint32_t>(dst.prompt_tokens.size() - 1)});
-        const auto mismatch = std::mismatch(owner.prompt_tokens.begin() + start,
-                                            owner.prompt_tokens.begin() + limit,
-                                            dst.prompt_tokens.begin() + start);
-        const auto length = static_cast<std::uint32_t>(mismatch.first - owner.prompt_tokens.begin());
-        if (length == end) return end;
-        shared = std::max(shared, length / page * page);
+    const bool serial_branch_in_chunk =
+        owner.common_tokens > owner.prefill_pos && owner.common_tokens <= end &&
+        owner.common_tokens >= start + kMinBranchCheckpointTokens;
+    auto shared = serial_branch_in_chunk ? owner.common_tokens : start;
+    bool has_concurrent_split = false;
+
+    if (end - start > kPackedShortPrefillMaxTokens) {
+        for (auto id : prefilling_) {
+            const auto& dst = running_.at(id);
+            if (id == owner.request_id || !dst.can_follow(owner, owner.locked_node_id) ||
+                dst.prompt_tokens.size() <= owner.prefill_pos) continue;
+            const auto limit = std::min({end, static_cast<std::uint32_t>(owner.prompt_tokens.size() - 1),
+                                         static_cast<std::uint32_t>(dst.prompt_tokens.size() - 1)});
+            const auto mismatch = std::mismatch(owner.prompt_tokens.begin() + start,
+                                                owner.prompt_tokens.begin() + limit,
+                                                dst.prompt_tokens.begin() + start);
+            const auto length = static_cast<std::uint32_t>(mismatch.first - owner.prompt_tokens.begin());
+            if (length == end) return end;
+            const auto aligned = length / page * page;
+            if (aligned >= start + kPackedShortPrefillMaxTokens && aligned > shared) {
+                shared = aligned;
+                has_concurrent_split = true;
+            }
+        }
     }
-    return shared > owner.prefill_pos && shared - start >= kPackedShortPrefillMaxTokens
-               ? shared : end;
+
+    if (shared > owner.prefill_pos &&
+        (has_concurrent_split || serial_branch_in_chunk)) {
+        out_shared_boundary = true;
+        return shared;
+    }
+    return end;
 }
 
 StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
@@ -1124,6 +1222,7 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
         std::uint32_t end_pos = 0;
         std::uint32_t aligned_prompt_end = 0;
         std::uint32_t pre_prompt_end_ckpt = 0;
+        std::uint32_t branch_ckpt = 0;
         bool is_final = false;
         bool shared_boundary = false;
         std::size_t current_pages = 0;
@@ -1156,13 +1255,16 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
                 ? (b.aligned_prompt_end - static_cast<std::uint32_t>(kPageSize))
                 : 0u;
 
-        // A known divergence near the end (observed in RadixTree) is worth checkpointing
-        // before aligned_prompt_end so subsequent replays hit the branch point directly.
+        // Checkpoint an observed RadixTree divergence >= 256 tokens past matched_tokens when
+        // near aligned_prompt_end (or on short/batched prefills where shared_prefill_end doesn't
+        // run). For multi-chunk long prefills, shared_prefill_end handles arbitrary <4K branch
+        // points while letting concurrent full-chunk followers keep full chunks unsplit.
         if (allow_prompt_split && b.aligned_prompt_end < prompt_len && !req.has_vision &&
             req.rope_delta == 0 && req.common_tokens < b.aligned_prompt_end &&
-            req.common_tokens >= req.matched_tokens + kPackedShortPrefillMaxTokens &&
-            b.aligned_prompt_end - req.common_tokens <= kPackedShortPrefillMaxTokens) {
-            b.pre_prompt_end_ckpt = req.common_tokens;
+            req.common_tokens >= req.matched_tokens + kMinBranchCheckpointTokens &&
+            (!look_for_branch ||
+             b.aligned_prompt_end - req.common_tokens <= kPackedShortPrefillMaxTokens)) {
+            b.branch_ckpt = req.common_tokens;
         }
 
         b.chunk_len = std::min<std::uint32_t>(b.remaining, chunk_cap);
@@ -1177,6 +1279,10 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
                 b.chunk_len = next_ckpt_boundary - b.start_pos;
             }
         }
+        if (b.branch_ckpt > 0 && b.start_pos < b.branch_ckpt &&
+            b.start_pos + b.chunk_len > b.branch_ckpt) {
+            b.chunk_len = b.branch_ckpt - b.start_pos;
+        }
         if (b.pre_prompt_end_ckpt > 0 && b.start_pos < b.pre_prompt_end_ckpt &&
             b.start_pos + b.chunk_len > b.pre_prompt_end_ckpt) {
             b.chunk_len = b.pre_prompt_end_ckpt - b.start_pos;
@@ -1188,8 +1294,9 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
         }
         b.end_pos = b.start_pos + b.chunk_len;
         if (look_for_branch && allow_prompt_split) {
-            const auto shared = shared_prefill_end(req, b.end_pos);
-            b.shared_boundary = shared < b.end_pos;
+            bool shared_boundary = false;
+            const auto shared = shared_prefill_end(req, b.end_pos, shared_boundary);
+            b.shared_boundary = shared_boundary;
             b.end_pos = shared;
             b.chunk_len = b.end_pos - b.start_pos;
         }
@@ -1236,9 +1343,11 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
         const bool reached_interval = (b.end_pos - req.last_ckpt_pos) >= interval;
         const bool at_pre_prompt_end =
             (b.pre_prompt_end_ckpt > 0 && b.end_pos == b.pre_prompt_end_ckpt);
+        const bool at_branch_ckpt = (b.branch_ckpt > 0 && b.end_pos == b.branch_ckpt);
         const bool at_aligned_prompt_end = (b.end_pos == b.aligned_prompt_end && b.end_pos > 0);
         if (req.allow_prefix_reuse && at_aligned_boundary && b.end_pos > req.last_ckpt_pos &&
-            (reached_interval || at_pre_prompt_end || at_aligned_prompt_end || b.shared_boundary)) {
+            (reached_interval || at_pre_prompt_end || at_branch_ckpt || at_aligned_prompt_end ||
+             b.shared_boundary)) {
             const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
             if (ckpt_slot >= 0) {
                 plan.post_ops.push_back(StepPlan::CheckpointOp{
@@ -1482,14 +1591,13 @@ StepPlan Scheduler::build_decode_step() {
                     : 1u;
             spec_width = std::min<int>(spec_width, static_cast<int>(rem_out));
         }
-        if (req.allow_prefix_reuse && gdn_pool_.capacity() > 0) {
-            // Land cleanly on every 64-tok page boundary so rolling gen_end checkpoints capture
-            // exact GDP state and slot_last_hidden without skipping pages.
-            const std::uint32_t next_page =
-                ((req.pos / static_cast<std::uint32_t>(kPageSize)) + 1u) *
-                static_cast<std::uint32_t>(kPageSize);
-            if (req.pos + static_cast<std::uint32_t>(spec_width) > next_page) {
-                spec_width = static_cast<int>(next_page - req.pos);
+        if (req.allow_prefix_reuse && gdn_pool_.capacity() > 0 && interval > 0u) {
+            // Clamp spec_width only at checkpoint_interval boundaries (4K) rather than every
+            // 64-tok page so B > 1 batches never suffer staggered page-boundary width clamping;
+            // rolling 64-tok gen_end saves still fire opportunistically when pos % 64 == 0 lands.
+            const std::uint32_t next_ckpt = ((req.pos / interval) + 1u) * interval;
+            if (req.pos + static_cast<std::uint32_t>(spec_width) > next_ckpt) {
+                spec_width = static_cast<int>(next_ckpt - req.pos);
             }
         }
         if (spec_width < 1) {

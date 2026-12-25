@@ -228,7 +228,7 @@ private:
     void adjust_subtree_ckpts(RadixNodeId node_id, std::int32_t delta);
     void attach_checkpoint(RadixNode* node, std::int32_t gdn_ckpt_slot);
     std::uint32_t nearest_ancestor_ckpt_depth(const RadixNode* node) const noexcept;
-    void remove_leaf_and_cascade(RadixNodeId leaf_id);
+    RadixNodeId remove_leaf_and_cascade(RadixNodeId leaf_id);
     void erase_leaf_node(RadixNode* leaf);
 
     KvBlockAllocator& kv_alloc_;
