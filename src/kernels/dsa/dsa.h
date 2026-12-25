@@ -71,10 +71,22 @@ struct DsaPackedSeqTable {
 };
 
 // -----------------------------------------------------------------------------
-// 1. LayerNorm(3072, eps=1e-6) for indexer q_input_norm.
+// 1. LayerNorm(3072, eps=1e-6) for indexer q_input_norm (+ fused MXFP8 quant).
 // -----------------------------------------------------------------------------
 void dsa_layernorm_3072(const __nv_bfloat16* x, const float* weight, const float* bias,
                         std::int32_t T, __nv_bfloat16* out, cudaStream_t stream);
+
+void dsa_layernorm_3072_mxfp8(const __nv_bfloat16* x, const float* weight, const float* bias,
+                              std::int32_t T, std::uint8_t* codes_out, std::uint8_t* scales_out,
+                              cudaStream_t stream);
+
+// Race-free in-place gather of batched terminal rows `b * T_per_seq + (T_per_seq - 1)` -> `b`
+// for fused batched MTP Depth-0 (`batched=true && last_row_only=true`, B <= 32, T_per_seq >= 2).
+void dsa_gather_batched_last_rows(__nv_bfloat16* mtp_res, __nv_bfloat16* norm_a,
+                                  __nv_bfloat16* dsa_qkv, std::int32_t qkv_ld,
+                                  __nv_bfloat16* idx_kw, const std::int32_t* pos_in,
+                                  std::int32_t* pos_out, std::int32_t B, std::int32_t T_per_seq,
+                                  cudaStream_t stream);
 
 // -----------------------------------------------------------------------------
 // 2. KV append (from qkv [T][q_dim + 256 + 256]).
@@ -114,6 +126,30 @@ void dsa_indexer_prepare_packed(const __nv_bfloat16* q_bf16, const __nv_bfloat16
                                 const std::int32_t* positions, const DsaPackedSeqTable& table,
                                 const DsaIndexerCache& cache, std::uint8_t* q_fp8_out,
                                 float* w_eff_out, cudaStream_t stream);
+
+// Fused KV append + Indexer prepare (single launch sharing positions[] & block_table[] lookup).
+void dsa_kv_and_indexer_prepare(const DsaKvCache& kv_cache, const __nv_bfloat16* qkv,
+                                std::int32_t q_dim, const __nv_bfloat16* q_bf16,
+                                const __nv_bfloat16* kw_bf16, const float* k_norm_w,
+                                const float* k_norm_b, const std::int32_t* positions,
+                                std::int32_t T, const DsaIndexerCache& idx_cache,
+                                std::uint8_t* q_fp8_out, float* w_eff_out, cudaStream_t stream,
+                                const std::int32_t* block_table = nullptr);
+
+void dsa_kv_and_indexer_prepare_batched(
+    const DsaKvCache& kv_cache, const __nv_bfloat16* qkv, std::int32_t q_dim,
+    const __nv_bfloat16* q_bf16, const __nv_bfloat16* kw_bf16, const float* k_norm_w,
+    const float* k_norm_b, const std::int32_t* positions, const std::int32_t* block_tables,
+    std::int32_t max_pages_per_seq, std::int32_t B, std::int32_t T_per_seq,
+    const DsaIndexerCache& idx_cache, std::uint8_t* q_fp8_out, float* w_eff_out,
+    cudaStream_t stream);
+
+void dsa_kv_and_indexer_prepare_packed(
+    const DsaKvCache& kv_cache, const __nv_bfloat16* qkv, std::int32_t q_dim,
+    const __nv_bfloat16* q_bf16, const __nv_bfloat16* kw_bf16, const float* k_norm_w,
+    const float* k_norm_b, const std::int32_t* positions, const DsaPackedSeqTable& table,
+    const DsaIndexerCache& idx_cache, std::uint8_t* q_fp8_out, float* w_eff_out,
+    cudaStream_t stream);
 
 // -----------------------------------------------------------------------------
 // 4. Indexer scoring + exact top-2048 selection (single, batched, packed, & TP=2 split).
@@ -181,18 +217,32 @@ void dsa_indexer_merge_topk_pairs(const DsaScorePos* even_pairs, const DsaScoreP
                                   cudaStream_t stream);
 
 // Update cached top-2048 `selected_inout` ([T][2048]) across autoregressive MTP steps (d >= 1):
-// ensures newest local positions [pos - 3 .. pos] are present without duplicates (evicting tail
-// cutoff slots) and updates `counts_out`.
+// ensures newest local positions [pos - 3 .. pos] are present without duplicates and updates
+// `counts_out`. When `q_fp8`, `w_eff`, and `cache` are provided, re-scores the 2,048 cached keys
+// and evicts the exact lowest-scoring (argmin) non-local slots instead of blind tail eviction!
 void dsa_indexer_reuse_update(const std::int32_t* positions, std::int32_t T,
                               std::int32_t* selected_inout, std::int32_t* counts_out,
-                              cudaStream_t stream);
+                              cudaStream_t stream,
+                              const std::uint8_t* q_fp8 = nullptr,
+                              const float* w_eff = nullptr,
+                              const DsaIndexerCache* cache = nullptr,
+                              const std::int32_t* block_tables = nullptr,
+                              std::int32_t max_pages_per_seq = 0,
+                              std::int32_t T_per_seq = 1,
+                              std::int32_t q_rows = 1);
 
 // Tree-aware MTP reuse update: ensures recent history (< tree->pos0) and ancestor tree slots of
 // query `t` are present in `selected_inout[t]` without duplicates, while scrubbing any non-ancestor
 // tree slots (>= tree->pos0) so sibling branches never pollute each other's top-2048.
+// Uses exact argmin score eviction when `q_fp8`, `w_eff`, and `cache` are provided.
 void dsa_indexer_reuse_update_tree(const std::int32_t* positions, std::int32_t T,
                                    const SpecTreeDesc* tree, std::int32_t* selected_inout,
-                                   std::int32_t* counts_out, cudaStream_t stream);
+                                   std::int32_t* counts_out, cudaStream_t stream,
+                                   const std::uint8_t* q_fp8 = nullptr,
+                                   const float* w_eff = nullptr,
+                                   const DsaIndexerCache* cache = nullptr,
+                                   const std::int32_t* block_table = nullptr,
+                                   std::int32_t q_rows = 1);
 
 // -----------------------------------------------------------------------------
 // 5. Sparse MQA Attention (H = 16 / tp, KV = 1, D = 256, scale = 1/16, NoPE).

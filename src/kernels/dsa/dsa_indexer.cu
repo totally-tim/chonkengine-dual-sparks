@@ -7,6 +7,7 @@
 
 #include "core/device.h"
 #include "kernels/common/math.h"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
 #include "kernels/dsa/dsa_load.cuh"
@@ -35,102 +36,9 @@ constexpr float kWeightsScale = 0.04419417382415922f;  // 1 / sqrt(128 * 4) = 1 
 
 constexpr std::size_t align256(std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255u}; }
 
-__device__ __forceinline__ float ue8m0_pow2_scale(float amax) {
-    amax = fmaxf(amax, kAmaxFloor);
-    const float raw          = amax * (1.0f / 448.0f);
-    const std::uint32_t bits = (__float_as_uint(raw) + 0x7FFFFFu) & 0x7F800000u;
-    return __uint_as_float(bits);
-}
-
 // -----------------------------------------------------------------------------
-// 1. Indexer prepare: 160 threads (5 warps) per token:
-//      warps 0..3 -> quantize Q heads 0..3 (128 dims each, 4 elems/lane) + compute w_eff[h]
-//      warp 4     -> LayerNorm(128, 1e-6) on K + quantize + write paged cache!
+// 1. Indexer prepare: 160 threads (5 warps) per token (shared helper in dsa_load.cuh).
 // -----------------------------------------------------------------------------
-__device__ __forceinline__ void indexer_prepare_one(
-    const __nv_bfloat16* q_row, const __nv_bfloat16* kw_row,
-    const float* k_norm_w, const float* k_norm_b, std::int32_t phys_page, std::int32_t page_off,
-    const DsaIndexerCache& cache, std::uint8_t* q_fp8_row, float* w_eff_row, int warp, int lane) {
-    if (warp < kIdxH) {
-        const __nv_bfloat16* qh = q_row + warp * kIdxD + lane * 4;
-        float vals[4];
-        float amax = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            vals[i] = __bfloat162float(qh[i]);
-            amax    = fmaxf(amax, fabsf(vals[i]));
-        }
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-        }
-        const float q_sc = ue8m0_pow2_scale(amax);
-        const float inv  = (q_sc == 0.0f) ? 0.0f : (1.0f / q_sc);
-        std::uint8_t q4[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float s = fminf(fmaxf(vals[i] * inv, -448.0f), 448.0f);
-            q4[i]         = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(s, __NV_SATFINITE, __NV_E4M3));
-        }
-        *reinterpret_cast<std::uint32_t*>(q_fp8_row + warp * kIdxD + lane * 4) =
-            pack_dsa_vector<std::uint32_t>(q4);
-        if (lane == 0) {
-            const float w_raw = __bfloat162float(kw_row[kIdxD + warp]);
-            w_eff_row[warp]   = w_raw * q_sc * kWeightsScale;
-        }
-        return;
-    }
-
-    // Warp 4: LayerNorm(128, 1e-6) on K -> BF16 -> FP8 quant -> paged cache.
-    if (phys_page < 0) return;
-    const __nv_bfloat16* kh = kw_row + lane * 4;
-    float v[4];
-    float sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        v[i] = __bfloat162float(kh[i]);
-        sum += v[i];
-    }
-    const float mean = warp_sum(sum) * (1.0f / static_cast<float>(kIdxD));
-    float var        = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        v[i] -= mean;
-        var += v[i] * v[i];
-    }
-    const float inv_std = rsqrtf(warp_sum(var) * (1.0f / static_cast<float>(kIdxD)) +
-                                 dims::kIndexerNormEps);
-
-    float amax = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int d    = lane * 4 + i;
-        const float yn = v[i] * inv_std * k_norm_w[d] + k_norm_b[d];
-        // Match indexer.py line 255: round through BF16 before FP8 quantization.
-        v[i] = __bfloat162float(__float2bfloat16_rn(yn));
-        amax = fmaxf(amax, fabsf(v[i]));
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-    }
-    const float k_sc = ue8m0_pow2_scale(amax);
-    const float inv  = (k_sc == 0.0f) ? 0.0f : (1.0f / k_sc);
-    std::uint8_t k4[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float s = fminf(fmaxf(v[i] * inv, -448.0f), 448.0f);
-        k4[i]         = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(s, __NV_SATFINITE, __NV_E4M3));
-    }
-    if (phys_page < 0) return;
-    const std::int64_t slot = static_cast<std::int64_t>(phys_page) * kDsaPageTokens + page_off;
-    *reinterpret_cast<std::uint32_t*>(cache.k_fp8 + slot * kIdxD + lane * 4) =
-        pack_dsa_vector<std::uint32_t>(k4);
-    if (lane == 0) {
-        cache.k_scale[slot] = k_sc;
-    }
-}
-
 __global__ __launch_bounds__(160) void dsa_indexer_prepare_kernel(
     const __nv_bfloat16* __restrict__ q_bf16, const __nv_bfloat16* __restrict__ kw_bf16,
     const float* __restrict__ k_norm_w, const float* __restrict__ k_norm_b,
@@ -138,20 +46,21 @@ __global__ __launch_bounds__(160) void dsa_indexer_prepare_kernel(
     DsaIndexerCache cache, std::uint8_t* __restrict__ q_fp8_out, float* __restrict__ w_eff_out) {
     pdl_wait();
     pdl_trigger();
-    const int t          = static_cast<int>(blockIdx.x);
-    const int warp       = (q_bf16 == nullptr) ? kIdxH : (static_cast<int>(threadIdx.x) >> 5);
-    const int lane       = static_cast<int>(threadIdx.x) & 31;
-    const std::int32_t p = pdl_coherent(positions)[t];
+    const int t           = static_cast<int>(blockIdx.x);
+    const int warp        = (q_bf16 == nullptr) ? kIdxH : (static_cast<int>(threadIdx.x) >> 5);
+    const int lane        = static_cast<int>(threadIdx.x) & 31;
+    const std::int32_t p  = pdl_coherent(positions)[t];
     const std::int32_t lp = p >= 0 ? (p / kDsaPageTokens) : -1;
     const std::int32_t po = p >= 0 ? (p % kDsaPageTokens) : 0;
     const std::int32_t pp = (lp >= 0) ? (block_table ? pdl_coherent(block_table)[lp] : lp) : -1;
 
-    indexer_prepare_one(q_bf16 ? (pdl_coherent(q_bf16) + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
-                        pdl_coherent(kw_bf16) + static_cast<std::int64_t>(t) * kKwLd,
-                        k_norm_w, k_norm_b, pp, po, cache,
-                        q_fp8_out ? (q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
-                        w_eff_out ? (w_eff_out + static_cast<std::int64_t>(t) * kIdxH) : nullptr,
-                        warp, lane);
+    dsa_indexer_prepare_one(
+        q_bf16 ? (pdl_coherent(q_bf16) + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
+        pdl_coherent(kw_bf16) + static_cast<std::int64_t>(t) * kKwLd,
+        k_norm_w, k_norm_b, pp, po, cache,
+        q_fp8_out ? (q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
+        w_eff_out ? (w_eff_out + static_cast<std::int64_t>(t) * kIdxH) : nullptr,
+        warp, lane);
 }
 
 __global__ __launch_bounds__(160) void dsa_indexer_prepare_batched_kernel(
@@ -162,22 +71,23 @@ __global__ __launch_bounds__(160) void dsa_indexer_prepare_batched_kernel(
     std::uint8_t* __restrict__ q_fp8_out, float* __restrict__ w_eff_out) {
     pdl_wait();
     pdl_trigger();
-    const int t          = static_cast<int>(blockIdx.x);
-    const int b          = t / T_per_seq;
-    const int warp       = (q_bf16 == nullptr) ? kIdxH : (static_cast<int>(threadIdx.x) >> 5);
-    const int lane       = static_cast<int>(threadIdx.x) & 31;
-    const std::int32_t p = pdl_coherent(positions)[t];
+    const int t           = static_cast<int>(blockIdx.x);
+    const int b           = t / T_per_seq;
+    const int warp        = (q_bf16 == nullptr) ? kIdxH : (static_cast<int>(threadIdx.x) >> 5);
+    const int lane        = static_cast<int>(threadIdx.x) & 31;
+    const std::int32_t p  = pdl_coherent(positions)[t];
     const std::int32_t lp = p >= 0 ? (p / kDsaPageTokens) : -1;
     const std::int32_t po = p >= 0 ? (p % kDsaPageTokens) : 0;
     const std::int32_t pp =
         (lp >= 0) ? pdl_coherent(block_tables)[static_cast<std::int64_t>(b) * max_pages_per_seq + lp] : -1;
 
-    indexer_prepare_one(q_bf16 ? (pdl_coherent(q_bf16) + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
-                        pdl_coherent(kw_bf16) + static_cast<std::int64_t>(t) * kKwLd,
-                        k_norm_w, k_norm_b, pp, po, cache,
-                        q_fp8_out ? (q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
-                        w_eff_out ? (w_eff_out + static_cast<std::int64_t>(t) * kIdxH) : nullptr,
-                        warp, lane);
+    dsa_indexer_prepare_one(
+        q_bf16 ? (pdl_coherent(q_bf16) + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
+        pdl_coherent(kw_bf16) + static_cast<std::int64_t>(t) * kKwLd,
+        k_norm_w, k_norm_b, pp, po, cache,
+        q_fp8_out ? (q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
+        w_eff_out ? (w_eff_out + static_cast<std::int64_t>(t) * kIdxH) : nullptr,
+        warp, lane);
 }
 
 __global__ __launch_bounds__(160) void dsa_indexer_prepare_packed_kernel(
@@ -196,12 +106,13 @@ __global__ __launch_bounds__(160) void dsa_indexer_prepare_packed_kernel(
     const std::int32_t pp    = (lp >= 0) ? (d.block_table ? d.block_table[lp] : lp) : -1;
     const int warp           = (q_bf16 == nullptr) ? kIdxH : (static_cast<int>(threadIdx.x) >> 5);
 
-    indexer_prepare_one(q_bf16 ? (q_bf16 + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
-                        kw_bf16 + static_cast<std::int64_t>(t) * kKwLd,
-                        k_norm_w, k_norm_b, pp, po, cache,
-                        q_fp8_out ? (q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
-                        w_eff_out ? (w_eff_out + static_cast<std::int64_t>(t) * kIdxH) : nullptr,
-                        warp, static_cast<int>(threadIdx.x) & 31);
+    dsa_indexer_prepare_one(
+        q_bf16 ? (q_bf16 + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
+        kw_bf16 + static_cast<std::int64_t>(t) * kKwLd,
+        k_norm_w, k_norm_b, pp, po, cache,
+        q_fp8_out ? (q_fp8_out + static_cast<std::int64_t>(t) * (kIdxH * kIdxD)) : nullptr,
+        w_eff_out ? (w_eff_out + static_cast<std::int64_t>(t) * kIdxH) : nullptr,
+        warp, static_cast<int>(threadIdx.x) & 31);
 }
 
 // -----------------------------------------------------------------------------
@@ -609,18 +520,19 @@ __global__ __launch_bounds__(256, 2) void dsa_indexer_score_mma_kernel(
 
 #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
-                const int k_sub        = ks * 32;
-                const int c0           = k_sub + thr_in_g * 4;
-                const int c1           = k_sub + 16 + thr_in_g * 4;
-                const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(&sQ[h][qr0][idx_swiz128(qr0, c0)]);
-                const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(&sQ[h][qr1][idx_swiz128(qr1, c0)]);
-                const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(&sQ[h][qr0][idx_swiz128(qr0, c1)]);
-                const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(&sQ[h][qr1][idx_swiz128(qr1, c1)]);
+                const int k_sub     = ks * 32;
+                const int ld_q_row  = warp_m * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int ld_q_col  = k_sub + (lane >> 4) * 16;
+                unsigned a0, a1, a2, a3;
+                ldmatrix_x4(a0, a1, a2, a3,
+                            smem_addr(&sQ[h][ld_q_row][idx_swiz128(ld_q_row, ld_q_col)]));
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
-                    const int kr           = warp_n * 32 + nt * 8 + group_id;
-                    const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(&keys[kr][idx_swiz128(kr, c0)]);
-                    const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(&keys[kr][idx_swiz128(kr, c1)]);
+                    const int ld_k_row = warp_n * 32 + nt * 8 + (lane & 7);
+                    const int ld_k_col = k_sub + ((lane >> 3) & 1) * 16;
+                    unsigned b0, b1;
+                    ldmatrix_x2(b0, b1,
+                                smem_addr(&keys[ld_k_row][idx_swiz128(ld_k_row, ld_k_col)]));
                     asm volatile(
                         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -668,6 +580,328 @@ __global__ __launch_bounds__(256, 2) void dsa_indexer_score_mma_kernel(
             }
         }
         scale = next_scale;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2C. Persistent Head-Packed FP8 Tensor Core MMA Scorer (+ Optional Fused 12-bit Histogram):
+//     Packs (query r in 0..3, head h in 0..3) -> m = r*4 + h (16 MMA rows = 100% m16n8k32!).
+//     Holds all 128 bytes of Q permanently in registers `a_reg[4][4]` (0 Q SMEM, 0 Q reloads!),
+//     double-buffers 32-key half-pages in 8 KiB sK[2][32][128] via cp.async + ldmatrix_x2,
+//     groups B > 1 sequences sharing physical prefix pages to load k_fp8 ONCE, and when
+//     FusedHist == true accumulates the exact 12-bit high histogram in 32 KiB packed SMEM
+//     (40 KiB static SMEM -> 2 CTAs/SM!), deleting par_phase1 & its full scores DRAM re-read!
+// -----------------------------------------------------------------------------
+__device__ __forceinline__ void dsa_stride_shard_range(
+    int stride, int local_n, int shard, int S, int& begin, int& end) {
+    const int groups = (stride + 31) >> 5;
+    const int g0     = static_cast<int>((static_cast<std::int64_t>(shard) * groups) / S);
+    const int g1     = static_cast<int>((static_cast<std::int64_t>(shard + 1) * groups) / S);
+    begin            = min(g0 << 5, local_n);
+    end              = min(g1 << 5, local_n);
+}
+
+template <bool Streaming, bool Sharded, bool FusedHist>
+__global__ __launch_bounds__(128, 2) void dsa_indexer_headpacked_mma_kernel(
+    const std::uint8_t* __restrict__ q_fp8, const float* __restrict__ w_eff,
+    DsaIndexerCache cache, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ block_tables, int max_pages_per_seq,
+    int T_per_seq, int row_base, int chunk, int S, int tp_rank,
+    float* __restrict__ scores_out, int score_stride,
+    std::int32_t* __restrict__ high_partials, std::int32_t* __restrict__ counts_out) {
+    pdl_wait();
+    pdl_trigger();
+
+    const int shard    = static_cast<int>(blockIdx.x);
+    const int local_t0 = static_cast<int>(blockIdx.y) * 4;
+    const int tile_rows = min(4, chunk - local_t0);
+    if (tile_rows <= 0) return;
+
+    const int t0       = row_base + local_t0;
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int warp     = tid >> 5;   // 0..3 (8 keys/warp = 32 keys/half-page)
+    const int lane     = tid & 31;
+    const int group_id = lane >> 2;  // 0..7
+    const int thr_in_g = lane & 3;   // 0..3
+
+    const std::int32_t* pos_ptr = pdl_coherent(positions);
+    int n_arr[4]                = {0, 0, 0, 0};
+    int local_n_arr[4]          = {0, 0, 0, 0};
+    int seq_arr[4]              = {0, 0, 0, 0};
+    int max_local_n             = 0;
+    bool any_sparse             = false;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (r < tile_rows) {
+            const int n = pos_ptr[t0 + r] + 1;
+            n_arr[r]    = n;
+            seq_arr[r]  = (t0 + r) / T_per_seq;
+            if (n > kTopK) {
+                any_sparse     = true;
+                local_n_arr[r] = local_key_count<Sharded>(n, tp_rank);
+                max_local_n    = max(max_local_n, local_n_arr[r]);
+            }
+            if constexpr (FusedHist && !Sharded) {
+                if (shard == 0 && tid == 0 && counts_out != nullptr) {
+                    counts_out[t0 + r] = min(max(n, 0), kTopK);
+                }
+            }
+        }
+    }
+    if (!any_sparse) return;
+
+    __shared__ alignas(16) std::uint8_t sK[2][32][kIdxD];
+    __shared__ std::uint32_t s_hist[FusedHist ? 4 : 1][FusedHist ? (kRadixHighBins / 2) : 1];
+    if constexpr (FusedHist) {
+#pragma unroll 4
+        for (int i = tid; i < 4 * (kRadixHighBins / 2); i += 128) {
+            (&s_hist[0][0])[i] = 0u;
+        }
+        __syncthreads();
+    }
+
+    const int total_hp = (score_stride + 31) >> 5;
+    const int g0       = static_cast<int>((static_cast<std::int64_t>(shard) * total_hp) / S);
+    const int g1       = static_cast<int>((static_cast<std::int64_t>(shard + 1) * total_hp) / S);
+    const int max_hp   = (max_local_n + 31) >> 5;
+    const int hp_end   = min(g1, max_hp);
+
+    // Preload Q_fp8[16, 128] permanently in registers a_reg[4][4] (zero SMEM Q traffic in loop!).
+    const std::uint8_t* q_in = pdl_coherent(q_fp8);
+    const float* w_in        = pdl_coherent(w_eff);
+    const int r_lo           = group_id >> 2;  // 0 or 1
+    const int r_hi           = r_lo + 2;       // 2 or 3
+    const int h_lane         = group_id & 3;   // 0..3
+    const bool valid_lo      = (r_lo < tile_rows) && (n_arr[r_lo] > kTopK);
+    const bool valid_hi      = (r_hi < tile_rows) && (n_arr[r_hi] > kTopK);
+    const std::uint8_t* qp_lo =
+        valid_lo ? (q_in + (static_cast<std::int64_t>(t0 + r_lo) * kIdxH + h_lane) * kIdxD) : nullptr;
+    const std::uint8_t* qp_hi =
+        valid_hi ? (q_in + (static_cast<std::int64_t>(t0 + r_hi) * kIdxH + h_lane) * kIdxD) : nullptr;
+
+    unsigned a_reg[4][4];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int c0   = ks * 32 + thr_in_g * 4;
+        const int c1   = c0 + 16;
+        a_reg[ks][0]   = valid_lo ? load_vec<unsigned>(qp_lo + c0) : 0u;
+        a_reg[ks][1]   = valid_hi ? load_vec<unsigned>(qp_hi + c0) : 0u;
+        a_reg[ks][2]   = valid_lo ? load_vec<unsigned>(qp_lo + c1) : 0u;
+        a_reg[ks][3]   = valid_hi ? load_vec<unsigned>(qp_hi + c1) : 0u;
+    }
+
+    // Assign 4 writer lanes per query (group_id 0->r0, 4->r1, 1->r2, 5->r3) = 16 writers/warp.
+    const bool is_writer = ((group_id & 2) == 0);
+    const int my_r       = (group_id >> 2) + ((group_id & 1) << 1);
+    const bool my_active = is_writer && (my_r < tile_rows) && (n_arr[my_r] > kTopK);
+    const int my_n       = my_active ? n_arr[my_r] : 0;
+    const int my_local_n = my_active ? local_n_arr[my_r] : 0;
+    float my_w[4]        = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (my_active) {
+        const float* wp = w_in + static_cast<std::int64_t>(t0 + my_r) * kIdxH;
+        my_w[0]         = wp[0];
+        my_w[1]         = wp[1];
+        my_w[2]         = wp[2];
+        my_w[3]         = wp[3];
+    }
+
+    const std::int32_t* bt_in = block_tables ? pdl_coherent(block_tables) : nullptr;
+    cache.k_fp8               = pdl_coherent(cache.k_fp8);
+    cache.k_scale             = pdl_coherent(cache.k_scale);
+    const bool aligned =
+        (reinterpret_cast<std::uintptr_t>(scores_out) & (alignof(float2) - 1)) == 0 &&
+        (score_stride & 1) == 0;
+    const bool single_seq_tile = (bt_in == nullptr) || (seq_arr[0] == seq_arr[tile_rows - 1]);
+    const int h0_lane          = (group_id & 4) * 4 + thr_in_g;
+    const bool use_hi          = (group_id & 1) != 0;
+    int my_plateau             = 0;
+
+    auto stage_hp = [&](int bank, int pp, int abs_page, int half, int grp_max_n) -> float {
+        const std::int64_t slot = static_cast<std::int64_t>(pp) * kDsaPageTokens + half * 32;
+        const int key_base      = abs_page * kDsaPageTokens + half * 32;
+        const int rem           = grp_max_n - key_base;
+#pragma unroll
+        for (int i = tid; i < 32 * 8; i += 128) {
+            const int kr = i >> 3;
+            const int kc = (i & 7) * 16;
+            cp_async_zfill<16, Cache::cg>(&sK[bank][kr][idx_swiz128(kr, kc)],
+                                          cache.k_fp8 + (slot + kr) * kIdxD + kc,
+                                          kr < rem ? 16 : 0);
+        }
+        cp_commit();
+        const int k_lane = warp * 8 + lane;
+        return (lane < 8 && k_lane < rem) ? load_scale_k<Streaming>(&cache.k_scale[slot + k_lane])
+                                          : 0.0f;
+    };
+
+    auto score_and_store_hp = [&](int bank, int hp, int abs_page, int half, float cur_ks,
+                                  unsigned grp_mask) {
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        const int ld_k_row = warp * 8 + (lane & 7);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int ld_k_col = ks * 32 + ((lane >> 3) & 1) * 16;
+            unsigned b0, b1;
+            ldmatrix_x2(b0, b1,
+                        smem_addr(&sK[bank][ld_k_row][idx_swiz128(ld_k_row, ld_k_col)]));
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a_reg[ks][0]), "r"(a_reg[ks][1]), "r"(a_reg[ks][2]), "r"(a_reg[ks][3]),
+                  "r"(b0), "r"(b1));
+        }
+
+        // Strict deterministic h = 0..3 FMA order (0-ULP consistent across T = 1..32!).
+        float sc0 = 0.0f, sc1 = 0.0f;
+#pragma unroll
+        for (int h = 0; h < kIdxH; ++h) {
+            const int src   = h0_lane + h * 4;
+            const float lo0 = __shfl_sync(kFullWarpMask, d0, src);
+            const float lo1 = __shfl_sync(kFullWarpMask, d1, src);
+            const float hi0 = __shfl_sync(kFullWarpMask, d2, src);
+            const float hi1 = __shfl_sync(kFullWarpMask, d3, src);
+            const float dh0 = use_hi ? hi0 : lo0;
+            const float dh1 = use_hi ? hi1 : lo1;
+            if (is_writer) {
+                if (dh0 > 0.0f) sc0 = fmaf(my_w[h], dh0, sc0);
+                if (dh1 > 0.0f) sc1 = fmaf(my_w[h], dh1, sc1);
+            }
+        }
+
+        const float ks0 = __shfl_sync(kFullWarpMask, cur_ks, thr_in_g * 2);
+        const float ks1 = __shfl_sync(kFullWarpMask, cur_ks, thr_in_g * 2 + 1);
+        if (my_active && (grp_mask & (1u << my_r))) {
+            const int lk0  = hp * 32 + warp * 8 + thr_in_g * 2;
+            const int gk0  = abs_page * kDsaPageTokens + half * 32 + warp * 8 + thr_in_g * 2;
+            const int gk1  = gk0 + 1;
+            const float v0 = sc0 * ks0;
+            const float v1 = sc1 * ks1;
+            float* dst =
+                scores_out + static_cast<std::int64_t>(local_t0 + my_r) * score_stride + lk0;
+            if (gk1 < my_n) {
+                store_score_pair(dst, v0, v1, aligned);
+                if constexpr (FusedHist) {
+                    if (my_local_n > kTopK) {
+                        const int b0 = static_cast<int>(float_to_sortable_u32(v0) >> 20);
+                        const int b1 = static_cast<int>(float_to_sortable_u32(v1) >> 20);
+                        if (b0 == 0x800) ++my_plateau;
+                        else atomicAdd(&s_hist[my_r][b0 >> 1], (b0 & 1) ? 0x10000u : 1u);
+                        if (b1 == 0x800) ++my_plateau;
+                        else atomicAdd(&s_hist[my_r][b1 >> 1], (b1 & 1) ? 0x10000u : 1u);
+                    }
+                }
+            } else if (gk0 < my_n) {
+                dst[0] = v0;
+                if constexpr (FusedHist) {
+                    if (my_local_n > kTopK) {
+                        const int b0 = static_cast<int>(float_to_sortable_u32(v0) >> 20);
+                        if (b0 == 0x800) ++my_plateau;
+                        else atomicAdd(&s_hist[my_r][b0 >> 1], (b0 & 1) ? 0x10000u : 1u);
+                    }
+                }
+            }
+        }
+    };
+
+    if (single_seq_tile && g0 < hp_end) {
+        // Fast double-buffered cp.async pipeline (100% of B == 1 + same-seq B > 1 tiles).
+        const int seq0    = seq_arr[0];
+        int max_n_tile    = 0;
+        unsigned all_mask = 0u;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < tile_rows && n_arr[r] > kTopK) {
+                max_n_tile = max(max_n_tile, n_arr[r]);
+                all_mask |= (1u << r);
+            }
+        }
+        auto lookup_pp = [&](int hp) -> int {
+            const int lp = hp >> 1;
+            const int ap = Sharded ? (lp * 2 + tp_rank) : lp;
+            return bt_in ? bt_in[static_cast<std::int64_t>(seq0) * max_pages_per_seq + ap] : ap;
+        };
+
+        const int lp0  = g0 >> 1;
+        const int ap0  = Sharded ? (lp0 * 2 + tp_rank) : lp0;
+        float cur_ks   = stage_hp(0, lookup_pp(g0), ap0, g0 & 1, max_n_tile);
+
+#pragma unroll 1
+        for (int hp = g0; hp < hp_end; ++hp) {
+            cp_wait<0>();
+            __syncthreads();
+            const int bank = (hp - g0) & 1;
+            float next_ks  = 0.0f;
+            if (hp + 1 < hp_end) {
+                const int nhp = hp + 1;
+                const int nlp = nhp >> 1;
+                const int nap = Sharded ? (nlp * 2 + tp_rank) : nlp;
+                next_ks       = stage_hp(bank ^ 1, lookup_pp(nhp), nap, nhp & 1, max_n_tile);
+            }
+            const int lp = hp >> 1;
+            const int ap = Sharded ? (lp * 2 + tp_rank) : lp;
+            score_and_store_hp(bank, hp, ap, hp & 1, cur_ks, all_mask);
+            cur_ks = next_ks;
+        }
+    } else if (g0 < hp_end) {
+        // Multi-sequence tile (B > 1): group sequences sharing a physical prefix page so k_fp8
+        // is loaded ONCE across all sequences sharing that prefix!
+        int bank = 0;
+#pragma unroll 1
+        for (int hp = g0; hp < hp_end; ++hp) {
+            const int lp     = hp >> 1;
+            const int half   = hp & 1;
+            const int ap     = Sharded ? (lp * 2 + tp_rank) : lp;
+            const int k_base = ap * kDsaPageTokens + half * 32;
+
+            int pp_arr[4] = {-1, -1, -1, -1};
+            unsigned rem  = 0u;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (r < tile_rows && n_arr[r] > kTopK && k_base < n_arr[r]) {
+                    pp_arr[r] = bt_in[static_cast<std::int64_t>(seq_arr[r]) * max_pages_per_seq + ap];
+                    rem |= (1u << r);
+                }
+            }
+            while (rem) {
+                const int lead    = __ffs(rem) - 1;
+                const int pp      = pp_arr[lead];
+                unsigned grp_mask = 0u;
+                int grp_max_n     = 0;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if ((rem & (1u << r)) && pp_arr[r] == pp) {
+                        grp_mask |= (1u << r);
+                        grp_max_n = max(grp_max_n, n_arr[r]);
+                    }
+                }
+                rem &= ~grp_mask;
+                const float cur_ks = stage_hp(bank, pp, ap, half, grp_max_n);
+                cp_wait<0>();
+                __syncthreads();
+                score_and_store_hp(bank, hp, ap, half, cur_ks, grp_mask);
+                bank ^= 1;
+            }
+        }
+    }
+
+    if constexpr (FusedHist) {
+        if (my_active && my_plateau > 0) {
+            // 0x800 is even -> low 16 bits of s_hist[my_r][0x800 >> 1].
+            atomicAdd(&s_hist[my_r][0x800 >> 1], static_cast<std::uint32_t>(my_plateau));
+        }
+        __syncthreads();
+        for (int r = 0; r < tile_rows; ++r) {
+            if (n_arr[r] <= kTopK || local_n_arr[r] <= kTopK) continue;
+            std::int32_t* out = high_partials +
+                                (static_cast<std::int64_t>(local_t0 + r) * S + shard) * kRadixHighBins;
+#pragma unroll 4
+            for (int idx = tid; idx < kRadixHighBins / 2; idx += 128) {
+                const std::uint32_t packed = s_hist[r][idx];
+                out[idx * 2 + 0]           = static_cast<std::int32_t>(packed & 0xFFFFu);
+                out[idx * 2 + 1]           = static_cast<std::int32_t>(packed >> 16);
+            }
+        }
     }
 }
 
@@ -764,6 +998,7 @@ struct MergeScratch {
     int totals[kRadixWarps];
     int3 choice;
     int2 sizes[kRadixWarps];
+    int eq_max_pos[kRadixWarps];
 };
 
 template <bool Desc>
@@ -787,7 +1022,8 @@ __device__ __forceinline__ int3 radix_choose_256(MergeScratch& ms, int rank, int
 
 __device__ __forceinline__ void merge_topk_smem(
     const DsaScorePos* a, int na, const DsaScorePos* b, int nb, MergeScratch& ms,
-    DsaScorePos* out_pairs, std::int32_t* out_ids, std::uint32_t* out_thresh_u32, int tid) {
+    DsaScorePos* out_pairs, std::int32_t* out_ids, std::uint32_t* out_thresh_u32, int tid,
+    std::int32_t* out_cutoff_max_pos = nullptr) {
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int N    = na + nb;
@@ -797,7 +1033,10 @@ __device__ __forceinline__ void merge_topk_smem(
             if (out_pairs) out_pairs[i] = it;
             if (out_ids) out_ids[i] = it.pos;
         }
-        if (tid == 0 && out_thresh_u32 != nullptr) *out_thresh_u32 = 0u;
+        if (tid == 0) {
+            if (out_thresh_u32 != nullptr) *out_thresh_u32 = 0u;
+            if (out_cutoff_max_pos != nullptr) *out_cutoff_max_pos = 0x7FFFFFFF;
+        }
         return;
     }
 
@@ -866,15 +1105,22 @@ __device__ __forceinline__ void merge_topk_smem(
     const int w_end   = min((((warp + 1) * groups) / kRadixWarps) * 32, N);
     int w_gt          = 0;
     int w_eq          = 0;
+    int w_eq_max_pos  = -1;
     for (int i = w_begin + lane; i < w_end; i += 32) {
         const DsaScorePos it = (i < na) ? a[i] : b[i - na];
         const unsigned k     = float_to_sortable_u32(it.score);
         w_gt += (k > score_prefix);
-        w_eq += (k == score_prefix && static_cast<unsigned>(it.pos) <= pos_cutoff);
+        const bool hit_eq = (k == score_prefix && static_cast<unsigned>(it.pos) <= pos_cutoff);
+        w_eq += hit_eq;
+        if (hit_eq) w_eq_max_pos = max(w_eq_max_pos, it.pos);
     }
-    w_gt = __reduce_add_sync(kFullWarpMask, w_gt);
-    w_eq = __reduce_add_sync(kFullWarpMask, w_eq);
-    if (lane == 0) ms.sizes[warp] = make_int2(w_gt, w_eq);
+    w_gt         = __reduce_add_sync(kFullWarpMask, w_gt);
+    w_eq         = __reduce_add_sync(kFullWarpMask, w_eq);
+    w_eq_max_pos = __reduce_max_sync(kFullWarpMask, w_eq_max_pos);
+    if (lane == 0) {
+        ms.sizes[warp]      = make_int2(w_gt, w_eq);
+        ms.eq_max_pos[warp] = w_eq_max_pos;
+    }
     __syncthreads();
 
     int gt = 0;
@@ -911,8 +1157,14 @@ __device__ __forceinline__ void merge_topk_smem(
         gt += __popc(m_gt);
         eq += __popc(m_eq);
     }
-    if (tid == 0 && out_thresh_u32 != nullptr) {
-        *out_thresh_u32 = score_prefix;
+    if (tid == 0) {
+        if (out_thresh_u32 != nullptr) *out_thresh_u32 = score_prefix;
+        if (out_cutoff_max_pos != nullptr) {
+            int g_max = -1;
+#pragma unroll
+            for (int w = 0; w < kRadixWarps; ++w) g_max = max(g_max, ms.eq_max_pos[w]);
+            *out_cutoff_max_pos = g_max;
+        }
     }
 }
 
@@ -920,16 +1172,18 @@ __global__ __launch_bounds__(kRadixThreads, 2) void dsa_indexer_merge_topk_pairs
     const DsaScorePos* __restrict__ even_pairs, const DsaScorePos* __restrict__ odd_pairs,
     const std::int32_t* __restrict__ positions, std::int32_t* __restrict__ selected_out,
     std::int32_t* __restrict__ counts_out) {
+    pdl_wait();
+    pdl_trigger();
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
-    const int n   = positions[t] + 1;
+    const int n   = pdl_coherent(positions)[t] + 1;
     if (tid == 0) counts_out[t] = min(max(n, 0), kTopK);
     if (n <= kTopK) return;
 
     const int even_n = min(dsa_sharded_local_keys(n, 0), kTopK);
     const int odd_n  = min(dsa_sharded_local_keys(n, 1), kTopK);
-    const DsaScorePos* even_row = even_pairs + static_cast<std::int64_t>(t) * kTopK;
-    const DsaScorePos* odd_row  = odd_pairs + static_cast<std::int64_t>(t) * kTopK;
+    const DsaScorePos* even_row = pdl_coherent(even_pairs) + static_cast<std::int64_t>(t) * kTopK;
+    const DsaScorePos* odd_row  = pdl_coherent(odd_pairs) + static_cast<std::int64_t>(t) * kTopK;
 
     __shared__ DsaScorePos s_even[kTopK];
     __shared__ DsaScorePos s_odd[kTopK];
@@ -1013,15 +1267,27 @@ __device__ __forceinline__ void slab_scatter_masks_to_hist(
 }
 
 // Run exact bitmap radix top-2048 on row[0..slab_n-1] (given s.hist already holds the
-// 12-bit high histogram of eligible keys). When FilterThresh is true, only keys with
-// sortable_u32(row[i]) > thresh are eligible. Writes 2048 local indices into s.hist[0..2047]
-// and returns the exact 32-bit cutoff prefix.
-template <bool FilterThresh>
+// 12-bit high histogram of eligible keys). When FilterThresh is true, only keys beating
+// (thresh, cutoff_max_pos) under exact (score desc, global_pos asc) ordering are eligible.
+// Writes 2048 local indices into s.hist[0..2047] and returns the exact 32-bit cutoff prefix
+// (and optionally the max global_pos among cutoff ties in `out_cutoff_max_pos`).
+template <bool FilterThresh, bool Sharded>
 __device__ __forceinline__ unsigned slab_radix_extract_from_hist(
-    const float* row, int slab_n, unsigned thresh, SlabRadixPhase& a, int tid) {
+    const float* row, int slab_n, int slab_local_key_begin, int tp_rank, unsigned thresh,
+    int cutoff_max_pos, SlabRadixPhase& a, int tid, int* out_cutoff_max_pos = nullptr) {
     const int warp       = tid >> 5;
     const int lane       = tid & 31;
     const unsigned lower = (1u << lane) - 1u;
+
+    auto is_eligible = [&](int i, unsigned key) -> bool {
+        if constexpr (!FilterThresh) {
+            return true;
+        } else {
+            if (key > thresh) return true;
+            if (key < thresh) return false;
+            return local_idx_to_global<Sharded>(slab_local_key_begin + i, tp_rank) < cutoff_max_pos;
+        }
+    };
 
     const int3 high    = radix_choose<kRadixHighBins, kRadixThreads>(a.radix, kTopK, tid);
     unsigned prefix    = static_cast<unsigned>(high.x) << 20;
@@ -1048,7 +1314,7 @@ __device__ __forceinline__ unsigned slab_radix_extract_from_hist(
     for (int base = begin; base < end; base += 32) {
         const int i          = base + lane;
         const unsigned key   = (i < end) ? float_to_sortable_u32(row[i]) : 0u;
-        const bool valid     = (i < end) && (!FilterThresh || key > thresh);
+        const bool valid     = (i < end) && is_eligible(i, key);
         const unsigned upper = key & ~kSuffixMask;
         const bool is_above  = valid && (upper > prefix);
         const bool hit       = valid && (upper == prefix);
@@ -1106,7 +1372,7 @@ __device__ __forceinline__ unsigned slab_radix_extract_from_hist(
                     if (i < limit) {
                         const unsigned key = compact ? static_cast<unsigned>(candidates[i])
                                                      : float_to_sortable_u32(row[i]);
-                        const bool ok      = compact || !FilterThresh || (key > thresh);
+                        const bool ok      = compact || is_eligible(i, key);
                         const unsigned mat = compact ? (prefix & kSuffixMask) : prefix;
                         if (ok && (key >> (shift + 10)) == (mat >> (shift + 10))) {
                             digit = static_cast<int>((key >> shift) & (kFineBins - 1));
@@ -1133,7 +1399,7 @@ __device__ __forceinline__ unsigned slab_radix_extract_from_hist(
             for (int base = begin; base < end; base += 32) {
                 const int i        = base + lane;
                 const unsigned key = (i < end) ? float_to_sortable_u32(row[i]) : 0u;
-                const bool valid   = (i < end) && (!FilterThresh || key > thresh);
+                const bool valid   = (i < end) && is_eligible(i, key);
                 const unsigned gt  = __ballot_sync(kFullWarpMask, valid && key > prefix);
                 const unsigned eq  = __ballot_sync(kFullWarpMask, valid && key == prefix);
                 if (lane == 0) {
@@ -1146,8 +1412,22 @@ __device__ __forceinline__ unsigned slab_radix_extract_from_hist(
     }
 
     slab_scatter_masks_to_hist(a.radix, a.above, a.equal, groups, rank, tid);
+    if (out_cutoff_max_pos != nullptr && tid == 0) {
+        // Cutoff ties sit in ascending local index order at s.hist[kTopK - rank .. kTopK - 1],
+        // so s.hist[kTopK - 1] is the exact maximum global_pos among retained cutoff ties!
+        *out_cutoff_max_pos =
+            local_idx_to_global<Sharded>(slab_local_key_begin + a.radix.hist[kTopK - 1], tp_rank);
+    }
     return prefix;
 }
+
+struct alignas(16) SlabRowState {
+    std::uint32_t thresh;
+    std::int32_t count;
+    std::int32_t cutoff_max_pos;
+    std::int32_t pad;
+};
+static_assert(sizeof(SlabRowState) == 16);
 
 template <bool Sharded>
 __device__ __forceinline__ void slab_emit_running(
@@ -1162,21 +1442,27 @@ __device__ __forceinline__ void slab_emit_running(
     }
 }
 
-template <bool FirstSlab, bool Sharded>
+// Supports arbitrary slab visitation order (specifically reverse-seeded [last, 0, 1, ..., L-2])
+// while maintaining exact (score desc, global_pos asc) tie-breaking across mixed-length rows!
+template <bool Sharded>
 __global__ __launch_bounds__(kRadixThreads, 2) void dsa_indexer_slab_topk_merge_kernel(
     const float* __restrict__ scores, int slab_stride, int slab_local_key_begin,
-    const std::int32_t* __restrict__ positions, int row_base, int tp_rank, bool is_last_slab,
-    DsaScorePos* __restrict__ running_pairs, std::uint32_t* __restrict__ running_thresh,
-    std::int32_t* __restrict__ selected_out, std::int32_t* __restrict__ counts_out,
-    DsaScorePos* __restrict__ final_pairs_out) {
+    const std::int32_t* __restrict__ positions, int row_base, int tp_rank, bool is_first_launch,
+    bool is_last_launch, DsaScorePos* __restrict__ running_pairs,
+    SlabRowState* __restrict__ row_state, std::int32_t* __restrict__ selected_out,
+    std::int32_t* __restrict__ counts_out, DsaScorePos* __restrict__ final_pairs_out) {
     const int local_t = static_cast<int>(blockIdx.x);
     const int t       = row_base + local_t;
     const int tid     = static_cast<int>(threadIdx.x);
     const int lane    = tid & 31;
     const int n       = positions[t] + 1;
 
-    if constexpr (FirstSlab && !Sharded) {
-        if (tid == 0 && counts_out != nullptr) counts_out[t] = min(max(n, 0), kTopK);
+    if (is_first_launch) {
+        if constexpr (!Sharded) {
+            if (tid == 0 && counts_out != nullptr) counts_out[t] = min(max(n, 0), kTopK);
+        }
+        if (tid == 0) row_state[local_t] = SlabRowState{0u, 0, 0x7FFFFFFF, 0};
+        __syncthreads();
     }
     if (n <= kTopK) return;
 
@@ -1185,16 +1471,27 @@ __global__ __launch_bounds__(kRadixThreads, 2) void dsa_indexer_slab_topk_merge_
     const float* row        = scores + static_cast<std::int64_t>(local_t) * slab_stride;
     DsaScorePos* run_row    = running_pairs + static_cast<std::int64_t>(local_t) * kTopK;
 
+    const SlabRowState st = row_state[local_t];
+    const int cur_count   = st.count;
+
+    if (slab_n == 0) {
+        if (is_last_launch && cur_count > 0) {
+            slab_emit_running<Sharded>(run_row, cur_count, t, selected_out, final_pairs_out, tid);
+        }
+        return;
+    }
+
     __shared__ SlabShared sh;
 
-    if constexpr (FirstSlab) {
-        // Sharded rows with 2049 <= n <= 4096 have total_local_n <= 2048: keep every local key.
+    if (cur_count == 0) {
+        // First populated slab for this row!
         if (slab_n <= kTopK) {
             for (int i = tid; i < slab_n; i += kRadixThreads) {
-                const int gpos = local_idx_to_global<Sharded>(i, tp_rank);
-                if (is_last_slab) {
+                const int gpos = local_idx_to_global<Sharded>(slab_local_key_begin + i, tp_rank);
+                if (is_last_launch) {
                     if constexpr (Sharded) {
-                        final_pairs_out[static_cast<std::int64_t>(t) * kTopK + i] = DsaScorePos{row[i], gpos};
+                        final_pairs_out[static_cast<std::int64_t>(t) * kTopK + i] =
+                            DsaScorePos{row[i], gpos};
                     } else {
                         selected_out[static_cast<std::int64_t>(t) * kTopK + i] = gpos;
                     }
@@ -1202,11 +1499,10 @@ __global__ __launch_bounds__(kRadixThreads, 2) void dsa_indexer_slab_topk_merge_
                     run_row[i] = DsaScorePos{row[i], gpos};
                 }
             }
-            if (tid == 0) running_thresh[local_t] = 0u;
+            if (tid == 0) row_state[local_t] = SlabRowState{0u, slab_n, 0x7FFFFFFF, 0};
             return;
         }
 
-        // Build 12-bit high histogram for slab 0.
         constexpr int hot = 0x800;
 #pragma unroll
         for (int i = tid; i < kRadixHighBins; i += kRadixThreads) sh.u.a.radix.hist[i] = 0;
@@ -1221,13 +1517,16 @@ __global__ __launch_bounds__(kRadixThreads, 2) void dsa_indexer_slab_topk_merge_
         plateau = __reduce_add_sync(kFullWarpMask, plateau);
         if (lane == 0 && plateau) atomicAdd(&sh.u.a.radix.hist[radix_slot(hot)], plateau);
 
-        const unsigned prefix = slab_radix_extract_from_hist<false>(row, slab_n, 0u, sh.u.a, tid);
+        int max_tie_pos = 0x7FFFFFFF;
+        const unsigned prefix = slab_radix_extract_from_hist<false, Sharded>(
+            row, slab_n, slab_local_key_begin, tp_rank, 0u, 0x7FFFFFFF, sh.u.a, tid, &max_tie_pos);
         for (int i = tid; i < kTopK; i += kRadixThreads) {
             const int local_i = sh.u.a.radix.hist[i];
-            const int gpos    = local_idx_to_global<Sharded>(local_i, tp_rank);
-            if (is_last_slab) {
+            const int gpos    = local_idx_to_global<Sharded>(slab_local_key_begin + local_i, tp_rank);
+            if (is_last_launch) {
                 if constexpr (Sharded) {
-                    final_pairs_out[static_cast<std::int64_t>(t) * kTopK + i] = DsaScorePos{row[local_i], gpos};
+                    final_pairs_out[static_cast<std::int64_t>(t) * kTopK + i] =
+                        DsaScorePos{row[local_i], gpos};
                 } else {
                     selected_out[static_cast<std::int64_t>(t) * kTopK + i] = gpos;
                 }
@@ -1235,81 +1534,130 @@ __global__ __launch_bounds__(kRadixThreads, 2) void dsa_indexer_slab_topk_merge_
                 run_row[i] = DsaScorePos{row[local_i], gpos};
             }
         }
-        if (tid == 0) running_thresh[local_t] = prefix;
-    } else {
-        // Subsequent slabs (s >= 1):
-        if (slab_n == 0) {
-            if (is_last_slab) {
-                slab_emit_running<Sharded>(run_row, min(total_local_n, kTopK), t, selected_out,
-                                           final_pairs_out, tid);
-            }
-            return;
-        }
+        if (tid == 0) row_state[local_t] = SlabRowState{prefix, kTopK, max_tie_pos, 0};
+        return;
+    }
 
-        // Every key in slab s >= 1 has strictly larger global pos than every key in running_pairs,
-        // so only keys with sortable score STRICTLY > running_thresh can enter the global top-2048.
-        const unsigned thresh = running_thresh[local_t];
-        constexpr int hot     = 0x800;
+    if (cur_count < kTopK) {
+        // Running buffer has < 2048 keys (e.g. short last slab arrived first): extract up to
+        // kTopK from this slab and merge with run_row[0..cur_count).
+        int slab_emit = slab_n;
+        if (slab_n <= kTopK) {
+            for (int i = tid; i < slab_n; i += kRadixThreads) {
+                sh.slab[i] = DsaScorePos{
+                    row[i], local_idx_to_global<Sharded>(slab_local_key_begin + i, tp_rank)};
+            }
+        } else {
+            constexpr int hot = 0x800;
 #pragma unroll
-        for (int i = tid; i < kRadixHighBins; i += kRadixThreads) sh.u.a.radix.hist[i] = 0;
-        if (tid == 0) sh.u.a.beat_count = 0;
-        __syncthreads();
-
-        int plateau          = 0;
-        const unsigned lower = (1u << lane) - 1u;
-        for (int base = (tid & ~31); base < slab_n; base += kRadixThreads) {
-            const int i        = base + lane;
-            const float val    = (i < slab_n) ? row[i] : 0.0f;
-            const unsigned key = (i < slab_n) ? float_to_sortable_u32(val) : 0u;
-            const bool beats   = (i < slab_n) && (key > thresh);
-            const unsigned act = __ballot_sync(kFullWarpMask, beats);
-            if (act) {
-                int start = (lane == 0) ? atomicAdd(&sh.u.a.beat_count, __popc(act)) : 0;
-                start     = __shfl_sync(kFullWarpMask, start, 0);
-                if (beats) {
-                    const int dst = start + __popc(act & lower);
-                    if (dst < kTopK) {
-                        sh.slab[dst] = DsaScorePos{val, local_idx_to_global<Sharded>(slab_local_key_begin + i, tp_rank)};
-                    }
-                }
+            for (int i = tid; i < kRadixHighBins; i += kRadixThreads) sh.u.a.radix.hist[i] = 0;
+            __syncthreads();
+            int plateau = 0;
+            for (int base = (tid & ~31); base < slab_n; base += kRadixThreads) {
+                const int i   = base + lane;
+                const int bin = (i < slab_n) ? static_cast<int>(float_to_sortable_u32(row[i]) >> 20) : -1;
+                plateau += (bin == hot);
+                radix_add(sh.u.a.radix.hist, bin == hot ? -1 : bin, lane);
             }
-            const int bin = beats ? static_cast<int>(key >> 20) : -1;
-            plateau += (bin == hot);
-            radix_add(sh.u.a.radix.hist, bin == hot ? -1 : bin, lane);
-        }
-        plateau = __reduce_add_sync(kFullWarpMask, plateau);
-        if (lane == 0 && plateau) atomicAdd(&sh.u.a.radix.hist[radix_slot(hot)], plateau);
-        __syncthreads();
-
-        const int beat_count = sh.u.a.beat_count;
-        if (beat_count == 0) {
-            if (is_last_slab) {
-                slab_emit_running<Sharded>(run_row, min(total_local_n, kTopK), t, selected_out,
-                                           final_pairs_out, tid);
-            }
-            return;
-        }
-
-        int slab_emit = beat_count;
-        if (beat_count > kTopK) {
-            (void)slab_radix_extract_from_hist<true>(row, slab_n, thresh, sh.u.a, tid);
+            plateau = __reduce_add_sync(kFullWarpMask, plateau);
+            if (lane == 0 && plateau) atomicAdd(&sh.u.a.radix.hist[radix_slot(hot)], plateau);
+            (void)slab_radix_extract_from_hist<false, Sharded>(
+                row, slab_n, slab_local_key_begin, tp_rank, 0u, 0x7FFFFFFF, sh.u.a, tid);
             for (int i = tid; i < kTopK; i += kRadixThreads) {
                 const int local_i = sh.u.a.radix.hist[i];
-                sh.slab[i] = DsaScorePos{row[local_i], local_idx_to_global<Sharded>(slab_local_key_begin + local_i, tp_rank)};
+                sh.slab[i]        = DsaScorePos{
+                    row[local_i], local_idx_to_global<Sharded>(slab_local_key_begin + local_i, tp_rank)};
             }
             slab_emit = kTopK;
         }
-
-        // Retire Phase A reads before reusing union storage for Phase B SMEM merge.
         __syncthreads();
-        for (int i = tid; i < kTopK; i += kRadixThreads) sh.u.b.running[i] = run_row[i];
+        for (int i = tid; i < cur_count; i += kRadixThreads) sh.u.b.running[i] = run_row[i];
         __syncthreads();
 
-        DsaScorePos* out_pairs = is_last_slab ? (Sharded ? (final_pairs_out + static_cast<std::int64_t>(t) * kTopK) : nullptr) : run_row;
-        std::int32_t* out_ids  = (is_last_slab && !Sharded) ? (selected_out + static_cast<std::int64_t>(t) * kTopK) : nullptr;
-        std::uint32_t* out_th  = is_last_slab ? nullptr : &running_thresh[local_t];
-        merge_topk_smem(sh.u.b.running, kTopK, sh.slab, slab_emit, sh.u.b.ms, out_pairs, out_ids, out_th, tid);
+        DsaScorePos* out_pairs =
+            is_last_launch ? (Sharded ? (final_pairs_out + static_cast<std::int64_t>(t) * kTopK) : nullptr)
+                           : run_row;
+        std::int32_t* out_ids =
+            (is_last_launch && !Sharded) ? (selected_out + static_cast<std::int64_t>(t) * kTopK) : nullptr;
+        std::uint32_t* out_th = is_last_launch ? nullptr : &row_state[local_t].thresh;
+        std::int32_t* out_mp  = is_last_launch ? nullptr : &row_state[local_t].cutoff_max_pos;
+        merge_topk_smem(sh.u.b.running, cur_count, sh.slab, slab_emit, sh.u.b.ms, out_pairs,
+                        out_ids, out_th, tid, out_mp);
+        if (tid == 0) row_state[local_t].count = min(cur_count + slab_emit, kTopK);
+        return;
     }
+
+    // Running buffer already has 2,048 keys: filter using exact (score desc, global_pos asc) cutoff!
+    const unsigned thresh   = st.thresh;
+    const int cutoff_max_p  = st.cutoff_max_pos;
+    constexpr int hot       = 0x800;
+#pragma unroll
+    for (int i = tid; i < kRadixHighBins; i += kRadixThreads) sh.u.a.radix.hist[i] = 0;
+    if (tid == 0) sh.u.a.beat_count = 0;
+    __syncthreads();
+
+    int plateau          = 0;
+    const unsigned lower = (1u << lane) - 1u;
+    for (int base = (tid & ~31); base < slab_n; base += kRadixThreads) {
+        const int i        = base + lane;
+        const float val    = (i < slab_n) ? row[i] : 0.0f;
+        const unsigned key = (i < slab_n) ? float_to_sortable_u32(val) : 0u;
+        const int gpos     = (i < slab_n)
+                                 ? local_idx_to_global<Sharded>(slab_local_key_begin + i, tp_rank)
+                                 : 0;
+        const bool beats   = (i < slab_n) &&
+                             ((key > thresh) || (key == thresh && gpos < cutoff_max_p));
+        const unsigned act = __ballot_sync(kFullWarpMask, beats);
+        if (act) {
+            int start = (lane == 0) ? atomicAdd(&sh.u.a.beat_count, __popc(act)) : 0;
+            start     = __shfl_sync(kFullWarpMask, start, 0);
+            if (beats) {
+                const int dst = start + __popc(act & lower);
+                if (dst < kTopK) sh.slab[dst] = DsaScorePos{val, gpos};
+            }
+        }
+        const int bin = beats ? static_cast<int>(key >> 20) : -1;
+        plateau += (bin == hot);
+        radix_add(sh.u.a.radix.hist, bin == hot ? -1 : bin, lane);
+    }
+    plateau = __reduce_add_sync(kFullWarpMask, plateau);
+    if (lane == 0 && plateau) atomicAdd(&sh.u.a.radix.hist[radix_slot(hot)], plateau);
+    __syncthreads();
+
+    const int beat_count = sh.u.a.beat_count;
+    if (beat_count == 0) {
+        if (is_last_launch) {
+            slab_emit_running<Sharded>(run_row, kTopK, t, selected_out, final_pairs_out, tid);
+        }
+        return;
+    }
+
+    int slab_emit = beat_count;
+    if (beat_count > kTopK) {
+        (void)slab_radix_extract_from_hist<true, Sharded>(
+            row, slab_n, slab_local_key_begin, tp_rank, thresh, cutoff_max_p, sh.u.a, tid);
+        for (int i = tid; i < kTopK; i += kRadixThreads) {
+            const int local_i = sh.u.a.radix.hist[i];
+            sh.slab[i]        = DsaScorePos{
+                row[local_i], local_idx_to_global<Sharded>(slab_local_key_begin + local_i, tp_rank)};
+        }
+        slab_emit = kTopK;
+    }
+
+    // Retire Phase A reads before reusing union storage for Phase B SMEM merge.
+    __syncthreads();
+    for (int i = tid; i < kTopK; i += kRadixThreads) sh.u.b.running[i] = run_row[i];
+    __syncthreads();
+
+    DsaScorePos* out_pairs =
+        is_last_launch ? (Sharded ? (final_pairs_out + static_cast<std::int64_t>(t) * kTopK) : nullptr)
+                       : run_row;
+    std::int32_t* out_ids =
+        (is_last_launch && !Sharded) ? (selected_out + static_cast<std::int64_t>(t) * kTopK) : nullptr;
+    std::uint32_t* out_th = is_last_launch ? nullptr : &row_state[local_t].thresh;
+    std::int32_t* out_mp  = is_last_launch ? nullptr : &row_state[local_t].cutoff_max_pos;
+    merge_topk_smem(sh.u.b.running, kTopK, sh.slab, slab_emit, sh.u.b.ms, out_pairs, out_ids,
+                    out_th, tid, out_mp);
 }
 
 // -----------------------------------------------------------------------------
@@ -1338,14 +1686,6 @@ struct ParallelRadixShardMeta {
     std::int32_t eq_cnt;
 };
 static_assert(sizeof(ParallelRadixShardMeta) == 24);
-
-__device__ __forceinline__ void dsa_shard_range(int n, int shard, int S, int& begin, int& end) {
-    const int groups = (n + 31) >> 5;
-    const int g0     = static_cast<int>((static_cast<std::int64_t>(shard) * groups) / S);
-    const int g1     = static_cast<int>((static_cast<std::int64_t>(shard + 1) * groups) / S);
-    begin            = min(g0 << 5, n);
-    end              = min(g1 << 5, n);
-}
 
 template <bool Sharded>
 __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase1_kernel(
@@ -1380,7 +1720,7 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase1_kernel(
     }
 
     int begin = 0, end = 0;
-    dsa_shard_range(local_n, shard, S, begin, end);
+    dsa_stride_shard_range(score_stride, local_n, shard, S, begin, end);
 
     __shared__ int s_hist[kRadixHighBins];
 #pragma unroll
@@ -1414,24 +1754,35 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase2_kernel(
     const std::int32_t* __restrict__ positions, int row_base, int S, int tp_rank,
     const std::int32_t* __restrict__ high_partials, ParallelRadixRowState* __restrict__ row_state,
     ParallelRadixShardMeta* __restrict__ shard_meta) {
+    pdl_wait();
+    pdl_trigger();
     const int row     = static_cast<int>(blockIdx.x);
     const int t       = row_base + row;
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
     const int lane    = tid & 31;
-    const int n       = positions[t] + 1;
+    const int n       = pdl_coherent(positions)[t] + 1;
     const int local_n = local_key_count<Sharded>(n, tp_rank);
-    if (n <= kTopK || local_n <= kTopK) return;
+    if (n <= kTopK || local_n <= kTopK) {
+        if (tid == 0) {
+            row_state[row].pop_hi = 0;
+            row_state[row].pad    = 0;
+        }
+        return;
+    }
 
     __shared__ RadixScratch s;
+    __shared__ int s_gt_hi[kParallelRadixMaxShards];
     __shared__ int s_eq_hi[kParallelRadixMaxShards];
 
     const std::int32_t* row_hp =
-        high_partials + static_cast<std::int64_t>(row) * S * kRadixHighBins;
+        pdl_coherent(high_partials) + static_cast<std::int64_t>(row) * S * kRadixHighBins;
 #pragma unroll
     for (int b = tid; b < kRadixHighBins; b += kRadixThreads) {
         int sum = 0;
-        for (int sh = 0; sh < S; ++sh) sum += row_hp[static_cast<std::int64_t>(sh) * kRadixHighBins + b];
+        for (int sh = 0; sh < S; ++sh) {
+            sum += row_hp[static_cast<std::int64_t>(sh) * kRadixHighBins + b];
+        }
         s.hist[radix_slot(b)] = sum;
     }
     const int3 high = radix_choose<kRadixHighBins, kRadixThreads>(s, kTopK, tid);
@@ -1443,78 +1794,143 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase2_kernel(
         for (int b = high.x + 1 + lane; b < kRadixHighBins; b += 32) gt += shp[b];
         gt = warp_sum(gt);
         if (lane == 0) {
-            const int eq    = shp[high.x];
-            meta[sh].gt_hi  = gt;
-            meta[sh].eq_hi  = eq;
-            s_eq_hi[sh]     = eq;
+            const int eq   = shp[high.x];
+            meta[sh].gt_hi = gt;
+            meta[sh].eq_hi = eq;
+            s_gt_hi[sh]    = gt;
+            s_eq_hi[sh]    = eq;
         }
     }
     __syncthreads();
 
     if (tid == 0) {
-        int off = 0;
+        int gt_off = 0;
+        int eq_off = 0;
         for (int sh = 0; sh < S; ++sh) {
-            meta[sh].eq_off = off;
-            off += s_eq_hi[sh];
+            meta[sh].gt_off = gt_off;
+            meta[sh].eq_off = eq_off;
+            gt_off += s_gt_hi[sh];
+            eq_off += s_eq_hi[sh];
         }
         row_state[row].prefix_hi  = static_cast<std::uint32_t>(high.x) << 20;
         row_state[row].rank_hi    = high.y;
         row_state[row].pop_hi     = high.z;
         row_state[row].min_suffix = kSuffixMask;
         row_state[row].max_suffix = 0u;
+        row_state[row].pad        = gt_off;  // total gt_hi count across all S shards (== kTopK - rank_hi)
     }
 }
 
+// 1-Read Collect Kernel:
+//   - Fast path (pop_hi <= compact_cap, 99.99% of queries): collects ALL strict high-bin winners
+//     into `gt_buf` (<= 2,047 pairs, carved from dead high_partials) AND ALL cutoff-bin candidates
+//     into `eq_cand` (<= compact_cap pairs) in strict ascending global_pos order — ZERO phase5 read!
+//   - Overflow path (pop_hi > compact_cap): builds 10-bit mid_partials + suffix min/max.
 template <bool Sharded>
-__global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase3_kernel(
+__global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_collect_kernel(
     const float* __restrict__ scores, int score_stride,
-    const std::int32_t* __restrict__ positions, int row_base, int S, int tp_rank,
+    const std::int32_t* __restrict__ positions, int row_base, int S, int tp_rank, int compact_cap,
     ParallelRadixRowState* __restrict__ row_state,
     const ParallelRadixShardMeta* __restrict__ shard_meta,
-    std::uint32_t* __restrict__ compact_buf, std::int32_t* __restrict__ mid_partials) {
+    DsaScorePos* __restrict__ eq_cand, std::int32_t* __restrict__ high_partials,
+    DsaScorePos* __restrict__ pairs_out) {
+    pdl_wait();
+    pdl_trigger();
     const int shard   = static_cast<int>(blockIdx.x);
     const int row     = static_cast<int>(blockIdx.y);
     const int t       = row_base + row;
     const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
     const int lane    = tid & 31;
-    const int n       = positions[t] + 1;
-    const int local_n = local_key_count<Sharded>(n, tp_rank);
-    if (n <= kTopK || local_n <= kTopK) return;
+    const int n       = pdl_coherent(positions)[t] + 1;
+    if (n <= kTopK) return;
 
-    const ParallelRadixShardMeta m = shard_meta[static_cast<std::int64_t>(row) * S + shard];
-    if (m.eq_hi == 0) return;  // Skip shards with zero high-bin hits.
+    const int local_n    = local_key_count<Sharded>(n, tp_rank);
+    const float* row_ptr = pdl_coherent(scores) + static_cast<std::int64_t>(row) * score_stride;
+    if constexpr (Sharded) {
+        if (local_n <= kTopK) {
+            if (shard == 0) {
+                DsaScorePos* dst = pairs_out + static_cast<std::int64_t>(t) * kTopK;
+                for (int i = tid; i < local_n; i += kRadixThreads) {
+                    dst[i] = DsaScorePos{row_ptr[i], dsa_sharded_local_to_global_pos(i, tp_rank)};
+                }
+            }
+            return;
+        }
+    }
 
-    const ParallelRadixRowState st = row_state[row];
+    const ParallelRadixShardMeta m =
+        pdl_coherent(shard_meta)[static_cast<std::int64_t>(row) * S + shard];
+    const ParallelRadixRowState st = pdl_coherent(row_state)[row];
     const unsigned prefix_hi       = st.prefix_hi;
-    const bool compact             = st.pop_hi <= kParallelRadixCompactCap;
-    const float* row_ptr           = scores + static_cast<std::int64_t>(row) * score_stride;
+    const bool compact             = (st.pop_hi <= compact_cap);
+
+    if (compact && m.gt_hi == 0 && m.eq_hi == 0) return;
+    if (!compact && m.eq_hi == 0) return;
 
     int begin = 0, end = 0;
-    dsa_shard_range(local_n, shard, S, begin, end);
+    dsa_stride_shard_range(score_stride, local_n, shard, S, begin, end);
+    if (begin >= end) return;
 
     if (compact) {
-        __shared__ int s_inserted;
-        if (tid == 0) s_inserted = 0;
+        // Partition [begin, end) across 8 warps so BOTH gt_buf and eq_cand stay strictly
+        // sorted in ascending global_pos across all warps and all S shards!
+        const int shard_groups = ((end - begin) + 31) >> 5;
+        const int w_begin      = min(begin + ((warp * shard_groups) / kRadixWarps) * 32, end);
+        const int w_end        = min(begin + (((warp + 1) * shard_groups) / kRadixWarps) * 32, end);
+
+        int w_gt = 0, w_eq = 0;
+        for (int i = w_begin + lane; i < w_end; i += 32) {
+            const unsigned upper = float_to_sortable_u32(row_ptr[i]) & ~kSuffixMask;
+            w_gt += (upper > prefix_hi);
+            w_eq += (upper == prefix_hi);
+        }
+        w_gt = __reduce_add_sync(kFullWarpMask, w_gt);
+        w_eq = __reduce_add_sync(kFullWarpMask, w_eq);
+        __shared__ int2 s_sizes[kRadixWarps];
+        if (lane == 0) s_sizes[warp] = make_int2(w_gt, w_eq);
         __syncthreads();
-        std::uint32_t* dst =
-            compact_buf + static_cast<std::int64_t>(row) * kParallelRadixCompactCap + m.eq_off;
-        const unsigned shard_tag = static_cast<unsigned>(shard) << 20;
-        const unsigned lower     = (1u << lane) - 1u;
-        for (int base = begin + (tid & ~31); base < end; base += kRadixThreads) {
-            const int i        = base + lane;
-            const unsigned key = (i < end) ? float_to_sortable_u32(row_ptr[i]) : 0u;
-            const bool hit     = (i < end) && ((key & ~kSuffixMask) == prefix_hi);
-            const unsigned act = __ballot_sync(kFullWarpMask, hit);
-            if (act) {
-                int start = (lane == 0) ? atomicAdd(&s_inserted, __popc(act)) : 0;
-                start     = __shfl_sync(kFullWarpMask, start, 0);
-                if (hit) dst[start + __popc(act & lower)] = shard_tag | (key & kSuffixMask);
+
+        if (w_gt == 0 && w_eq == 0) return;
+
+        int gt_pos = m.gt_off;
+        int eq_pos = m.eq_off;
+#pragma unroll
+        for (int w = 0; w < kRadixWarps; ++w) {
+            if (w < warp) {
+                gt_pos += s_sizes[w].x;
+                eq_pos += s_sizes[w].y;
             }
+        }
+        DsaScorePos* gt_dst = reinterpret_cast<DsaScorePos*>(
+            high_partials + static_cast<std::int64_t>(row) * S * kRadixHighBins);
+        DsaScorePos* eq_dst  = eq_cand + static_cast<std::int64_t>(row) * compact_cap;
+        const unsigned lower = (1u << lane) - 1u;
+
+        for (int base = w_begin; base < w_end; base += 32) {
+            const int i          = base + lane;
+            const bool ok        = (i < w_end);
+            const float val      = ok ? row_ptr[i] : 0.0f;
+            const unsigned upper = ok ? (float_to_sortable_u32(val) & ~kSuffixMask) : 0u;
+            const bool is_gt     = ok && (upper > prefix_hi);
+            const bool is_eq     = ok && (upper == prefix_hi);
+            const unsigned m_gt  = __ballot_sync(kFullWarpMask, is_gt);
+            const unsigned m_eq  = __ballot_sync(kFullWarpMask, is_eq);
+            if (is_gt) {
+                gt_dst[gt_pos + __popc(m_gt & lower)] =
+                    DsaScorePos{val, local_idx_to_global<Sharded>(i, tp_rank)};
+            }
+            if (is_eq) {
+                eq_dst[eq_pos + __popc(m_eq & lower)] =
+                    DsaScorePos{val, local_idx_to_global<Sharded>(i, tp_rank)};
+            }
+            gt_pos += __popc(m_gt);
+            eq_pos += __popc(m_eq);
         }
         return;
     }
 
-    // Overflow (> 4096 hits in high bin): build 10-bit middle histogram + suffix min/max.
+    // Rare overflow (> compact_cap hits in one 12-bit bin): build 10-bit middle histogram.
     __shared__ int s_mid[kFineBins];
 #pragma unroll
     for (int i = tid; i < kFineBins; i += kRadixThreads) s_mid[i] = 0;
@@ -1547,101 +1963,200 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase3_kernel(
     }
     __syncthreads();
 
-    std::int32_t* out = mid_partials + (static_cast<std::int64_t>(row) * S + shard) * kFineBins;
+    std::int32_t* out = high_partials +
+                        static_cast<std::int64_t>(row) * S * kRadixHighBins +
+                        static_cast<std::int64_t>(shard) * kFineBins;
 #pragma unroll
     for (int b = tid; b < kFineBins; b += kRadixThreads) out[b] = s_mid[radix_slot(b)];
 }
 
+__device__ __forceinline__ int lower_bound_pos(const DsaScorePos* arr, int n, int target_pos) {
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (arr[mid].pos < target_pos) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+// Fast SMEM Finish Kernel:
+//   - Fast path (pop_hi <= compact_cap): refines 20-bit suffix on L2-resident eq_cand,
+//     parallel binary-search merges sorted gt_buf + eq_gt in SMEM, and emits bit-exact
+//     [strict winners ascending pos | cutoff ties ascending pos] directly (0 phase5 read!).
+//   - Rare overflow path (pop_hi > compact_cap): resolves exact prefix_32 & shard offsets
+//     for dsa_radix_par_overflow_emit_kernel.
 template <bool Sharded>
-__global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase4_kernel(
+__global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_finish_kernel(
     const float* __restrict__ scores, int score_stride,
-    const std::int32_t* __restrict__ positions, int row_base, int S, int tp_rank,
+    const std::int32_t* __restrict__ positions, int row_base, int S, int tp_rank, int compact_cap,
     ParallelRadixRowState* __restrict__ row_state,
     ParallelRadixShardMeta* __restrict__ shard_meta,
-    const std::uint32_t* __restrict__ compact_buf, const std::int32_t* __restrict__ mid_partials) {
+    const DsaScorePos* __restrict__ eq_cand, const std::int32_t* __restrict__ high_partials,
+    std::int32_t* __restrict__ selected_out, DsaScorePos* __restrict__ pairs_out) {
+    pdl_wait();
+    pdl_trigger();
     const int row     = static_cast<int>(blockIdx.x);
     const int t       = row_base + row;
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
     const int lane    = tid & 31;
-    const int n       = positions[t] + 1;
+    const int n       = pdl_coherent(positions)[t] + 1;
     const int local_n = local_key_count<Sharded>(n, tp_rank);
     if (n <= kTopK || local_n <= kTopK) return;
 
-    __shared__ RadixScratch s;
-    __shared__ int s_gt[kParallelRadixMaxShards];
-    __shared__ int s_eq[kParallelRadixMaxShards];
-
-    const ParallelRadixRowState st = row_state[row];
-    ParallelRadixShardMeta* meta   = shard_meta + static_cast<std::int64_t>(row) * S;
+    const ParallelRadixRowState st = pdl_coherent(row_state)[row];
     unsigned prefix                = st.prefix_hi;
     int rank                       = st.rank_hi;
     const int pop_hi               = st.pop_hi;
 
-    if (tid < S) {
-        s_gt[tid] = 0;
-        s_eq[tid] = 0;
-    }
-    __syncthreads();
+    __shared__ union {
+        struct {
+            RadixScratch r;
+            int s_gt[kParallelRadixMaxShards];
+            int s_eq[kParallelRadixMaxShards];
+        } a;
+        struct {
+            DsaScorePos gt_hi[kTopK];
+            DsaScorePos eq_gt[kTopK];
+            int2 sizes[kRadixWarps];
+        } b;
+    } u;
+    static_assert(sizeof(u) <= 40 * 1024);
 
-    if (pop_hi <= kParallelRadixCompactCap) {
-        const std::uint32_t* comp =
-            compact_buf + static_cast<std::int64_t>(row) * kParallelRadixCompactCap;
+    if (pop_hi <= compact_cap) {
+        const DsaScorePos* comp =
+            pdl_coherent(eq_cand) + static_cast<std::int64_t>(row) * compact_cap;
 #pragma unroll
         for (int shift = 10; shift >= 0; shift -= 10) {
-            radix_clear_fine<kRadixThreads>(s, tid);
+            radix_clear_fine<kRadixThreads>(u.a.r, tid);
             for (int base = warp * 32; base < pop_hi; base += kRadixThreads) {
                 const int i = base + lane;
                 int digit   = -1;
                 if (i < pop_hi) {
-                    const unsigned suf = comp[i] & kSuffixMask;
+                    const unsigned suf = float_to_sortable_u32(comp[i].score) & kSuffixMask;
                     const unsigned mat = prefix & kSuffixMask;
                     if ((suf >> (shift + 10)) == (mat >> (shift + 10))) {
                         digit = static_cast<int>((suf >> shift) & (kFineBins - 1));
                     }
                 }
-                radix_add(s.hist, digit, lane);
+                radix_add(u.a.r.hist, digit, lane);
             }
-            const int3 part = radix_choose<kFineBins, kRadixThreads>(s, rank, tid);
+            const int3 part = radix_choose<kFineBins, kRadixThreads>(u.a.r, rank, tid);
             prefix |= static_cast<unsigned>(part.x) << shift;
             rank = part.y;
         }
         const unsigned cutoff_suf = prefix & kSuffixMask;
-        for (int i = tid; i < pop_hi; i += kRadixThreads) {
-            const unsigned item = comp[i];
-            const int sh        = static_cast<int>(item >> 20);
-            const unsigned suf  = item & kSuffixMask;
-            if (suf > cutoff_suf) {
-                atomicAdd(&s_gt[sh], 1);
-            } else if (suf == cutoff_suf) {
-                atomicAdd(&s_eq[sh], 1);
+        const int n_gt_hi         = st.pad;
+        const int n_eq_gt         = (kTopK - rank) - n_gt_hi;
+
+        // Retire Phase A RadixScratch before using Phase B SMEM arrays.
+        __syncthreads();
+
+        const int groups  = (pop_hi + 31) >> 5;
+        const int w_begin = min(((warp * groups) / kRadixWarps) * 32, pop_hi);
+        const int w_end   = min((((warp + 1) * groups) / kRadixWarps) * 32, pop_hi);
+        int w_gt = 0, w_eq = 0;
+        for (int i = w_begin + lane; i < w_end; i += 32) {
+            const unsigned suf = float_to_sortable_u32(comp[i].score) & kSuffixMask;
+            w_gt += (suf > cutoff_suf);
+            w_eq += (suf == cutoff_suf);
+        }
+        w_gt = __reduce_add_sync(kFullWarpMask, w_gt);
+        w_eq = __reduce_add_sync(kFullWarpMask, w_eq);
+        if (lane == 0) u.b.sizes[warp] = make_int2(w_gt, w_eq);
+        __syncthreads();
+
+        int gt = 0;
+        int eq = kTopK - rank;
+#pragma unroll
+        for (int w = 0; w < kRadixWarps; ++w) {
+            if (w < warp) {
+                gt += u.b.sizes[w].x;
+                eq += u.b.sizes[w].y;
             }
         }
+        const unsigned lower = (1u << lane) - 1u;
+        std::int32_t* out_id =
+            Sharded ? nullptr : (selected_out + static_cast<std::int64_t>(t) * kTopK);
+        DsaScorePos* out_sp =
+            Sharded ? (pairs_out + static_cast<std::int64_t>(t) * kTopK) : nullptr;
+
+        for (int base = w_begin; base < w_end; base += 32) {
+            const int i          = base + lane;
+            const bool ok        = (i < w_end);
+            const DsaScorePos it = ok ? comp[i] : DsaScorePos{0.0f, 0};
+            const unsigned suf   = ok ? (float_to_sortable_u32(it.score) & kSuffixMask) : 0u;
+            const bool is_gt     = ok && (suf > cutoff_suf);
+            const bool is_eq     = ok && (suf == cutoff_suf);
+            const unsigned m_gt  = __ballot_sync(kFullWarpMask, is_gt);
+            const unsigned m_eq  = __ballot_sync(kFullWarpMask, is_eq);
+            if (is_gt) {
+                u.b.eq_gt[gt + __popc(m_gt & lower)] = it;
+            }
+            const int dst_eq = eq + __popc(m_eq & lower);
+            if (is_eq && dst_eq < kTopK) {
+                if constexpr (Sharded) out_sp[dst_eq] = it;
+                else out_id[dst_eq] = it.pos;
+            }
+            gt += __popc(m_gt);
+            eq += __popc(m_eq);
+        }
+
+        const DsaScorePos* gt_src = reinterpret_cast<const DsaScorePos*>(
+            pdl_coherent(high_partials) + static_cast<std::int64_t>(row) * S * kRadixHighBins);
+        for (int i = tid; i < n_gt_hi; i += kRadixThreads) {
+            u.b.gt_hi[i] = gt_src[i];
+        }
         __syncthreads();
-        if (tid < S) s_gt[tid] += meta[tid].gt_hi;
-    } else if (st.min_suffix == st.max_suffix) {
-        // Exact tie plateau across the entire high bin: zero refinement needed!
+
+        // Parallel binary-search merge of sorted u.b.gt_hi[0..n_gt_hi) and u.b.eq_gt[0..n_eq_gt)
+        // by ascending global_pos -> bit-exact [strict winners ascending pos | ties ascending pos]!
+        for (int i = tid; i < n_gt_hi; i += kRadixThreads) {
+            const DsaScorePos it = u.b.gt_hi[i];
+            const int dst        = i + lower_bound_pos(u.b.eq_gt, n_eq_gt, it.pos);
+            if constexpr (Sharded) out_sp[dst] = it;
+            else out_id[dst] = it.pos;
+        }
+        for (int j = tid; j < n_eq_gt; j += kRadixThreads) {
+            const DsaScorePos it = u.b.eq_gt[j];
+            const int dst        = j + lower_bound_pos(u.b.gt_hi, n_gt_hi, it.pos);
+            if constexpr (Sharded) out_sp[dst] = it;
+            else out_id[dst] = it.pos;
+        }
+        return;
+    }
+
+    // Rare overflow path (pop_hi > compact_cap): resolve prefix_32 & shard offsets for overflow_emit.
+    ParallelRadixShardMeta* meta = shard_meta + static_cast<std::int64_t>(row) * S;
+    if (tid < S) {
+        u.a.s_gt[tid] = 0;
+        u.a.s_eq[tid] = 0;
+    }
+    __syncthreads();
+
+    if (st.min_suffix == st.max_suffix) {
         prefix |= st.min_suffix;
         if (tid < S) {
-            s_gt[tid] = meta[tid].gt_hi;
-            s_eq[tid] = meta[tid].eq_hi;
+            u.a.s_gt[tid] = meta[tid].gt_hi;
+            u.a.s_eq[tid] = meta[tid].eq_hi;
         }
     } else {
-        // Rare mixed overflow bin: sum mid_partials (skipping eq_hi == 0 shards), refine low 10 bits.
-        const std::int32_t* row_mp = mid_partials + static_cast<std::int64_t>(row) * S * kFineBins;
+        const std::int32_t* row_mp =
+            pdl_coherent(high_partials) + static_cast<std::int64_t>(row) * S * kRadixHighBins;
         for (int b = tid; b < kFineBins; b += kRadixThreads) {
             int sum = 0;
             for (int sh = 0; sh < S; ++sh) {
                 if (meta[sh].eq_hi > 0) sum += row_mp[static_cast<std::int64_t>(sh) * kFineBins + b];
             }
-            s.hist[radix_slot(b)] = sum;
+            u.a.r.hist[radix_slot(b)] = sum;
         }
-        const int3 part_mid = radix_choose<kFineBins, kRadixThreads>(s, rank, tid);
+        const int3 part_mid = radix_choose<kFineBins, kRadixThreads>(u.a.r, rank, tid);
         prefix |= static_cast<unsigned>(part_mid.x) << 10;
         rank = part_mid.y;
 
-        const float* row_ptr = scores + static_cast<std::int64_t>(row) * score_stride;
-        radix_clear_fine<kRadixThreads>(s, tid);
+        const float* row_ptr = pdl_coherent(scores) + static_cast<std::int64_t>(row) * score_stride;
+        radix_clear_fine<kRadixThreads>(u.a.r, tid);
         for (int base = warp * 32; base < local_n; base += kRadixThreads) {
             const int i = base + lane;
             int digit   = -1;
@@ -1649,23 +2164,22 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase4_kernel(
                 const unsigned key = float_to_sortable_u32(row_ptr[i]);
                 if ((key >> 10) == (prefix >> 10)) digit = static_cast<int>(key & (kFineBins - 1));
             }
-            radix_add(s.hist, digit, lane);
+            radix_add(u.a.r.hist, digit, lane);
         }
-        const int3 part_low = radix_choose<kFineBins, kRadixThreads>(s, rank, tid);
+        const int3 part_low = radix_choose<kFineBins, kRadixThreads>(u.a.r, rank, tid);
         prefix |= static_cast<unsigned>(part_low.x);
         rank = part_low.y;
 
-        // Per-shard strict/tie counts within the high bin.
         for (int sh = 0; sh < S; ++sh) {
             if (meta[sh].eq_hi == 0) {
                 if (tid == 0) {
-                    s_gt[sh] = meta[sh].gt_hi;
-                    s_eq[sh] = 0;
+                    u.a.s_gt[sh] = meta[sh].gt_hi;
+                    u.a.s_eq[sh] = 0;
                 }
                 continue;
             }
             int begin = 0, end = 0;
-            dsa_shard_range(local_n, sh, S, begin, end);
+            dsa_stride_shard_range(score_stride, local_n, sh, S, begin, end);
             int g = 0, e = 0;
             for (int i = begin + tid; i < end; i += kRadixThreads) {
                 const unsigned key = float_to_sortable_u32(row_ptr[i]);
@@ -1674,17 +2188,17 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase4_kernel(
             }
             g = __reduce_add_sync(kFullWarpMask, g);
             e = __reduce_add_sync(kFullWarpMask, e);
-            if (lane == 0) s.sizes[warp] = make_int2(g, e);
+            if (lane == 0) u.a.r.sizes[warp] = make_int2(g, e);
             __syncthreads();
             if (tid == 0) {
                 int tot_g = meta[sh].gt_hi;
                 int tot_e = 0;
                 for (int w = 0; w < kRadixWarps; ++w) {
-                    tot_g += s.sizes[w].x;
-                    tot_e += s.sizes[w].y;
+                    tot_g += u.a.r.sizes[w].x;
+                    tot_e += u.a.r.sizes[w].y;
                 }
-                s_gt[sh] = tot_g;
-                s_eq[sh] = tot_e;
+                u.a.s_gt[sh] = tot_g;
+                u.a.s_eq[sh] = tot_e;
             }
             __syncthreads();
         }
@@ -1696,42 +2210,50 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase4_kernel(
         int eq_off = kTopK - rank;
         for (int sh = 0; sh < S; ++sh) {
             meta[sh].gt_off = gt_off;
-            meta[sh].gt_cnt = s_gt[sh];
+            meta[sh].gt_cnt = u.a.s_gt[sh];
             meta[sh].eq_off = eq_off;
-            meta[sh].eq_cnt = s_eq[sh];
-            gt_off += s_gt[sh];
-            eq_off += s_eq[sh];
+            meta[sh].eq_cnt = u.a.s_eq[sh];
+            gt_off += u.a.s_gt[sh];
+            eq_off += u.a.s_eq[sh];
         }
         row_state[row].prefix_32 = prefix;
         row_state[row].rank_32   = rank;
     }
 }
 
+// GPU-predicated overflow emitter: instant ~2 us no-op whenever pop_hi <= compact_cap!
 template <bool Sharded>
-__global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase5_kernel(
+__global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_overflow_emit_kernel(
     const float* __restrict__ scores, int score_stride,
-    const std::int32_t* __restrict__ positions, int row_base, int S, int tp_rank,
+    const std::int32_t* __restrict__ positions, int row_base, int S, int tp_rank, int compact_cap,
     const ParallelRadixRowState* __restrict__ row_state,
     const ParallelRadixShardMeta* __restrict__ shard_meta,
     std::int32_t* __restrict__ selected_out, DsaScorePos* __restrict__ pairs_out) {
+    pdl_wait();
+    pdl_trigger();
+    const int row                  = static_cast<int>(blockIdx.y);
+    const ParallelRadixRowState st = pdl_coherent(row_state)[row];
+    if (st.pop_hi <= compact_cap) return;
+
     const int shard   = static_cast<int>(blockIdx.x);
-    const int row     = static_cast<int>(blockIdx.y);
     const int t       = row_base + row;
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
     const int lane    = tid & 31;
-    const int n       = positions[t] + 1;
+    const int n       = pdl_coherent(positions)[t] + 1;
     const int local_n = local_key_count<Sharded>(n, tp_rank);
     if (n <= kTopK || local_n <= kTopK) return;
 
-    const ParallelRadixShardMeta m = shard_meta[static_cast<std::int64_t>(row) * S + shard];
+    const ParallelRadixShardMeta m =
+        pdl_coherent(shard_meta)[static_cast<std::int64_t>(row) * S + shard];
     if (m.gt_cnt == 0 && (m.eq_cnt == 0 || m.eq_off >= kTopK)) return;
 
-    const unsigned prefix = row_state[row].prefix_32;
-    const float* row_ptr  = scores + static_cast<std::int64_t>(row) * score_stride;
+    const unsigned prefix = st.prefix_32;
+    const float* row_ptr  = pdl_coherent(scores) + static_cast<std::int64_t>(row) * score_stride;
 
     int begin = 0, end = 0;
-    dsa_shard_range(local_n, shard, S, begin, end);
+    dsa_stride_shard_range(score_stride, local_n, shard, S, begin, end);
+    if (begin >= end) return;
     const int shard_groups = ((end - begin) + 31) >> 5;
     const int w_begin      = min(begin + ((warp * shard_groups) / kRadixWarps) * 32, end);
     const int w_end        = min(begin + (((warp + 1) * shard_groups) / kRadixWarps) * 32, end);
@@ -1759,8 +2281,10 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_phase5_kernel(
     }
     const int gt_end     = gt + w_gt;
     const unsigned lower = (1u << lane) - 1u;
-    std::int32_t* out_id = Sharded ? nullptr : (selected_out + static_cast<std::int64_t>(t) * kTopK);
-    DsaScorePos* out_sp  = Sharded ? (pairs_out + static_cast<std::int64_t>(t) * kTopK) : nullptr;
+    std::int32_t* out_id =
+        Sharded ? nullptr : (selected_out + static_cast<std::int64_t>(t) * kTopK);
+    DsaScorePos* out_sp =
+        Sharded ? (pairs_out + static_cast<std::int64_t>(t) * kTopK) : nullptr;
 
     for (int base = w_begin; base < w_end && (gt < gt_end || eq < kTopK); base += 32) {
         const int i           = base + lane;
@@ -2124,11 +2648,119 @@ __global__ __launch_bounds__(Split ? kMaskThreads : kRadixThreads) void dsa_inde
 }
 
 // -----------------------------------------------------------------------------
-// 3E. MTP Cross-Depth Selected-Index Reuse Update Kernel.
+// 3E. MTP Cross-Depth Selected-Index Reuse Update Kernels (Wave D0 argmin eviction!).
+//     When `q_fp8`, `w_eff`, and `cache` are provided, re-scores all 2,048 cached keys
+//     against d=0's query in ~3-5 us (L2-resident) and evicts the exact lowest-scoring
+//     (argmin) non-required entries (tie-breaking larger pos first so attention sinks stay!)
+//     instead of blind tail eviction that clobbered recent high-scoring strict winners!
 // -----------------------------------------------------------------------------
+__device__ __forceinline__ void reuse_score_cached_2048(
+    const std::int32_t* sel, int max_valid_pos, const std::uint8_t* q_fp8, const float* w_eff,
+    int q_row, const DsaIndexerCache& cache, const std::int32_t* bt, float (&s_q)[kIdxH][kIdxD],
+    float (&s_w)[kIdxH], float (&s_scores)[kTopK], int tid) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (tid < kIdxH) s_w[tid] = w_eff[static_cast<std::int64_t>(q_row) * kIdxH + tid];
+    {
+        const std::uint8_t* qp   = q_fp8 + static_cast<std::int64_t>(q_row) * (kIdxH * kIdxD);
+        const int idx0           = tid * 2;
+        const std::uint16_t pair = *reinterpret_cast<const std::uint16_t*>(qp + idx0);
+        const std::uint32_t f16  = mx::f16x2_from_e4m3x2(pair);
+        const float2 f           = __half22float2(*reinterpret_cast<const __half2*>(&f16));
+        s_q[idx0 / kIdxD][idx0 % kIdxD]             = f.x;
+        s_q[(idx0 + 1) / kIdxD][(idx0 + 1) % kIdxD] = f.y;
+    }
+    __syncthreads();
+
+    for (int i = warp; i < kTopK; i += 8) {
+        const int kp = sel[i];
+        if (kp < 0 || kp > max_valid_pos) {
+            if (lane == 0) s_scores[i] = -CUDART_INF_F;
+            continue;
+        }
+        const int lp = kp / kDsaPageTokens;
+        const int po = kp % kDsaPageTokens;
+        const int pp = bt ? bt[lp] : lp;
+        if (pp < 0 || pp >= cache.num_pages) {
+            if (lane == 0) s_scores[i] = -CUDART_INF_F;
+            continue;
+        }
+        const std::int64_t slot = static_cast<std::int64_t>(pp) * kDsaPageTokens + po;
+        const float4 key        = load_e4m3x4(cache.k_fp8 + slot * kIdxD + lane * 4);
+        const int d             = lane * 4;
+        float score             = 0.0f;
+#pragma unroll
+        for (int h = 0; h < kIdxH; ++h) {
+            float dot = fmaf(s_q[h][d + 0], key.x,
+                        fmaf(s_q[h][d + 1], key.y,
+                        fmaf(s_q[h][d + 2], key.z, s_q[h][d + 3] * key.w)));
+            dot = warp_sum(dot);
+            if (lane == 0 && dot > 0.0f) score = fmaf(s_w[h], dot, score);
+        }
+        if (lane == 0) s_scores[i] = score * cache.k_scale[slot];
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ int reuse_find_argmin_slot(
+    const float* s_scores, const std::int32_t* sel, float (&w_min_s)[8], int (&w_min_p)[8],
+    int (&w_min_i)[8], int tid) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    float best_s   = CUDART_INF_F;
+    int best_p     = -1;
+    int best_i     = -1;
+    for (int i = tid; i < kTopK; i += 256) {
+        const float sc = s_scores[i];
+        const int kp   = sel[i];
+        // Lower score is worse; on equal score, larger pos is worse (preserves earlier sinks).
+        if (sc < best_s || (sc == best_s && kp > best_p)) {
+            best_s = sc;
+            best_p = kp;
+            best_i = i;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float os = __shfl_xor_sync(kFullWarpMask, best_s, off);
+        const int op   = __shfl_xor_sync(kFullWarpMask, best_p, off);
+        const int oi   = __shfl_xor_sync(kFullWarpMask, best_i, off);
+        if (os < best_s || (os == best_s && op > best_p)) {
+            best_s = os;
+            best_p = op;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        w_min_s[warp] = best_s;
+        w_min_p[warp] = best_p;
+        w_min_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float gs = w_min_s[0];
+        int gp   = w_min_p[0];
+        int gi   = w_min_i[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (w_min_s[w] < gs || (w_min_s[w] == gs && w_min_p[w] > gp)) {
+                gs = w_min_s[w];
+                gp = w_min_p[w];
+                gi = w_min_i[w];
+            }
+        }
+        w_min_i[0] = gi;
+    }
+    __syncthreads();
+    return w_min_i[0];
+}
+
 __global__ __launch_bounds__(256) void dsa_indexer_reuse_update_kernel(
     const std::int32_t* __restrict__ positions, std::int32_t* __restrict__ selected_inout,
-    std::int32_t* __restrict__ counts_out) {
+    std::int32_t* __restrict__ counts_out, const std::uint8_t* __restrict__ q_fp8,
+    const float* __restrict__ w_eff, DsaIndexerCache cache,
+    const std::int32_t* __restrict__ block_tables, std::int32_t max_pages_per_seq,
+    std::int32_t T_per_seq, std::int32_t q_rows) {
     pdl_wait();
     pdl_trigger();
     const int t   = static_cast<int>(blockIdx.x);
@@ -2163,9 +2795,47 @@ __global__ __launch_bounds__(256) void dsa_indexer_reuse_update_kernel(
     if ((tid & 31) == 0 && local_mask) atomicOr(&s_present, local_mask);
     __syncthreads();
 
+    const unsigned present = s_present;
+    if (present == ((1u << kLocalWin) - 1u)) return;
+
+    // Exact argmin eviction whenever live query + indexer cache are supplied.
+    if (q_fp8 != nullptr && w_eff != nullptr && cache.k_fp8 != nullptr && cache.k_scale != nullptr) {
+        __shared__ float s_q[kIdxH][kIdxD];
+        __shared__ float s_w[kIdxH];
+        __shared__ float s_scores[kTopK];
+        __shared__ float w_min_s[8];
+        __shared__ int w_min_p[8];
+        __shared__ int w_min_i[8];
+
+        const int seq_id = (T_per_seq > 0) ? (t / T_per_seq) : 0;
+        const std::int32_t* bt =
+            block_tables ? (pdl_coherent(block_tables) +
+                            static_cast<std::int64_t>(seq_id) * max_pages_per_seq)
+                         : nullptr;
+        const int q_row = min(seq_id, max(0, q_rows - 1));
+        reuse_score_cached_2048(sel, pos, pdl_coherent(q_fp8), pdl_coherent(w_eff), q_row, cache,
+                                bt, s_q, s_w, s_scores, tid);
+        // Protect local-window entries from eviction.
+        for (int i = tid; i < kTopK; i += 256) {
+            const int v = sel[i];
+            if (v >= win_lo && v <= pos) s_scores[i] = CUDART_INF_F;
+        }
+        __syncthreads();
+
+        for (int d = 0; d < kLocalWin; ++d) {
+            if (present & (1u << d)) continue;
+            const int victim = reuse_find_argmin_slot(s_scores, sel, w_min_s, w_min_p, w_min_i, tid);
+            if (tid == 0 && victim >= 0) {
+                sel[victim]      = win_lo + d;
+                s_scores[victim] = CUDART_INF_F;
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
     if (tid == 0) {
-        const unsigned present = s_present;
-        int cursor             = kTopK - 1;
+        int cursor = kTopK - 1;
 #pragma unroll
         for (int d = 0; d < kLocalWin; ++d) {
             if (present & (1u << d)) continue;
@@ -2185,7 +2855,9 @@ __global__ __launch_bounds__(256) void dsa_indexer_reuse_update_kernel(
 
 __global__ __launch_bounds__(256) void dsa_indexer_reuse_update_tree_kernel(
     const std::int32_t* __restrict__ positions, const SpecTreeDesc* __restrict__ tree,
-    std::int32_t* __restrict__ selected_inout, std::int32_t* __restrict__ counts_out) {
+    std::int32_t* __restrict__ selected_inout, std::int32_t* __restrict__ counts_out,
+    const std::uint8_t* __restrict__ q_fp8, const float* __restrict__ w_eff,
+    DsaIndexerCache cache, const std::int32_t* __restrict__ block_table, std::int32_t q_rows) {
     pdl_wait();
     pdl_trigger();
     const int t               = static_cast<int>(blockIdx.x);
@@ -2268,10 +2940,49 @@ __global__ __launch_bounds__(256) void dsa_indexer_reuse_update_tree_kernel(
     if ((tid & 31) == 0 && local_mask) atomicOr(&s_present, local_mask);
     __syncthreads();
 
+    const unsigned present = s_present;
+    if (n_req == 0 || present == ((1u << n_req) - 1u)) return;
+    if (q_fp8 != nullptr && w_eff != nullptr && cache.k_fp8 != nullptr && cache.k_scale != nullptr) {
+        __shared__ float s_q[kIdxH][kIdxD];
+        __shared__ float s_w[kIdxH];
+        __shared__ float s_scores[kTopK];
+        __shared__ float w_min_s[8];
+        __shared__ int w_min_p[8];
+        __shared__ int w_min_i[8];
+
+        const std::int32_t* bt = block_table ? pdl_coherent(block_table) : nullptr;
+        const int q_row        = min(t, max(0, q_rows - 1));
+        reuse_score_cached_2048(sel, pos, pdl_coherent(q_fp8), pdl_coherent(w_eff), q_row, cache,
+                                bt, s_q, s_w, s_scores, tid);
+        // Empty scrubbed slots (< 0) got -INF so they are ALWAYS filled first; protect req[].
+        for (int i = tid; i < kTopK; i += 256) {
+            const int v = sel[i];
+            if (v >= 0) {
+                for (int r = 0; r < n_req; ++r) {
+                    if (v == req[r]) {
+                        s_scores[i] = CUDART_INF_F;
+                        break;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int r = 0; r < n_req; ++r) {
+            if (present & (1u << r)) continue;
+            const int victim = reuse_find_argmin_slot(s_scores, sel, w_min_s, w_min_p, w_min_i, tid);
+            if (tid == 0 && victim >= 0) {
+                sel[victim]      = req[r];
+                s_scores[victim] = CUDART_INF_F;
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
     if (tid == 0) {
-        const unsigned present = s_present;
-        int empty_cursor       = 0;
-        int tail_cursor        = kTopK - 1;
+        int empty_cursor = 0;
+        int tail_cursor  = kTopK - 1;
         for (int r = 0; r < n_req; ++r) {
             if (present & (1u << r)) continue;
             const int target = req[r];
@@ -2334,13 +3045,9 @@ void launch_score_and_topk(const std::uint8_t* q_fp8, const float* w_eff,
     const std::size_t usable = (workspace_bytes > pad) ? (workspace_bytes - pad) : 0u;
     auto* aligned_ws         = reinterpret_cast<std::uint8_t*>(aligned_addr);
 
-    // Note: in Sharded mode, stride is per-rank (half of global), and K-slab still triggers
-    // whenever single-sequence prefill has local stride > kSlabKeys!
-    // Force SIMT path when tree != nullptr so non-ancestor tree masking applies to all M <= 16.
     const bool allow_mma = (B == 1) && (tree == nullptr);
     DsaScorePlan plan    = dsa_score_plan(T, stride, workspace_bytes, allow_mma);
     if (plan.k_slab_keys > 0 && dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) > usable) {
-        // Unaligned workspace reduced usable bytes slightly; recompute plan on aligned bytes.
         plan = dsa_score_plan(T, stride, usable, allow_mma);
     }
 
@@ -2352,11 +3059,14 @@ void launch_score_and_topk(const std::uint8_t* q_fp8, const float* w_eff,
 
     int base = 0;
 
-    // Path 1: Outer 16K K-Slab Tiling for single-sequence prefill [0, plan.mma_rows).
+    // Path 1: Outer 16K K-Slab Tiling for single-sequence prefill [0, plan.mma_rows),
+    // visited in reverse-seeded order [last_slab, slab_0, slab_1, ..., slab_{L-2}] so recency
+    // tokens + attention sinks pin the cutoff immediately and prune middle slabs!
     if (max_keys > kTopK && plan.k_slab_keys > 0 && plan.mma_rows > 0) {
         const auto mma_kernel = streaming
             ? dsa_indexer_score_mma_kernel<true, Sharded>
             : dsa_indexer_score_mma_kernel<false, Sharded>;
+        const int num_slabs = div_up(local_pages, kSlabPages);
         while (base < plan.mma_rows) {
             const int chunk = std::min(plan.k_slab_q_chunk, plan.mma_rows - base);
             const std::size_t sc_bytes =
@@ -2365,43 +3075,87 @@ void launch_score_and_topk(const std::uint8_t* q_fp8, const float* w_eff,
                 align256(static_cast<std::size_t>(chunk) * kTopK * sizeof(DsaScorePos));
             auto* slab_scores = reinterpret_cast<float*>(aligned_ws);
             auto* run_pairs   = reinterpret_cast<DsaScorePos*>(aligned_ws + sc_bytes);
-            auto* run_thresh  = reinterpret_cast<std::uint32_t*>(aligned_ws + sc_bytes + pr_bytes);
+            auto* row_st      = reinterpret_cast<SlabRowState*>(aligned_ws + sc_bytes + pr_bytes);
 
             const int tiles = div_up(chunk, kMmaQueryTile);
-            for (int slab_page = 0; slab_page < local_pages; slab_page += kSlabPages) {
+            for (int step = 0; step < num_slabs; ++step) {
+                const int slab_idx =
+                    (num_slabs >= 2) ? ((step == 0) ? (num_slabs - 1) : (step - 1)) : 0;
+                const int slab_page     = slab_idx * kSlabPages;
                 const int slab_pages    = std::min(kSlabPages, local_pages - slab_page);
                 const int slab_stride   = slab_pages * kDsaPageTokens;
                 const int pages_per_cta = dsa_score_pages_per_cta(slab_pages, tiles);
                 const dim3 grid(div_up(slab_pages, pages_per_cta), tiles);
-                const bool first_slab = (slab_page == 0);
-                const bool last_slab  = (slab_page + slab_pages >= local_pages);
+                const bool is_first = (step == 0);
+                const bool is_last  = (step + 1 == num_slabs);
 
                 mma_kernel<<<grid, 256, 0, stream>>>(
                     q_fp8, w_eff, cache, positions, block_tables, base, chunk, pages_per_cta,
                     slab_page, slab_pages, tp_rank, slab_scores, slab_stride);
 
-                if (first_slab) {
-                    dsa_indexer_slab_topk_merge_kernel<true, Sharded><<<chunk, kRadixThreads, 0, stream>>>(
-                        slab_scores, slab_stride, slab_page * kDsaPageTokens, positions, base,
-                        tp_rank, last_slab, run_pairs, run_thresh, selected_out, counts_out,
-                        pairs_out);
-                } else {
-                    dsa_indexer_slab_topk_merge_kernel<false, Sharded><<<chunk, kRadixThreads, 0, stream>>>(
-                        slab_scores, slab_stride, slab_page * kDsaPageTokens, positions, base,
-                        tp_rank, last_slab, run_pairs, run_thresh, selected_out, counts_out,
-                        pairs_out);
-                }
+                dsa_indexer_slab_topk_merge_kernel<Sharded><<<chunk, kRadixThreads, 0, stream>>>(
+                    slab_scores, slab_stride, slab_page * kDsaPageTokens, positions, base, tp_rank,
+                    is_first, is_last, run_pairs, row_st, selected_out, counts_out, pairs_out);
             }
             base += chunk;
         }
     }
 
-    // Path 2: Flat scoring (decode, verify, batched, short prefill, or short SIMT tail).
+    // Path 2: Flat scoring (decode, verify, batched, short prefill, or short tail).
     while (base < T) {
         const bool mma  = (plan.k_slab_keys == 0) && (base < plan.mma_rows);
         const int cap   = std::max(plan.capacity, 1);
         const int limit = mma ? plan.mma_rows : T;
         const int chunk = std::min(cap, limit - base);
+
+        // Compute parallel-radix shard count & compact cap up front so Head-Packed FP8 MMA can
+        // fuse the 12-bit high histogram right into the scoring kernel when S >= 2!
+        const std::size_t score_end_addr =
+            raw_addr + static_cast<std::size_t>(chunk) * static_cast<std::size_t>(stride) * sizeof(float);
+        const std::size_t scratch_addr = (score_end_addr + 255u) & ~std::uintptr_t{255u};
+        const std::size_t scratch_off  = scratch_addr - raw_addr;
+        const std::size_t avail_after  = (workspace_bytes > scratch_off) ? (workspace_bytes - scratch_off) : 0u;
+
+        const bool use_split_radix =
+            (max_keys > kTopK && mma && dsa_split_radix_fits(chunk, stride, workspace_bytes));
+        int S = (!use_split_radix && max_keys > kTopK)
+                    ? dsa_parallel_radix_shards(chunk, stride, workspace_bytes)
+                    : 1;
+        while (S > 1 && dsa_parallel_radix_scratch_bytes(chunk, S, kParallelRadixCompactCap) > avail_after) {
+            --S;
+        }
+        int compact_cap = kParallelRadixCompactCap;
+        if (S >= 2 &&
+            dsa_parallel_radix_scratch_bytes(chunk, S, kParallelRadixCompactCapMax) <= avail_after) {
+            compact_cap = kParallelRadixCompactCapMax;
+        }
+
+        // Use Head-Packed FP8 Tensor Core MMA for all decode/verify/batched sparse workloads
+        // with max_keys > kHeadPackedMmaMinKeys (4096) and tree == nullptr (both S == 1 and S >= 2
+        // share the exact same m16n8k32 + h=0..3 FMA order for 0-ULP consistency!).
+        const bool use_headpacked_mma =
+            (max_keys > kHeadPackedMmaMinKeys && !mma && tree == nullptr);
+        const bool fused_hist =
+            use_headpacked_mma && (S >= 2) && (div_up((stride + 31) >> 5, S) * 32 <= 65535);
+
+        std::int32_t* high_partials      = nullptr;
+        DsaScorePos* eq_cand             = nullptr;
+        ParallelRadixRowState* row_state = nullptr;
+        ParallelRadixShardMeta* shard_meta = nullptr;
+        if (S >= 2) {
+            auto* sb = reinterpret_cast<std::uint8_t*>(scratch_addr);
+            const std::size_t hp_bytes =
+                align256(static_cast<std::size_t>(chunk) * S * kRadixHighBins * sizeof(std::int32_t));
+            const std::size_t cp_bytes =
+                align256(static_cast<std::size_t>(chunk) * compact_cap * sizeof(DsaScorePos));
+            const std::size_t rs_bytes =
+                align256(static_cast<std::size_t>(chunk) * sizeof(ParallelRadixRowState));
+            high_partials = reinterpret_cast<std::int32_t*>(sb);
+            eq_cand       = reinterpret_cast<DsaScorePos*>(sb + hp_bytes);
+            row_state     = reinterpret_cast<ParallelRadixRowState*>(sb + hp_bytes + cp_bytes);
+            shard_meta    = reinterpret_cast<ParallelRadixShardMeta*>(sb + hp_bytes + cp_bytes + rs_bytes);
+        }
+
         if (max_keys > kTopK) {
             if (plan.capacity == 0) throw std::invalid_argument("DSA score workspace too small");
             if (mma) {
@@ -2414,24 +3168,40 @@ void launch_score_and_topk(const std::uint8_t* q_fp8, const float* w_eff,
                 mma_kernel<<<grid, 256, 0, stream>>>(
                     q_fp8, w_eff, cache, positions, block_tables, base, chunk, pages_per_cta,
                     0, local_pages, tp_rank, scores, stride);
-            } else if (chunk >= 2) {
-                const bool align_by_seq = (B > 1 && T_per_seq > 1);
-                int grid_y              = 0;
-                if (align_by_seq) {
-                    const int first_seq     = base / T_per_seq;
-                    const int last_seq      = (base + chunk - 1) / T_per_seq;
-                    const int tiles_per_seq = div_up(T_per_seq, kQueryTile);
-                    grid_y                  = (last_seq - first_seq + 1) * tiles_per_seq;
+            } else if (use_headpacked_mma) {
+                const int m_tiles = div_up(chunk, 4);
+                if (fused_hist) {
+                    const dim3 grid(static_cast<unsigned int>(S), static_cast<unsigned int>(m_tiles));
+                    const auto hp_kernel = streaming
+                        ? dsa_indexer_headpacked_mma_kernel<true, Sharded, true>
+                        : dsa_indexer_headpacked_mma_kernel<false, Sharded, true>;
+                    CUDA_CHECK(pdl_launch(hp_kernel, grid, dim3(128), 0, stream,
+                                          q_fp8, w_eff, cache, positions, block_tables,
+                                          max_pages_per_seq, T_per_seq, base, chunk, S, tp_rank,
+                                          scores, stride, high_partials, counts_out));
                 } else {
-                    grid_y = div_up(chunk, kQueryTile);
+                    const int score_s = std::min(std::max(S, 48 / std::max(m_tiles, 1)),
+                                                 std::max(1, (stride + 31) >> 5));
+                    const dim3 grid(static_cast<unsigned int>(score_s),
+                                    static_cast<unsigned int>(m_tiles));
+                    const auto hp_kernel = streaming
+                        ? dsa_indexer_headpacked_mma_kernel<true, Sharded, false>
+                        : dsa_indexer_headpacked_mma_kernel<false, Sharded, false>;
+                    CUDA_CHECK(pdl_launch(hp_kernel, grid, dim3(128), 0, stream,
+                                          q_fp8, w_eff, cache, positions, block_tables,
+                                          max_pages_per_seq, T_per_seq, base, chunk, score_s,
+                                          tp_rank, scores, stride, nullptr, nullptr));
                 }
-                const dim3 grid(local_pages, grid_y);
+            } else if (chunk >= 2) {
+                // P1.2: Never isolate sequences into separate tiles (align_by_seq = false);
+                // score_tiled's physical-page ballot loop shares prefix K loads across sequences!
+                const dim3 grid(local_pages, div_up(chunk, kQueryTile));
                 const auto tiled_kernel = streaming
                     ? dsa_indexer_score_tiled_kernel<true, Sharded>
                     : dsa_indexer_score_tiled_kernel<false, Sharded>;
                 tiled_kernel<<<grid, 256, 0, stream>>>(
                     q_fp8, w_eff, cache, positions, block_tables, max_pages_per_seq, T_per_seq,
-                    base, chunk, align_by_seq, tp_rank, tree, scores, stride);
+                    base, chunk, /*align_by_seq=*/false, tp_rank, tree, scores, stride);
             } else {
                 const auto scalar_kernel = streaming
                     ? dsa_indexer_score_kernel<true, Sharded>
@@ -2443,10 +3213,7 @@ void launch_score_and_topk(const std::uint8_t* q_fp8, const float* w_eff,
         }
 
         // Top-K selection on the scored flat chunk:
-        //   - MMA <= 65536 fitting split-radix -> 3-shard bitmap split-radix.
-        //   - Small chunk (< 48) with workspace headroom -> 48-SM multi-CTA parallel radix.
-        //   - Fallback (dense, tight workspace, or chunk >= 48) -> 1-CTA radix.
-        if (max_keys > kTopK && mma && dsa_split_radix_fits(chunk, stride, workspace_bytes)) {
+        if (use_split_radix) {
             auto* partials = reinterpret_cast<std::uint16_t*>(
                 scores + static_cast<std::size_t>(chunk) * stride);
             dsa_indexer_high_hist_kernel<Sharded><<<dim3(chunk, kRadixShards), kRadixThreads, 0, stream>>>(
@@ -2454,47 +3221,33 @@ void launch_score_and_topk(const std::uint8_t* q_fp8, const float* w_eff,
             dsa_indexer_radix_topk_kernel<true, Sharded><<<chunk, kMaskThreads, 0, stream>>>(
                 scores, stride, positions, base, tp_rank, selected_out, counts_out, pairs_out,
                 partials);
-        } else {
-            const std::size_t score_end_addr =
-                raw_addr + static_cast<std::size_t>(chunk) * static_cast<std::size_t>(stride) * sizeof(float);
-            const std::size_t scratch_addr = (score_end_addr + 255u) & ~std::uintptr_t{255u};
-            const std::size_t scratch_off  = scratch_addr - raw_addr;
-            const std::size_t avail_after  = (workspace_bytes > scratch_off) ? (workspace_bytes - scratch_off) : 0u;
-
-            int S = (max_keys > kTopK) ? dsa_parallel_radix_shards(chunk, stride, workspace_bytes) : 1;
-            while (S > 1 && dsa_parallel_radix_scratch_bytes(chunk, S) > avail_after) --S;
-
-            if (S >= 2) {
-                auto* sb = reinterpret_cast<std::uint8_t*>(scratch_addr);
-                const std::size_t hp_bytes =
-                    align256(static_cast<std::size_t>(chunk) * S * kRadixHighBins * sizeof(std::int32_t));
-                const std::size_t cp_bytes =
-                    align256(static_cast<std::size_t>(chunk) * kParallelRadixCompactCap * sizeof(std::uint32_t));
-                const std::size_t rs_bytes =
-                    align256(static_cast<std::size_t>(chunk) * sizeof(ParallelRadixRowState));
-                auto* high_partials = reinterpret_cast<std::int32_t*>(sb);
-                auto* compact_buf   = reinterpret_cast<std::uint32_t*>(sb + hp_bytes);
-                auto* row_state     = reinterpret_cast<ParallelRadixRowState*>(sb + hp_bytes + cp_bytes);
-                auto* shard_meta    = reinterpret_cast<ParallelRadixShardMeta*>(sb + hp_bytes + cp_bytes + rs_bytes);
-
+        } else if (S >= 2) {
+            if (!fused_hist) {
                 dsa_radix_par_phase1_kernel<Sharded><<<dim3(S, chunk), kRadixThreads, 0, stream>>>(
-                    scores, stride, positions, base, S, tp_rank, high_partials, counts_out, pairs_out);
-                dsa_radix_par_phase2_kernel<Sharded><<<chunk, kRadixThreads, 0, stream>>>(
-                    positions, base, S, tp_rank, high_partials, row_state, shard_meta);
-                dsa_radix_par_phase3_kernel<Sharded><<<dim3(S, chunk), kRadixThreads, 0, stream>>>(
-                    scores, stride, positions, base, S, tp_rank, row_state, shard_meta, compact_buf,
-                    high_partials);
-                dsa_radix_par_phase4_kernel<Sharded><<<chunk, kRadixThreads, 0, stream>>>(
-                    scores, stride, positions, base, S, tp_rank, row_state, shard_meta, compact_buf,
-                    high_partials);
-                dsa_radix_par_phase5_kernel<Sharded><<<dim3(S, chunk), kRadixThreads, 0, stream>>>(
-                    scores, stride, positions, base, S, tp_rank, row_state, shard_meta,
-                    selected_out, pairs_out);
-            } else {
-                dsa_indexer_radix_topk_kernel<false, Sharded><<<chunk, kRadixThreads, 0, stream>>>(
-                    scores, stride, positions, base, tp_rank, selected_out, counts_out, pairs_out,
-                    nullptr);
+                    scores, stride, positions, base, S, tp_rank, high_partials, counts_out,
+                    pairs_out);
             }
+            CUDA_CHECK(pdl_launch(dsa_radix_par_phase2_kernel<Sharded>, dim3(chunk),
+                                  dim3(kRadixThreads), 0, stream,
+                                  positions, base, S, tp_rank, high_partials, row_state,
+                                  shard_meta));
+            CUDA_CHECK(pdl_launch(dsa_radix_par_collect_kernel<Sharded>, dim3(S, chunk),
+                                  dim3(kRadixThreads), 0, stream,
+                                  scores, stride, positions, base, S, tp_rank, compact_cap,
+                                  row_state, shard_meta, eq_cand, high_partials, pairs_out));
+            CUDA_CHECK(pdl_launch(dsa_radix_par_finish_kernel<Sharded>, dim3(chunk),
+                                  dim3(kRadixThreads), 0, stream,
+                                  scores, stride, positions, base, S, tp_rank, compact_cap,
+                                  row_state, shard_meta, eq_cand, high_partials, selected_out,
+                                  pairs_out));
+            CUDA_CHECK(pdl_launch(dsa_radix_par_overflow_emit_kernel<Sharded>, dim3(S, chunk),
+                                  dim3(kRadixThreads), 0, stream,
+                                  scores, stride, positions, base, S, tp_rank, compact_cap,
+                                  row_state, shard_meta, selected_out, pairs_out));
+        } else {
+            dsa_indexer_radix_topk_kernel<false, Sharded><<<chunk, kRadixThreads, 0, stream>>>(
+                scores, stride, positions, base, tp_rank, selected_out, counts_out, pairs_out,
+                nullptr);
         }
         base += chunk;
     }
@@ -2629,29 +3382,40 @@ void dsa_indexer_merge_topk_pairs(const DsaScorePos* even_pairs, const DsaScoreP
                                   std::int32_t* selected_out, std::int32_t* counts_out,
                                   cudaStream_t stream) {
     if (T <= 0) return;
-    dsa_indexer_merge_topk_pairs_kernel<<<static_cast<unsigned int>(T), kRadixThreads, 0, stream>>>(
-        even_pairs, odd_pairs, positions, selected_out, counts_out);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl_launch(dsa_indexer_merge_topk_pairs_kernel, dim3(static_cast<unsigned int>(T)),
+                          dim3(kRadixThreads), 0, stream, even_pairs, odd_pairs, positions,
+                          selected_out, counts_out));
 }
 
 void dsa_indexer_reuse_update(const std::int32_t* positions, std::int32_t T,
                               std::int32_t* selected_inout, std::int32_t* counts_out,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, const std::uint8_t* q_fp8, const float* w_eff,
+                              const DsaIndexerCache* cache, const std::int32_t* block_tables,
+                              std::int32_t max_pages_per_seq, std::int32_t T_per_seq,
+                              std::int32_t q_rows) {
     if (T <= 0) return;
+    const DsaIndexerCache c = cache ? *cache : DsaIndexerCache{};
     CUDA_CHECK(pdl_launch(dsa_indexer_reuse_update_kernel, dim3(static_cast<unsigned int>(T)),
-                          dim3(256), 0, stream, positions, selected_inout, counts_out));
+                          dim3(256), 0, stream, positions, selected_inout, counts_out, q_fp8, w_eff,
+                          c, block_tables, max_pages_per_seq, T_per_seq, q_rows));
 }
 
 void dsa_indexer_reuse_update_tree(const std::int32_t* positions, std::int32_t T,
                                    const SpecTreeDesc* tree, std::int32_t* selected_inout,
-                                   std::int32_t* counts_out, cudaStream_t stream) {
+                                   std::int32_t* counts_out, cudaStream_t stream,
+                                   const std::uint8_t* q_fp8, const float* w_eff,
+                                   const DsaIndexerCache* cache, const std::int32_t* block_table,
+                                   std::int32_t q_rows) {
     if (T <= 0) return;
     if (tree == nullptr) {
-        dsa_indexer_reuse_update(positions, T, selected_inout, counts_out, stream);
+        dsa_indexer_reuse_update(positions, T, selected_inout, counts_out, stream, q_fp8, w_eff,
+                                 cache, block_table, 0, T, q_rows);
         return;
     }
+    const DsaIndexerCache c = cache ? *cache : DsaIndexerCache{};
     CUDA_CHECK(pdl_launch(dsa_indexer_reuse_update_tree_kernel, dim3(static_cast<unsigned int>(T)),
-                          dim3(256), 0, stream, positions, tree, selected_inout, counts_out));
+                          dim3(256), 0, stream, positions, tree, selected_inout, counts_out, q_fp8,
+                          w_eff, c, block_table, q_rows));
 }
 
 }  // namespace chonkengine::kernels

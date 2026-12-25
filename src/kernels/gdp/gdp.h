@@ -146,6 +146,12 @@ void gdp_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* qkv_gate, std:
                   const float* o_norm_w, __nv_bfloat16* out, cudaStream_t stream,
                   std::int32_t tp = 1);
 
+// Fused gated output norm + OCP MXFP8 block-32 activation quantization (0-ULP bit-exact with
+// gdp_out_norm + quantize_activations_mxfp8, eliminating ws.gdp_normed DRAM round-trips!).
+void gdp_out_norm_mxfp8(const __nv_bfloat16* core, const __nv_bfloat16* qkv_gate, std::int32_t T,
+                        const float* o_norm_w, std::uint8_t* codes_out, std::uint8_t* scales_out,
+                        cudaStream_t stream, std::int32_t tp = 1);
+
 // Single-sequence Prefill (any T >= 1):
 void gdp_conv_prefill(const __nv_bfloat16* qkv_gate, const float* conv_w,
                       const __nv_bfloat16* state_in, __nv_bfloat16* state_out,
@@ -156,6 +162,17 @@ void gdp_recurrent_prefill(const __nv_bfloat16* conv_out, const float* g, const 
                            const float* state_in, float* state_out, __nv_bfloat16* core_out,
                            std::int32_t T, cudaStream_t stream, std::int32_t tp = 1,
                            void* workspace = nullptr, std::size_t workspace_bytes = 0);
+
+// Fused single-sequence Prefill (causal conv1d + SiLU fused directly into chunked WY prep,
+// eliminating ws.gdp_conv_out DRAM writes/reads for T >= 32; falls back to conv+recurrent when
+// T < 32 and fallback_conv_out != nullptr).
+void gdp_prefill_fused(const __nv_bfloat16* qkv_gate, const float* conv_w, const float* g,
+                       const float* beta, const __nv_bfloat16* conv_state_in,
+                       __nv_bfloat16* conv_state_out, const float* rec_state_in,
+                       float* rec_state_out, __nv_bfloat16* core_out, std::int32_t T,
+                       cudaStream_t stream, std::int32_t tp = 1, void* workspace = nullptr,
+                       std::size_t workspace_bytes = 0,
+                       __nv_bfloat16* fallback_conv_out = nullptr);
 
 // Packed multi-sequence Prefill:
 void gdp_conv_prefill_packed(const __nv_bfloat16* qkv_gate, const float* conv_w,
@@ -168,6 +185,14 @@ void gdp_recurrent_prefill_packed(const __nv_bfloat16* conv_out, const float* g,
                                   const GdpPackedSeqTable& table, __nv_bfloat16* core_out,
                                   cudaStream_t stream, void* workspace = nullptr,
                                   std::size_t workspace_bytes = 0);
+
+// Fused packed multi-sequence Prefill (single-launch batched WY + fused conv1d, zero serial loop).
+void gdp_prefill_fused_packed(const __nv_bfloat16* qkv_gate, const float* conv_w, const float* g,
+                              const float* beta, const GdpStatePool& pool, std::int32_t layer,
+                              const GdpPackedSeqTable& table, __nv_bfloat16* core_out,
+                              cudaStream_t stream, void* workspace = nullptr,
+                              std::size_t workspace_bytes = 0,
+                              __nv_bfloat16* fallback_conv_out = nullptr);
 
 // Decode (T = 1, in place) — single & batched:
 void gdp_conv_decode(const __nv_bfloat16* qkv_gate, const float* conv_w, const GdpStatePool& pool,
@@ -189,7 +214,8 @@ void gdp_recurrent_decode_batched(const __nv_bfloat16* conv_out, const float* g,
                                   const std::int32_t* active_slots, __nv_bfloat16* core_out,
                                   cudaStream_t stream);
 
-// Speculative verify record (leaves state pool untouched; writes records for fold rollback):
+// Speculative verify record (leaves state pool untouched unless anchor0_in_place == true,
+// in which case token 0 / tree root 0 is committed in-place and fold replays only [1, commit)):
 void gdp_conv_record(const __nv_bfloat16* qkv_gate, const float* conv_w, const GdpStatePool& pool,
                      std::int32_t layer, const GdpStepControl* control, const GdpRecords& records,
                      std::int32_t T, __nv_bfloat16* conv_out, cudaStream_t stream);
@@ -198,7 +224,7 @@ void gdp_conv_record_batched(const __nv_bfloat16* qkv_gate, const float* conv_w,
                              const GdpStatePool& pool, std::int32_t layer, std::int32_t B,
                              std::int32_t T_per_seq, const std::int32_t* active_slots,
                              const GdpRecords& records, __nv_bfloat16* conv_out,
-                             cudaStream_t stream);
+                             cudaStream_t stream, bool anchor0_in_place = false);
 
 void gdp_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                           const GdpStatePool& pool, std::int32_t layer,
@@ -209,36 +235,38 @@ void gdp_recurrent_record_batched(const __nv_bfloat16* conv_out, const float* g,
                                   const GdpStatePool& pool, std::int32_t layer, std::int32_t B,
                                   std::int32_t T_per_seq, const std::int32_t* active_slots,
                                   const GdpRecords& records, __nv_bfloat16* core_out,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, bool anchor0_in_place = false);
 
-// Speculative fold: replays accepted [0, commit) records across all 32 layers in one launch!
+// Speculative fold: replays accepted [0, commit) (or [1, commit) when anchor0_in_place == true)
+// records across all 32 layers in one launch!
 void gdp_fold(const GdpStatePool& pool, const GdpRecords& records, const GdpStepControl* control,
               std::int32_t width, cudaStream_t stream);
 
 void gdp_fold_batched(const GdpStatePool& pool, const GdpRecords& records, std::int32_t B,
                       std::int32_t T_per_seq, const std::int32_t* active_slots,
                       const std::int32_t* commit_counts, cudaStream_t stream,
-                      const std::int32_t* dst_slots = nullptr);
+                      const std::int32_t* dst_slots = nullptr, bool anchor0_in_place = false);
 
 // Speculative tree verify & fold (M <= kSpecTreeMaxNodes = 16, bit-exact FP32 recurrence with
 // 1 DRAM state load using <= 3 SMEM checkpoints via spec_tree_finalize()'s Heavy-Child-Last DFS):
 //   - `tree` and `commit` are device pointers (100% CUDA-graph capturable).
 //   - When `control` is nullptr, slot indices are read from `tree->active_slot` / `commit->active_slot`.
+//   - When `anchor0_in_place == true`, tree root 0 is committed in-place and fold replays [1, count).
 void gdp_conv_tree_verify(const __nv_bfloat16* qkv_gate, const float* conv_w,
                           const GdpStatePool& pool, std::int32_t layer,
                           const SpecTreeDesc* tree, const GdpRecords& records,
                           __nv_bfloat16* conv_out, cudaStream_t stream,
-                          const GdpStepControl* control = nullptr);
+                          const GdpStepControl* control = nullptr, bool anchor0_in_place = false);
 
 void gdp_tree_verify(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                      const GdpStatePool& pool, std::int32_t layer,
                      const SpecTreeDesc* tree, const GdpRecords& records,
                      __nv_bfloat16* core_out, cudaStream_t stream,
-                     const GdpStepControl* control = nullptr);
+                     const GdpStepControl* control = nullptr, bool anchor0_in_place = false);
 
 void gdp_tree_fold(const GdpStatePool& pool, const GdpRecords& records,
                    const SpecTreeCommit* commit, cudaStream_t stream,
-                   const GdpStepControl* control = nullptr);
+                   const GdpStepControl* control = nullptr, bool anchor0_in_place = false);
 
 void gdp_swap_slots(GdpStepControl* control, cudaStream_t stream);
 

@@ -5,9 +5,13 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -287,7 +291,7 @@ void upload_bf16_mat(const std::uint16_t* host, const k::Bf16Weight& dst, cudaSt
 
 void upload_dense_mat(const std::uint16_t* host_bf16, const float* host_qscale,
                       const DenseWeight& dst, DenseStaging& stg, cudaStream_t stream,
-                      WeightsLoadStats& stats) {
+                      WeightsLoadStats& stats, bool nvfp4_46 = false) {
     const std::size_t elems = static_cast<std::size_t>(dst.n) * dst.k;
     if (!dst.is_mxfp8()) {
         upload_bf16_mat(host_bf16, dst.bf16, stream, stats);
@@ -318,7 +322,7 @@ void upload_dense_mat(const std::uint16_t* host_bf16, const float* host_qscale,
                                        dst.nvfp4.n, dst.nvfp4.k,
                                        const_cast<std::uint8_t*>(dst.nvfp4.codes),
                                        const_cast<std::uint8_t*>(dst.nvfp4.scales),
-                                       const_cast<float*>(dst.nvfp4.row_scales), stream);
+                                       const_cast<float*>(dst.nvfp4.row_scales), stream, nvfp4_46);
     }
     if (dst.is_q6()) {
         k::quantize_bf16_to_q6(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), dst.q6, stream);
@@ -494,7 +498,7 @@ void load_mxfp4_experts(const SafetensorsModel& sf, const std::string& prefix,
 }
 
 void load_dsa_weights(const SafetensorsModel& sf, const std::string& prefix,
-                      const DsaWeights& dst, int tp, int rank, bool use_mxfp8,
+                      const DsaWeights& dst, int tp, int rank, bool use_mxfp8, bool nvfp4_46,
                       DenseStaging& stg, cudaStream_t stream, WeightsLoadStats& stats) {
     const std::int32_t q_local = kDsaAttnOut / tp;
     const std::int32_t qkv_n   = q_local + 2 * kDsaKvDim;
@@ -523,7 +527,7 @@ void load_dsa_weights(const SafetensorsModel& sf, const std::string& prefix,
                        stg.host_qscale.data() + static_cast<std::size_t>(q_local + kDsaKvDim) * kb);
     }
     upload_dense_mat(stg.host_bf16.data(), qkv_use_qscale ? stg.host_qscale.data() : nullptr,
-                     dst.qkv, stg, stream, stats);
+                     dst.qkv, stg, stream, stats, nvfp4_46);
 
     // wo: [3072, 4096] -> col slice [rank * q_local .. +q_local)
     stg.ensure(static_cast<std::size_t>(kHidden) * q_local);
@@ -537,7 +541,7 @@ void load_dsa_weights(const SafetensorsModel& sf, const std::string& prefix,
                        q_local >> 5, stg.host_qscale.data());
     }
     upload_dense_mat(stg.host_bf16.data(), wo_use_qscale ? stg.host_qscale.data() : nullptr, dst.wo,
-                     stg, stream, stats);
+                     stg, stream, stats, nvfp4_46);
 
     // Indexer (replicated):
     upload_f32(read_as_f32(sf, prefix + ".attention.indexer.q_input_norm.weight"), dst.idx_q_norm_w, stream, stats);
@@ -556,7 +560,7 @@ void load_dsa_weights(const SafetensorsModel& sf, const std::string& prefix,
                        kHidden >> 5, stg.host_qscale.data());
     }
     upload_dense_mat(stg.host_bf16.data(), idx_use_qscale ? stg.host_qscale.data() : nullptr,
-                     dst.idx_wq_b, stg, stream, stats);
+                     dst.idx_wq_b, stg, stream, stats, nvfp4_46);
 
     stg.ensure(static_cast<std::size_t>(kIndexerKwRows) * kHidden);
     read_bf16_slice(sf, prefix + ".attention.indexer.wk.weight", 0, kIndexerHeadDim, 0, kHidden,
@@ -568,7 +572,7 @@ void load_dsa_weights(const SafetensorsModel& sf, const std::string& prefix,
 }
 
 void load_moe_weights(const SafetensorsModel& sf, const std::string& prefix, bool is_trunk,
-                      const MoeWeights& dst, int tp, int rank, bool use_mxfp8,
+                      const MoeWeights& dst, int tp, int rank, bool use_mxfp8, bool nvfp4_46,
                       DenseStaging& stg, DeviceUploader& uploader, cudaStream_t stream,
                       WeightsLoadStats& stats) {
     if (is_trunk) {
@@ -609,7 +613,7 @@ void load_moe_weights(const SafetensorsModel& sf, const std::string& prefix, boo
                        0, kHidden >> 5, stg.host_qscale.data());
     }
     upload_dense_mat(stg.host_bf16.data(), sh1_use_qscale ? stg.host_qscale.data() : nullptr,
-                     dst.shared_w1, stg, stream, stats);
+                     dst.shared_w1, stg, stream, stats, nvfp4_46);
 
     read_bf16_slice(sf, prefix + ".shared_experts.w2.weight", 0, kHidden, rank * sh_local, sh_local,
                     stg.host_bf16.data());
@@ -621,9 +625,211 @@ void load_moe_weights(const SafetensorsModel& sf, const std::string& prefix, boo
                        (rank * sh_local) >> 5, sh_local >> 5, stg.host_qscale.data());
     }
     upload_dense_mat(stg.host_bf16.data(), sh2_use_qscale ? stg.host_qscale.data() : nullptr,
-                     dst.shared_w2, stg, stream, stats);
+                     dst.shared_w2, stg, stream, stats, nvfp4_46);
 
     load_mxfp4_experts(sf, prefix, dst.experts, tp, rank, uploader, stream, stats);
+}
+
+std::uint64_t fnv1a_i32_vec(const std::vector<std::int32_t>& ids) noexcept {
+    if (ids.empty()) return 0u;
+    std::uint64_t h = 14695981039346656037ull;
+    for (std::int32_t v : ids) {
+        const auto u = static_cast<std::uint32_t>(v);
+        for (int b = 0; b < 4; ++b) {
+            h ^= static_cast<std::uint64_t>((u >> (b * 8)) & 0xFFu);
+            h *= 1099511628211ull;
+        }
+    }
+    return h != 0u ? h : 1u;
+}
+
+void validate_mtp_id_map(const std::vector<std::int32_t>& ids, const char* source) {
+    if (ids.empty()) {
+        throw std::invalid_argument(std::string(source) + ": mtp_id_map is empty");
+    }
+    std::vector<std::uint8_t> seen(static_cast<std::size_t>(kVocab), 0u);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const std::int32_t id = ids[i];
+        if (id < 0 || id >= kVocab) {
+            throw std::invalid_argument(std::string(source) + ": token id " + std::to_string(id) +
+                                        " out of range [0, " + std::to_string(kVocab) + ")");
+        }
+        if (seen[static_cast<std::size_t>(id)] != 0u) {
+            throw std::invalid_argument(std::string(source) + ": duplicate token id " +
+                                        std::to_string(id));
+        }
+        seen[static_cast<std::size_t>(id)] = 1u;
+    }
+}
+
+std::vector<std::int32_t> load_mtp_id_map_file(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        throw std::runtime_error("CHONKENGINE_MTP_ID_MAP: failed to open " + path.string());
+    }
+    const std::streamsize sz = f.tellg();
+    if (sz <= 0) {
+        throw std::invalid_argument("CHONKENGINE_MTP_ID_MAP: empty file " + path.string());
+    }
+    f.seekg(0, std::ios::beg);
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) {
+        throw std::runtime_error("CHONKENGINE_MTP_ID_MAP: failed to read " + path.string());
+    }
+
+    const std::string ext = path.extension().string();
+    bool is_binary        = (ext == ".bin" || ext == ".i32");
+    if (!is_binary) {
+        for (std::size_t i = 0; i < std::min<std::size_t>(buf.size(), 256u); ++i) {
+            const std::uint8_t c = buf[i];
+            if (c == 0u || (c < 0x09u) || (c > 0x0Du && c < 0x20u) || c >= 0x7Fu) {
+                is_binary = true;
+                break;
+            }
+        }
+    }
+
+    std::vector<std::int32_t> ids;
+    if (is_binary) {
+        if ((buf.size() & 3u) != 0u) {
+            throw std::invalid_argument("CHONKENGINE_MTP_ID_MAP: binary size not multiple of 4: " +
+                                        path.string());
+        }
+        ids.resize(buf.size() / sizeof(std::int32_t));
+        std::memcpy(ids.data(), buf.data(), buf.size());
+    } else {
+        std::string text(reinterpret_cast<const char*>(buf.data()), buf.size());
+        std::istringstream iss(text);
+        std::string line;
+        while (std::getline(iss, line)) {
+            const std::size_t hash_pos = line.find('#');
+            if (hash_pos != std::string::npos) line.resize(hash_pos);
+            for (char& ch : line) {
+                if (ch == ',') ch = ' ';
+            }
+            std::istringstream lss(line);
+            std::int64_t v = 0;
+            while (lss >> v) {
+                if (v < 0 || v >= kVocab) {
+                    throw std::invalid_argument("CHONKENGINE_MTP_ID_MAP: token id out of range");
+                }
+                ids.push_back(static_cast<std::int32_t>(v));
+            }
+        }
+    }
+    validate_mtp_id_map(ids, "CHONKENGINE_MTP_ID_MAP");
+    return ids;
+}
+
+std::vector<std::int32_t> load_mtp_id_map_from_model(const SafetensorsModel& sf) {
+    const char* tensor_name = sf.contains("mtp_id_map")    ? "mtp_id_map"
+                              : sf.contains("draft_id_map") ? "draft_id_map"
+                                                            : nullptr;
+    if (tensor_name == nullptr) return {};
+    const SafetensorsRef ref = sf.at(tensor_name);
+    if (ref->shape.size() != 1 || ref->numel() <= 0) {
+        throw std::invalid_argument(std::string("weights: expected 1D tensor for ") + tensor_name);
+    }
+    const std::size_t count = static_cast<std::size_t>(ref->numel());
+    std::vector<std::int32_t> ids(count);
+    if (ref->dtype == "I32") {
+        ref.file->read(*ref.tensor, ids.data());
+    } else if (ref->dtype == "I64") {
+        std::vector<std::int64_t> tmp(count);
+        ref.file->read(*ref.tensor, tmp.data());
+        for (std::size_t i = 0; i < count; ++i) {
+            if (tmp[i] < 0 || tmp[i] >= kVocab) {
+                throw std::invalid_argument(std::string("weights: out-of-range id in ") + tensor_name);
+            }
+            ids[i] = static_cast<std::int32_t>(tmp[i]);
+        }
+    } else {
+        throw std::invalid_argument(std::string("weights: unsupported dtype ") + ref->dtype +
+                                    " for " + tensor_name);
+    }
+    validate_mtp_id_map(ids, tensor_name);
+    return ids;
+}
+
+std::uint32_t parse_gdp_layer_mask(const char* env) {
+    if (env == nullptr || *env == '\0') return 0u;
+    std::string s(env);
+    s.erase(std::remove_if(s.begin(), s.end(), [](unsigned char c) { return std::isspace(c) != 0; }),
+            s.end());
+    if (s.empty() || s == "none" || s == "0") return 0u;
+    if (s == "all") return 0xFFFFFFFFu;
+    if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        unsigned long v = 0;
+        std::size_t pos = 0;
+        try {
+            v = std::stoul(s, &pos, 16);
+        } catch (...) {
+            throw std::invalid_argument("CHONKENGINE_GDP_QKV_LAYERS: invalid hex mask: " + s);
+        }
+        if (pos != s.size() || v > 0xFFFFFFFFul) {
+            throw std::invalid_argument("CHONKENGINE_GDP_QKV_LAYERS: invalid hex mask: " + s);
+        }
+        return static_cast<std::uint32_t>(v);
+    }
+    std::uint32_t mask = 0u;
+    std::size_t start  = 0;
+    while (start < s.size()) {
+        std::size_t comma = s.find(',', start);
+        if (comma == std::string::npos) comma = s.size();
+        const std::string tok = s.substr(start, comma - start);
+        start                 = comma + 1;
+        if (tok.empty()) continue;
+        const std::size_t dash = tok.find('-');
+        auto parse_idx         = [&](const std::string& p) -> int {
+            std::size_t pos = 0;
+            int idx         = 0;
+            try {
+                idx = std::stoi(p, &pos, 10);
+            } catch (...) {
+                throw std::invalid_argument("CHONKENGINE_GDP_QKV_LAYERS: bad layer index: " + p);
+            }
+            if (pos != p.size() || idx < 0 || idx >= kGdpLayers) {
+                throw std::invalid_argument("CHONKENGINE_GDP_QKV_LAYERS: layer out of [0, 31]: " + p);
+            }
+            return idx;
+        };
+        if (dash == std::string::npos) {
+            mask |= (1u << static_cast<unsigned>(parse_idx(tok)));
+        } else {
+            const int lo = parse_idx(tok.substr(0, dash));
+            const int hi = parse_idx(tok.substr(dash + 1));
+            if (lo > hi) {
+                throw std::invalid_argument("CHONKENGINE_GDP_QKV_LAYERS: reversed range: " + tok);
+            }
+            for (int i = lo; i <= hi; ++i) mask |= (1u << static_cast<unsigned>(i));
+        }
+    }
+    return mask;
+}
+
+void read_bf16_rows_indexed(const SafetensorsModel& sf, const std::string& name,
+                            const std::vector<std::int32_t>& row_ids, std::int32_t cols,
+                            int num_threads, std::uint16_t* dst) {
+    const SafetensorsRef ref = sf.at(name);
+    if (ref->dtype != "BF16" || ref->shape.size() != 2 || ref->shape[1] != cols) {
+        throw std::runtime_error("weights: expected 2D BF16 [*," + std::to_string(cols) + "] for " +
+                                 name);
+    }
+    const std::size_t n_rows     = row_ids.size();
+    const std::uint64_t row_bytes = static_cast<std::uint64_t>(cols) * 2u;
+    const int workers            = std::max(1, std::min<int>(num_threads, static_cast<int>(n_rows)));
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<std::size_t>(workers));
+    for (int w = 0; w < workers; ++w) {
+        threads.emplace_back([&, w]() {
+            for (std::size_t i = static_cast<std::size_t>(w); i < n_rows; i += static_cast<std::size_t>(workers)) {
+                const std::uint64_t off =
+                    ref->offset + static_cast<std::uint64_t>(row_ids[i]) * row_bytes;
+                ref.file->read_range(off, row_bytes, dst + i * static_cast<std::size_t>(cols));
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
 }
 
 }  // namespace
@@ -643,27 +849,36 @@ WeightSwitches WeightSwitches::from_env() {
         throw std::invalid_argument(std::string(name) + "=" + s + ": expected fp8, q6" +
                                     (allow_nvfp4 ? " or nvfp4" : ""));
     };
-    const std::int32_t max_t = value("CHONKENGINE_TRUNK_LOWBIT_MAX_T", 8);
+    const std::int32_t max_t = value("CHONKENGINE_TRUNK_LOWBIT_MAX_T", 32);
     if (max_t < 1 || max_t > 32) {
         throw std::invalid_argument("CHONKENGINE_TRUNK_LOWBIT_MAX_T must be in [1, 32]");
     }
-    return {.nvfp4_draft_head = on("CHONKENGINE_NVFP4_DRAFT_HEAD"),
-            .nvfp4_mtp_layer  = on("CHONKENGINE_NVFP4_MTP_LAYER"),
-            .mtp_shortlist    = std::max(0, value("CHONKENGINE_MTP_SHORTLIST", 65536)),
-            .lbf12            = on("CHONKENGINE_LBF12"),
-            .sparse_w2        = on("CHONKENGINE_SPARSE_W2"),
-            .w1_scale_s2      = on("CHONKENGINE_W1_SCALE_S2"),
-            .w2_scale_s2      = on("CHONKENGINE_W2_SCALE_S2"),
+    std::uint64_t id_map_hash = 0u;
+    if (const char* id_map_env = std::getenv("CHONKENGINE_MTP_ID_MAP");
+        id_map_env != nullptr && *id_map_env != '\0') {
+        id_map_hash = fnv1a_i32_vec(load_mtp_id_map_file(id_map_env));
+    }
+    return {.nvfp4_draft_head   = on("CHONKENGINE_NVFP4_DRAFT_HEAD"),
+            .nvfp4_mtp_layer    = on("CHONKENGINE_NVFP4_MTP_LAYER"),
+            .mtp_shortlist      = std::max(0, value("CHONKENGINE_MTP_SHORTLIST", 65536)),
+            .lbf12              = on("CHONKENGINE_LBF12"),
+            .sparse_w2          = on("CHONKENGINE_SPARSE_W2"),
+            .w1_scale_s2        = on("CHONKENGINE_W1_SCALE_S2"),
+            .w2_scale_s2        = on("CHONKENGINE_W2_SCALE_S2"),
             // The checkpoint ships GDP and the head in BF16, where Q6 is closer than MXFP8. It ships
             // the other groups in MXFP8, so a copy in any other format only adds error.
-            .trunk_gdp_qkv    = format("CHONKENGINE_TRUNK_GDP_QKV", "q6"),
-            .trunk_gdp_wo     = format("CHONKENGINE_TRUNK_GDP_WO", "fp8"),
-            .trunk_shared     = format("CHONKENGINE_TRUNK_SHARED", "fp8"),
-            .trunk_dense      = format("CHONKENGINE_TRUNK_DENSE", "fp8"),
-            .trunk_dsa        = format("CHONKENGINE_TRUNK_DSA", "fp8"),
-            .trunk_head       = format("CHONKENGINE_TRUNK_HEAD", "q6", false),
-            .screened_head    = on("CHONKENGINE_SCREENED_HEAD"),
-            .trunk_lowbit_max_t = max_t};
+            .trunk_gdp_qkv      = format("CHONKENGINE_TRUNK_GDP_QKV", "q6"),
+            .trunk_gdp_wo       = format("CHONKENGINE_TRUNK_GDP_WO", "fp8"),
+            .trunk_shared       = format("CHONKENGINE_TRUNK_SHARED", "fp8"),
+            .trunk_dense        = format("CHONKENGINE_TRUNK_DENSE", "fp8"),
+            .trunk_dsa          = format("CHONKENGINE_TRUNK_DSA", "fp8"),
+            .trunk_head         = format("CHONKENGINE_TRUNK_HEAD", "q6", false),
+            .screened_head      = on("CHONKENGINE_SCREENED_HEAD"),
+            .trunk_lowbit_max_t = max_t,
+            .nvfp4_46           = static_cast<std::int32_t>(value("CHONKENGINE_NVFP4_46", 0) != 0),
+            .gdp_qkv_nvfp4_mask = parse_gdp_layer_mask(std::getenv("CHONKENGINE_GDP_QKV_LAYERS")),
+            .reserved_pad       = 0u,
+            .mtp_id_map_hash    = id_map_hash};
 }
 
 std::string WeightSwitches::describe() const {
@@ -674,14 +889,27 @@ std::string WeightSwitches::describe() const {
         constexpr const char* kNames[] = {"fp8", "q6", "nvfp4"};
         return std::string(name) + "=" + kNames[static_cast<int>(f)];
     };
-    return item("NVFP4_DRAFT_HEAD", nvfp4_draft_head) + item(" NVFP4_MTP_LAYER", nvfp4_mtp_layer) +
-           item(" MTP_SHORTLIST", mtp_shortlist) + item(" LBF12", lbf12) +
-           item(" SPARSE_W2", sparse_w2) + item(" W1_SCALE_S2", w1_scale_s2) +
-           item(" W2_SCALE_S2", w2_scale_s2) + format(" TRUNK_GDP_QKV", trunk_gdp_qkv) +
-           format(" TRUNK_GDP_WO", trunk_gdp_wo) + format(" TRUNK_SHARED", trunk_shared) +
-           format(" TRUNK_DENSE", trunk_dense) + format(" TRUNK_DSA", trunk_dsa) +
-           format(" TRUNK_HEAD", trunk_head) + item(" SCREENED_HEAD", screened_head) +
-           item(" TRUNK_LOWBIT_MAX_T", trunk_lowbit_max_t);
+    std::string out =
+        item("NVFP4_DRAFT_HEAD", nvfp4_draft_head) + item(" NVFP4_MTP_LAYER", nvfp4_mtp_layer) +
+        item(" MTP_SHORTLIST", mtp_shortlist) + item(" LBF12", lbf12) +
+        item(" SPARSE_W2", sparse_w2) + item(" W1_SCALE_S2", w1_scale_s2) +
+        item(" W2_SCALE_S2", w2_scale_s2) + format(" TRUNK_GDP_QKV", trunk_gdp_qkv) +
+        format(" TRUNK_GDP_WO", trunk_gdp_wo) + format(" TRUNK_SHARED", trunk_shared) +
+        format(" TRUNK_DENSE", trunk_dense) + format(" TRUNK_DSA", trunk_dsa) +
+        format(" TRUNK_HEAD", trunk_head) + item(" SCREENED_HEAD", screened_head) +
+        item(" TRUNK_LOWBIT_MAX_T", trunk_lowbit_max_t) + item(" NVFP4_46", nvfp4_46);
+    if (gdp_qkv_nvfp4_mask != 0u) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), " GDP_QKV_LAYERS=0x%08x", gdp_qkv_nvfp4_mask);
+        out += buf;
+    }
+    if (mtp_id_map_hash != 0u) {
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), " MTP_ID_MAP=0x%016llx",
+                      static_cast<unsigned long long>(mtp_id_map_hash));
+        out += buf;
+    }
+    return out;
 }
 
 std::filesystem::path resolve_mtp_overlay(const std::filesystem::path& explicit_path) {
@@ -714,6 +942,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     const bool use_sparse_w2    = sw.sparse_w2;
     const bool use_w1_scale_s2  = sw.w1_scale_s2;
     const bool use_w2_scale_s2  = sw.w2_scale_s2;
+    const bool use_nvfp4_46     = (sw.nvfp4_46 != 0);
     const bool has_mtp          = options.load_mtp && model.contains("mtp_linear.weight");
 
     const bool has_eagle3_fc = model.contains("eagle3_fc_fuse.weight");
@@ -728,9 +957,41 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         }
     }
     const bool has_eagle3 = has_mtp && has_eagle3_fc;
-    // Draft-head rows per rank. BPE ids are ordered by merge rank, so the low ids are the common
-    // tokens. A token outside the shortlist is never drafted, but verification can still emit it.
+
+    // Optional FR-Spec frequency-ranked draft vocabulary map (file or overlay tensor),
+    // even/odd interleaved across TP=2 ranks (`local_i -> full_map[local_i * tp + rank]`).
+    std::vector<std::int32_t> local_mtp_id_map;
+    if (has_mtp) {
+        std::vector<std::int32_t> full_map;
+        if (const char* id_map_env = std::getenv("CHONKENGINE_MTP_ID_MAP");
+            id_map_env != nullptr && *id_map_env != '\0') {
+            full_map = load_mtp_id_map_file(id_map_env);
+        } else {
+            full_map = load_mtp_id_map_from_model(model);
+        }
+        if (!full_map.empty()) {
+            const std::int32_t align_g = tp * 32;
+            const std::int32_t usable =
+                (static_cast<std::int32_t>(full_map.size()) / align_g) * align_g;
+            if (usable <= 0) {
+                throw std::invalid_argument("ModelWeights: mtp_id_map has fewer than " +
+                                            std::to_string(align_g) + " entries");
+            }
+            const std::int32_t local_n = usable / tp;
+            local_mtp_id_map.resize(static_cast<std::size_t>(local_n));
+            for (std::int32_t i = 0; i < local_n; ++i) {
+                local_mtp_id_map[static_cast<std::size_t>(i)] =
+                    full_map[static_cast<std::size_t>(i * tp + r)];
+            }
+        }
+    }
+
+    // Draft-head rows per rank. When `local_mtp_id_map` is non-empty, uses FR-Spec map;
+    // otherwise contiguous BPE shortlist [0..mtp_shortlist) sharded across TP ranks.
     const std::int32_t mtp_vocab_local = [&]() -> std::int32_t {
+        if (!local_mtp_id_map.empty()) {
+            return static_cast<std::int32_t>(local_mtp_id_map.size());
+        }
         const std::int32_t rows = sw.mtp_shortlist / (tp * 128) * 128;
         return (has_mtp && rows > 0 && rows < kVocab / tp) ? rows : kVocab / tp;
     }();
@@ -749,7 +1010,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     auto layout = [&](Bump& bd, Bump& be) {
         const auto trunk = [&](std::int32_t n, std::int32_t k, bool mxfp8, WeightFormat f,
                                bool split_q6 = false) {
-            return bd.alloc_dense(n, k, mxfp8, f, sw.trunk_lowbit_max_t, split_q6);
+            // NVFP4 uses the SIMT lowbit GEMV (no T=9..32 MMA kernel), so cap it at
+            // kDraftLowbitMaxT (8) while allowing Q6/Q6Split to use the full T<=32 MMA path.
+            const std::int32_t max_t =
+                (f == WeightFormat::Nvfp4) ? std::min(sw.trunk_lowbit_max_t, kDraftLowbitMaxT)
+                                           : sw.trunk_lowbit_max_t;
+            return bd.alloc_dense(n, k, mxfp8, f, max_t, split_q6);
         };
 
         // ---- Phase 1: Contiguous hot small weights for persisting L2 pinning (~17.7 MiB @ TP=2) ----
@@ -830,7 +1096,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         // ---- Phase 2: Streaming large dense weights & cold raw fallback slices ----
         w.lm_head_ = trunk(kVocab / tp, kHidden, use_mxfp8_head, sw.trunk_head, use_screened_head);
         w.mtp_vocab_local_ = mtp_vocab_local;
-        if (mtp_vocab_local < kVocab / tp) {
+        if (!local_mtp_id_map.empty()) {
+            w.mtp_id_map_dev_ = bd.alloc<std::int32_t>(mtp_vocab_local);
+            w.mtp_lm_head_    = bd.alloc_dense(mtp_vocab_local, kHidden, use_mxfp8_head, draft_format);
+        } else if (mtp_vocab_local < kVocab / tp) {
             w.mtp_lm_head_ = bd.alloc_dense(mtp_vocab_local, kHidden, use_mxfp8_head, draft_format);
         } else if (has_mtp && draft_format == WeightFormat::Nvfp4) {
             w.mtp_lm_head_.nvfp4        = bd.alloc_nvfp4(kVocab / tp, kHidden);
@@ -840,7 +1109,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         for (int b = 0; b < kLayers; ++b) {
             BlockWeights& L = w.layers_[static_cast<std::size_t>(b)];
             if (!L.spec.is_dsa) {
-                L.gdp.wqkv_gate = trunk(kGdpQkvGateRows / tp, kHidden, use_mxfp8_gdp, sw.trunk_gdp_qkv);
+                const bool gdp_nvfp4_layer =
+                    (L.spec.gdp_idx >= 0 && L.spec.gdp_idx < kGdpLayers &&
+                     ((sw.gdp_qkv_nvfp4_mask >> static_cast<unsigned>(L.spec.gdp_idx)) & 1u) != 0u);
+                const WeightFormat gdp_qkv_fmt =
+                    gdp_nvfp4_layer ? WeightFormat::Nvfp4 : sw.trunk_gdp_qkv;
+                L.gdp.wqkv_gate = trunk(kGdpQkvGateRows / tp, kHidden, use_mxfp8_gdp, gdp_qkv_fmt);
                 bd.alloc_bf16_cold_raw(L.gdp.w_decay_beta, kGdpDecayBetaRows / tp, kHidden, use_lbf12);
                 L.gdp.wo        = trunk(kHidden, kGdpOutDim / tp, use_mxfp8_gdp, sw.trunk_gdp_wo);
             } else {
@@ -928,17 +1202,29 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         const std::int32_t v_local = kVocab / tp;
         stg.ensure(static_cast<std::size_t>(v_local) * kHidden);
         read_bf16_slice(model, "output.weight", r * v_local, v_local, 0, kHidden, stg.host_bf16.data());
-        upload_dense_mat(stg.host_bf16.data(), nullptr, w.lm_head_, stg, stream, w.stats_);
-        if (w.mtp_lm_head_.valid()) {
+        upload_dense_mat(stg.host_bf16.data(), nullptr, w.lm_head_, stg, stream, w.stats_, use_nvfp4_46);
+        if (!local_mtp_id_map.empty()) {
+            const std::size_t map_bytes = local_mtp_id_map.size() * sizeof(std::int32_t);
+            CUDA_CHECK(cudaMemcpyAsync(const_cast<std::int32_t*>(w.mtp_id_map_dev_),
+                                       local_mtp_id_map.data(), map_bytes,
+                                       cudaMemcpyHostToDevice, stream));
+            w.stats_.h2d_bytes += map_bytes;
+            stg.ensure(static_cast<std::size_t>(mtp_vocab_local) * kHidden);
+            read_bf16_rows_indexed(model, "output.weight", local_mtp_id_map, kHidden,
+                                   options.read_threads, stg.host_bf16.data());
+            upload_dense_mat(stg.host_bf16.data(), nullptr, w.mtp_lm_head_, stg, stream, w.stats_,
+                             use_nvfp4_46);
+        } else if (w.mtp_lm_head_.valid()) {
             read_bf16_slice(model, "output.weight", r * mtp_vocab_local, mtp_vocab_local, 0, kHidden,
                             stg.host_bf16.data());
-            upload_dense_mat(stg.host_bf16.data(), nullptr, w.mtp_lm_head_, stg, stream, w.stats_);
+            upload_dense_mat(stg.host_bf16.data(), nullptr, w.mtp_lm_head_, stg, stream, w.stats_,
+                             use_nvfp4_46);
         } else if (w.mtp_lm_head_.is_nvfp4()) {
             const auto& q = w.mtp_lm_head_.nvfp4;
             k::quantize_bf16_to_nvfp4_auto(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), q.n, q.k,
                                            const_cast<std::uint8_t*>(q.codes),
                                            const_cast<std::uint8_t*>(q.scales),
-                                           const_cast<float*>(q.row_scales), stream);
+                                           const_cast<float*>(q.row_scales), stream, use_nvfp4_46);
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
     }
@@ -978,7 +1264,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             row_off += v_l;
             read_bf16_slice(model, mpref + ".attention.wo_gate.weight", r * o_l, o_l, 0, kHidden,
                             stg.host_bf16.data() + row_off * kHidden);
-            upload_dense_mat(stg.host_bf16.data(), nullptr, L.gdp.wqkv_gate, stg, stream, w.stats_);
+            upload_dense_mat(stg.host_bf16.data(), nullptr, L.gdp.wqkv_gate, stg, stream, w.stats_,
+                             use_nvfp4_46);
 
             // Pack w_decay | w_beta.
             stg.ensure(static_cast<std::size_t>(h_l * 4) * kHidden);
@@ -1013,9 +1300,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             stg.ensure(static_cast<std::size_t>(kHidden) * o_l);
             read_bf16_slice(model, mpref + ".attention.wo.weight", 0, kHidden, r * o_l, o_l,
                             stg.host_bf16.data());
-            upload_dense_mat(stg.host_bf16.data(), nullptr, L.gdp.wo, stg, stream, w.stats_);
+            upload_dense_mat(stg.host_bf16.data(), nullptr, L.gdp.wo, stg, stream, w.stats_,
+                             use_nvfp4_46);
         } else {
-            load_dsa_weights(model, mpref, L.dsa, tp, r, use_mxfp8_scaled, stg, stream, w.stats_);
+            load_dsa_weights(model, mpref, L.dsa, tp, r, use_mxfp8_scaled, use_nvfp4_46, stg,
+                             stream, w.stats_);
         }
 
         if (L.spec.ffn_kind != FfnKind::None) {
@@ -1043,7 +1332,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 }
                 upload_dense_mat(stg.host_bf16.data(),
                                  w1_use_qscale ? stg.host_qscale.data() : nullptr,
-                                 L.dense_ffn.w1, stg, stream, w.stats_);
+                                 L.dense_ffn.w1, stg, stream, w.stats_, use_nvfp4_46);
 
                 read_bf16_slice(model, fpref + ".ffn.ffn.w2.weight", 0, kHidden, r * inter_l,
                                 inter_l, stg.host_bf16.data());
@@ -1057,10 +1346,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 }
                 upload_dense_mat(stg.host_bf16.data(),
                                  w2_use_qscale ? stg.host_qscale.data() : nullptr,
-                                 L.dense_ffn.w2, stg, stream, w.stats_);
+                                 L.dense_ffn.w2, stg, stream, w.stats_, use_nvfp4_46);
             } else {
                 load_moe_weights(model, fpref, /*is_trunk=*/true, L.moe, tp, r, use_mxfp8_scaled,
-                                 stg, uploader, stream, w.stats_);
+                                 use_nvfp4_46, stg, uploader, stream, w.stats_);
             }
         }
     }
@@ -1084,16 +1373,16 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         }
         upload_dense_mat(stg.host_bf16.data(),
                          mtp_lin_use_qscale ? stg.host_qscale.data() : nullptr, w.mtp_.mtp_linear,
-                         stg, stream, w.stats_);
+                         stg, stream, w.stats_, use_nvfp4_46);
 
         upload_f32(read_as_f32(model, "mtp_layers.0.attention_norm.weight"), w.mtp_.attn_norm,
                    stream, w.stats_);
         upload_f32(read_as_f32(model, "mtp_layers.0.ffn_norm.weight"), w.mtp_.ffn_norm, stream,
                    w.stats_);
-        load_dsa_weights(model, "mtp_layers.0", w.mtp_.dsa, tp, r, use_mxfp8_scaled, stg, stream,
-                         w.stats_);
+        load_dsa_weights(model, "mtp_layers.0", w.mtp_.dsa, tp, r, use_mxfp8_scaled, use_nvfp4_46,
+                         stg, stream, w.stats_);
         load_moe_weights(model, "mtp_layers.0", /*is_trunk=*/false, w.mtp_.moe, tp, r,
-                         use_mxfp8_scaled, stg, uploader, stream, w.stats_);
+                         use_mxfp8_scaled, use_nvfp4_46, stg, uploader, stream, w.stats_);
 
         if (has_eagle3) {
             for (int i = 0; i < kEagle3Taps; ++i) {
@@ -1119,7 +1408,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             }
             upload_dense_mat(stg.host_bf16.data(),
                              fc_use_qscale ? stg.host_qscale.data() : nullptr,
-                             w.mtp_.eagle3_fc_fuse, stg, stream, w.stats_);
+                             w.mtp_.eagle3_fc_fuse, stg, stream, w.stats_, use_nvfp4_46);
         }
     }
 
