@@ -102,6 +102,9 @@ public:
 
     // Pinned host-only RDMA control ring (dedicated QP on Rail A, inline BlueFlame fast path for
     // DecodeStep metadata; ordered against TCP slow-path frames via monotonic ctrl_seq).
+    // Contract: single-producer on send_rdma_control, single-consumer on try_recv_rdma_control,
+    // and at most kCtrlRingSlots (16) unconsumed messages in flight on the peer RX ring
+    // (automatically satisfied by DecodeStep where GPU collectives sync ranks every 1-2 steps).
     [[nodiscard]] bool rdma_control_ready() const noexcept;
     std::uint64_t send_rdma_control(std::uint32_t cmd, const void* payload, std::size_t bytes);
     bool try_recv_rdma_control(std::uint32_t& cmd_out, void* payload_out, std::size_t max_bytes,

@@ -47,8 +47,12 @@ constexpr std::uint64_t kSignalInterval   = 16ull;
 constexpr std::uint64_t kMaxInflightOps   = 128ull; // 256 WRs < kQpMaxSendWr (512)
 constexpr std::uint32_t kCtrlQpMaxSendWr  = 64u;
 constexpr std::uint32_t kCtrlCqSize       = 128u;
-constexpr std::uint64_t kCtrlSigInterval  = 8ull;
-constexpr std::uint64_t kCtrlMaxInflight  = 32ull;
+constexpr std::uint64_t kCtrlSigInterval  = 4ull;
+constexpr std::uint64_t kCtrlMaxInflight  = 8ull;  // <= kCtrlRingSlots/2: guarantees TX DMA retires before slot wrap
+static_assert(kCtrlMaxInflight <= kCtrlRingSlots / 2u,
+              "kCtrlMaxInflight must not wrap kCtrlRingSlots before TX DMA completes");
+static_assert(kCtrlSigInterval <= kCtrlMaxInflight,
+              "kCtrlSigInterval must produce CQ completions before hitting kCtrlMaxInflight");
 constexpr int kOobConnectTimeoutSec       = 60;
 
 struct RailWireInfo {
