@@ -57,8 +57,9 @@ struct StateLayout {
         L.idx_off.resize(L.num_dsa);
         L.idx_sz.resize(L.num_dsa);
         for (int i = 0; i < L.num_dsa; ++i) {
-            // All DSA layers (trunk 0..7 and MTP layer 0) use options.kv_format (fp8_ds_mla default).
-            const k::DsaKvFormat fmt = opt.kv_format;
+            // Trunk DSA layers 0..7 use options.kv_format (fp8_ds_mla default); MTP layer 8 honors
+            // options.mtp_kv_format (BF16 default matching params.json mtp.dsa.fp8_kv_cache=false).
+            const k::DsaKvFormat fmt = (i == kMtpCache) ? opt.mtp_kv_format : opt.kv_format;
             L.kv_sz[i]   = k::dsa_kv_layer_bytes(fmt, L.kv_pages);
             L.kv_off[i]  = take(L.kv_sz[i]);
             L.idx_sz[i]  = k::dsa_indexer_cache_bytes(L.kv_pages);
@@ -107,7 +108,7 @@ ModelState::ModelState(const StateOptions& options, void* memory) : options_(opt
 
     dsa_.resize(static_cast<std::size_t>(num_dsa_caches_));
     for (int i = 0; i < num_dsa_caches_; ++i) {
-        const k::DsaKvFormat fmt = options.kv_format;
+        const k::DsaKvFormat fmt = (i == kMtpCache) ? options.mtp_kv_format : options.kv_format;
         dsa_[i].kv      = k::dsa_kv_cache_bind(fmt, base_ + L.kv_off[i], L.kv_sz[i], kv_pages_);
         dsa_[i].indexer = k::dsa_indexer_cache_bind(base_ + L.idx_off[i], L.idx_sz[i], kv_pages_);
     }

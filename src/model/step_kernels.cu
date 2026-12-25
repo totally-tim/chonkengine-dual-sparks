@@ -27,7 +27,7 @@ __global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
     if (tid == 0 && timing_mapped != nullptr) {
         timing_mapped->t_start_ns = read_globaltimer_ns();
     }
-    const int M   = B * T_per_seq;
+    const int M = B * T_per_seq;
     for (int i = tid; i < M; i += static_cast<int>(blockDim.x)) {
         dst->tokens[i]       = src->tokens[i];
         dst->positions[i]    = src->positions[i];
@@ -38,18 +38,22 @@ __global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
         dst->head_tiles.bits[i] = src->head_tiles.bits[i];
     }
     if (tid == 0) {
-        dst->head_tiles.force_exact = src->head_tiles.force_exact;
+        dst->head_tiles.force_exact    = src->head_tiles.force_exact;
+        dst->head_tiles.exact_row_mask = src->head_tiles.exact_row_mask;
+        dst->has_seq_eos               = src->has_seq_eos;
     }
     for (int b = tid; b < B; b += static_cast<int>(blockDim.x)) {
-        dst->active_slots[b]  = src->active_slots[b];
-        dst->pos0[b]          = src->pos0[b];
-        dst->forced_tokens[b] = src->forced_tokens[b];
-        dst->forced_count[b]  = src->forced_count[b];
-        dst->draft_counts[b]  = src->draft_counts[b];
-        dst->draft_kind[b]    = src->draft_kind[b];
-        dst->enable_mtp[b]    = src->enable_mtp[b];
-        dst->seq_steps[b]     = src->seq_steps[b];
-        dst->cfgs[b]          = src->cfgs[b];
+        dst->active_slots[b]     = src->active_slots[b];
+        dst->pos0[b]             = src->pos0[b];
+        dst->forced_tokens[b]    = src->forced_tokens[b];
+        dst->forced_count[b]     = src->forced_count[b];
+        dst->draft_counts[b]     = src->draft_counts[b];
+        dst->draft_kind[b]       = src->draft_kind[b];
+        dst->enable_mtp[b]       = src->enable_mtp[b];
+        dst->seq_steps[b]        = src->seq_steps[b];
+        dst->remaining_tokens[b] = src->remaining_tokens[b];
+        dst->seq_eos_tokens[b]   = src->seq_eos_tokens[b];
+        dst->cfgs[b]             = src->cfgs[b];
     }
 }
 
@@ -97,10 +101,10 @@ __global__ void batch_prep_kernel(const BatchStepInDev* __restrict__ in, int32_t
     if (p0 < 0) return;
     int32_t pages = (p0 + T_per_seq + 63) / 64;
     if (pages > max_pages_per_seq) pages = max_pages_per_seq;
-    const int32_t* src =
-        state_block_tables + static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
-    int32_t* dst =
-        batch_block_tables_out + static_cast<std::size_t>(b) * static_cast<std::size_t>(max_pages_per_seq);
+    const int32_t* src = state_block_tables +
+                         static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
+    int32_t* dst = batch_block_tables_out +
+                   static_cast<std::size_t>(b) * static_cast<std::size_t>(max_pages_per_seq);
     for (int i = tid; i < pages; i += static_cast<int>(blockDim.x)) {
         dst[i] = src[i];
     }
@@ -111,25 +115,61 @@ __device__ __forceinline__ unsigned long long topk_entry_key(kernels::LocalTopKE
     return kernels::sampling_sort_key(e.logit, e.token_id);
 }
 
+// Merges `local_topk[row]` (K) + optional `peer_topk[row]` (K) into exact descending
+// `cand_val[0..n)` / `cand_idx[0..n)`. Supports fast 1-reg/lane K<=32 (MTP) and exact
+// 4-reg/lane WarpTop128 K<=128 (target verify). Bit-identical regardless of rank ordering.
 __device__ __forceinline__ int warp_merge_topk_row(
     const kernels::LocalTopKEntry* __restrict__ local_topk,
     const kernels::LocalTopKEntry* __restrict__ peer_topk, std::int64_t row, int K,
     const kernels::SamplingConfig& cfg, int lane, float* cand_val, int* cand_idx) {
-    const std::size_t base    = static_cast<std::size_t>(row) * static_cast<std::size_t>(K);
-    unsigned long long kl     = (lane < K) ? topk_entry_key(local_topk[base + lane]) : 0ull;
-    unsigned long long merged = kernels::sampling_warp_sort32_desc(kl, lane);
-    if (peer_topk != nullptr) {
-        const unsigned long long kp = (lane < K) ? topk_entry_key(peer_topk[base + lane]) : 0ull;
-        const unsigned long long kp_sorted = kernels::sampling_warp_sort32_desc(kp, lane);
-        merged                             = kernels::sampling_warp_merge_top20(merged, kp_sorted, lane);
-    }
-    if (lane < K) {
-        if (merged != 0ull) {
-            cand_val[lane] = kernels::sampling_key_float(merged);
-            cand_idx[lane] = kernels::sampling_key_index(merged);
-        } else {
-            cand_val[lane] = -CUDART_INF_F;
-            cand_idx[lane] = -1;
+    const std::size_t base = static_cast<std::size_t>(row) * static_cast<std::size_t>(K);
+    if (K <= 32) {
+        const unsigned long long kl = (lane < K) ? topk_entry_key(local_topk[base + lane]) : 0ull;
+        unsigned long long merged   = kernels::sampling_warp_sort32_desc(kl, lane);
+        if (peer_topk != nullptr) {
+            const unsigned long long kp =
+                (lane < K) ? topk_entry_key(peer_topk[base + lane]) : 0ull;
+            const unsigned long long kp_sorted = kernels::sampling_warp_sort32_desc(kp, lane);
+            merged = kernels::sampling_warp_merge_top32(merged, kp_sorted, lane);
+        }
+        if (lane < K) {
+            if (merged != 0ull) {
+                cand_val[lane] = kernels::sampling_key_float(merged);
+                cand_idx[lane] = kernels::sampling_key_index(merged);
+            } else {
+                cand_val[lane] = -CUDART_INF_F;
+                cand_idx[lane] = -1;
+            }
+        }
+    } else {
+        kernels::WarpTop128 merged = kernels::warp_top128_zero();
+        for (int off = 0; off < K; off += 32) {
+            const int idx               = off + lane;
+            const unsigned long long kl = (idx < K) ? topk_entry_key(local_topk[base + idx]) : 0ull;
+            merged                      = kernels::warp_top128_merge_sorted32(
+                merged, kernels::sampling_warp_sort32_desc(kl, lane), lane);
+        }
+        if (peer_topk != nullptr) {
+            for (int off = 0; off < K; off += 32) {
+                const int idx = off + lane;
+                const unsigned long long kp =
+                    (idx < K) ? topk_entry_key(peer_topk[base + idx]) : 0ull;
+                merged = kernels::warp_top128_merge_sorted32(
+                    merged, kernels::sampling_warp_sort32_desc(kp, lane), lane);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int idx = r * 32 + lane;
+            if (idx < K) {
+                if (merged.k[r] != 0ull) {
+                    cand_val[idx] = kernels::sampling_key_float(merged.k[r]);
+                    cand_idx[idx] = kernels::sampling_key_index(merged.k[r]);
+                } else {
+                    cand_val[idx] = -CUDART_INF_F;
+                    cand_idx[idx] = -1;
+                }
+            }
         }
     }
     __syncwarp();
@@ -141,18 +181,20 @@ __device__ __forceinline__ int warp_merge_topk_row(
 
 __device__ __forceinline__ int plain_target_draw(const kernels::SamplingConfig& cfg, int pos,
                                                  const float* values, const int* ids, int n,
-                                                 float* prob) {
+                                                 float* prob, float full_z = 0.0f) {
     if (!(cfg.temperature > 0.0f) || n <= 1 || !::isfinite(values[0])) return ids[0];
-    const int support = kernels::sampling_support(cfg, values, n, prob);
+    const int support = kernels::sampling_support(cfg, values, n, prob, full_z);
     const float u     = kernels::sampling_uniform(cfg.seed, pos, kernels::kSamplePurposeDecode, 0u);
     return kernels::sampling_pick_from_support(ids, prob, support, -1, u);
 }
 
 __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
     const kernels::LocalTopKEntry* __restrict__ local_topk,
-    const kernels::LocalTopKEntry* __restrict__ peer_topk, int32_t B, int32_t T_per_seq, int32_t K,
-    const BatchStepInDev* __restrict__ in, const kernels::SamplingConfig* __restrict__ seq_cfgs,
-    BatchStepOutDev* __restrict__ out,
+    const kernels::LocalTopKEntry* __restrict__ peer_topk,
+    const kernels::LocalTopKStats* __restrict__ local_stats,
+    const kernels::LocalTopKStats* __restrict__ peer_stats, int32_t B, int32_t T_per_seq,
+    int32_t K, const BatchStepInDev* __restrict__ in,
+    const kernels::SamplingConfig* __restrict__ seq_cfgs, BatchStepOutDev* __restrict__ out,
     const kernels::DraftDistribution* __restrict__ slot_draft_dists, int32_t eos_token) {
     const int b = static_cast<int>(blockIdx.x);
     if (b >= B) return;
@@ -208,7 +250,9 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
             if (greedy || n <= 1 || !::isfinite(cand_val[0])) {
                 terminal = cand_idx[0];
             } else {
-                const int support = kernels::sampling_support(cfg, cand_val, n, prob);
+                const float full_z = kernels::sampling_full_z_for_row(
+                    cfg, cand_val[0], local_stats, peer_stats, row_base);
+                const int support = kernels::sampling_support(cfg, cand_val, n, prob, full_z);
                 const float u =
                     kernels::sampling_uniform(cfg.seed, p0, kernels::kSamplePurposeDecode, 0u);
                 terminal = kernels::sampling_pick_from_support(cand_idx, prob, support, -1, u);
@@ -225,8 +269,6 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
             (extent - forced_cnt) >= 2) {
             // Block verification (Sun et al., arXiv:2403.10444, Algorithm 2): accepts at least as
             // many drafts as the token-by-token rule and leaves the output distribution unchanged.
-            // It reads a uniform for every draft, including those after the accepted prefix, so
-            // the draws need the per-round counter: position keys alone would repeat next round.
             if (lane == 0) {
                 for (int32_t col = 0; col < forced_cnt; ++col) {
                     seq_licensed[col] = seq_drafts[col];
@@ -236,9 +278,12 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
                 const int n = warp_merge_topk_row(local_topk, peer_topk, row_base + col, K, cfg,
                                                   lane, cand_val, cand_idx);
                 if (lane == 0) {
-                    const int support = (n > 1 && ::isfinite(cand_val[0]))
-                                            ? kernels::sampling_support(cfg, cand_val, n, prob)
-                                            : 1;
+                    const float full_z = kernels::sampling_full_z_for_row(
+                        cfg, cand_val[0], local_stats, peer_stats, row_base + col);
+                    const int support =
+                        (n > 1 && ::isfinite(cand_val[0]))
+                            ? kernels::sampling_support(cfg, cand_val, n, prob, full_z)
+                            : 1;
                     if (support == 1) prob[0] = 1.0f;
                     s_sup[col] = support;
                     for (int j = 0; j < support; ++j) {
@@ -356,103 +401,118 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
                 }
             }
             __syncwarp();
-        } else
-        for (int32_t col = 0; col <= extent; ++col) {
-            if (col < forced_cnt) {
-                if (lane == 0) {
-                    seq_licensed[col] = seq_drafts[col];
-                    ++accepted;
+        } else {
+            for (int32_t col = 0; col <= extent; ++col) {
+                if (col < forced_cnt) {
+                    if (lane == 0) {
+                        seq_licensed[col] = seq_drafts[col];
+                        ++accepted;
+                    }
+                    __syncwarp();
+                    continue;
                 }
-                __syncwarp();
-                continue;
-            }
-            const int n = warp_merge_topk_row(local_topk, peer_topk, row_base + col, K, cfg, lane,
-                                              cand_val, cand_idx);
-            if (lane == 0 && !s_stop) {
-                if (col < extent) {
-                    const int32_t d = seq_drafts[col];
-                    if (greedy || cfg.replay_seed) {
-                        const int target =
-                            plain_target_draw(cfg, p0 + col, cand_val, cand_idx, n, prob);
-                        if (d == target) {
-                            seq_licensed[col] = d;
-                            ++accepted;
-                        } else {
-                            terminal = target;
-                            s_stop   = 1;
-                        }
-                    } else {
-                        const int support = (n > 1 && ::isfinite(cand_val[0]))
-                                                ? kernels::sampling_support(cfg, cand_val, n, prob)
-                                                : 1;
-                        if (support == 1) prob[0] = 1.0f;
-                        float p_d = 0.0f;
-                        for (int j = 0; j < support; ++j) {
-                            if (cand_idx[j] == d) {
-                                p_d = prob[j];
-                                break;
+                const int n = warp_merge_topk_row(local_topk, peer_topk, row_base + col, K, cfg,
+                                                  lane, cand_val, cand_idx);
+                if (lane == 0 && !s_stop) {
+                    const float full_z = kernels::sampling_full_z_for_row(
+                        cfg, cand_val[0], local_stats, peer_stats, row_base + col);
+                    if (col < extent) {
+                        const int32_t d = seq_drafts[col];
+                        if (greedy || cfg.replay_seed) {
+                            const int target = plain_target_draw(cfg, p0 + col, cand_val, cand_idx,
+                                                                 n, prob, full_z);
+                            if (d == target) {
+                                seq_licensed[col] = d;
+                                ++accepted;
+                            } else {
+                                terminal = target;
+                                s_stop   = 1;
                             }
-                        }
-                        float q_d                            = 1.0f;
-                        bool has_q                           = false;
-                        const kernels::DraftDistribution* dd =
-                            (dd_base && col < kMtpDrafts) ? &dd_base[col] : nullptr;
-                        if (dd != nullptr && dd->n > 0) {
-                            for (int j = 0; j < dd->n && j < kernels::kDraftSupport; ++j) {
-                                if (dd->ids[j] == d) {
-                                    q_d   = dd->probs[j];
-                                    has_q = true;
+                        } else {
+                            const int support =
+                                (n > 1 && ::isfinite(cand_val[0]))
+                                    ? kernels::sampling_support(cfg, cand_val, n, prob, full_z)
+                                    : 1;
+                            if (support == 1) prob[0] = 1.0f;
+                            float p_d = 0.0f;
+                            for (int j = 0; j < support; ++j) {
+                                if (cand_idx[j] == d) {
+                                    p_d = prob[j];
                                     break;
                                 }
                             }
-                        }
-                        const float u = kernels::sampling_uniform(
-                            cfg.seed, p0 + col + 1, kernels::kSamplePurposeSpeculativeAccept, 0u);
-                        if (u * q_d < p_d) {
-                            seq_licensed[col] = d;
-                            ++accepted;
-                        } else {
-                            const float u_corr = kernels::sampling_uniform(
-                                cfg.seed, p0 + col + 1, kernels::kSamplePurposeSpeculativeCorrection,
-                                0u);
-                            if (has_q) {
-                                terminal = kernels::sampling_pick_residual(
-                                    cand_idx, prob, support, dd->ids, dd->probs, dd->n, u_corr);
-                            } else {
-                                terminal = kernels::sampling_pick_from_support(cand_idx, prob,
-                                                                               support, d, u_corr);
+                            float q_d                            = 1.0f;
+                            bool has_q                           = false;
+                            const kernels::DraftDistribution* dd =
+                                (dd_base && col < kMtpDrafts) ? &dd_base[col] : nullptr;
+                            if (dd != nullptr && dd->n > 0) {
+                                const int qn = dd->n < kernels::kDraftSupport
+                                                   ? dd->n
+                                                   : kernels::kDraftSupport;
+                                for (int j = 0; j < qn; ++j) {
+                                    if (dd->ids[j] == d) {
+                                        q_d   = dd->probs[j];
+                                        has_q = true;
+                                        break;
+                                    }
+                                }
                             }
-                            s_stop = 1;
+                            const float u = kernels::sampling_uniform(
+                                cfg.seed, p0 + col + 1, kernels::kSamplePurposeSpeculativeAccept,
+                                0u);
+                            if (u * q_d < p_d) {
+                                seq_licensed[col] = d;
+                                ++accepted;
+                            } else {
+                                const float u_corr = kernels::sampling_uniform(
+                                    cfg.seed, p0 + col + 1,
+                                    kernels::kSamplePurposeSpeculativeCorrection, 0u);
+                                if (has_q) {
+                                    const int qn = dd->n < kernels::kDraftSupport
+                                                       ? dd->n
+                                                       : kernels::kDraftSupport;
+                                    terminal = kernels::sampling_pick_residual(
+                                        cand_idx, prob, support, dd->ids, dd->probs, qn, u_corr);
+                                } else {
+                                    terminal = kernels::sampling_pick_from_support(
+                                        cand_idx, prob, support, d, u_corr);
+                                }
+                                s_stop = 1;
+                            }
                         }
-                    }
-                } else {
-                    if (cfg.replay_seed || greedy || n <= 1 || !::isfinite(cand_val[0])) {
-                        terminal = plain_target_draw(cfg, p0 + col, cand_val, cand_idx, n, prob);
                     } else {
-                        const int support   = kernels::sampling_support(cfg, cand_val, n, prob);
-                        const float u_bonus = kernels::sampling_uniform(
-                            cfg.seed, p0 + extent + 1, kernels::kSamplePurposeSpeculativeBonus, 0u);
-                        terminal =
-                            kernels::sampling_pick_from_support(cand_idx, prob, support, -1, u_bonus);
+                        if (cfg.replay_seed || greedy || n <= 1 || !::isfinite(cand_val[0])) {
+                            terminal = plain_target_draw(cfg, p0 + col, cand_val, cand_idx, n, prob,
+                                                         full_z);
+                        } else {
+                            const int support =
+                                kernels::sampling_support(cfg, cand_val, n, prob, full_z);
+                            const float u_bonus = kernels::sampling_uniform(
+                                cfg.seed, p0 + extent + 1, kernels::kSamplePurposeSpeculativeBonus,
+                                0u);
+                            terminal = kernels::sampling_pick_from_support(cand_idx, prob, support,
+                                                                           -1, u_bonus);
+                        }
+                        s_stop = 1;
                     }
-                    s_stop = 1;
                 }
+                __syncwarp();
+                if (s_stop) break;
             }
-            __syncwarp();
-            if (s_stop) break;
         }
     }
 
     if (lane == 0) {
         seq_licensed[accepted] = terminal;
         int32_t produced       = accepted + 1;
+        const int32_t seq_eos  = (in->has_seq_eos != 0) ? in->seq_eos_tokens[b] : eos_token;
         // Truncate immediately at EOS if emitted inside accepted drafts so counts stay exact.
-        if (eos_token >= 0) {
+        if (seq_eos >= 0) {
             for (int32_t i = 0; i < produced; ++i) {
-                if (seq_licensed[i] == eos_token) {
+                if (seq_licensed[i] == seq_eos) {
                     produced = i + 1;
                     accepted = i;
-                    terminal = eos_token;
+                    terminal = seq_eos;
                     break;
                 }
             }
@@ -467,6 +527,18 @@ __launch_bounds__(32) __global__ void batched_verify_accept_kernel(
             }
         }
     }
+}
+
+__device__ __forceinline__ int draft_clamp_renorm(float* prob, int kept) {
+    if (kept <= kernels::kDraftSupport) return kept;
+    kept      = kernels::kDraftSupport;
+    float sum = 0.0f;
+    for (int i = 0; i < kept; ++i) sum += prob[i];
+    if (sum > 0.0f) {
+        const float inv = 1.0f / sum;
+        for (int i = 0; i < kept; ++i) prob[i] *= inv;
+    }
+    return kept;
 }
 
 __launch_bounds__(32) __global__ void mtp_sample_from_topk_kernel(
@@ -498,10 +570,11 @@ __launch_bounds__(32) __global__ void mtp_sample_from_topk_kernel(
     kernels::SamplingConfig dcfg = cfg;
     const int slot               = (draft_idx >= 0 && draft_idx < 8) ? draft_idx : 0;
     dcfg.temperature             = cfg.temperature * cfg.draft_temp_scale[slot];
-    const int support            = kernels::sampling_support(dcfg, cand_val, n, prob);
+    const int n_draft            = n < kernels::kDraftSupport ? n : kernels::kDraftSupport;
+    const int support            = kernels::sampling_support(dcfg, cand_val, n_draft, prob);
 
     // Optional probability mass truncation `draft_cut[slot]`.
-    int kept = support;
+    int kept        = support;
     const float cut = cfg.draft_cut[slot];
     if (cut > 0.0f && cut < 1.0f && support > 1) {
         float acc = 0.0f;
@@ -511,9 +584,10 @@ __launch_bounds__(32) __global__ void mtp_sample_from_topk_kernel(
             ++kept;
             if (acc >= cut) break;
         }
-        float inv = (acc > 0.0f) ? (1.0f / acc) : 1.0f;
+        const float inv = (acc > 0.0f) ? (1.0f / acc) : 1.0f;
         for (int i = 0; i < kept; ++i) prob[i] *= inv;
     }
+    kept = draft_clamp_renorm(prob, kept);
 
     const int32_t pos   = positions ? (positions[b] + 1) : (draft_idx + 1);
     const uint32_t draw = draw_counters ? draw_counters[b] : 0u;
@@ -560,11 +634,11 @@ __global__ void save_committed_hidden_kernel(const __nv_bfloat16* __restrict__ t
     const int32_t cnt = licensed_count[b];
     if (j >= cnt) return;
 
-    constexpr int kVecCols = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
+    constexpr int kVecCols     = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
     const std::int64_t src_row = static_cast<std::int64_t>(b) * T_per_seq + j;
     const std::int64_t dst_row = static_cast<std::int64_t>(slot) * kStepMaxTokens + j;
-    const uint4* sv = reinterpret_cast<const uint4*>(trunk_hidden + src_row * dims::kHidden);
-    uint4* dv       = reinterpret_cast<uint4*>(slot_hidden_pool + dst_row * dims::kHidden);
+    const uint4* sv            = reinterpret_cast<const uint4*>(trunk_hidden + src_row * dims::kHidden);
+    uint4* dv                  = reinterpret_cast<uint4*>(slot_hidden_pool + dst_row * dims::kHidden);
     for (int i = static_cast<int>(threadIdx.x); i < kVecCols; i += static_cast<int>(blockDim.x)) {
         dv[i] = sv[i];
     }
@@ -601,10 +675,13 @@ void step_batched_verify_accept(const kernels::LocalTopKEntry* local_topk,
                                 int32_t T_per_seq, int32_t K, const BatchStepInDev* in,
                                 const kernels::SamplingConfig* seq_cfgs, BatchStepOutDev* out,
                                 const kernels::DraftDistribution* slot_draft_dists,
-                                int32_t eos_token, cudaStream_t s) {
+                                int32_t eos_token, cudaStream_t s,
+                                const kernels::LocalTopKStats* local_stats,
+                                const kernels::LocalTopKStats* peer_stats) {
     if (B <= 0) return;
-    batched_verify_accept_kernel<<<B, 32, 0, s>>>(local_topk, peer_topk, B, T_per_seq, K, in,
-                                                  seq_cfgs, out, slot_draft_dists, eos_token);
+    batched_verify_accept_kernel<<<B, 32, 0, s>>>(local_topk, peer_topk, local_stats, peer_stats, B,
+                                                  T_per_seq, K, in, seq_cfgs, out, slot_draft_dists,
+                                                  eos_token);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -670,8 +747,9 @@ __global__ void mtp_prep_kernel(const MtpStepInDev* __restrict__ in_mapped,
     if (state_block_tables != nullptr && mtp_btable_out != nullptr) {
         int32_t pages = (in_dev->dpos[kMtpDrafts - 1] + 64) / 64;
         if (pages > max_pages_per_seq) pages = max_pages_per_seq;
-        const int32_t* src =
-            state_block_tables + static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
+        const int32_t* src = state_block_tables +
+                             static_cast<std::size_t>(slot) *
+                                 static_cast<std::size_t>(max_pages_per_seq);
         for (int i = tid; i < pages; i += static_cast<int>(blockDim.x)) {
             mtp_btable_out[i] = src[i];
         }
@@ -680,7 +758,7 @@ __global__ void mtp_prep_kernel(const MtpStepInDev* __restrict__ in_mapped,
     // Copy committed trunk hidden rows [0..cnt) into contiguous mtp_commit_h_out.
     constexpr int kVecCols = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
     const int total_vecs   = cnt * kVecCols;
-    const uint4* sv = reinterpret_cast<const uint4*>(
+    const uint4* sv        = reinterpret_cast<const uint4*>(
         slot_hidden_pool + static_cast<std::size_t>(slot) * kStepMaxTokens * dims::kHidden);
     uint4* dv = reinterpret_cast<uint4*>(mtp_commit_h_out);
     for (int i = tid; i < total_vecs; i += static_cast<int>(blockDim.x)) {
@@ -693,17 +771,32 @@ __global__ void mtp_finish_kernel(const int32_t* __restrict__ drafts_dev,
                                   const MtpStepInDev* __restrict__ in_dev,
                                   kernels::DraftDistribution* __restrict__ slot_dists_pool,
                                   MtpStepOutDev* __restrict__ out_mapped,
-                                  FusedStepTimingDev* __restrict__ timing_mapped) {
+                                  FusedStepTimingDev* __restrict__ timing_mapped,
+                                  const int32_t* __restrict__ actual_depth_dev,
+                                  const int32_t* __restrict__ choose_tree4_dev,
+                                  const int32_t* __restrict__ b1_dev,
+                                  kernels::DraftDistribution* __restrict__ slot_tree_dists_pool) {
     const int tid      = static_cast<int>(threadIdx.x);
     const int32_t slot = in_dev->slot;
     if (tid < kMtpDrafts) {
         out_mapped->drafts[tid] = drafts_dev[tid];
-        if (slot >= 0 && slot_dists_pool != nullptr && tmp_dists != nullptr) {
-            slot_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + tid] = tmp_dists[tid];
+        if (slot >= 0 && tmp_dists != nullptr) {
+            if (slot_dists_pool != nullptr) {
+                slot_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + tid] = tmp_dists[tid];
+            }
+            if (slot_tree_dists_pool != nullptr) {
+                slot_tree_dists_pool[static_cast<std::size_t>(slot) * kernels::kSpecTreeMaxNodes +
+                                     tid] = tmp_dists[tid];
+            }
         }
     }
-    if (tid == 0 && timing_mapped != nullptr) {
-        timing_mapped->t_end_ns = read_globaltimer_ns();
+    if (tid == 0) {
+        out_mapped->actual_depth = actual_depth_dev ? *actual_depth_dev : 0;
+        out_mapped->choose_tree4 = choose_tree4_dev ? *choose_tree4_dev : 0;
+        out_mapped->b1           = b1_dev ? *b1_dev : -1;
+        if (timing_mapped != nullptr) {
+            timing_mapped->t_end_ns = read_globaltimer_ns();
+        }
     }
 }
 
@@ -767,7 +860,6 @@ __global__ void verify_to_mtp_bridge_kernel(
                 const int32_t dp    = d0 + d;
                 mtp_in_dev->dpos[d] = (dp < last_pos) ? dp : last_pos;
             }
-            // seq_cfgs[0] already has token_counts bound by step_batch_prep.
             const kernels::SamplingConfig cf = seq_cfgs[0];
             mtp_in_dev->cfg                  = cf;
             *mtp_cfg_out                     = cf;
@@ -783,9 +875,9 @@ __global__ void verify_to_mtp_bridge_kernel(
         int32_t pages = (mtp_in_dev->dpos[kMtpDrafts - 1] + 64) / 64;
         if (pages < 0) pages = 0;
         if (pages > max_pages_per_seq) pages = max_pages_per_seq;
-        const int32_t* src_bt =
-            state_block_tables +
-            static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
+        const int32_t* src_bt = state_block_tables +
+                                static_cast<std::size_t>(slot) *
+                                    static_cast<std::size_t>(max_pages_per_seq);
         for (int i = tid; i < pages; i += static_cast<int>(blockDim.x)) {
             mtp_btable_out[i] = src_bt[i];
         }
@@ -802,9 +894,9 @@ __global__ void verify_to_mtp_bridge_kernel(
             dv[i] = z;
         }
         if (slot >= 0 && cnt > 0 && trunk_hidden != nullptr) {
-            const uint4* sv   = reinterpret_cast<const uint4*>(trunk_hidden);
-            uint4* dv_live    = dv + pad_vecs;
-            const int live_v  = cnt * kVecCols;
+            const uint4* sv  = reinterpret_cast<const uint4*>(trunk_hidden);
+            uint4* dv_live   = dv + pad_vecs;
+            const int live_v = cnt * kVecCols;
             for (int i = tid; i < live_v; i += static_cast<int>(blockDim.x)) {
                 dv_live[i] = sv[i];
             }
@@ -821,7 +913,8 @@ __global__ void mtp_batch_prep_kernel(const MtpBatchInDev* __restrict__ in_mappe
                                       int32_t* __restrict__ mtp_btable_out,
                                       __nv_bfloat16* __restrict__ mtp_commit_h_out,
                                       __nv_bfloat16* __restrict__ mtp_prev_h_out,
-                                      kernels::SamplingConfig* __restrict__ mtp_cfg_out) {
+                                      kernels::SamplingConfig* __restrict__ mtp_cfg_out,
+                                      bool fused_stage0) {
     const int b   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     if (b >= B_bucket) return;
@@ -862,47 +955,83 @@ __global__ void mtp_batch_prep_kernel(const MtpBatchInDev* __restrict__ in_mappe
     const int32_t pages = in_dev->copy_pages[b];
 
     constexpr int kVecCols = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
-    uint4* dst_prev = reinterpret_cast<uint4*>(mtp_prev_h_out + static_cast<std::size_t>(b) * dims::kHidden);
+    const uint4 z          = make_uint4(0u, 0u, 0u, 0u);
+    uint4* dst_prev        = (mtp_prev_h_out != nullptr)
+                                 ? reinterpret_cast<uint4*>(
+                                       mtp_prev_h_out + static_cast<std::size_t>(b) * dims::kHidden)
+                                 : nullptr;
 
     if (slot >= 0) {
         if (state_block_tables != nullptr && mtp_btable_out != nullptr && pages > 0) {
             const int32_t clamped = (pages > max_pages_per_seq) ? max_pages_per_seq : pages;
-            const int32_t* src_bt =
-                state_block_tables + static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
-            int32_t* dst_bt =
-                mtp_btable_out + static_cast<std::size_t>(b) * static_cast<std::size_t>(max_pages_per_seq);
+            const int32_t* src_bt = state_block_tables +
+                                    static_cast<std::size_t>(slot) *
+                                        static_cast<std::size_t>(max_pages_per_seq);
+            int32_t* dst_bt = mtp_btable_out +
+                              static_cast<std::size_t>(b) *
+                                  static_cast<std::size_t>(max_pages_per_seq);
             for (int i = tid; i < clamped; i += static_cast<int>(blockDim.x)) {
                 dst_bt[i] = src_bt[i];
             }
         }
-        const int32_t term_r = (cnt > 0) ? (cnt - 1) : 0;
-        const uint4* src_term = reinterpret_cast<const uint4*>(
-            slot_hidden_pool +
-            (static_cast<std::size_t>(slot) * kStepMaxTokens + static_cast<std::size_t>(term_r)) * dims::kHidden);
-        for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
-            dst_prev[i] = src_term[i];
+        if (dst_prev != nullptr) {
+            const int32_t term_r  = (cnt > 0) ? (cnt - 1) : 0;
+            const uint4* src_term = reinterpret_cast<const uint4*>(
+                slot_hidden_pool +
+                (static_cast<std::size_t>(slot) * kStepMaxTokens + static_cast<std::size_t>(term_r)) *
+                    dims::kHidden);
+            for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                dst_prev[i] = src_term[i];
+            }
         }
-        if (nt_w > 0) {
-            const int32_t n_nt = (cnt > 1) ? (cnt - 1) : 0;
-            for (int r = 0; r < nt_w; ++r) {
-                const int32_t sr = (r < n_nt) ? r : 0;
-                const uint4* sv  = reinterpret_cast<const uint4*>(
-                    slot_hidden_pool +
-                    (static_cast<std::size_t>(slot) * kStepMaxTokens + static_cast<std::size_t>(sr)) *
-                        dims::kHidden);
-                uint4* dv = reinterpret_cast<uint4*>(
-                    mtp_commit_h_out + static_cast<std::size_t>(b * nt_w + r) * dims::kHidden);
-                for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
-                    dv[i] = sv[i];
+        if (nt_w > 0 && mtp_commit_h_out != nullptr) {
+            if (fused_stage0) {
+                // Right-align committed rows [0..clamped_cnt) at [pad_left..nt_w); zero [0..pad_left).
+                const int32_t clamped_cnt = (cnt < 0) ? 0 : (cnt > nt_w ? nt_w : cnt);
+                const int32_t pad_left    = nt_w - clamped_cnt;
+                for (int r = 0; r < nt_w; ++r) {
+                    uint4* dv = reinterpret_cast<uint4*>(
+                        mtp_commit_h_out + static_cast<std::size_t>(b * nt_w + r) * dims::kHidden);
+                    if (r < pad_left) {
+                        for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                            dv[i] = z;
+                        }
+                    } else {
+                        const int32_t sr = r - pad_left;
+                        const uint4* sv  = reinterpret_cast<const uint4*>(
+                            slot_hidden_pool +
+                            (static_cast<std::size_t>(slot) * kStepMaxTokens +
+                             static_cast<std::size_t>(sr)) *
+                                dims::kHidden);
+                        for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                            dv[i] = sv[i];
+                        }
+                    }
+                }
+            } else {
+                const int32_t n_nt = (cnt > 1) ? (cnt - 1) : 0;
+                for (int r = 0; r < nt_w; ++r) {
+                    const int32_t sr = (r < n_nt) ? r : 0;
+                    const uint4* sv  = reinterpret_cast<const uint4*>(
+                        slot_hidden_pool +
+                        (static_cast<std::size_t>(slot) * kStepMaxTokens +
+                         static_cast<std::size_t>(sr)) *
+                            dims::kHidden);
+                    uint4* dv = reinterpret_cast<uint4*>(
+                        mtp_commit_h_out + static_cast<std::size_t>(b * nt_w + r) * dims::kHidden);
+                    for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                        dv[i] = sv[i];
+                    }
                 }
             }
         }
     } else {
-        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-        for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
-            dst_prev[i] = z;
+        if (dst_prev != nullptr) {
+            for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                dst_prev[i] = z;
+            }
         }
-        if (nt_w > 0) {
+        if (nt_w > 0 && mtp_commit_h_out != nullptr) {
             uint4* dv_base = reinterpret_cast<uint4*>(
                 mtp_commit_h_out + static_cast<std::size_t>(b * nt_w) * dims::kHidden);
             const int total = nt_w * kVecCols;
@@ -922,8 +1051,8 @@ __global__ void mtp_batch_finish_kernel(const int32_t* __restrict__ drafts_dev,
     const int b   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     if (b >= B_bucket || tid >= max_depth) return;
-    const int32_t slot = in_dev->slots[b];
-    const int32_t dep  = in_dev->depth[b];
+    const int32_t slot         = in_dev->slots[b];
+    const int32_t dep          = in_dev->depth[b];
     out_mapped->drafts[tid][b] = drafts_dev[static_cast<std::size_t>(tid) * B_bucket + b];
     if (slot >= 0 && tid < dep && slot_dists_pool != nullptr && tmp_dists != nullptr) {
         slot_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + tid] =
@@ -946,9 +1075,12 @@ void step_mtp_prep(const MtpStepInDev* in_mapped, MtpStepInDev* in_dev, int32_t*
 
 void step_mtp_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
                      const MtpStepInDev* in_dev, kernels::DraftDistribution* slot_dists_pool,
-                     MtpStepOutDev* out_mapped, cudaStream_t s, FusedStepTimingDev* timing_mapped) {
+                     MtpStepOutDev* out_mapped, cudaStream_t s, FusedStepTimingDev* timing_mapped,
+                     const int32_t* actual_depth_dev, const int32_t* choose_tree4_dev,
+                     const int32_t* b1_dev, kernels::DraftDistribution* slot_tree_dists_pool) {
     mtp_finish_kernel<<<1, 32, 0, s>>>(drafts_dev, tmp_dists, in_dev, slot_dists_pool, out_mapped,
-                                       timing_mapped);
+                                       timing_mapped, actual_depth_dev, choose_tree4_dev, b1_dev,
+                                       slot_tree_dists_pool);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -977,13 +1109,13 @@ void step_mtp_batch_prep(const MtpBatchInDev* in_mapped, MtpBatchInDev* in_dev, 
                          const int32_t* state_block_tables, int32_t max_pages_per_seq,
                          const __nv_bfloat16* slot_hidden_pool, int32_t* mtp_btable_out,
                          __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* mtp_prev_h_out,
-                         kernels::SamplingConfig* mtp_cfg_out, cudaStream_t s) {
+                         kernels::SamplingConfig* mtp_cfg_out, cudaStream_t s, bool fused_stage0) {
     if (B_bucket <= 0) return;
     mtp_batch_prep_kernel<<<B_bucket, 256, 0, s>>>(in_mapped, in_dev, B_bucket, nt_w,
                                                    slot_token_counts, state_block_tables,
                                                    max_pages_per_seq, slot_hidden_pool,
                                                    mtp_btable_out, mtp_commit_h_out, mtp_prev_h_out,
-                                                   mtp_cfg_out);
+                                                   mtp_cfg_out, fused_stage0);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1031,8 +1163,8 @@ __global__ void tree_prep_kernel(const TreeStepInDev* __restrict__ in,
     if (p0 < 0 || M <= 0) return;
     int32_t pages = (p0 + M + 63) / 64;
     if (pages > max_pages_per_seq) pages = max_pages_per_seq;
-    const int32_t* src =
-        state_block_tables + static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
+    const int32_t* src = state_block_tables +
+                         static_cast<std::size_t>(slot) * static_cast<std::size_t>(max_pages_per_seq);
     for (int i = tid; i < pages; i += static_cast<int>(blockDim.x)) {
         block_table_out[i] = src[i];
     }
@@ -1040,7 +1172,9 @@ __global__ void tree_prep_kernel(const TreeStepInDev* __restrict__ in,
 
 __launch_bounds__(32) __global__ void tree_verify_accept_kernel(
     const kernels::LocalTopKEntry* __restrict__ local_topk,
-    const kernels::LocalTopKEntry* __restrict__ peer_topk, int32_t M, int32_t K,
+    const kernels::LocalTopKEntry* __restrict__ peer_topk,
+    const kernels::LocalTopKStats* __restrict__ local_stats,
+    const kernels::LocalTopKStats* __restrict__ peer_stats, int32_t M, int32_t K,
     const TreeStepInDev* __restrict__ in, const kernels::SamplingConfig* __restrict__ seq_cfg,
     const kernels::DraftDistribution* __restrict__ slot_tree_dists,
     BatchStepOutDev* __restrict__ out, kernels::SpecTreeCommit* __restrict__ commit_out) {
@@ -1077,19 +1211,21 @@ __launch_bounds__(32) __global__ void tree_verify_accept_kernel(
             ? (slot_tree_dists + static_cast<std::size_t>(slot) * kernels::kSpecTreeMaxNodes)
             : nullptr;
 
-    int32_t licensed[kStepMaxTokens]               = {};
-    int32_t path[kernels::kSpecTreeMaxDepth]       = {};
-    path[0]                                        = 0;
-    int32_t cur                                    = 0;
-    int32_t depth                                  = 0;
-    int32_t accepted                               = 0;
-    int32_t terminal                               = 0;
-    int stop                                       = 0;
+    int32_t licensed[kStepMaxTokens]         = {};
+    int32_t path[kernels::kSpecTreeMaxDepth] = {};
+    path[0]                                  = 0;
+    int32_t cur                              = 0;
+    int32_t depth                            = 0;
+    int32_t accepted                         = 0;
+    int32_t terminal                         = 0;
+    int stop                                 = 0;
 
     while (!stop && depth < kernels::kSpecTreeMaxDepth) {
         const int n =
             warp_merge_topk_row(local_topk, peer_topk, cur, K, cfg, lane, cand_val, cand_idx);
         if (lane == 0) {
+            const float full_z = kernels::sampling_full_z_for_row(
+                cfg, cand_val[0], local_stats, peer_stats, cur);
             int R = in->tree.num_children[cur];
             if (R < 0) R = 0;
             if (R > kernels::kSpecTreeMaxChildren) R = kernels::kSpecTreeMaxChildren;
@@ -1097,7 +1233,7 @@ __launch_bounds__(32) __global__ void tree_verify_accept_kernel(
 
             if (greedy || cfg.replay_seed || n <= 1 || !::isfinite(cand_val[0])) {
                 const int target =
-                    plain_target_draw(cfg, p0 + depth, cand_val, cand_idx, n, prob);
+                    plain_target_draw(cfg, p0 + depth, cand_val, cand_idx, n, prob, full_z);
                 int matched_ch = -1;
                 for (int ci = 0; ci < R; ++ci) {
                     const int ch = in->tree.children[cur][ci];
@@ -1118,7 +1254,7 @@ __launch_bounds__(32) __global__ void tree_verify_accept_kernel(
                 }
             } else {
                 // Exact SpecInfer / Sequoia without-replacement residual verification.
-                const int sup = kernels::sampling_support(cfg, cand_val, n, prob);
+                const int sup = kernels::sampling_support(cfg, cand_val, n, prob, full_z);
                 if (R == 0) {
                     const float u_bonus = kernels::sampling_uniform(
                         cfg.seed, p0 + depth + 1, kernels::kSamplePurposeSpeculativeBonus, 0u);
@@ -1132,8 +1268,8 @@ __launch_bounds__(32) __global__ void tree_verify_accept_kernel(
 
                     int32_t q_ids[kernels::kDraftSupport];
                     float q_probs[kernels::kDraftSupport];
-                    int q_n     = 0;
-                    float q_sum = 0.0f;
+                    int q_n         = 0;
+                    float q_sum     = 0.0f;
                     const int dslot = static_cast<int>(in->tree.dist_slot[cur]);
                     if (node_dists != nullptr && dslot >= 0 && dslot < kernels::kSpecTreeMaxNodes) {
                         const auto& dd = node_dists[dslot];
@@ -1290,15 +1426,15 @@ __global__ void save_committed_hidden_tree_kernel(
     const __nv_bfloat16* __restrict__ trunk_hidden,
     const kernels::SpecTreeCommit* __restrict__ commit,
     __nv_bfloat16* __restrict__ slot_hidden_pool) {
-    const int k              = static_cast<int>(blockIdx.x);
-    const auto cm            = *commit;
+    const int k   = static_cast<int>(blockIdx.x);
+    const auto cm = *commit;
     if (cm.active_slot < 0 || k >= cm.count || k >= kStepMaxTokens) return;
     const int32_t src_node = cm.path[k];
     if (src_node < 0 || src_node >= kernels::kSpecTreeMaxNodes) return;
 
     constexpr int kVecCols     = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
     const std::int64_t dst_row = static_cast<std::int64_t>(cm.active_slot) * kStepMaxTokens + k;
-    const uint4* sv = reinterpret_cast<const uint4*>(
+    const uint4* sv            = reinterpret_cast<const uint4*>(
         trunk_hidden + static_cast<std::int64_t>(src_node) * dims::kHidden);
     uint4* dv = reinterpret_cast<uint4*>(slot_hidden_pool + dst_row * dims::kHidden);
     for (int i = static_cast<int>(threadIdx.x); i < kVecCols; i += static_cast<int>(blockDim.x)) {
@@ -1355,7 +1491,8 @@ __launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_kernel(
     } else {
         kernels::SamplingConfig dcfg = cfg;
         dcfg.temperature             = cfg.temperature * cfg.draft_temp_scale[0];
-        const int support            = kernels::sampling_support(dcfg, cand_val, n, prob);
+        const int n_draft            = n < kernels::kDraftSupport ? n : kernels::kDraftSupport;
+        const int support            = kernels::sampling_support(dcfg, cand_val, n_draft, prob);
 
         int kept        = support;
         const float cut = cfg.draft_cut[0];
@@ -1370,6 +1507,7 @@ __launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_kernel(
             const float inv = (acc > 0.0f) ? (1.0f / acc) : 1.0f;
             for (int i = 0; i < kept; ++i) prob[i] *= inv;
         }
+        kept = draft_clamp_renorm(prob, kept);
 
         top1_id   = cand_idx[0];
         top1_prob = prob[0];
@@ -1384,7 +1522,6 @@ __launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_kernel(
             kernels::sampling_uniform(cfg.seed, pos, kernels::kSamplePurposeDraft, draw);
         a1 = kernels::sampling_pick_from_support(cand_idx, prob, kept, -1, u0);
 
-        // Draw b1 without replacement from q_0 \ {a1} whenever remaining support has positive mass.
         float rem_mass = 0.0f;
         for (int i = 0; i < kept; ++i) {
             if (cand_idx[i] != a1) rem_mass += prob[i];
@@ -1454,7 +1591,7 @@ __global__ void mtp_tree_tail_finish_kernel(
     const int32_t M    = in_dev->tree_nodes;
 
     out_mapped->a2 = pass1_toks[0];
-    out_mapped->b2 = pass1_toks[1];
+    out_mapped->b2 = (M >= 5) ? pass1_toks[1] : 0;
     out_mapped->a3 = (M >= 6 && pass2_toks != nullptr) ? pass2_toks[0] : 0;
     out_mapped->b3 = (M >= 7 && pass2_toks != nullptr) ? pass2_toks[1] : 0;
 
@@ -1466,7 +1603,9 @@ __global__ void mtp_tree_tail_finish_kernel(
     }
     if (slot_tree_dists_pool != nullptr && pass1_dists != nullptr) {
         auto* td = slot_tree_dists_pool + static_cast<std::size_t>(slot) * kernels::kSpecTreeMaxNodes;
-        if (M == 5) {
+        if (M == 4) {
+            td[1] = pass1_dists[0];  // parent of a2 in Tree-4(2+1)
+        } else if (M == 5) {
             td[1] = pass1_dists[0];  // parent of a2
             td[3] = pass1_dists[1];  // parent of b2
         } else {
@@ -1477,6 +1616,349 @@ __global__ void mtp_tree_tail_finish_kernel(
         }
     }
 }
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+__global__ void verify_to_mtp_bridge_cond_kernel(
+    const BatchStepInDev* __restrict__ batch_in_dev,
+    const BatchStepOutDev* __restrict__ batch_out_dev,
+    const kernels::SamplingConfig* __restrict__ seq_cfgs,
+    const __nv_bfloat16* __restrict__ trunk_hidden,
+    const int32_t* __restrict__ state_block_tables, int32_t max_pages_per_seq, int32_t W,
+    int32_t depth, int32_t eos_token, int32_t max_context,
+    const uint32_t* __restrict__ draw_ctr_mapped, MtpStepInDev* __restrict__ mtp_in_dev,
+    int32_t* __restrict__ mtp_btable_out, __nv_bfloat16* __restrict__ mtp_commit_h_out,
+    kernels::SamplingConfig* __restrict__ mtp_cfg_out,
+    cudaGraphConditionalHandle switch_commit_handle, cudaGraphConditionalHandle run_mtp_handle,
+    float* __restrict__ cum_reach_dev, int32_t* __restrict__ actual_depth_dev,
+    int32_t* __restrict__ choose_tree4_dev, int32_t* __restrict__ out_b1_dev,
+    FusedStepTimingDev* __restrict__ timing_mapped) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        if (timing_mapped != nullptr) {
+            timing_mapped->t_mid_ns = read_globaltimer_ns();
+        }
+        if (cum_reach_dev != nullptr) *cum_reach_dev = 1.0f;
+        if (actual_depth_dev != nullptr) *actual_depth_dev = 0;
+        if (choose_tree4_dev != nullptr) *choose_tree4_dev = 0;
+        if (out_b1_dev != nullptr) *out_b1_dev = -1;
+
+        const int32_t slot    = batch_in_dev->active_slots[0];
+        const int32_t start   = batch_in_dev->pos0[0];
+        const int32_t rem     = batch_in_dev->remaining_tokens[0];
+        const int32_t eff_eos = (batch_in_dev->has_seq_eos != 0) ? batch_in_dev->seq_eos_tokens[0]
+                                                                 : eos_token;
+        int32_t cnt           = (slot >= 0) ? batch_out_dev->licensed_count[0] : 0;
+        if (cnt < 0) cnt = 0;
+        if (cnt > W) cnt = W;
+
+        const bool hit_eos = (eff_eos >= 0 && cnt > 0 && batch_out_dev->anchor[0] == eff_eos);
+        const bool hit_rem = (rem > 0 && cnt >= rem);
+        const bool hit_ctx = (max_context > 0 && start >= 0 && (start + cnt) >= max_context);
+        const bool skip    = (slot < 0 || start < 0 || cnt <= 0 || depth <= 0 || hit_eos ||
+                              hit_rem || hit_ctx || batch_in_dev->enable_mtp[0] == 0);
+
+        if (skip) {
+            mtp_in_dev->slot         = -1;
+            mtp_in_dev->commit_count = 0;
+            mtp_in_dev->draw_ctr     = 0u;
+            for (int32_t i = 0; i < kStepMaxTokens; ++i) {
+                mtp_in_dev->commit_toks[i] = 0;
+                mtp_in_dev->pos0[i]        = -1;
+            }
+            for (int32_t d = 0; d < kMtpDrafts; ++d) {
+                mtp_in_dev->dpos[d] = -1;
+            }
+            const kernels::SamplingConfig empty_cfg{};
+            mtp_in_dev->cfg = empty_cfg;
+            *mtp_cfg_out    = empty_cfg;
+            if (switch_commit_handle) cudaGraphSetConditional(switch_commit_handle, 0u);
+            if (run_mtp_handle) cudaGraphSetConditional(run_mtp_handle, 0u);
+        } else {
+            // Left-aligned [0..cnt) so SWITCH(0..W) branch c runs exact T = c with 0 wasted pad!
+            mtp_in_dev->slot         = slot;
+            mtp_in_dev->commit_count = cnt;
+            mtp_in_dev->draw_ctr     = draw_ctr_mapped != nullptr ? *draw_ctr_mapped : 0u;
+            for (int32_t i = 0; i < kStepMaxTokens; ++i) {
+                if (i < cnt) {
+                    mtp_in_dev->commit_toks[i] = batch_out_dev->licensed[i];
+                    mtp_in_dev->pos0[i]        = start + i;
+                } else {
+                    mtp_in_dev->commit_toks[i] = 0;
+                    mtp_in_dev->pos0[i]        = -1;
+                }
+            }
+            const int32_t d0       = start + cnt - 1;
+            const int32_t last_pos = d0 + (depth > 0 ? (depth - 1) : 0);
+            for (int32_t d = 0; d < kMtpDrafts; ++d) {
+                const int32_t dp    = d0 + d;
+                mtp_in_dev->dpos[d] = (dp < last_pos) ? dp : last_pos;
+            }
+            const kernels::SamplingConfig cf = seq_cfgs[0];
+            mtp_in_dev->cfg                  = cf;
+            *mtp_cfg_out                     = cf;
+            if (switch_commit_handle) {
+                cudaGraphSetConditional(switch_commit_handle, static_cast<unsigned int>(cnt));
+            }
+            if (run_mtp_handle) {
+                cudaGraphSetConditional(run_mtp_handle, 1u);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int32_t slot = mtp_in_dev->slot;
+    const int32_t cnt  = mtp_in_dev->commit_count;
+    if (slot < 0 || cnt <= 0) return;
+
+    if (state_block_tables != nullptr && mtp_btable_out != nullptr) {
+        int32_t pages = (mtp_in_dev->dpos[kMtpDrafts - 1] + 64) / 64;
+        if (pages < 0) pages = 0;
+        if (pages > max_pages_per_seq) pages = max_pages_per_seq;
+        const int32_t* src_bt = state_block_tables +
+                                static_cast<std::size_t>(slot) *
+                                    static_cast<std::size_t>(max_pages_per_seq);
+        for (int i = tid; i < pages; i += static_cast<int>(blockDim.x)) {
+            mtp_btable_out[i] = src_bt[i];
+        }
+    }
+
+    if (mtp_commit_h_out != nullptr && trunk_hidden != nullptr) {
+        constexpr int kVecCols = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
+        const int live_v       = cnt * kVecCols;
+        const uint4* sv        = reinterpret_cast<const uint4*>(trunk_hidden);
+        uint4* dv              = reinterpret_cast<uint4*>(mtp_commit_h_out);
+        for (int i = tid; i < live_v; i += static_cast<int>(blockDim.x)) {
+            dv[i] = sv[i];
+        }
+    }
+}
+
+__launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_cond_kernel(
+    const kernels::LocalTopKEntry* __restrict__ local_topk,
+    const kernels::LocalTopKEntry* __restrict__ peer_topk, int32_t K,
+    const kernels::SamplingConfig* __restrict__ seq_cfg, const int32_t* __restrict__ pos_dev,
+    const uint32_t* __restrict__ draw_ctr_dev, const MtpStepInDev* __restrict__ in_dev,
+    int32_t* __restrict__ out_a1_dev, kernels::DraftDistribution* __restrict__ out_dist_tmp_dev,
+    kernels::DraftDistribution* __restrict__ slot_linear_dists_pool,
+    kernels::DraftDistribution* __restrict__ slot_tree_dists_pool,
+    MtpPass0OutDev* __restrict__ out_mapped, CondMtpEarlyExitParams cond) {
+    const int lane                    = static_cast<int>(threadIdx.x);
+    const kernels::SamplingConfig cfg = seq_cfg ? *seq_cfg : kernels::SamplingConfig{};
+
+    __shared__ float cand_val[kernels::kSamplerCandidateCap];
+    __shared__ int cand_idx[kernels::kSamplerCandidateCap];
+    __shared__ float prob[kernels::kSamplerCandidateCap];
+
+    const int n = warp_merge_topk_row(local_topk, peer_topk, 0, K, cfg, lane, cand_val, cand_idx);
+    if (lane != 0) return;
+
+    const int32_t slot = in_dev ? in_dev->slot : -1;
+    const bool greedy  = !(cfg.temperature > 0.0f) || n <= 1 || !::isfinite(cand_val[0]);
+
+    int32_t a1      = cand_idx[0];
+    int32_t b1      = -1;
+    int32_t top1_id = cand_idx[0];
+    int32_t top2_id = -1;
+    float top1_prob = 1.0f;
+    float top2_prob = 0.0f;
+
+    kernels::DraftDistribution dd{};
+    if (greedy) {
+        if (n >= 2 && ::isfinite(cand_val[0])) {
+            const float m = cand_val[0];
+            float z       = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                prob[i] = ::isfinite(cand_val[i]) ? __expf(cand_val[i] - m) : 0.0f;
+                z += prob[i];
+            }
+            if (z > 0.0f) {
+                top1_prob = prob[0] / z;
+                top2_prob = prob[1] / z;
+            }
+            top2_id = cand_idx[1];
+            b1      = cand_idx[1];
+        }
+        dd.n = 0;
+    } else {
+        kernels::SamplingConfig dcfg = cfg;
+        dcfg.temperature             = cfg.temperature * cfg.draft_temp_scale[0];
+        const int n_draft            = n < kernels::kDraftSupport ? n : kernels::kDraftSupport;
+        const int support            = kernels::sampling_support(dcfg, cand_val, n_draft, prob);
+
+        int kept        = support;
+        const float cut = cfg.draft_cut[0];
+        if (cut > 0.0f && cut < 1.0f && support > 1) {
+            float acc = 0.0f;
+            kept      = 0;
+            for (int i = 0; i < support; ++i) {
+                acc += prob[i];
+                ++kept;
+                if (acc >= cut) break;
+            }
+            const float inv = (acc > 0.0f) ? (1.0f / acc) : 1.0f;
+            for (int i = 0; i < kept; ++i) prob[i] *= inv;
+        }
+        kept = draft_clamp_renorm(prob, kept);
+
+        // Strictly q_0 distribution stats (independent of realized draw a1 -> 0.0000 KL!).
+        top1_id   = cand_idx[0];
+        top1_prob = prob[0];
+        if (kept >= 2) {
+            top2_id   = cand_idx[1];
+            top2_prob = prob[1];
+        }
+
+        const int32_t pos   = pos_dev ? (*pos_dev + 1) : 1;
+        const uint32_t draw = draw_ctr_dev ? *draw_ctr_dev : 0u;
+        const float u0 =
+            kernels::sampling_uniform(cfg.seed, pos, kernels::kSamplePurposeDraft, draw);
+        a1 = kernels::sampling_pick_from_support(cand_idx, prob, kept, -1, u0);
+
+        float rem_mass = 0.0f;
+        for (int i = 0; i < kept; ++i) {
+            if (cand_idx[i] != a1) rem_mass += prob[i];
+        }
+        if (kept >= 2 && rem_mass > 0.0f) {
+            const float u1 = kernels::sampling_uniform(
+                cfg.seed, pos, kernels::kSamplePurposeDraft, draw ^ 0x9E3779B9u);
+            b1 = kernels::sampling_pick_from_support(cand_idx, prob, kept, a1, u1);
+            if (b1 == a1) b1 = -1;
+        }
+
+        dd.n = kept;
+        for (int i = 0; i < kept; ++i) {
+            dd.ids[i]   = cand_idx[i];
+            dd.probs[i] = prob[i];
+        }
+    }
+
+    if (out_a1_dev != nullptr) *out_a1_dev = (a1 >= 0) ? a1 : 0;
+    if (out_dist_tmp_dev != nullptr) *out_dist_tmp_dev = dd;
+    if (slot >= 0) {
+        if (slot_linear_dists_pool != nullptr) {
+            slot_linear_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + 0] = dd;
+        }
+        if (slot_tree_dists_pool != nullptr) {
+            slot_tree_dists_pool[static_cast<std::size_t>(slot) * kernels::kSpecTreeMaxNodes + 0] =
+                dd;
+        }
+    }
+    if (out_mapped != nullptr) {
+        out_mapped->a1        = a1;
+        out_mapped->b1        = b1;
+        out_mapped->top1_id   = top1_id;
+        out_mapped->top2_id   = top2_id;
+        out_mapped->top1_prob = top1_prob;
+        out_mapped->top2_prob = top2_prob;
+        out_mapped->pad[0]    = 0;
+        out_mapped->pad[1]    = 0;
+    }
+
+    // 0-KL early-exit & Tree-4(2+1) decision strictly from q_0 stats (top1_prob, top2_prob).
+    const bool choose_t4 = (cond.allow_tree4 != 0 && b1 >= 0 && b1 != a1 &&
+                            top2_prob >= cond.tree4_min_top2_prob &&
+                            top1_prob < cond.tree4_max_top1_prob);
+    if (cond.cum_reach_dev != nullptr) *cond.cum_reach_dev = top1_prob;
+    if (cond.actual_depth_dev != nullptr) *cond.actual_depth_dev = 1;
+    if (cond.choose_tree4_dev != nullptr) *cond.choose_tree4_dev = choose_t4 ? 1 : 0;
+    if (cond.out_b1_dev != nullptr) *cond.out_b1_dev = b1;
+
+    const unsigned int cont_p1 =
+        (cond.max_depth > 1 && (choose_t4 || top1_prob >= cond.min_reach_prob)) ? 1u : 0u;
+    if (cond.cont_handle) cudaGraphSetConditional(cond.cont_handle, cont_p1);
+    if (cond.tree4_handle) cudaGraphSetConditional(cond.tree4_handle, choose_t4 ? 1u : 0u);
+}
+
+__launch_bounds__(32) __global__ void mtp_sample_from_topk_cond_kernel(
+    const kernels::LocalTopKEntry* __restrict__ local_topk,
+    const kernels::LocalTopKEntry* __restrict__ peer_topk, int32_t B, int32_t K,
+    const kernels::SamplingConfig* __restrict__ seq_cfgs, const int32_t* __restrict__ positions,
+    int32_t draft_idx, const uint32_t* __restrict__ draw_counters, int32_t* __restrict__ out_tokens,
+    kernels::DraftDistribution* __restrict__ out_dists, CondMtpEarlyExitParams cond) {
+    const int b = static_cast<int>(blockIdx.x);
+    if (b >= B) return;
+    const int lane                    = static_cast<int>(threadIdx.x);
+    const kernels::SamplingConfig cfg = seq_cfgs ? seq_cfgs[b] : kernels::SamplingConfig{};
+
+    __shared__ float cand_val[kernels::kSamplerCandidateCap];
+    __shared__ int cand_idx[kernels::kSamplerCandidateCap];
+    __shared__ float prob[kernels::kSamplerCandidateCap];
+
+    const int n = warp_merge_topk_row(local_topk, peer_topk, b, K, cfg, lane, cand_val, cand_idx);
+    if (lane != 0) return;
+
+    const bool greedy = !(cfg.temperature > 0.0f) || n <= 1 || !::isfinite(cand_val[0]);
+    float top1_prob   = 1.0f;
+
+    if (greedy) {
+        if (n >= 2 && ::isfinite(cand_val[0])) {
+            const float m = cand_val[0];
+            float z       = 0.0f;
+            for (int i = 0; i < n; ++i) {
+                prob[i] = ::isfinite(cand_val[i]) ? __expf(cand_val[i] - m) : 0.0f;
+                z += prob[i];
+            }
+            if (z > 0.0f) top1_prob = prob[0] / z;
+        }
+        out_tokens[b] = cand_idx[0];
+        if (out_dists) out_dists[b].n = 0;
+    } else {
+        kernels::SamplingConfig dcfg = cfg;
+        const int slot               = (draft_idx >= 0 && draft_idx < 8) ? draft_idx : 0;
+        dcfg.temperature             = cfg.temperature * cfg.draft_temp_scale[slot];
+        const int n_draft            = n < kernels::kDraftSupport ? n : kernels::kDraftSupport;
+        const int support            = kernels::sampling_support(dcfg, cand_val, n_draft, prob);
+
+        int kept        = support;
+        const float cut = cfg.draft_cut[slot];
+        if (cut > 0.0f && cut < 1.0f && support > 1) {
+            float acc = 0.0f;
+            kept      = 0;
+            for (int i = 0; i < support; ++i) {
+                acc += prob[i];
+                ++kept;
+                if (acc >= cut) break;
+            }
+            const float inv = (acc > 0.0f) ? (1.0f / acc) : 1.0f;
+            for (int i = 0; i < kept; ++i) prob[i] *= inv;
+        }
+        kept = draft_clamp_renorm(prob, kept);
+
+        // Strictly q_d stat (max_v q_d(v), independent of realized draw X_d -> 0.0000 KL!).
+        top1_prob = prob[0];
+
+        const int32_t pos   = positions ? (positions[b] + 1) : (draft_idx + 1);
+        const uint32_t draw = draw_counters ? draw_counters[b] : 0u;
+        const float u =
+            kernels::sampling_uniform(cfg.seed, pos, kernels::kSamplePurposeDraft, draw);
+        out_tokens[b] = kernels::sampling_pick_from_support(cand_idx, prob, kept, -1, u);
+
+        if (out_dists) {
+            kernels::DraftDistribution& dd = out_dists[b];
+            dd.n                           = kept;
+            for (int i = 0; i < kept; ++i) {
+                dd.ids[i]   = cand_idx[i];
+                dd.probs[i] = prob[i];
+            }
+        }
+    }
+
+    if (b == 0) {
+        const float r_prev = cond.cum_reach_dev ? *cond.cum_reach_dev : 1.0f;
+        const float r_next = r_prev * top1_prob;
+        if (cond.cum_reach_dev != nullptr) *cond.cum_reach_dev = r_next;
+        if (cond.actual_depth_dev != nullptr) *cond.actual_depth_dev = draft_idx + 1;
+
+        const bool is_tree4 = (cond.choose_tree4_dev != nullptr && *cond.choose_tree4_dev != 0);
+        const bool stop_for_tree4 = (is_tree4 && draft_idx >= 1);
+        const unsigned int cont   = (!stop_for_tree4 && (draft_idx + 1) < cond.max_depth &&
+                                     r_next >= cond.min_reach_prob)
+                                        ? 1u
+                                        : 0u;
+        if (cond.cont_handle) cudaGraphSetConditional(cond.cont_handle, cont);
+    }
+}
+#endif
 
 }  // namespace
 
@@ -1499,10 +1981,11 @@ void step_tree_verify_accept(const kernels::LocalTopKEntry* local_topk,
                              const TreeStepInDev* in, const kernels::SamplingConfig* seq_cfg,
                              const kernels::DraftDistribution* slot_tree_dists,
                              BatchStepOutDev* out, kernels::SpecTreeCommit* commit_out,
-                             cudaStream_t s) {
+                             cudaStream_t s, const kernels::LocalTopKStats* local_stats,
+                             const kernels::LocalTopKStats* peer_stats) {
     if (M <= 0) return;
-    tree_verify_accept_kernel<<<1, 32, 0, s>>>(local_topk, peer_topk, M, K, in, seq_cfg,
-                                               slot_tree_dists, out, commit_out);
+    tree_verify_accept_kernel<<<1, 32, 0, s>>>(local_topk, peer_topk, local_stats, peer_stats, M, K,
+                                               in, seq_cfg, slot_tree_dists, out, commit_out);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1547,5 +2030,57 @@ void step_mtp_tree_tail_finish(const MtpTreeTailInDev* in_dev, const int32_t* pa
         slot_tree_dists_pool, out_mapped);
     CUDA_CHECK(cudaGetLastError());
 }
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+void step_verify_to_mtp_bridge_cond(
+    const BatchStepInDev* batch_in_dev, const BatchStepOutDev* batch_out_dev,
+    const kernels::SamplingConfig* seq_cfgs, const __nv_bfloat16* trunk_hidden,
+    const int32_t* state_block_tables, int32_t max_pages_per_seq, int32_t W, int32_t depth,
+    int32_t eos_token, int32_t max_context, const uint32_t* draw_ctr_mapped,
+    MtpStepInDev* mtp_in_dev, int32_t* mtp_btable_out, __nv_bfloat16* mtp_commit_h_out,
+    kernels::SamplingConfig* mtp_cfg_out, cudaGraphConditionalHandle switch_commit_handle,
+    cudaGraphConditionalHandle run_mtp_handle, float* cum_reach_dev, int32_t* actual_depth_dev,
+    int32_t* choose_tree4_dev, int32_t* out_b1_dev, FusedStepTimingDev* timing_mapped,
+    cudaStream_t s) {
+    if (W <= 0 || W > kStepMaxTokens) {
+        throw std::invalid_argument("step_verify_to_mtp_bridge_cond: W out of range");
+    }
+    if (depth < 0 || depth > kMtpDrafts) {
+        throw std::invalid_argument("step_verify_to_mtp_bridge_cond: depth out of range");
+    }
+    verify_to_mtp_bridge_cond_kernel<<<1, 256, 0, s>>>(
+        batch_in_dev, batch_out_dev, seq_cfgs, trunk_hidden, state_block_tables, max_pages_per_seq,
+        W, depth, eos_token, max_context, draw_ctr_mapped, mtp_in_dev, mtp_btable_out,
+        mtp_commit_h_out, mtp_cfg_out, switch_commit_handle, run_mtp_handle, cum_reach_dev,
+        actual_depth_dev, choose_tree4_dev, out_b1_dev, timing_mapped);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_mtp_sample_top2_from_topk_cond(
+    const kernels::LocalTopKEntry* local_topk, const kernels::LocalTopKEntry* peer_topk, int32_t K,
+    const kernels::SamplingConfig* seq_cfg, const int32_t* pos_dev, const uint32_t* draw_ctr_dev,
+    const MtpStepInDev* in_dev, int32_t* out_a1_dev,
+    kernels::DraftDistribution* out_dist_tmp_dev,
+    kernels::DraftDistribution* slot_linear_dists_pool,
+    kernels::DraftDistribution* slot_tree_dists_pool, MtpPass0OutDev* out_mapped,
+    const CondMtpEarlyExitParams& cond, cudaStream_t s) {
+    mtp_sample_top2_from_topk_cond_kernel<<<1, 32, 0, s>>>(
+        local_topk, peer_topk, K, seq_cfg, pos_dev, draw_ctr_dev, in_dev, out_a1_dev,
+        out_dist_tmp_dev, slot_linear_dists_pool, slot_tree_dists_pool, out_mapped, cond);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_mtp_sample_from_topk_cond(
+    const kernels::LocalTopKEntry* local_topk, const kernels::LocalTopKEntry* peer_topk, int32_t B,
+    int32_t K, const kernels::SamplingConfig* seq_cfgs, const int32_t* positions,
+    int32_t draft_idx, const uint32_t* draw_counters, int32_t* out_tokens,
+    kernels::DraftDistribution* out_dists, const CondMtpEarlyExitParams& cond, cudaStream_t s) {
+    if (B <= 0) return;
+    mtp_sample_from_topk_cond_kernel<<<B, 32, 0, s>>>(local_topk, peer_topk, B, K, seq_cfgs,
+                                                      positions, draft_idx, draw_counters,
+                                                      out_tokens, out_dists, cond);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
 
 }  // namespace chonkengine::model

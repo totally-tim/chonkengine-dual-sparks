@@ -37,14 +37,22 @@ namespace chonkengine::comm {
 namespace {
 
 constexpr std::uint32_t kHandshakeMagic   = 0x51575450u; // "QWTP"
-constexpr std::uint32_t kHandshakeVersion = 5u;          // v5: idle ping and acknowledged shutdown
+constexpr std::uint32_t kHandshakeVersion = 6u;          // v6: dedicated RDMA control ring QP
 constexpr std::uint32_t kBarrierMagic     = 0x51574252u; // "QWBR"
 constexpr std::uint32_t kQpMaxSendWr      = 512u;
 constexpr std::uint32_t kQpMaxRecvWr      = 16u;
 constexpr std::uint32_t kCqSize           = 1024u;
-constexpr std::uint32_t kReqInlineData    = 64u;
+constexpr std::uint32_t kReqInlineData    = 512u;
 constexpr std::uint64_t kSignalInterval   = 16ull;
 constexpr std::uint64_t kMaxInflightOps   = 128ull; // 256 WRs < kQpMaxSendWr (512)
+constexpr std::uint32_t kCtrlQpMaxSendWr  = 64u;
+constexpr std::uint32_t kCtrlCqSize       = 128u;
+constexpr std::uint64_t kCtrlSigInterval  = 4ull;
+constexpr std::uint64_t kCtrlMaxInflight  = 8ull;  // <= kCtrlRingSlots/2: guarantees TX DMA retires before slot wrap
+static_assert(kCtrlMaxInflight <= kCtrlRingSlots / 2u,
+              "kCtrlMaxInflight must not wrap kCtrlRingSlots before TX DMA completes");
+static_assert(kCtrlSigInterval <= kCtrlMaxInflight,
+              "kCtrlSigInterval must produce CQ completions before hitting kCtrlMaxInflight");
 constexpr int kOobConnectTimeoutSec       = 60;
 
 struct RailWireInfo {
@@ -65,10 +73,13 @@ struct HandshakeMsg {
     std::uint32_t version;
     std::uint64_t slab_bytes;
     std::uint32_t dual_rail_threshold_bytes;
+    std::uint32_t ctrl_qpn;
+    std::uint32_t ctrl_psn;
     std::uint32_t pad;
     RailWireInfo rail_a;
     RailWireInfo rail_b;
 };
+static_assert(sizeof(HandshakeMsg) == 128, "HandshakeMsg must have no implicit padding");
 
 struct RailContext {
     std::string dev_name;
@@ -274,6 +285,127 @@ int open_oob(const TpConfig& config) {
     }
 }
 
+void check_rocev2_gid_type(const std::string& dev_name, int gid_index) noexcept {
+#if defined(__linux__)
+    char path[256];
+    std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/1/gid_attrs/types/%d",
+                  dev_name.c_str(), gid_index);
+    std::FILE* f = std::fopen(path, "r");
+    if (f == nullptr) { return; }
+    char buf[64]{};
+    const bool ok = (std::fgets(buf, sizeof(buf), f) != nullptr);
+    std::fclose(f);
+    if (!ok) { return; }
+    if (std::strstr(buf, "RoCE v2") == nullptr) {
+        std::size_t n = std::strlen(buf);
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) { buf[--n] = '\0'; }
+        std::fprintf(stderr,
+                     "[chonkengine::comm] warn: '%s' gid[%d] type is '%s' (expected 'RoCE v2')\n",
+                     dev_name.c_str(), gid_index, buf);
+    }
+#else
+    static_cast<void>(dev_name);
+    static_cast<void>(gid_index);
+#endif
+}
+
+ibv_qp* create_rc_qp_with_inline(ibv_pd* pd,
+                                 ibv_cq* cq,
+                                 std::uint32_t max_send_wr,
+                                 std::uint32_t max_recv_wr,
+                                 std::uint32_t& granted_inline_out) noexcept {
+    constexpr std::uint32_t kInlineLadder[] = {kReqInlineData, 256u, 128u, 64u, 0u};
+    for (std::uint32_t req_inline : kInlineLadder) {
+        ibv_qp_init_attr qp_init{};
+        qp_init.send_cq             = cq;
+        qp_init.recv_cq             = cq;
+        qp_init.qp_type             = IBV_QPT_RC;
+        qp_init.sq_sig_all          = 0; // selective signaling
+        qp_init.cap.max_send_wr     = max_send_wr;
+        qp_init.cap.max_recv_wr     = max_recv_wr;
+        qp_init.cap.max_send_sge    = 2;
+        qp_init.cap.max_recv_sge    = 1;
+        qp_init.cap.max_inline_data = req_inline;
+
+        ibv_qp* qp = ibv_create_qp(pd, &qp_init);
+        if (qp != nullptr) {
+            granted_inline_out = qp_init.cap.max_inline_data;
+            return qp;
+        }
+    }
+    granted_inline_out = 0u;
+    return nullptr;
+}
+
+void transition_qp_init(ibv_qp* qp, const std::string& label) {
+    ibv_qp_attr init_attr{};
+    init_attr.qp_state        = IBV_QPS_INIT;
+    init_attr.pkey_index      = 0;
+    init_attr.port_num        = 1;
+    init_attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+
+    const int rc = ibv_modify_qp(
+        qp, &init_attr,
+        IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+    if (rc != 0) {
+        throw std::runtime_error("ibv_modify_qp(INIT, '" + label +
+                                 "') failed: " + std::strerror(rc));
+    }
+}
+
+void connect_qp_rtr_rts(ibv_qp* qp,
+                        const std::string& label,
+                        ibv_mtu local_mtu,
+                        std::uint32_t local_psn,
+                        const RailWireInfo& remote,
+                        std::uint32_t remote_qpn,
+                        std::uint32_t remote_psn,
+                        int gid_index) {
+    ibv_qp_attr rtr{};
+    rtr.qp_state              = IBV_QPS_RTR;
+    rtr.path_mtu              = std::min(local_mtu, static_cast<ibv_mtu>(remote.mtu));
+    rtr.dest_qp_num           = remote_qpn;
+    rtr.rq_psn                = remote_psn;
+    rtr.max_dest_rd_atomic    = 1;
+    rtr.min_rnr_timer         = 12;
+    rtr.ah_attr.is_global     = 1;
+    std::memcpy(rtr.ah_attr.grh.dgid.raw, remote.gid, sizeof(remote.gid));
+    rtr.ah_attr.grh.sgid_index    = static_cast<std::uint8_t>(gid_index);
+    rtr.ah_attr.grh.hop_limit     = 64;
+    rtr.ah_attr.grh.traffic_class = 0;
+    rtr.ah_attr.grh.flow_label    = 0;
+    rtr.ah_attr.dlid              = remote.lid;
+    rtr.ah_attr.sl                = 0;
+    rtr.ah_attr.src_path_bits     = 0;
+    rtr.ah_attr.port_num          = 1;
+
+    int rc = ibv_modify_qp(
+        qp, &rtr,
+        IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+            IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER);
+    if (rc != 0) {
+        throw std::runtime_error("ibv_modify_qp(RTR, '" + label +
+                                 "') failed: " + std::strerror(rc));
+    }
+
+    ibv_qp_attr rts{};
+    rts.qp_state      = IBV_QPS_RTS;
+    rts.timeout       = 11; // 4.096 us * 2^11 = 8.4 ms (fast RoCEv2 tail recovery on direct 200GbE)
+    rts.retry_cnt     = 7;
+    rts.rnr_retry     = 7;
+    rts.sq_psn        = local_psn;
+    rts.max_rd_atomic = 1;
+
+    rc = ibv_modify_qp(
+        qp, &rts,
+        IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
+            IBV_QP_MAX_QP_RD_ATOMIC);
+    if (rc != 0) {
+        throw std::runtime_error("ibv_modify_qp(RTS, '" + label +
+                                 "') failed: " + std::strerror(rc));
+    }
+}
+
 bool init_rail_local(RailContext& rail,
                      const std::string& dev_name,
                      int gid_index,
@@ -354,6 +486,8 @@ bool init_rail_local(RailContext& rail,
         return false;
     }
 
+    check_rocev2_gid_type(dev_name, gid_index);
+
     rail.active_mtu = port_attr.active_mtu;
     rail.local_lid  = port_attr.lid;
     rail.local_psn  = (0x123456u ^ (static_cast<std::uint32_t>(rank) << 12) ^ (rail_idx << 4)) &
@@ -386,42 +520,21 @@ bool init_rail_local(RailContext& rail,
         return false;
     }
 
-    ibv_qp_init_attr qp_init{};
-    qp_init.send_cq             = rail.cq;
-    qp_init.recv_cq             = rail.cq;
-    qp_init.qp_type             = IBV_QPT_RC;
-    qp_init.sq_sig_all          = 0; // selective signaling
-    qp_init.cap.max_send_wr     = kQpMaxSendWr;
-    qp_init.cap.max_recv_wr     = kQpMaxRecvWr;
-    qp_init.cap.max_send_sge    = 2;
-    qp_init.cap.max_recv_sge    = 1;
-    qp_init.cap.max_inline_data = kReqInlineData;
-
-    rail.qp = ibv_create_qp(rail.pd, &qp_init);
+    rail.qp = create_rc_qp_with_inline(rail.pd, rail.cq, kQpMaxSendWr, kQpMaxRecvWr,
+                                       rail.max_inline);
     if (rail.qp == nullptr) {
         destroy_rail(rail);
         if (required) { throw std::runtime_error("ibv_create_qp('" + dev_name + "') failed"); }
         return false;
     }
 
-    rail.max_inline         = qp_init.cap.max_inline_data;
     rail.can_inline_trailer = (rail.max_inline >= sizeof(std::uint64_t));
 
-    ibv_qp_attr init_attr{};
-    init_attr.qp_state        = IBV_QPS_INIT;
-    init_attr.pkey_index      = 0;
-    init_attr.port_num        = 1;
-    init_attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
-
-    const int rc = ibv_modify_qp(
-        rail.qp, &init_attr,
-        IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
-    if (rc != 0) {
+    try {
+        transition_qp_init(rail.qp, dev_name);
+    } catch (...) {
         destroy_rail(rail);
-        if (required) {
-            throw std::runtime_error("ibv_modify_qp(INIT, '" + dev_name +
-                                     "') failed: " + std::strerror(rc));
-        }
+        if (required) { throw; }
         return false;
     }
 
@@ -446,50 +559,8 @@ RailWireInfo pack_wire_info(const RailContext& rail, void* slab_host) noexcept {
 void connect_rail_rtr_rts(RailContext& rail, const RailWireInfo& remote, int gid_index) {
     rail.remote_slab_addr = remote.slab_addr;
     rail.remote_rkey      = remote.rkey;
-
-    ibv_qp_attr rtr{};
-    rtr.qp_state              = IBV_QPS_RTR;
-    rtr.path_mtu              = std::min(rail.active_mtu, static_cast<ibv_mtu>(remote.mtu));
-    rtr.dest_qp_num           = remote.qpn;
-    rtr.rq_psn                = remote.psn;
-    rtr.max_dest_rd_atomic    = 1;
-    rtr.min_rnr_timer         = 12;
-    rtr.ah_attr.is_global     = 1;
-    std::memcpy(rtr.ah_attr.grh.dgid.raw, remote.gid, sizeof(remote.gid));
-    rtr.ah_attr.grh.sgid_index    = static_cast<std::uint8_t>(gid_index);
-    rtr.ah_attr.grh.hop_limit     = 64;
-    rtr.ah_attr.grh.traffic_class = 0;
-    rtr.ah_attr.grh.flow_label    = 0;
-    rtr.ah_attr.dlid              = remote.lid;
-    rtr.ah_attr.sl                = 0;
-    rtr.ah_attr.src_path_bits     = 0;
-    rtr.ah_attr.port_num          = 1;
-
-    int rc = ibv_modify_qp(
-        rail.qp, &rtr,
-        IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
-            IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER);
-    if (rc != 0) {
-        throw std::runtime_error("ibv_modify_qp(RTR, '" + rail.dev_name +
-                                 "') failed: " + std::strerror(rc));
-    }
-
-    ibv_qp_attr rts{};
-    rts.qp_state      = IBV_QPS_RTS;
-    rts.timeout       = 14;
-    rts.retry_cnt     = 7;
-    rts.rnr_retry     = 7;
-    rts.sq_psn        = rail.local_psn;
-    rts.max_rd_atomic = 1;
-
-    rc = ibv_modify_qp(
-        rail.qp, &rts,
-        IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
-            IBV_QP_MAX_QP_RD_ATOMIC);
-    if (rc != 0) {
-        throw std::runtime_error("ibv_modify_qp(RTS, '" + rail.dev_name +
-                                 "') failed: " + std::strerror(rc));
-    }
+    connect_qp_rtr_rts(rail.qp, rail.dev_name, rail.active_mtu, rail.local_psn, remote,
+                       remote.qpn, remote.psn, gid_index);
 }
 
 #if defined(__linux__)
@@ -644,6 +715,17 @@ struct RdmaTransport::Impl {
     StalledPeer stalled_peer;
     RailContext rail_a{};
     RailContext rail_b{};
+
+    // Dedicated host-only RDMA control ring QP on rail_a (never contends with proxy_loop's SQ).
+    ibv_cq* ctrl_cq              = nullptr;
+    ibv_qp* ctrl_qp              = nullptr;
+    std::uint32_t ctrl_local_psn = 0;
+    std::uint32_t ctrl_max_inline = 0;
+    std::uint64_t ctrl_posted_ops = 0;
+    std::uint64_t ctrl_completed_ops = 0;
+    std::atomic<std::uint64_t> ctrl_tx_seq{0};
+    std::atomic<std::uint64_t> ctrl_rx_seq{0};
+    bool ctrl_ready = false;
 
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> proxy_ready{false};
@@ -851,11 +933,52 @@ struct RdmaTransport::Impl {
             // Off-critical-path housekeeping while polling for the next GPU RingCmd.
             ++idle_spins;
             if ((idle_spins & 63u) == 0u) {
-                if (!drain_cq(rail_a)) { return; }
-                if (dual_rail_active && !drain_cq(rail_b)) { return; }
+                if (rail_a.posted_ops > rail_a.completed_ops && !drain_cq(rail_a)) { return; }
+                if (dual_rail_active && rail_b.posted_ops > rail_b.completed_ops &&
+                    !drain_cq(rail_b)) {
+                    return;
+                }
                 if (stop_flag.load(std::memory_order_acquire)) { return; }
                 if ((idle_spins & 65535u) == 0 && peer_lost()) return;
+                // Yield Cortex-X925 TDP only during long request-idle gaps (> ~2-5 ms),
+                // never during active decode/prefill steps (idle_spins resets on every op).
+                if (idle_spins > 1'000'000u && rail_a.posted_ops == rail_a.completed_ops &&
+                    (!dual_rail_active || rail_b.posted_ops == rail_b.completed_ops)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
             }
+        }
+    }
+
+    bool drain_ctrl_cq() noexcept {
+        if (ctrl_cq == nullptr) { return true; }
+        ibv_wc wcs[16];
+        const int n = ibv_poll_cq(ctrl_cq, 16, wcs);
+        if (n < 0) {
+            record_fatal("ibv_poll_cq(ctrl) failed on " + rail_a.dev_name);
+            return false;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (wcs[i].status != IBV_WC_SUCCESS) {
+                record_fatal("RDMA ctrl WC error on " + rail_a.dev_name + ": " +
+                             ibv_wc_status_str(wcs[i].status) + " (vendor_err=" +
+                             std::to_string(wcs[i].vendor_err) + ")");
+                return false;
+            }
+            if (wcs[i].wr_id > ctrl_completed_ops) { ctrl_completed_ops = wcs[i].wr_id; }
+        }
+        return true;
+    }
+
+    void destroy_ctrl_qp() noexcept {
+        ctrl_ready = false;
+        if (ctrl_qp != nullptr) {
+            (void)ibv_destroy_qp(ctrl_qp);
+            ctrl_qp = nullptr;
+        }
+        if (ctrl_cq != nullptr) {
+            (void)ibv_destroy_cq(ctrl_cq);
+            ctrl_cq = nullptr;
         }
     }
 
@@ -905,6 +1028,20 @@ struct RdmaTransport::Impl {
         init_rail_local(rail_a, config.rail_a_dev, config.gid_index, config.rank, 0u, slab_host,
                         layout.total_bytes, /*required=*/true);
 
+        // 2B. Create dedicated host-only RDMA control ring QP on Rail A PD/MR.
+        ctrl_local_psn =
+            (0x654321u ^ (static_cast<std::uint32_t>(config.rank) << 12) ^ 0xA0u) & 0xffffffu;
+        ctrl_cq = ibv_create_cq(rail_a.ctx, static_cast<int>(kCtrlCqSize), nullptr, nullptr, 0);
+        if (ctrl_cq == nullptr) {
+            throw std::runtime_error("ibv_create_cq(ctrl, '" + rail_a.dev_name + "') failed");
+        }
+        ctrl_qp = create_rc_qp_with_inline(rail_a.pd, ctrl_cq, kCtrlQpMaxSendWr, kQpMaxRecvWr,
+                                           ctrl_max_inline);
+        if (ctrl_qp == nullptr) {
+            throw std::runtime_error("ibv_create_qp(ctrl, '" + rail_a.dev_name + "') failed");
+        }
+        transition_qp_init(ctrl_qp, rail_a.dev_name + ":ctrl");
+
         const bool want_rail_b = !config.rail_b_dev.empty();
         if (want_rail_b) {
             init_rail_local(rail_b, config.rail_b_dev, config.gid_index, config.rank, 1u, slab_host,
@@ -932,6 +1069,8 @@ struct RdmaTransport::Impl {
         local_msg.slab_bytes                = layout.total_bytes;
         local_msg.dual_rail_threshold_bytes = static_cast<std::uint32_t>(
             config.dual_rail_threshold_bytes);
+        local_msg.ctrl_qpn                  = ctrl_qp->qp_num;
+        local_msg.ctrl_psn                  = ctrl_local_psn;
         local_msg.rail_a                    = pack_wire_info(rail_a, slab_host);
         local_msg.rail_b                    = pack_wire_info(rail_b, slab_host);
 
@@ -969,6 +1108,10 @@ struct RdmaTransport::Impl {
 
         // 5. Transition QPs INIT -> RTR -> RTS.
         connect_rail_rtr_rts(rail_a, remote_msg.rail_a, config.gid_index);
+        connect_qp_rtr_rts(ctrl_qp, rail_a.dev_name + ":ctrl", rail_a.active_mtu, ctrl_local_psn,
+                           remote_msg.rail_a, remote_msg.ctrl_qpn, remote_msg.ctrl_psn,
+                           config.gid_index);
+        ctrl_ready = true;
         if (dual_rail_active) {
             connect_rail_rtr_rts(rail_b, remote_msg.rail_b, config.gid_index);
         }
@@ -1033,6 +1176,7 @@ struct RdmaTransport::Impl {
             }
         }
 
+        destroy_ctrl_qp();
         destroy_rail(rail_b);
         destroy_rail(rail_a);
 
@@ -1148,6 +1292,179 @@ std::uint64_t RdmaTransport::posted_proxy_seq() const noexcept {
 std::uint64_t RdmaTransport::device_ar_seq() const noexcept {
     if (impl_->slab_host == nullptr) { return 0; }
     return __atomic_load_n(&impl_->sequence_state()->ar_seq, __ATOMIC_ACQUIRE);
+}
+
+CommWaitStats RdmaTransport::comm_wait_stats() const noexcept {
+    if (impl_->slab_host == nullptr) { return {}; }
+    const DeviceSeqState* st = impl_->sequence_state();
+    CommWaitStats out{};
+    out.wait_ns     = __atomic_load_n(&st->wait_ns_accum, __ATOMIC_ACQUIRE);
+    out.wait_misses = __atomic_load_n(&st->wait_misses_accum, __ATOMIC_ACQUIRE);
+    out.ar_ops      = __atomic_load_n(&st->ar_seq, __ATOMIC_ACQUIRE);
+    return out;
+}
+
+void RdmaTransport::reset_comm_wait_stats() noexcept {
+    if (impl_->slab_host == nullptr) { return; }
+    DeviceSeqState* st = impl_->sequence_state();
+    __atomic_store_n(&st->wait_ns_accum, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->wait_misses_accum, 0ULL, __ATOMIC_RELEASE);
+}
+
+bool RdmaTransport::rdma_control_ready() const noexcept {
+    return impl_->ctrl_ready && !impl_->fatal_error.load(std::memory_order_acquire);
+}
+
+std::uint64_t RdmaTransport::rdma_control_tx_seq() const noexcept {
+    return impl_->ctrl_tx_seq.load(std::memory_order_acquire);
+}
+
+std::uint64_t RdmaTransport::rdma_control_rx_seq() const noexcept {
+    return impl_->ctrl_rx_seq.load(std::memory_order_acquire);
+}
+
+std::uint64_t RdmaTransport::send_rdma_control(std::uint32_t cmd,
+                                               const void* payload,
+                                               std::size_t bytes) {
+    if (impl_->config.world_size <= 1 || !impl_->ctrl_ready || impl_->ctrl_qp == nullptr) {
+        throw std::logic_error("RdmaTransport::send_rdma_control requires active TP=2 ctrl QP");
+    }
+    if (impl_->fatal_error.load(std::memory_order_acquire)) {
+        throw std::runtime_error("RdmaTransport::send_rdma_control: transport in fatal state");
+    }
+    if (bytes > kCtrlMaxPayloadBytes) {
+        throw std::invalid_argument("RdmaTransport::send_rdma_control: payload " +
+                                    std::to_string(bytes) + " exceeds kCtrlMaxPayloadBytes (" +
+                                    std::to_string(kCtrlMaxPayloadBytes) + ")");
+    }
+    if (bytes > 0 && payload == nullptr) {
+        throw std::invalid_argument("RdmaTransport::send_rdma_control: null payload");
+    }
+
+    while ((impl_->ctrl_posted_ops - impl_->ctrl_completed_ops) >= kCtrlMaxInflight) {
+        if (!impl_->drain_ctrl_cq()) {
+            throw std::runtime_error("RdmaTransport::send_rdma_control: ctrl CQ error");
+        }
+        if (impl_->stop_flag.load(std::memory_order_acquire)) {
+            throw std::runtime_error("RdmaTransport::send_rdma_control: transport stopped");
+        }
+    }
+
+    const std::uint64_t seq      = impl_->ctrl_tx_seq.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    const std::uint32_t slot_idx = rdma_ctrl_index(seq);
+    const std::size_t tx_off     = impl_->layout.ctrl_tx_offset_for(slot_idx);
+    const std::size_t rx_off     = impl_->layout.ctrl_rx_offset_for(slot_idx);
+    const std::size_t tail_off   = rdma_ctrl_tail_offset(bytes);
+    const std::size_t wire_bytes = rdma_ctrl_wire_bytes(bytes);
+
+    auto* slot_ptr = static_cast<std::uint8_t*>(impl_->slab_host) + tx_off;
+    auto* hdr      = reinterpret_cast<RdmaCtrlSlotHdr*>(slot_ptr);
+    hdr->cmd           = cmd;
+    hdr->payload_bytes = static_cast<std::uint32_t>(bytes);
+    hdr->ctrl_seq      = seq;
+    if (bytes > 0) {
+        std::memcpy(slot_ptr + kCtrlHeaderBytes, payload, bytes);
+    }
+    const std::size_t payload_end = kCtrlHeaderBytes + bytes;
+    if (tail_off > payload_end) {
+        std::memset(slot_ptr + payload_end, 0, tail_off - payload_end);
+    }
+    *reinterpret_cast<std::uint64_t*>(slot_ptr + tail_off) = seq;
+
+    const std::uint64_t next_op = impl_->ctrl_posted_ops + 1ull;
+    const bool signal_this      = ((next_op % kCtrlSigInterval) == 0ull);
+
+    ibv_sge sge{};
+    sge.addr   = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(slot_ptr));
+    sge.length = static_cast<std::uint32_t>(wire_bytes);
+    sge.lkey   = impl_->rail_a.mr->lkey;
+
+    ibv_send_wr wr{};
+    wr.wr_id               = next_op;
+    wr.next                = nullptr;
+    wr.sg_list             = &sge;
+    wr.num_sge             = 1;
+    wr.opcode              = IBV_WR_RDMA_WRITE;
+    wr.send_flags          = (wire_bytes <= impl_->ctrl_max_inline ? IBV_SEND_INLINE : 0u) |
+                             (signal_this ? IBV_SEND_SIGNALED : 0u);
+    wr.wr.rdma.remote_addr = impl_->rail_a.remote_slab_addr + rx_off;
+    wr.wr.rdma.rkey        = impl_->rail_a.remote_rkey;
+
+    ibv_send_wr* bad_wr = nullptr;
+    const int rc        = ibv_post_send(impl_->ctrl_qp, &wr, &bad_wr);
+    if (rc != 0) {
+        impl_->record_fatal("ibv_post_send(ctrl) failed on " + impl_->rail_a.dev_name + ": " +
+                            std::strerror(rc));
+        throw std::runtime_error("RdmaTransport::send_rdma_control: ibv_post_send failed");
+    }
+    impl_->ctrl_posted_ops = next_op;
+    if (impl_->ctrl_posted_ops > impl_->ctrl_completed_ops && (next_op & 3ull) == 0ull) {
+        (void)impl_->drain_ctrl_cq();
+    }
+    return seq;
+}
+
+bool RdmaTransport::try_recv_rdma_control(std::uint32_t& cmd_out,
+                                          void* payload_out,
+                                          std::size_t max_bytes,
+                                          std::size_t& bytes_out,
+                                          std::uint64_t spin_us) {
+    if (impl_->config.world_size <= 1 || !impl_->ctrl_ready || impl_->slab_host == nullptr) {
+        throw std::logic_error("RdmaTransport::try_recv_rdma_control requires active TP=2 ctrl QP");
+    }
+    const std::uint64_t next_seq = impl_->ctrl_rx_seq.load(std::memory_order_relaxed) + 1ull;
+    const std::uint32_t slot_idx = rdma_ctrl_index(next_seq);
+    const auto* slot_ptr = static_cast<const std::uint8_t*>(impl_->slab_host) +
+                           impl_->layout.ctrl_rx_offset_for(slot_idx);
+    const auto* hdr = reinterpret_cast<const RdmaCtrlSlotHdr*>(slot_ptr);
+
+    if (__atomic_load_n(&hdr->ctrl_seq, __ATOMIC_ACQUIRE) != next_seq) {
+        if (spin_us == 0) { return false; }
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+        std::uint32_t spins = 0;
+        while (__atomic_load_n(&hdr->ctrl_seq, __ATOMIC_ACQUIRE) != next_seq) {
+            if ((++spins & 63u) == 0u) {
+                if (impl_->stop_flag.load(std::memory_order_acquire) ||
+                    impl_->fatal_error.load(std::memory_order_acquire)) {
+                    throw std::runtime_error("RdmaTransport::try_recv_rdma_control: aborted");
+                }
+                if (std::chrono::steady_clock::now() >= deadline) { return false; }
+            }
+        }
+    }
+
+    const std::uint32_t cmd = __atomic_load_n(&hdr->cmd, __ATOMIC_RELAXED);
+    const std::uint32_t len = __atomic_load_n(&hdr->payload_bytes, __ATOMIC_RELAXED);
+    if (len > kCtrlMaxPayloadBytes) {
+        impl_->record_fatal("RDMA ctrl header corrupted: payload_bytes=" + std::to_string(len));
+        throw std::runtime_error("RdmaTransport::try_recv_rdma_control: invalid payload_bytes");
+    }
+    const auto* tail_ptr = reinterpret_cast<const std::uint64_t*>(
+        slot_ptr + rdma_ctrl_tail_offset(len));
+    std::uint32_t tail_spins = 0;
+    while (__atomic_load_n(tail_ptr, __ATOMIC_ACQUIRE) != next_seq) {
+        if ((++tail_spins & 63u) == 0u) {
+            if (impl_->stop_flag.load(std::memory_order_acquire) ||
+                impl_->fatal_error.load(std::memory_order_acquire)) {
+                throw std::runtime_error("RdmaTransport::try_recv_rdma_control: aborted waiting tail");
+            }
+        }
+    }
+    if (len > max_bytes) {
+        throw std::length_error("RdmaTransport::try_recv_rdma_control: buffer too small (" +
+                                std::to_string(max_bytes) + " < " + std::to_string(len) + ")");
+    }
+    if (len > 0) {
+        if (payload_out == nullptr) {
+            throw std::invalid_argument("RdmaTransport::try_recv_rdma_control: null payload_out");
+        }
+        std::memcpy(payload_out, slot_ptr + kCtrlHeaderBytes, len);
+    }
+    cmd_out   = cmd;
+    bytes_out = len;
+    impl_->ctrl_rx_seq.store(next_seq, std::memory_order_release);
+    return true;
 }
 
 bool RdmaTransport::has_fatal_error() const noexcept {

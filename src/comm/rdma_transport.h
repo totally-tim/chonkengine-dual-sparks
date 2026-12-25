@@ -20,7 +20,7 @@ struct DeviceCommHandle {
     SlotTrailer* d_rx_trailer_b             = nullptr;
     DeviceSeqState* d_seq                   = nullptr;
     SlabLayout layout{};
-    std::uint32_t dual_rail_threshold_bytes = 65536;
+    std::uint32_t dual_rail_threshold_bytes = 32768;
     std::uint32_t dual_rail_active          = 0;
     int rank                                = 0;
     int world_size                          = 1;
@@ -44,14 +44,21 @@ struct DeviceCommHandle {
     }
 };
 
+struct CommWaitStats {
+    std::uint64_t wait_ns     = 0;
+    std::uint64_t wait_misses = 0;
+    std::uint64_t ar_ops      = 0;
+};
+
 // Dual-Rail Coherent Zero-Copy libibverbs RDMA Transport + TCP OOB Control Plane for TP=2.
 //
 // In world_size == 1 mode, construction, barrier(), and destruction are clean no-ops that touch
 // neither CUDA nor libibverbs.
 //
 // In world_size == 2 mode:
-//   - Allocates one contiguous 4 KiB-aligned slab (kSmallSlots x 1 MiB + kLargeSlots x 16 MiB TX/RX
-//     + lock-free 256-entry RingCmd queue + per-slot Rail A/B 64B trailers + device sequence state).
+//   - Allocates one contiguous 4 KiB-aligned slab (kSmallSlots x 1 MiB + 2 x 32 MiB AR slots +
+//     1 x 16 MiB DSA prefill exchange slot TX/RX + lock-free 256-entry RingCmd queue + per-slot
+//     Rail A/B 64B trailers + device sequence/telemetry state + 16 x 4 KiB RDMA control ring).
 //   - Locks pages with mlock(), maps into GPU address space via cudaHostRegisterMapped, and
 //     registers MRs on both ConnectX-7 RoCEv2 rails.
 //   - Exchanges QP/MR metadata over the OOB TCP control socket, transitions QPs to RTS, barriers,
@@ -76,9 +83,9 @@ public:
 
     [[nodiscard]] DeviceCommHandle device_handle() const noexcept;
 
-    // Allocates the next alternating 16 MiB large RDMA slot (128 or 129) from a single
+    // Allocates the next alternating 32 MiB large RDMA AR slot (128 or 129) from a single
     // transport-wide toggle so independent callers (Forward, VisionEncoder, etc.) never
-    // collide on consecutive large collectives.
+    // collide on consecutive large collectives (slot 130 is reserved for P3.2 DSA exchange).
     [[nodiscard]] std::uint32_t alloc_large_ar_slot() noexcept;
 
     [[nodiscard]] void* device_tx_buf(std::uint32_t slot) const;
@@ -88,8 +95,22 @@ public:
 
     [[nodiscard]] std::uint64_t posted_proxy_seq() const noexcept;
     [[nodiscard]] std::uint64_t device_ar_seq() const noexcept;
+    [[nodiscard]] CommWaitStats comm_wait_stats() const noexcept;
+    void reset_comm_wait_stats() noexcept;
     [[nodiscard]] bool has_fatal_error() const noexcept;
     [[nodiscard]] std::string fatal_error_message() const;
+
+    // Pinned host-only RDMA control ring (dedicated QP on Rail A, inline BlueFlame fast path for
+    // DecodeStep metadata; ordered against TCP slow-path frames via monotonic ctrl_seq).
+    // Contract: single-producer on send_rdma_control, single-consumer on try_recv_rdma_control,
+    // and at most kCtrlRingSlots (16) unconsumed messages in flight on the peer RX ring
+    // (automatically satisfied by DecodeStep where GPU collectives sync ranks every 1-2 steps).
+    [[nodiscard]] bool rdma_control_ready() const noexcept;
+    std::uint64_t send_rdma_control(std::uint32_t cmd, const void* payload, std::size_t bytes);
+    bool try_recv_rdma_control(std::uint32_t& cmd_out, void* payload_out, std::size_t max_bytes,
+                               std::size_t& bytes_out, std::uint64_t spin_us = 0);
+    [[nodiscard]] std::uint64_t rdma_control_tx_seq() const noexcept;
+    [[nodiscard]] std::uint64_t rdma_control_rx_seq() const noexcept;
 
     // Out-of-band TCP control plane.
     void send_control(const void* data, std::size_t bytes);

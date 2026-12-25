@@ -5,7 +5,11 @@
 #include "kernels/common/spec_tree.h"
 #include "kernels/dsa/dsa.h"
 #include "kernels/head/head.h"
+#include "kernels/head/sampling_workspace.h"
+#include "kernels/linear/linear.h"
+#include "model/state.h"
 #include "model/step_kernels.h"
+#include "model/workspace.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -15,18 +19,13 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <set>
 #include <vector>
 
 using namespace chonkengine;
-
-struct DeviceBuffer {
-    void* p = nullptr; std::size_t bytes = 0;
-    explicit DeviceBuffer(std::size_t n) : bytes(n) { CUDA_CHECK(cudaMalloc(&p, n)); }
-    ~DeviceBuffer() { if (p) cudaFree(p); }
-};
 
 #define CHECK(cond, msg)                                                              \
     do {                                                                              \
@@ -1856,6 +1855,493 @@ static void run_mtp_top2_sampler_test(cudaStream_t s) {
                  "without-replacement (a1, b1) + dist pool mirror!)\n";
 }
 
+static void run_topk128_full_z_and_tp2_parity_test(cudaStream_t s) {
+    constexpr int32_t V       = 2048;
+    constexpr int32_t V_local = V / 2;
+    constexpr int32_t K       = kernels::kSamplerCandidateCap;  // 128
+    static_assert(K == 128);
+
+    // Construct a heavy-tail distribution split across 2 TP ranks:
+    //   - 80 tokens carry exact 95% of full-vocab mass (ranks 0..79)
+    //   - 48 tokens carry 1% (ranks 80..127 -> top-128 holds 96% of total mass)
+    //   - 1920 tail tokens carry 4% (ranks 128..2047)
+    // Without full-vocab Z: top_p=0.95 uses 0.95 * 96% = 91.2% -> prematurely prunes ranks ~68..79!
+    // With full-vocab Z:    top_p=0.95 uses 0.95 * 100% = 95.0% -> keeps exact ranks 0..79!
+    std::vector<float> full_logits(V, 0.0f);
+    std::vector<double> true_w(V, 0.0);
+    for (int i = 0; i < V; ++i) {
+        if (i < 80) {
+            // Smoothly decaying top-80 summing to 95.0 (rank 0 largest, rank 79 smallest).
+            const double w = 95.0 * (1.5 - 1.0 * (static_cast<double>(i) / 79.0)) / 80.0;
+            true_w[i]      = w;
+        } else if (i < 128) {
+            true_w[i] = 1.0 / 48.0;
+        } else {
+            true_w[i] = 4.0 / (V - 128);
+        }
+    }
+    // Interleave ranks across TP shards so both ranks own pieces of top-80, ranks 80..127, and tail.
+    std::vector<int> perm(V);
+    for (int i = 0; i < V; ++i) perm[i] = (i % 2 == 0) ? (i / 2) : (V_local + i / 2);
+    for (int rank = 0; rank < V; ++rank) {
+        full_logits[perm[rank]] = static_cast<float>(std::log(true_w[rank]));
+    }
+    // Inject one NaN and one masked token in the tail to verify finite-only LSE & masking.
+    const int nan_id = perm[V - 1];
+    full_logits[nan_id] = std::numeric_limits<float>::quiet_NaN();
+
+    const std::size_t ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, 32);
+    DeviceBuffer d_ws(ws_bytes);
+    DeviceBuffer d_l0(V_local * sizeof(float));
+    DeviceBuffer d_l1(V_local * sizeof(float));
+    DeviceBuffer d_out0((K + 1) * sizeof(kernels::LocalTopKEntry));
+    DeviceBuffer d_out1((K + 1) * sizeof(kernels::LocalTopKEntry));
+    DeviceBuffer d_cfg(sizeof(kernels::SamplingConfig));
+    DeviceBuffer d_tok0(sizeof(int32_t));
+    DeviceBuffer d_tok1(sizeof(int32_t));
+    DeviceBuffer d_prob0(sizeof(float));
+    DeviceBuffer d_prob1(sizeof(float));
+    DeviceBuffer d_step(sizeof(uint64_t));
+
+    CUDA_CHECK(cudaMemcpy(d_l0.p, full_logits.data(), V_local * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_l1.p, full_logits.data() + V_local, V_local * sizeof(float),
+                          cudaMemcpyHostToDevice));
+
+    kernels::SamplingConfig cfg{};
+    cfg.temperature = 1.0f;
+    cfg.min_p       = 0.0f;
+    cfg.top_p       = 0.95f;
+    cfg.top_k       = 0;
+    cfg.seed        = 0x1122334455667788ULL;
+    uint64_t step   = 42;
+    CUDA_CHECK(cudaMemcpy(d_cfg.p, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_step.p, &step, sizeof(step), cudaMemcpyHostToDevice));
+
+    auto* out0_entries = static_cast<kernels::LocalTopKEntry*>(d_out0.p);
+    auto* out1_entries = static_cast<kernels::LocalTopKEntry*>(d_out1.p);
+    auto* out0_stats   = kernels::topk_packed_stats(out0_entries, 1, K);
+    auto* out1_stats   = kernels::topk_packed_stats(out1_entries, 1, K);
+
+    kernels::head_verify_topk(static_cast<const float*>(d_l0.p), 1, V_local, 0, K,
+                              static_cast<const kernels::SamplingConfig*>(d_cfg.p), out0_entries,
+                              d_ws.p, ws_bytes, s, nullptr, nullptr, 1, nullptr, nullptr, nullptr,
+                              out0_stats);
+    kernels::head_verify_topk(static_cast<const float*>(d_l1.p), 1, V_local, V_local, K,
+                              static_cast<const kernels::SamplingConfig*>(d_cfg.p), out1_entries,
+                              d_ws.p, ws_bytes, s, nullptr, nullptr, 1, nullptr, nullptr, nullptr,
+                              out1_stats);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    // Check LocalTopKStats against CPU FP64 per-rank LSE.
+    kernels::LocalTopKStats h_st0{}, h_st1{};
+    CUDA_CHECK(cudaMemcpy(&h_st0, out0_stats, sizeof(h_st0), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&h_st1, out1_stats, sizeof(h_st1), cudaMemcpyDeviceToHost));
+    auto cpu_lse = [&](int beg, int end) {
+        double m = -1e300;
+        for (int i = beg; i < end; ++i)
+            if (std::isfinite(full_logits[i])) m = std::max(m, static_cast<double>(full_logits[i]));
+        double se = 0.0;
+        for (int i = beg; i < end; ++i)
+            if (std::isfinite(full_logits[i]))
+                se += std::exp(static_cast<double>(full_logits[i]) - m);
+        return std::pair<double, double>{m, se};
+    };
+    const auto [m0, s0] = cpu_lse(0, V_local);
+    const auto [m1, s1] = cpu_lse(V_local, V);
+    CHECK(std::abs(h_st0.max_logit - m0) < 1e-5 && std::abs(h_st0.sum_exp - s0) / s0 < 1e-4,
+          "rank 0 LocalTopKStats mismatch");
+    CHECK(std::abs(h_st1.max_logit - m1) < 1e-5 && std::abs(h_st1.sum_exp - s1) / s1 < 1e-4,
+          "rank 1 LocalTopKStats mismatch");
+
+    // TP=2 rank-swap bit-identity check + exact top_p=0.95 nucleus check.
+    kernels::head_sample_from_merged_topk(
+        out0_entries, out1_entries, 1, K, static_cast<const kernels::SamplingConfig*>(d_cfg.p),
+        cfg.seed, static_cast<const uint64_t*>(d_step.p), static_cast<int32_t*>(d_tok0.p),
+        static_cast<float*>(d_prob0.p), s, out0_stats, out1_stats);
+    kernels::head_sample_from_merged_topk(
+        out1_entries, out0_entries, 1, K, static_cast<const kernels::SamplingConfig*>(d_cfg.p),
+        cfg.seed, static_cast<const uint64_t*>(d_step.p), static_cast<int32_t*>(d_tok1.p),
+        static_cast<float*>(d_prob1.p), s, out1_stats, out0_stats);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    int32_t t0 = -1, t1 = -1;
+    float p0 = 0.0f, p1 = 0.0f;
+    CUDA_CHECK(cudaMemcpy(&t0, d_tok0.p, sizeof(t0), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&t1, d_tok1.p, sizeof(t1), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&p0, d_prob0.p, sizeof(p0), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&p1, d_prob1.p, sizeof(p1), cudaMemcpyDeviceToHost));
+    CHECK(t0 == t1 && p0 == p1, "TP=2 rank-swap K=128 + LocalTopKStats not bit-identical");
+
+    // Verify full-vocab Z prevented premature inner pruning across 2000 draws:
+    // rank-75 token MUST be reachable (its cumulative mass is ~93.5% < 95%, whereas truncated
+    // 0.95*96% = 91.2% would have pruned it to probability 0!).
+    int hits_rank70_to_79 = 0;
+    std::set<int> inner_tail_ids;
+    for (int r = 70; r < 80; ++r) inner_tail_ids.insert(perm[r]);
+    for (uint64_t st = 0; st < 2000; ++st) {
+        CUDA_CHECK(cudaMemcpyAsync(d_step.p, &st, sizeof(st), cudaMemcpyHostToDevice, s));
+        kernels::head_sample_from_merged_topk(
+            out0_entries, out1_entries, 1, K, static_cast<const kernels::SamplingConfig*>(d_cfg.p),
+            cfg.seed, static_cast<const uint64_t*>(d_step.p), static_cast<int32_t*>(d_tok0.p),
+            static_cast<float*>(d_prob0.p), s, out0_stats, out1_stats);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        CUDA_CHECK(cudaMemcpy(&t0, d_tok0.p, sizeof(t0), cudaMemcpyDeviceToHost));
+        if (inner_tail_ids.count(t0)) ++hits_rank70_to_79;
+    }
+    CHECK(hits_rank70_to_79 > 50,
+          "full-vocab Z_full failed to preserve inner-nucleus ranks 70..79 at top_p=0.95");
+
+    // Verify red-team #48 guard: explicit top_k=20 + top_p=0.95 MUST NOT use 262K Z_full.
+    cfg.top_k = 20;
+    CUDA_CHECK(cudaMemcpy(d_cfg.p, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+    double top20_sum = 0.0;
+    for (int r = 0; r < 20; ++r) top20_sum += true_w[r];
+    double cum20 = 0.0;
+    int expected_sup20 = 0;
+    for (int r = 0; r < 20; ++r) {
+        cum20 += true_w[r];
+        expected_sup20 = r + 1;
+        if (cum20 >= 0.95 * top20_sum) break;
+    }
+    CHECK(expected_sup20 < 20, "test construction needs expected_sup20 < 20");
+    const int pruned_rank19_id = perm[19];
+    for (uint64_t st = 0; st < 1000; ++st) {
+        CUDA_CHECK(cudaMemcpyAsync(d_step.p, &st, sizeof(st), cudaMemcpyHostToDevice, s));
+        kernels::head_sample_from_merged_topk(
+            out0_entries, out1_entries, 1, K, static_cast<const kernels::SamplingConfig*>(d_cfg.p),
+            cfg.seed, static_cast<const uint64_t*>(d_step.p), static_cast<int32_t*>(d_tok0.p),
+            static_cast<float*>(d_prob0.p), s, out0_stats, out1_stats);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        CUDA_CHECK(cudaMemcpy(&t0, d_tok0.p, sizeof(t0), cudaMemcpyDeviceToHost));
+        CHECK(t0 != pruned_rank19_id, "top_k=20 + top_p=0.95 leaked Z_full into top_k nucleus");
+    }
+
+    std::cout << "[PASS] topk K=128 + full-vocab Z_full + TP=2 rank-swap bit-identity + top_k<128 "
+                 "guard (inner_tail_hits="
+              << hits_rank70_to_79 << "/2000)\n";
+}
+
+static void run_decoupled_target128_draft32_mc_test(cudaStream_t s) {
+    // 64-token target distribution (ranks 32..63 carry 25% probability mass!) paired with
+    // draft distribution truncated strictly to kDraftSupport = 32 (q(v) = 0 for v >= 32).
+    // Both Leviathan and Sun et al. block_verify MUST reproduce exact target marginals across
+    // all 64 tokens (including ranks 32..63 via residual max(0, p - q)).
+    constexpr int V_tgt = 64;
+    constexpr int V_dr  = kernels::kDraftSupport;  // 32
+    constexpr int32_t K = kernels::kSamplerCandidateCap;  // 128
+    constexpr int32_t gamma = 2;
+    constexpr int32_t T     = gamma + 1;
+    constexpr int32_t B     = 32;
+
+    std::vector<double> P(V_tgt, 0.0), Q(V_dr, 0.0);
+    for (int v = 0; v < 32; ++v) P[v] = 0.75 / 32.0;
+    for (int v = 32; v < 64; ++v) P[v] = 0.25 / 32.0;
+    for (int v = 0; v < 32; ++v) Q[v] = 1.0 / 32.0;
+
+    DeviceBuffer d_topk(static_cast<std::size_t>(B) * T * K * sizeof(kernels::LocalTopKEntry));
+    DeviceBuffer d_in(sizeof(model::BatchStepInDev));
+    DeviceBuffer d_out(sizeof(model::BatchStepOutDev));
+    DeviceBuffer d_cfgs(static_cast<std::size_t>(B) * sizeof(kernels::SamplingConfig));
+    DeviceBuffer d_dd(static_cast<std::size_t>(B) * model::kMtpDrafts *
+                      sizeof(kernels::DraftDistribution));
+
+    std::vector<kernels::LocalTopKEntry> h_topk(static_cast<std::size_t>(B) * T * K);
+    for (int b = 0; b < B; ++b) {
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < K; ++k) {
+                auto& e = h_topk[(static_cast<std::size_t>(b) * T + t) * K + k];
+                if (k < V_tgt) {
+                    e.token_id = k;
+                    e.logit    = static_cast<float>(std::log(P[k]));
+                } else {
+                    e.token_id = -1;
+                    e.logit    = -1e30f;
+                }
+            }
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(d_topk.p, h_topk.data(), d_topk.bytes, cudaMemcpyHostToDevice));
+
+    std::vector<kernels::DraftDistribution> h_dd(static_cast<std::size_t>(B) * model::kMtpDrafts);
+    for (auto& dd : h_dd) {
+        dd.n = V_dr;
+        for (int v = 0; v < V_dr; ++v) {
+            dd.ids[v]   = v;
+            dd.probs[v] = static_cast<float>(Q[v]);
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(d_dd.p, h_dd.data(), d_dd.bytes, cudaMemcpyHostToDevice));
+
+    for (int mode = 0; mode < 2; ++mode) {
+        std::vector<kernels::SamplingConfig> h_cfgs(B);
+        for (int b = 0; b < B; ++b) {
+            h_cfgs[b].temperature  = 1.0f;
+            h_cfgs[b].top_p        = 1.0f;
+            h_cfgs[b].min_p        = 0.0f;
+            h_cfgs[b].top_k        = 0;
+            h_cfgs[b].block_verify = (mode != 0);
+            h_cfgs[b].seed         = 0x77770000ULL + static_cast<uint64_t>(b) * 131ULL + mode;
+        }
+        CUDA_CHECK(cudaMemcpy(d_cfgs.p, h_cfgs.data(), d_cfgs.bytes, cudaMemcpyHostToDevice));
+
+        std::mt19937_64 rng(9001 + mode);
+        std::uniform_int_distribution<int> draw_q(0, V_dr - 1);
+        constexpr int rounds = 1000;  // 32,000 trials
+        double tail_mass_pos0 = 0.0;
+        model::BatchStepInDev h_in{};
+        model::BatchStepOutDev h_out{};
+
+        for (int r = 0; r < rounds; ++r) {
+            for (int b = 0; b < B; ++b) {
+                h_in.active_slots[b]  = b;
+                h_in.pos0[b]          = 10 + r * 3;
+                h_in.forced_tokens[b] = -1;
+                h_in.forced_count[b]  = 0;
+                h_in.draft_counts[b]  = gamma;
+                h_in.draft_kind[b]    = 1;
+                h_in.seq_steps[b]     = static_cast<uint32_t>(r + 1);
+                for (int j = 0; j < gamma; ++j) h_in.drafts[b * T + j] = draw_q(rng);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_in.p, &h_in, sizeof(h_in), cudaMemcpyHostToDevice, s));
+            model::step_batched_verify_accept(
+                static_cast<const kernels::LocalTopKEntry*>(d_topk.p), nullptr, B, T, K,
+                static_cast<const model::BatchStepInDev*>(d_in.p),
+                static_cast<const kernels::SamplingConfig*>(d_cfgs.p),
+                static_cast<model::BatchStepOutDev*>(d_out.p),
+                static_cast<const kernels::DraftDistribution*>(d_dd.p), -1, s);
+            CUDA_CHECK(cudaMemcpyAsync(&h_out, d_out.p, sizeof(h_out), cudaMemcpyDeviceToHost, s));
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            for (int b = 0; b < B; ++b) {
+                const int tok0 = h_out.licensed[b * T + 0];
+                CHECK(tok0 >= 0 && tok0 < V_tgt, "decoupled verify emitted invalid token");
+                if (tok0 >= 32) tail_mass_pos0 += 1.0;
+            }
+        }
+        const double total = static_cast<double>(rounds * B);
+        const double emp_tail = tail_mass_pos0 / total;
+        CHECK(std::abs(emp_tail - 0.25) < 0.012,
+              "decoupled K_target=128 + K_draft=32 biased tail probability mass (ranks 32..63)");
+    }
+
+    std::cout << "[PASS] decoupled K_target=128 + K_draft=32 exact Leviathan & block_verify "
+                 "(ranks 32..63 mass == 0.250 +/- 0.012)\n";
+}
+
+static void run_verify_split_id_map_and_tree_mask_test(cudaStream_t s) {
+    // 1. Test generalized verify_split_kernel across FR-Spec shard sizes (256, 12288, 16384)
+    //    with non-contiguous id_map[] and penalties on mapped global IDs.
+    const std::size_t ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, 32);
+    DeviceBuffer d_ws(ws_bytes);
+    DeviceBuffer d_cfg(sizeof(kernels::SamplingConfig));
+    DeviceBuffer d_counts(dims::kVocab * sizeof(int32_t));
+    CUDA_CHECK(cudaMemset(d_counts.p, 0, dims::kVocab * sizeof(int32_t)));
+
+    // Penalize global ID 200005 heavily so raw winner at local idx 5 loses to idx 17!
+    const int32_t penalized_gid = 200005;
+    const int32_t count_val     = 3;
+    CUDA_CHECK(cudaMemcpy(static_cast<int32_t*>(d_counts.p) + penalized_gid, &count_val,
+                          sizeof(count_val), cudaMemcpyHostToDevice));
+
+    for (int32_t v_loc : {256, 12288, 16384}) {
+        std::vector<float> h_logits(v_loc, -5.0f);
+        std::vector<int32_t> h_id_map(v_loc);
+        for (int i = 0; i < v_loc; ++i) h_id_map[i] = 200000 + i;
+        h_logits[5]  = 10.0f;  // penalized by presence(4.0) + 3*freq(3.0) = -3.0!
+        h_logits[17] = 8.5f;   // true winner (global id 200017)
+        h_logits[99] = 7.25f;  // true #2 (global id 200099)
+
+        DeviceBuffer d_logits(v_loc * sizeof(float));
+        DeviceBuffer d_map(v_loc * sizeof(int32_t));
+        CUDA_CHECK(cudaMemcpy(d_logits.p, h_logits.data(), d_logits.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_map.p, h_id_map.data(), d_map.bytes, cudaMemcpyHostToDevice));
+
+        kernels::SamplingConfig cfg{};
+        cfg.temperature       = 1.0f;
+        cfg.presence_penalty  = 4.0f;
+        cfg.frequency_penalty = 3.0f;
+        cfg.token_counts      = static_cast<int32_t*>(d_counts.p);
+        CUDA_CHECK(cudaMemcpy(d_cfg.p, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+
+        for (int32_t K : {32, 128}) {
+            DeviceBuffer d_out(K * sizeof(kernels::LocalTopKEntry));
+            kernels::head_verify_topk(static_cast<const float*>(d_logits.p), 1, v_loc, 0, K,
+                                      static_cast<const kernels::SamplingConfig*>(d_cfg.p),
+                                      static_cast<kernels::LocalTopKEntry*>(d_out.p), d_ws.p,
+                                      ws_bytes, s, nullptr, nullptr, 1, nullptr, nullptr,
+                                      static_cast<const int32_t*>(d_map.p), nullptr);
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            std::vector<kernels::LocalTopKEntry> h_out(K);
+            CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.p, d_out.bytes, cudaMemcpyDeviceToHost));
+            CHECK(h_out[0].token_id == 200017 && std::abs(h_out[0].logit - 8.5f) < 1e-5f,
+                  "verify_split id_map + penalty top-1 mismatch");
+            CHECK(h_out[1].token_id == 200099 && std::abs(h_out[1].logit - 7.25f) < 1e-5f,
+                  "verify_split id_map + penalty top-2 mismatch");
+        }
+    }
+
+    // 2. Test Tree mode + masks on BOTH verify_split_kernel AND fallback head_local_topk_tree.
+    {
+        constexpr int32_t M     = 2;
+        constexpr int32_t v_loc = 256;
+        constexpr int32_t K     = 32;
+        std::vector<float> h_logits(M * v_loc, -2.0f);
+        h_logits[0 * v_loc + 3] = 20.0f;  // MASKED OUT on node 0
+        h_logits[0 * v_loc + 7] = 5.0f;   // ALLOWED winner on node 0
+        h_logits[1 * v_loc + 3] = 20.0f;  // ALLOWED winner on node 1
+
+        std::vector<uint32_t> h_masks(M * (v_loc / 32), 0xFFFFFFFFu);
+        h_masks[0] &= ~(1u << 3);  // ban token 3 on node 0
+
+        kernels::SpecTreeDesc h_tree{};
+        h_tree.num_nodes = M;
+        h_tree.depth[0]  = 0;
+        h_tree.depth[1]  = 1;
+        h_tree.ancestors[1][0] = 0;
+        h_tree.ancestors[1][1] = 1;
+
+        kernels::SamplingConfig cfg{};
+        cfg.temperature = 1.0f;
+        DeviceBuffer d_logits(h_logits.size() * sizeof(float));
+        DeviceBuffer d_masks(h_masks.size() * sizeof(uint32_t));
+        DeviceBuffer d_tree(sizeof(h_tree));
+        DeviceBuffer d_out(M * K * sizeof(kernels::LocalTopKEntry));
+        CUDA_CHECK(cudaMemcpy(d_logits.p, h_logits.data(), d_logits.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_masks.p, h_masks.data(), d_masks.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tree.p, &h_tree, sizeof(h_tree), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cfg.p, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+
+        // Pass nullptr workspace to force the head_local_topk_tree fallback path too!
+        for (int pass = 0; pass < 2; ++pass) {
+            void* ws_ptr    = (pass == 0) ? d_ws.p : nullptr;
+            std::size_t wsb = (pass == 0) ? ws_bytes : 0u;
+            kernels::head_verify_topk(static_cast<const float*>(d_logits.p), M, v_loc, 0, K,
+                                      static_cast<const kernels::SamplingConfig*>(d_cfg.p),
+                                      static_cast<kernels::LocalTopKEntry*>(d_out.p), ws_ptr, wsb,
+                                      s, static_cast<const kernels::SpecTreeDesc*>(d_tree.p),
+                                      nullptr, 1, static_cast<const uint32_t*>(d_masks.p), nullptr);
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            std::vector<kernels::LocalTopKEntry> h_out(M * K);
+            CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.p, d_out.bytes, cudaMemcpyDeviceToHost));
+            CHECK(h_out[0].token_id == 7, "tree verify failed to mask token 3 on node 0");
+            CHECK(h_out[K].token_id == 3, "tree verify masked unmasked token 3 on node 1");
+        }
+    }
+
+    std::cout << "[PASS] generalized verify_split_kernel (v_loc=256/12288/16384, id_map[] + "
+                 "penalties + tree masks)\n";
+}
+
+static void run_mtp_bf16_kv_and_workspace_test(cudaStream_t s) {
+    // 1. ModelState default: trunk layers 0..7 = Fp8, MTP layer 8 = BF16 (+496 B/tok exact).
+    model::StateOptions opt_bf16{};
+    opt_bf16.max_context    = 512;
+    opt_bf16.kv_pages       = 16;  // 1024 tokens
+    opt_bf16.has_mtp        = true;
+    opt_bf16.tp_size        = 2;
+    opt_bf16.max_running    = 2;
+    opt_bf16.gdp_ckpt_slots = 0;
+
+    model::StateOptions opt_fp8 = opt_bf16;
+    opt_fp8.mtp_kv_format       = kernels::DsaKvFormat::Fp8;
+
+    const std::size_t bytes_bf16 = model::ModelState::device_bytes(opt_bf16);
+    const std::size_t bytes_fp8  = model::ModelState::device_bytes(opt_fp8);
+    const std::size_t expected_delta =
+        kernels::dsa_kv_layer_bytes(kernels::DsaKvFormat::BF16, opt_bf16.kv_pages) -
+        kernels::dsa_kv_layer_bytes(kernels::DsaKvFormat::Fp8, opt_fp8.kv_pages);
+    CHECK(bytes_bf16 > bytes_fp8 && (bytes_bf16 - bytes_fp8) >= expected_delta - 256 &&
+              (bytes_bf16 - bytes_fp8) <= expected_delta + 256,
+          "ModelState::device_bytes MTP BF16 delta mismatch");
+
+    model::ModelState st(opt_bf16);
+    CHECK(st.bytes() == bytes_bf16, "ModelState::bytes() != device_bytes()");
+    CHECK(st.kv_format() == kernels::DsaKvFormat::Fp8, "trunk kv_format should remain Fp8");
+    CHECK(st.mtp_kv_format() == kernels::DsaKvFormat::BF16, "default mtp_kv_format should be BF16");
+    for (int i = 0; i < dims::kDsaLayers; ++i) {
+        CHECK(st.dsa(i).kv.format == kernels::DsaKvFormat::Fp8, "trunk DSA layer should be Fp8");
+    }
+    CHECK(st.dsa(model::kMtpCache).kv.format == kernels::DsaKvFormat::BF16,
+          "MTP DSA layer 8 must be BF16 by default");
+
+    // 2. WorkspaceBuffer sizing for T=32, tp=2 (guards all 3 #41 bugs!).
+    model::WorkspaceOptions wopt{};
+    wopt.max_tokens        = 32;
+    wopt.logit_rows        = 32;
+    wopt.max_decode_tokens = 32;
+    wopt.max_context       = 4096;
+    wopt.tp_size           = 2;
+    model::WorkspaceBuffer wb(wopt);
+    const auto& ws = wb.get();
+    CHECK(ws.sample_ws_bytes >= kernels::sampling_workspace_bytes(dims::kVocab, 32),
+          "ws.sample_ws_bytes too small for 32 rows");
+    CHECK(ws.linear_ws_bytes >=
+              kernels::linear_q6_split_screened_workspace_bytes(dims::kVocab / 2, 32),
+          "ws.linear_ws_bytes too small for screened Q6Split T=32");
+    CHECK(ws.local_topk != nullptr && ws.peer_topk != nullptr &&
+              reinterpret_cast<const char*>(ws.peer_topk) -
+                      reinterpret_cast<const char*>(ws.local_topk) >=
+                  static_cast<std::ptrdiff_t>(32u * (kernels::kSamplerCandidateCap + 1u) *
+                                              sizeof(kernels::LocalTopKEntry)),
+          "ws.local_topk undersized for K=128 + LocalTopKStats");
+    (void)s;
+    std::cout << "[PASS] ModelState MTP Layer-8 BF16 KV + WorkspaceBuffer K=128/T=32 sizing\n";
+}
+
+static void run_fused_mtp_batch_prep_and_tree_finish_test(cudaStream_t s) {
+    constexpr int32_t B_bucket = 4;
+    constexpr int32_t W_c      = 4;
+    constexpr int32_t H        = dims::kHidden;
+
+    std::vector<__nv_bfloat16> h_pool(B_bucket * model::kStepMaxTokens * H);
+    for (int b = 0; b < B_bucket; ++b) {
+        for (int r = 0; r < model::kStepMaxTokens; ++r) {
+            const float val = static_cast<float>(b * 10 + r + 1);
+            for (int c = 0; c < H; ++c) {
+                h_pool[(static_cast<std::size_t>(b) * model::kStepMaxTokens + r) * H + c] =
+                    __float2bfloat16(val);
+            }
+        }
+    }
+    DeviceBuffer d_pool(h_pool.size() * sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpy(d_pool.p, h_pool.data(), d_pool.bytes, cudaMemcpyHostToDevice));
+
+    model::MtpBatchInDev h_in{};
+    h_in.B_active  = 3;
+    h_in.nt_w      = W_c;
+    h_in.max_depth = 1;
+    const int32_t cnts[4] = {1, 2, 4, 0};
+    for (int b = 0; b < B_bucket; ++b) {
+        h_in.slots[b]        = (b < 3) ? b : -1;
+        h_in.commit_count[b] = cnts[b];
+    }
+    DeviceBuffer d_in_map(sizeof(model::MtpBatchInDev));
+    DeviceBuffer d_in_dev(sizeof(model::MtpBatchInDev));
+    DeviceBuffer d_commit_h(static_cast<std::size_t>(B_bucket) * W_c * H * sizeof(__nv_bfloat16));
+    DeviceBuffer d_prev_h(static_cast<std::size_t>(B_bucket) * H * sizeof(__nv_bfloat16));
+    DeviceBuffer d_cfgs(B_bucket * sizeof(kernels::SamplingConfig));
+    CUDA_CHECK(cudaMemcpy(d_in_map.p, &h_in, sizeof(h_in), cudaMemcpyHostToDevice));
+
+    model::step_mtp_batch_prep(
+        static_cast<const model::MtpBatchInDev*>(d_in_map.p),
+        static_cast<model::MtpBatchInDev*>(d_in_dev.p), B_bucket, W_c, nullptr, nullptr, 0,
+        static_cast<const __nv_bfloat16*>(d_pool.p), nullptr,
+        static_cast<__nv_bfloat16*>(d_commit_h.p), static_cast<__nv_bfloat16*>(d_prev_h.p),
+        static_cast<kernels::SamplingConfig*>(d_cfgs.p), s, /*fused_stage0=*/true);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    std::vector<__nv_bfloat16> got(static_cast<std::size_t>(B_bucket) * W_c * H);
+    CUDA_CHECK(cudaMemcpy(got.data(), d_commit_h.p, d_commit_h.bytes, cudaMemcpyDeviceToHost));
+    for (int b = 0; b < B_bucket; ++b) {
+        const int pad = (b < 3) ? (W_c - cnts[b]) : W_c;
+        for (int r = 0; r < W_c; ++r) {
+            const float got_v = __bfloat162float(got[(static_cast<std::size_t>(b) * W_c + r) * H]);
+            const float exp_v = (r < pad) ? 0.0f : static_cast<float>(b * 10 + (r - pad) + 1);
+            CHECK(std::abs(got_v - exp_v) < 1e-3f, "fused_stage0 right-aligned hidden mismatch");
+        }
+    }
+    std::cout << "[PASS] step_mtp_batch_prep(fused_stage0=true) right-aligned staging\n";
+}
+
 int main() {
     cudaStream_t s = nullptr;
     CUDA_CHECK(cudaStreamCreate(&s));
@@ -1868,6 +2354,11 @@ int main() {
     run_dsa_tree_commit_kv_test(s);
     run_dsa_indexer_tree_mask_and_mtp_branch_test(s);
     run_mtp_top2_sampler_test(s);
+    run_topk128_full_z_and_tp2_parity_test(s);
+    run_decoupled_target128_draft32_mc_test(s);
+    run_verify_split_id_map_and_tree_mask_test(s);
+    run_mtp_bf16_kv_and_workspace_test(s);
+    run_fused_mtp_batch_prep_and_tree_finish_test(s);
     CUDA_CHECK(cudaStreamDestroy(s));
     std::cout << "ALL BLOCK VERIFICATION GPU TESTS PASSED!\n";
     return 0;

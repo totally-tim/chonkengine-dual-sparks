@@ -157,7 +157,7 @@ void test_tp_config_defaults_and_validation() {
     require(cfg.rail_b_dev == "roceP2p1s0f0", "default rail_b_dev");
     require(cfg.gid_index == 3, "default gid_index");
     require(cfg.proxy_cpu == 5, "default proxy_cpu");
-    require(cfg.dual_rail_threshold_bytes == 65536, "default dual_rail_threshold_bytes");
+    require(cfg.dual_rail_threshold_bytes == 32768, "default dual_rail_threshold_bytes");
     require(cfg.allow_single_rail_fallback == true, "default allow_single_rail_fallback");
     require(!cfg.is_distributed(), "world_size=1 not distributed");
     require(cfg.peer_rank() == 0, "world_size=1 peer_rank == 0");
@@ -202,9 +202,12 @@ void test_tp_config_defaults_and_validation() {
 void test_ring_slot_and_slab_math() {
     static_assert(kSmallSlots == 128);
     static_assert(kSmallSlotBytes == 1024ULL * 1024ULL);
-    static_assert(kLargeSlots == 2);
-    static_assert(kLargeSlotBytes == 16ULL * 1024ULL * 1024ULL);
-    static_assert(kTotalSlots == 130);
+    static_assert(kLargeArSlots == 2);
+    static_assert(kLargeSlots == 3);
+    static_assert(kLargeSlotBytes == 32ULL * 1024ULL * 1024ULL);
+    static_assert(kDsaPrefillExchangeSlot == 130u);
+    static_assert(kDsaPrefillSlotBytes == 16ULL * 1024ULL * 1024ULL);
+    static_assert(kTotalSlots == 131);
     static_assert(kRingSize == 256);
     static_assert(kRingMask == 255);
     static_assert(sizeof(RingCmd) == 64);
@@ -221,12 +224,21 @@ void test_ring_slot_and_slab_math() {
     static_assert(kRingFlagSubStripe == (1u << 1));
     static_assert((kRingFlagDualRail & kRingFlagSubStripe) == 0u);
     static_assert(sizeof(SlotTrailer) == 64);
+    static_assert(sizeof(DeviceSeqState) == 192);
     static_assert(offsetof(DeviceSeqState, ar_seq) == 0);
     static_assert(offsetof(DeviceSeqState, wait_epoch) == 64);
     static_assert(offsetof(DeviceSeqState, abort) == 72);
+    static_assert(offsetof(DeviceSeqState, wait_ns_accum) == 128);
+    static_assert(offsetof(DeviceSeqState, wait_misses_accum) == 136);
     static_assert(sizeof(TopKPair) == 8);
+    static_assert(sizeof(TopKRowStats) == 8);
+    static_assert(kCtrlRingSlots == 16u);
+    static_assert(kCtrlSlotBytes == 4096u);
+    static_assert(kCtrlMaxPayloadBytes == 4024u);
+    static_assert(sizeof(RdmaCtrlSlotHdr) == 64u);
+    static_assert(verify_rdma_slot_map_disjoint());
 
-    // Packed trailer tag round-trip & mismatch detection (including B=16 T=3 vs T=4 cliff).
+    // Packed trailer tag round-trip & mismatch detection (including 32 MiB large slot & T=4 DSA).
     {
         const std::uint64_t t_single = make_trailer_tag(42ull, 7680u, false);
         const std::uint64_t t_dual   = make_trailer_tag(42ull, 10240u, true);
@@ -243,10 +255,10 @@ void test_ring_slot_and_slab_math() {
         const std::uint64_t max_seq = kTrailerSeqMask;
         const std::uint64_t t_max   = make_trailer_tag(max_seq, static_cast<std::uint32_t>(kLargeSlotBytes), true);
         require(trailer_tag_seq(t_max) == max_seq, "trailer_tag max seq");
-        require(trailer_tag_bytes(t_max) == kLargeSlotBytes, "trailer_tag max 16 MiB bytes");
+        require(trailer_tag_bytes(t_max) == kLargeSlotBytes, "trailer_tag max 32 MiB bytes");
         require(trailer_tag_dual_rail(t_max), "trailer_tag max dual");
 
-        // Wrapped 38-bit seq == 0 must stay non-zero (bytes >= 1) so untouched 0-init slots never alias.
+        // Wrapped 37-bit seq == 0 must stay non-zero (bytes >= 1) so untouched 0-init slots never alias.
         const std::uint64_t t_wrap = make_trailer_tag(1ull << (64u - kTrailerSeqShift), 16u, false);
         require(t_wrap != 0ull, "wrapped trailer tag remains non-zero");
         require(trailer_tag_seq(t_wrap) == 0ull, "wrapped trailer seq field");
@@ -261,15 +273,18 @@ void test_ring_slot_and_slab_math() {
     require(ring_index(257) == 1, "ring_index(257) wraps");
     require(ring_index((1ULL << 40) + 173ULL) == 173u, "ring_index high seq");
 
-    // Slot validity and capacity.
+    // Slot validity and capacity: 0..127 = 1 MiB, 128..129 = 32 MiB, 130 = 16 MiB.
     for (std::uint32_t s = 0; s < kSmallSlots; ++s) {
         require(is_valid_slot(s), "small slot valid");
         require(slot_capacity(s) == kSmallSlotBytes, "small slot capacity 1 MiB");
     }
-    for (std::uint32_t s = kSmallSlots; s < kTotalSlots; ++s) {
-        require(is_valid_slot(s), "large slot valid");
-        require(slot_capacity(s) == kLargeSlotBytes, "large slot capacity 16 MiB");
+    for (std::uint32_t s = kSmallSlots; s < kSmallSlots + kLargeArSlots; ++s) {
+        require(is_valid_slot(s), "large AR slot valid");
+        require(slot_capacity(s) == kLargeSlotBytes, "large AR slot capacity 32 MiB");
     }
+    require(is_valid_slot(kDsaPrefillExchangeSlot), "slot 130 valid");
+    require(slot_capacity(kDsaPrefillExchangeSlot) == kDsaPrefillSlotBytes,
+            "slot 130 capacity 16 MiB");
     require(!is_valid_slot(kTotalSlots), "kTotalSlots out of range");
     require(!is_valid_slot(9999u), "9999 out of range");
 
@@ -283,6 +298,8 @@ void test_ring_slot_and_slab_math() {
     require(l.trailer_a_offset % kPageAlign == 0, "trailer_a page-aligned");
     require(l.trailer_b_offset % kPageAlign == 0, "trailer_b page-aligned");
     require(l.seq_state_offset % kPageAlign == 0, "seq_state page-aligned");
+    require(l.ctrl_tx_offset % kPageAlign == 0, "ctrl_tx page-aligned");
+    require(l.ctrl_rx_offset % kPageAlign == 0, "ctrl_rx page-aligned");
     require(l.total_bytes % kPageAlign == 0, "total_bytes page-aligned");
 
     // Verify monotonically ordered, non-overlapping regions.
@@ -290,9 +307,9 @@ void test_ring_slot_and_slab_math() {
             "tx_small -> rx_small contiguous");
     require(l.rx_small_offset + kSmallSlots * kSmallSlotBytes == l.tx_large_offset,
             "rx_small -> tx_large contiguous");
-    require(l.tx_large_offset + kLargeSlots * kLargeSlotBytes == l.rx_large_offset,
+    require(l.tx_large_offset + kLargeBankBytes == l.rx_large_offset,
             "tx_large -> rx_large contiguous");
-    require(l.rx_large_offset + kLargeSlots * kLargeSlotBytes <= l.ring_offset,
+    require(l.rx_large_offset + kLargeBankBytes <= l.ring_offset,
             "rx_large before ring");
     require(l.ring_offset + kRingSize * sizeof(RingCmd) <= l.trailer_a_offset,
             "ring before trailer_a");
@@ -300,10 +317,14 @@ void test_ring_slot_and_slab_math() {
             "trailer_a before trailer_b");
     require(l.trailer_b_offset + kTotalSlots * sizeof(SlotTrailer) <= l.seq_state_offset,
             "trailer_b before seq_state");
-    require(l.seq_state_offset + sizeof(DeviceSeqState) <= l.total_bytes,
-            "seq_state inside total_bytes");
+    require(l.seq_state_offset + sizeof(DeviceSeqState) <= l.ctrl_tx_offset,
+            "seq_state before ctrl_tx");
+    require(l.ctrl_tx_offset + kCtrlRingSlots * kCtrlSlotBytes <= l.ctrl_rx_offset,
+            "ctrl_tx before ctrl_rx");
+    require(l.ctrl_rx_offset + kCtrlRingSlots * kCtrlSlotBytes <= l.total_bytes,
+            "ctrl_rx inside total_bytes");
 
-    // Verify per-slot offset functions.
+    // Verify per-slot offset functions & strict pairwise non-overlap across slots 128, 129, 130.
     for (std::uint32_t s = 0; s < kTotalSlots; ++s) {
         const std::size_t tx = l.tx_offset(s);
         const std::size_t rx = l.rx_offset(s);
@@ -318,6 +339,28 @@ void test_ring_slot_and_slab_math() {
         require(tb % kCacheLineBytes == 0, "trailer_b cache-line aligned");
         require(ta != tb, "trailer_a != trailer_b");
         require(tb + sizeof(SlotTrailer) <= l.seq_state_offset, "trailer_b in range");
+    }
+    require(l.tx_offset(128u) + slot_capacity(128u) == l.tx_offset(129u), "128 -> 129 tx contiguous");
+    require(l.tx_offset(129u) + slot_capacity(129u) == l.tx_offset(130u), "129 -> 130 tx contiguous");
+    require(l.tx_offset(130u) + slot_capacity(130u) == l.rx_large_offset, "130 tx ends at rx_large");
+    require(l.rx_offset(128u) + slot_capacity(128u) == l.rx_offset(129u), "128 -> 129 rx contiguous");
+    require(l.rx_offset(129u) + slot_capacity(129u) == l.rx_offset(130u), "129 -> 130 rx contiguous");
+    require(l.rx_offset(130u) + slot_capacity(130u) <= l.ring_offset, "130 rx ends before ring");
+
+    // Verify RDMA control ring framing & offset math (including 184 B B=1 DecodeStep inline wire size).
+    require(rdma_ctrl_wire_bytes(0u) == 72u, "0B ctrl payload wire bytes");
+    require(rdma_ctrl_wire_bytes(112u) == 184u, "112B DecodeStep payload wire bytes == 184B inline");
+    require(rdma_ctrl_wire_bytes(113u) == 192u, "unaligned ctrl payload pads tail to 8B");
+    require(rdma_ctrl_wire_bytes(kCtrlMaxPayloadBytes) == kCtrlSlotBytes,
+            "max ctrl payload fills exact 4096B slot");
+    for (std::uint32_t i = 0; i < kCtrlRingSlots * 2u; ++i) {
+        const std::size_t ctx = l.ctrl_tx_offset_for(i);
+        const std::size_t crx = l.ctrl_rx_offset_for(i);
+        require(ctx >= l.ctrl_tx_offset && ctx + kCtrlSlotBytes <= l.ctrl_rx_offset,
+                "ctrl_tx slot in bounds");
+        require(crx >= l.ctrl_rx_offset && crx + kCtrlSlotBytes <= l.total_bytes,
+                "ctrl_rx slot in bounds");
+        require(rdma_ctrl_index(i) == (i & kCtrlRingMask), "ctrl ring wraparound");
     }
 
     std::cout << "  ring, slot & slab layout math ok (total_bytes=" << l.total_bytes << ")\n";
@@ -368,6 +411,18 @@ void test_dual_rail_split_alignment() {
         require(s.use_dual_rail && s.rail_a_bytes == 16u && s.rail_b_offset == 16u &&
                     s.rail_b_bytes == 8u,
                 "24 bytes with threshold=0 splits 16 + 8");
+    }
+
+    // Verify default 32 KiB threshold keeps T=4 trunk ARs (24-30 KiB) single-rail while splitting
+    // T=4 sharded DSA exchanges (64 KiB) and B=4/8 decode ARs (48-240 KiB) across both rails.
+    {
+        const TpConfig def_cfg{};
+        const auto t = static_cast<std::uint32_t>(def_cfg.dual_rail_threshold_bytes);
+        require(!compute_dual_rail_split(24576u, t, true).use_dual_rail, "24 KiB trunk AR 1-rail");
+        require(!compute_dual_rail_split(30720u, t, true).use_dual_rail, "30 KiB packed AR 1-rail");
+        const auto dsa64 = compute_dual_rail_split(65536u, t, true);
+        require(dsa64.use_dual_rail && dsa64.rail_a_bytes == 32768u && dsa64.rail_b_bytes == 32768u,
+                "64 KiB T=4 DSA exchange splits 32+32 KiB dual-rail");
     }
 
     std::cout << "  dual_rail byte-split alignment math ok\n";
@@ -422,9 +477,25 @@ void test_world_size_1_lifecycle() {
     require(!transport.has_fatal_error(), "ws1 no fatal error");
     require(transport.posted_proxy_seq() == 0, "ws1 posted_proxy_seq == 0");
     require(transport.device_ar_seq() == 0, "ws1 device_ar_seq == 0");
+    {
+        const CommWaitStats ws = transport.comm_wait_stats();
+        require(ws.wait_ns == 0 && ws.wait_misses == 0 && ws.ar_ops == 0, "ws1 comm_wait_stats == 0");
+        transport.reset_comm_wait_stats();
+    }
+    require(!transport.rdma_control_ready(), "ws1 rdma_control_ready == false");
+    require(transport.rdma_control_tx_seq() == 0, "ws1 rdma_control_tx_seq == 0");
+    require(transport.rdma_control_rx_seq() == 0, "ws1 rdma_control_rx_seq == 0");
+
+    // alloc_large_ar_slot() strictly alternates 128 <-> 129, never returning dedicated slot 130.
+    for (int i = 0; i < 8; ++i) {
+        const std::uint32_t s = transport.alloc_large_ar_slot();
+        require(s == (i % 2 == 0 ? 128u : 129u), "alloc_large_ar_slot alternates 128 <-> 129");
+        require(s != kDsaPrefillExchangeSlot, "alloc_large_ar_slot never returns slot 130");
+    }
 
     const DeviceCommHandle h = transport.device_handle();
     require(h.world_size == 1 && h.rank == 0, "ws1 DeviceCommHandle rank/world_size");
+    require(h.dual_rail_threshold_bytes == 32768u, "ws1 DeviceCommHandle threshold == 32768");
     require(h.d_slab_base == nullptr, "ws1 allocates no GPU slab");
     require(transport.device_tx_buf(0) == nullptr, "ws1 device_tx_buf(0) == nullptr");
     require(transport.device_rx_buf(0) == nullptr, "ws1 device_rx_buf(0) == nullptr");
@@ -445,6 +516,15 @@ void test_world_size_1_lifecycle() {
                    "ws1 send_control(4B) throws");
     require_throws([&] { transport.recv_control(&dummy, sizeof(dummy)); },
                    "ws1 recv_control(4B) throws");
+    require_throws([&] { (void)transport.send_rdma_control(1u, &dummy, sizeof(dummy)); },
+                   "ws1 send_rdma_control throws");
+    {
+        std::uint32_t cmd = 0;
+        std::size_t n     = 0;
+        require_throws(
+            [&] { (void)transport.try_recv_rdma_control(cmd, &dummy, sizeof(dummy), n, 0); },
+            "ws1 try_recv_rdma_control throws");
+    }
 
     // A shutdown notification can race the owner's explicit teardown.
     std::jthread wake([&] { for (int i = 0; i < 128; ++i) transport.abort_control(); });
@@ -612,6 +692,30 @@ void test_sub_stripe_protocol() {
         }
         require(covered_tokens == T && static_cast<int>(si) == total_stripes,
                 "2-half partitioning covers exact T tokens and total_stripes trailers");
+    }
+
+    {
+        RingCmd ok_dsa{};
+        ok_dsa.slot         = kDsaPrefillExchangeSlot;
+        ok_dsa.bytes        = static_cast<std::uint32_t>(kDsaPrefillSlotBytes);
+        ok_dsa.flags        = kRingFlagDualRail;
+        ok_dsa.byte_offset  = 0;
+        ok_dsa.trailer_slot = kDsaPrefillExchangeSlot;
+        require(validate_ring_cmd(ok_dsa), "exact 16 MiB slot 130 boundary passes");
+
+        RingCmd over_dsa = ok_dsa;
+        over_dsa.bytes += 1u;
+        require(!validate_ring_cmd(over_dsa), "1 byte past 16 MiB slot 130 capacity rejected");
+    }
+
+    // Verify target K=128 + 8B stats (4,128 B @ T=4) and decoupled draft K=32 (256 B @ T=1).
+    {
+        constexpr std::size_t kTargetRowBytes = 128u * sizeof(TopKPair) + sizeof(TopKRowStats);
+        static_assert(kTargetRowBytes == 1032u);
+        require(collective_bytes(4u, kTargetRowBytes) == 4128u, "T=4 K=128+stats == 4128 B");
+        require(collective_bytes(256u, kTargetRowBytes) <= kSmallSlotBytes,
+                "M=256 K=128+stats fits 1 MiB small slot 126");
+        require(collective_bytes(32u, sizeof(TopKPair)) == 256u, "T=1 draft K=32 == 256 B");
     }
 
     std::cout << "  sub-stripe RingCmd protocol & boundary math ok\n";
