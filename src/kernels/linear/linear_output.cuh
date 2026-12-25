@@ -94,13 +94,18 @@ struct OutClampedRelu2 {
     __nv_bfloat16* data;
     std::int32_t ld;
     float clamp_scale;
+    std::uint8_t* mx_codes  = nullptr;
+    std::uint8_t* mx_scales = nullptr;
 
     __device__ __forceinline__ void store(std::int32_t row, std::int32_t token, float v) const {
-        data[static_cast<std::int64_t>(token) * ld + row] =
-            __float2bfloat16_rn(mx::clamped_relu2_f32(v, clamp_scale));
+        if (data != nullptr) {
+            data[static_cast<std::int64_t>(token) * ld + row] =
+                __float2bfloat16_rn(mx::clamped_relu2_f32(v, clamp_scale));
+        }
     }
     __device__ __forceinline__ void store8(std::int32_t row, std::int32_t token,
                                            const float (&v)[8]) const {
+        if (data == nullptr) return;
         float r[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) r[i] = mx::clamped_relu2_f32(v[i], clamp_scale);
@@ -203,7 +208,8 @@ struct EpilogueTraits<LinearEpilogue::ClampedRelu2> {
     using Output = OutClampedRelu2;
     static constexpr bool kPair = false;
     static Output make(const LinearEpilogueParams& p, std::int32_t n) {
-        return {static_cast<__nv_bfloat16*>(p.out), n, p.clamp_scale};
+        return {static_cast<__nv_bfloat16*>(p.out), n, p.clamp_scale, p.out_mx_codes,
+                p.out_mx_scales};
     }
 };
 

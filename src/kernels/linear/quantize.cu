@@ -120,6 +120,7 @@ __device__ __forceinline__ float row_scale_e4m3(const __nv_bfloat16* row_ptr, st
 }
 
 // 1 CTA (256 threads = 8 warps) per row: computes exact per-row FP32 global scale + block-16 FP8 E4M3 scales + E2M1 codes.
+template <bool FourOverSix>
 __global__ __launch_bounds__(256) void quantize_auto_nvfp4_kernel(
     const __nv_bfloat16* __restrict__ src, std::int32_t n, std::int32_t k,
     std::uint8_t* __restrict__ codes_out, std::uint8_t* __restrict__ scales_out,
@@ -130,7 +131,9 @@ __global__ __launch_bounds__(256) void quantize_auto_nvfp4_kernel(
 
     const __nv_bfloat16* row_ptr = src + static_cast<std::int64_t>(row) * k;
 
-    const float row_scale = row_scale_e4m3(row_ptr, k, 6.0f);
+    // For 4/6 NVFP4 (alpha up to 1.50 -> mapping block max onto code 4.0 instead of 6.0),
+    // normalize row_scale by 4.0f so bmax * 1.50 / 6.0 / row_scale <= 448.0f never saturates E4M3.
+    const float row_scale = row_scale_e4m3(row_ptr, k, FourOverSix ? 4.0f : 6.0f);
     if (tid == 0) row_scales_out[row] = row_scale;
     const float inv_rscale = 1.0f / row_scale;
 
@@ -156,16 +159,20 @@ __global__ __launch_bounds__(256) void quantize_auto_nvfp4_kernel(
         }
         bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
 
-        // MSE-optimal per-block-16 scale clipping (evaluates 7 shrink factors across the 16-elem block).
-        static constexpr float kAlphas[7] = {1.00f, 0.95f, 0.90f, 0.85f, 0.80f, 0.75f, 0.70f};
+        // MSE-optimal per-block-16 scale search: standard 7-point shrink grid or 11-point 4/6 grid.
+        static constexpr float kAlphasStd[7] = {1.00f, 0.95f, 0.90f, 0.85f, 0.80f, 0.75f, 0.70f};
+        static constexpr float kAlphas46[11] = {1.50f, 1.3333334f, 1.20f, 1.10f, 1.00f, 0.95f,
+                                                0.90f, 0.85f,      0.80f, 0.75f, 0.70f};
         static constexpr float kE2M1Lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        constexpr int kNumAlphas           = FourOverSix ? 11 : 7;
         std::uint8_t best_s8 = 0u;
         float best_eff       = 0.0f;
-        float best_mse       = 1e30f;
+        float best_mse       = INFINITY;
         if (bmax > 0.0f) {
 #pragma unroll
-            for (int ai = 0; ai < 7; ++ai) {
-                const float s_raw     = fminf((bmax * kAlphas[ai] * (1.0f / 6.0f)) * inv_rscale, 448.0f);
+            for (int ai = 0; ai < kNumAlphas; ++ai) {
+                const float alpha     = FourOverSix ? kAlphas46[ai] : kAlphasStd[ai];
+                const float s_raw     = fminf((bmax * alpha * (1.0f / 6.0f)) * inv_rscale, 448.0f);
                 const std::uint8_t s8 = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(s_raw, __NV_SATFINITE, __NV_E4M3));
                 const std::uint32_t f2 = mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(s8));
                 const float s_dec      = __half22float2(*reinterpret_cast<const __half2*>(&f2)).x;
@@ -284,8 +291,10 @@ __global__ __launch_bounds__(256) void quantize_q6_kernel(const __nv_bfloat16* _
 }
 
 // Zero-extra-VRAM split-plane block-32 Q6 (see Q6SplitWeight). 1 CTA per row, 4 threads/block.
-// Stores dominant-sign-aligned codes in [-27, +35] with the block sign flip encoded in bit 7 of
-// the signed E4M3FN block scale. Deadzone bin hi3=0 covers [-3..+3] with midpoint 0.
+// Uses additive separable 64-level encoding [-28, +35] with dominant-sign alignment encoded in
+// bit 7 of the signed E4M3FN block scale (`neg_dom` cancels the -0.5 midpoint bias in coarse hi3):
+//   u = q + 28 in [0..63],  h3 = u >> 3,  l3 = u & 7
+//   coarse(h3) = 8*h3 - 24.5,  res(l3) = l3 - 3.5,  exact = coarse(h3) + res(l3) = q.
 __global__ __launch_bounds__(256) void quantize_q6_split_kernel(
     const __nv_bfloat16* __restrict__ src, Q6SplitWeight dst) {
     const std::int32_t row = static_cast<std::int32_t>(blockIdx.x);
@@ -296,8 +305,8 @@ __global__ __launch_bounds__(256) void quantize_q6_split_kernel(
     const std::int64_t row64     = row;
     const __nv_bfloat16* row_ptr = src + row64 * dst.k;
 
-    // Normalize by max opposite-sign range (27) so req_sc / row_scale <= 448 for every block.
-    const float row_scale = row_scale_e4m3(row_ptr, dst.k, 27.0f);
+    // Normalize by max opposite-sign range (28) so req_sc / row_scale <= 448 for every block.
+    const float row_scale = row_scale_e4m3(row_ptr, dst.k, 28.0f);
     if (tid == 0) const_cast<float*>(dst.row_scales)[row] = row_scale;
 
     const unsigned sub_mask = 0xFu << (tid & 28);
@@ -326,11 +335,12 @@ __global__ __launch_bounds__(256) void quantize_q6_split_kernel(
         const float bmax   = fmaxf(pmax, nmax);
         const bool neg_dom = (nmax > pmax);
 
+        // Zero-block default: u = 28 -> h3 = 3 (0b011), l3 = 4 (0b100) -> code = 0, scale = 0.
         std::uint8_t best_sb  = 0u;
-        std::uint32_t hi_lo2  = 0u;       // hi3 = 0 -> deadzone [-3..+3]
+        std::uint32_t hi_lo2  = 0xFFFFu;
         std::uint32_t hi_b2   = 0u;
-        std::uint32_t lo_lo2  = 0xFFFFu;  // lo3 = 3 (0b011) -> code = -3 + 3 = 0
-        std::uint32_t lo_b2   = 0u;
+        std::uint32_t lo_lo2  = 0u;
+        std::uint32_t lo_b2   = 0xFFu;
 
         if (bmax > 0.0f) {
             float svals[8];
@@ -339,7 +349,7 @@ __global__ __launch_bounds__(256) void quantize_q6_split_kernel(
                 svals[i] = neg_dom ? -vals[i] : vals[i];
             }
             const float opp_max = neg_dom ? pmax : nmax;
-            const float req_sc  = fmaxf(bmax * (1.0f / 35.0f), opp_max * (1.0f / 27.0f));
+            const float req_sc  = fmaxf(bmax * (1.0f / 35.0f), opp_max * (1.0f / 28.0f));
             const int nearest   = static_cast<int>(static_cast<std::uint8_t>(
                 __nv_cvt_float_to_fp8(req_sc, __NV_SATFINITE, __NV_E4M3)));
             float best_err = INFINITY;
@@ -354,22 +364,12 @@ __global__ __launch_bounds__(256) void quantize_q6_split_kernel(
                 std::uint32_t h_lo2_d = 0u, h_b2_d = 0u, l_lo2_d = 0u, l_b2_d = 0u;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const float qf = fmaxf(-27.0f, fminf(35.0f, nearbyintf(svals[i] * inv_scale)));
-                    const float e  = fmaf(-qf, scale, svals[i]);
-                    err            = fmaf(e, e, err);
-                    const int q    = static_cast<int>(qf);
-                    std::uint32_t h3, l3;
-                    if (q >= -3) {
-                        if (q <= 3)       { h3 = 0u; l3 = static_cast<std::uint32_t>(q + 3); }
-                        else if (q <= 11) { h3 = 1u; l3 = static_cast<std::uint32_t>(q - 4); }
-                        else if (q <= 19) { h3 = 2u; l3 = static_cast<std::uint32_t>(q - 12); }
-                        else if (q <= 27) { h3 = 3u; l3 = static_cast<std::uint32_t>(q - 20); }
-                        else              { h3 = 4u; l3 = static_cast<std::uint32_t>(q - 28); }
-                    } else {
-                        if (q >= -11)      { h3 = 5u; l3 = static_cast<std::uint32_t>(q + 11); }
-                        else if (q >= -19) { h3 = 6u; l3 = static_cast<std::uint32_t>(q + 19); }
-                        else               { h3 = 7u; l3 = static_cast<std::uint32_t>(q + 27); }
-                    }
+                    const float qf        = fmaxf(-28.0f, fminf(35.0f, nearbyintf(svals[i] * inv_scale)));
+                    const float e         = fmaf(-qf, scale, svals[i]);
+                    err                   = fmaf(e, e, err);
+                    const std::uint32_t u = static_cast<std::uint32_t>(static_cast<int>(qf) + 28);
+                    const std::uint32_t h3 = u >> 3;
+                    const std::uint32_t l3 = u & 7u;
                     h_lo2_d |= (h3 & 3u) << (i * 2);
                     h_b2_d  |= (h3 >> 2) << i;
                     l_lo2_d |= (l3 & 3u) << (i * 2);
@@ -436,11 +436,17 @@ void quantize_bf16_to_mxfp8_auto(const __nv_bfloat16* src, std::int32_t n, std::
 
 void quantize_bf16_to_nvfp4_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                                  std::uint8_t* codes_out, std::uint8_t* scales_out,
-                                 float* row_scales_out, cudaStream_t stream) {
+                                 float* row_scales_out, cudaStream_t stream,
+                                 bool use_four_over_six) {
     if (n <= 0 || k <= 0) return;
     if ((k & 31) != 0) throw std::invalid_argument("quantize_bf16_to_nvfp4_auto: k % 32 != 0");
-    quantize_auto_nvfp4_kernel<<<static_cast<unsigned int>(n), 256, 0, stream>>>(
-        src, n, k, codes_out, scales_out, row_scales_out);
+    if (use_four_over_six) {
+        quantize_auto_nvfp4_kernel<true><<<static_cast<unsigned int>(n), 256, 0, stream>>>(
+            src, n, k, codes_out, scales_out, row_scales_out);
+    } else {
+        quantize_auto_nvfp4_kernel<false><<<static_cast<unsigned int>(n), 256, 0, stream>>>(
+            src, n, k, codes_out, scales_out, row_scales_out);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

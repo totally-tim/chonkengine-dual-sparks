@@ -776,7 +776,7 @@ __global__ __launch_bounds__(96) void moe_prefill_combine_kernel(
 std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens, std::int32_t tp_size) {
     const std::int32_t inter     = dims::kExpertInter / tp_size;
     const std::size_t pairs      = static_cast<std::size_t>(max_tokens) * kTopK;
-    const std::size_t max_tiles  = pairs / 64 + kE + 1;
+    const std::size_t max_tiles  = pairs / 16 + kE + 1;
     return align256(pairs * sizeof(std::int32_t)) +            // idx
            align256(pairs * sizeof(float)) +                   // wts
            align256(kE * sizeof(std::int32_t)) +               // counts
@@ -797,7 +797,7 @@ MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_toke
                                                std::int32_t tp_size) {
     const std::int32_t inter    = dims::kExpertInter / tp_size;
     const std::size_t pairs     = static_cast<std::size_t>(max_tokens) * kTopK;
-    const std::size_t max_tiles = pairs / 64 + kE + 1;
+    const std::size_t max_tiles = pairs / 16 + kE + 1;
     auto* p                     = static_cast<std::uint8_t*>(base);
     MoePrefillWorkspace ws;
     auto take = [&](std::size_t bytes) -> void* {
@@ -827,13 +827,20 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
                  const MoePrefillWorkspace& ws, cudaStream_t stream) {
     if (T <= 0) return;
     const std::int32_t num_pairs = T * kTopK;
-    const bool use_tm16          = (T <= 24);
+    // Match TileM to mean tokens/expert (10*T/512):
+    //   T <= 512   (mean <= 10): TM=16, TN=64,  1x4 warps -> eliminates 67% empty padding!
+    //   513..1024  (mean 10..20): TM=32, TN=128, 2x4 warps -> register-direct MXFP8 epilogue, 19 KiB SMEM!
+    //   T > 1024   (mean > 20):  TM=64, TN=128, 4x2 warps -> maximum weight reuse.
+    const int tile_m = (T <= 512) ? 16 : ((T <= 1024) ? 32 : 64);
 
     moe_route(router_logits, router_biases, T, ws.idx, ws.wts, stream);
     CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, kE * sizeof(std::int32_t), stream));
     moe_count_kernel<<<div_up(num_pairs, 256), 256, 0, stream>>>(ws.idx, num_pairs, ws.counts);
-    if (use_tm16) {
+    if (tile_m == 16) {
         moe_scan_tiles_kernel<16><<<1, kE, 0, stream>>>(ws.counts, ws.offsets, ws.cursors, ws.tiles,
+                                                        ws.tiles_n);
+    } else if (tile_m == 32) {
+        moe_scan_tiles_kernel<32><<<1, kE, 0, stream>>>(ws.counts, ws.offsets, ws.cursors, ws.tiles,
                                                         ws.tiles_n);
     } else {
         moe_scan_tiles_kernel<64><<<1, kE, 0, stream>>>(ws.counts, ws.offsets, ws.cursors, ws.tiles,
@@ -844,9 +851,12 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
 
     quantize_activations_mxfp8(h_lat, T, kLatent, ws.x_q, ws.x_s, stream);
 
-    if (use_tm16) {
+    if (tile_m == 16) {
         const std::int32_t max_tiles = std::min(num_pairs, num_pairs / 16 + kE);
         launch_moe_w4a8_tiled<16, 64, 1, 4>(max_tiles, experts, ws, stream);
+    } else if (tile_m == 32) {
+        const std::int32_t max_tiles = std::min(num_pairs, num_pairs / 32 + kE);
+        launch_moe_w4a8_tiled<32, 128, 2, 4>(max_tiles, experts, ws, stream);
     } else {
         const std::int32_t max_tiles = std::min(num_pairs, num_pairs / 64 + kE);
         launch_moe_w4a8_tiled<64, 128, 4, 2>(max_tiles, experts, ws, stream);
