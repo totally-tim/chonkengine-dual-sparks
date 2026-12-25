@@ -38,8 +38,10 @@ inline constexpr std::size_t kScorePosBytes = 8;  // sizeof(DsaScorePos) == size
 // Thresholds for streaming K loads, TP=2 even/odd page sharding, and 48-SM parallel radix.
 inline constexpr int kStreamingKeysThreshold = 65536;
 inline constexpr int kTpShardMinKeys = 16384;
+inline constexpr int kHeadPackedMmaMinKeys = 4096;
 inline constexpr int kParallelRadixMaxShards = 48;
-inline constexpr int kParallelRadixCompactCap = 4096;
+inline constexpr int kParallelRadixCompactCap = 16384;
+inline constexpr int kParallelRadixCompactCapMax = 32768;
 inline constexpr int kParallelRadixMinKeysPerShard = 1024;
 
 CHONKENGINE_DSA_PLAN_HD constexpr std::size_t dsa_plan_align256(std::size_t v) noexcept {
@@ -86,18 +88,18 @@ constexpr int dsa_score_capacity(int total, int stride, std::size_t workspace_by
 // Total workspace bytes required for one K-slab Q-chunk of `q_chunk` rows:
 //   scores [q_chunk][kSlabKeys] FP32
 //   + running_pairs [q_chunk][kIndexerTopK] DsaScorePos (8 B)
-//   + running_thresh [q_chunk] uint32_t
+//   + slab_row_state [q_chunk] 16 B ({thresh_u32, count, cutoff_max_pos, pad})
 constexpr std::size_t dsa_k_slab_workspace_bytes(int q_chunk) noexcept {
     if (q_chunk <= 0) return 0;
     const std::size_t q = static_cast<std::size_t>(q_chunk);
     return dsa_plan_align256(q * static_cast<std::size_t>(kSlabKeys) * sizeof(float)) +
            dsa_plan_align256(q * static_cast<std::size_t>(dims::kIndexerTopK) * kScorePosBytes) +
-           dsa_plan_align256(q * sizeof(std::uint32_t));
+           dsa_plan_align256(q * 16u);
 }
 
 // Choose Q-chunk size (up to kSlabMaxQChunk = 256) for outer K-slab tiling so that:
 //   1. The live score slab [q][16384] stays within dsa_live_score_bytes (<= 16 MiB on GB10),
-//   2. Scores + running top-2048 + thresholds fit inside physical `workspace_bytes`,
+//   2. Scores + running top-2048 + row state fit inside physical `workspace_bytes`,
 //   3. Intermediate chunks align to kMmaQueryTile (64) for 100% M-warp utilization.
 constexpr int dsa_k_slab_q_chunk(int total, std::size_t workspace_bytes) noexcept {
     if (total <= 0) return 0;
@@ -109,7 +111,7 @@ constexpr int dsa_k_slab_q_chunk(int total, std::size_t workspace_bytes) noexcep
 
     constexpr std::size_t kPerRowApprox =
         static_cast<std::size_t>(kSlabKeys) * sizeof(float) +
-        static_cast<std::size_t>(dims::kIndexerTopK) * kScorePosBytes + sizeof(std::uint32_t);
+        static_cast<std::size_t>(dims::kIndexerTopK) * kScorePosBytes + 16u;
     const int ws_fit = static_cast<int>(workspace_bytes / kPerRowApprox);
     if (q > ws_fit) q = ws_fit;
     while (q > 0 && dsa_k_slab_workspace_bytes(q) > workspace_bytes) --q;
@@ -126,25 +128,29 @@ constexpr int dsa_k_slab_q_chunk(int total, std::size_t workspace_bytes) noexcep
 // Exact scratch bytes beyond the score buffer for S-shard 48-SM parallel radix top-K.
 // Layout after align256(chunk * stride * sizeof(float)):
 //   - high_partials: chunk * S * 4096 * sizeof(int32_t) (reused for 1024-bin mid_partials on overflow)
-//   - compact:       chunk * 4096 * sizeof(uint32_t)    ((shard << 20) | suffix)
+//   - eq_cand:       chunk * compact_cap * sizeof(DsaScorePos) (8 B/pair for 1-read collect+emit!)
 //   - row_state:     chunk * 32 B
 //   - shard_meta:    chunk * S * 24 B (6 x int32_t)
-constexpr std::size_t dsa_parallel_radix_scratch_bytes(int chunk, int shards) noexcept {
+constexpr std::size_t dsa_parallel_radix_scratch_bytes(
+    int chunk, int shards, int compact_cap = kParallelRadixCompactCap) noexcept {
     if (chunk <= 0 || shards <= 1) return 0;
     const std::size_t c = static_cast<std::size_t>(chunk);
     const std::size_t s = static_cast<std::size_t>(shards);
     return dsa_plan_align256(c * s * static_cast<std::size_t>(kRadixHighBins) * sizeof(std::int32_t)) +
-           dsa_plan_align256(c * static_cast<std::size_t>(kParallelRadixCompactCap) * sizeof(std::uint32_t)) +
+           dsa_plan_align256(c * static_cast<std::size_t>(compact_cap) * kScorePosBytes) +
            dsa_plan_align256(c * 32u) +
            dsa_plan_align256(c * s * 6u * sizeof(std::int32_t));
 }
 
-// Choose shard count S = max(1, 48 / chunk) when workspace fits scratch past the score rows.
+// Choose shard count S to saturate 48 SMs across ceil(chunk / 4) head-packed MMA query tiles
+// (so even M = 16 -> S = 12 and M = 32 -> S = 6 launch 48 CTAs without collapsing to S = 1!).
 constexpr int dsa_parallel_radix_shards(int chunk, int stride,
                                         std::size_t workspace_bytes) noexcept {
-    if (chunk <= 0 || chunk >= kParallelRadixMaxShards) return 1;
+    if (chunk <= 0 || chunk > 32) return 1;
     if (stride < 2 * kParallelRadixMinKeysPerShard) return 1;
-    int shards = kParallelRadixMaxShards / chunk;
+    const int m_tiles     = (chunk + 3) / 4;
+    int shards            = kParallelRadixMaxShards / m_tiles;
+    if (shards > kParallelRadixMaxShards) shards = kParallelRadixMaxShards;
     const int max_by_keys = stride / kParallelRadixMinKeysPerShard;
     if (shards > max_by_keys) shards = max_by_keys;
     if (shards <= 1) return 1;
