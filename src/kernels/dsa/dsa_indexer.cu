@@ -31,8 +31,6 @@ constexpr int kIdxH     = dims::kIndexerHeads;    // 4
 constexpr int kIdxD     = dims::kIndexerHeadDim;  // 128
 constexpr int kTopK     = dims::kIndexerTopK;     // 2048
 constexpr int kKwLd     = dims::kIndexerKwRows;   // 132 (k[128] | w[4])
-constexpr float kAmaxFloor    = 1e-10f;
-constexpr float kWeightsScale = 0.04419417382415922f;  // 1 / sqrt(128 * 4) = 1 / (16 * sqrt(2))
 
 constexpr std::size_t align256(std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255u}; }
 

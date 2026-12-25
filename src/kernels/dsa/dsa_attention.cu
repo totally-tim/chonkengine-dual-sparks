@@ -311,7 +311,7 @@ __device__ __forceinline__ int score_key(int lane, int i) {
 
 template <bool Fp8>
 struct Softmax {
-    float maximum = -CUDART_INF_F;
+    float maximum = -INFINITY;
     float sum     = 0.0f;
 
     // Four consecutive lanes cover a head. The four keys per lane are
