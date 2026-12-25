@@ -25,6 +25,8 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace chonkengine::kernels {
 
@@ -2064,6 +2066,21 @@ __device__ __forceinline__ void q6_screen_hist_find_bin(
     __syncthreads();
 }
 
+template <class T, class = void>
+struct HeadTilesHasExactRowMask : std::false_type {};
+template <class T>
+struct HeadTilesHasExactRowMask<T, std::void_t<decltype(std::declval<const T&>().exact_row_mask)>>
+    : std::true_type {};
+
+template <class T>
+__device__ __forceinline__ std::uint32_t read_head_tiles_exact_row_mask(const T* tiles_coh) {
+    if constexpr (HeadTilesHasExactRowMask<T>::value) {
+        return static_cast<std::uint32_t>(tiles_coh->exact_row_mask);
+    } else {
+        return 0u;
+    }
+}
+
 // Compute CTA-uniform (screen_mask, exact_mask) for `live_tokens` in [1..32] and initialize
 // meta + hist1/hist2 inside Stage 1 so PDL overlap with final_norm remains unbroken.
 template <int kThreads, bool HasTiles>
@@ -2085,6 +2102,7 @@ __device__ __forceinline__ void q6_screen_resolve_masks(
             if (tiles_coh->force_exact != 0) {
                 exact_mask = all_mask;
             }
+            exact_mask |= (read_head_tiles_exact_row_mask(tiles_coh) & all_mask);
             const int num_tiles = div_up(n, HeadTiles::kRows);
             const int num_words = min(HeadTiles::kWords, div_up(num_tiles, 32));
             bool my_all         = true;

@@ -161,6 +161,7 @@ struct WeightSwitches {
     std::int32_t trunk_lowbit_max_t;  // CHONKENGINE_TRUNK_LOWBIT_MAX_T, 1..32, widest step reading them
     std::int32_t nvfp4_46;          // CHONKENGINE_NVFP4_46, 1 = 4/6 NVFP4 block scale search
     std::uint32_t gdp_qkv_nvfp4_mask;  // CHONKENGINE_GDP_QKV_LAYERS, bitmask of GDP layers [0..31] in NVFP4
+    std::uint32_t reserved_pad;     // explicit zero padding for deterministic TCP/RDMA control exchange
     std::uint64_t mtp_id_map_hash;  // FNV-1a hash of CHONKENGINE_MTP_ID_MAP (0 = contiguous)
 
     static WeightSwitches from_env();

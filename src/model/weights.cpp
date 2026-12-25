@@ -877,6 +877,7 @@ WeightSwitches WeightSwitches::from_env() {
             .trunk_lowbit_max_t = max_t,
             .nvfp4_46           = static_cast<std::int32_t>(value("CHONKENGINE_NVFP4_46", 0) != 0),
             .gdp_qkv_nvfp4_mask = parse_gdp_layer_mask(std::getenv("CHONKENGINE_GDP_QKV_LAYERS")),
+            .reserved_pad       = 0u,
             .mtp_id_map_hash    = id_map_hash};
 }
 
@@ -1009,7 +1010,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     auto layout = [&](Bump& bd, Bump& be) {
         const auto trunk = [&](std::int32_t n, std::int32_t k, bool mxfp8, WeightFormat f,
                                bool split_q6 = false) {
-            return bd.alloc_dense(n, k, mxfp8, f, sw.trunk_lowbit_max_t, split_q6);
+            // NVFP4 uses the SIMT lowbit GEMV (no T=9..32 MMA kernel), so cap it at
+            // kDraftLowbitMaxT (8) while allowing Q6/Q6Split to use the full T<=32 MMA path.
+            const std::int32_t max_t =
+                (f == WeightFormat::Nvfp4) ? std::min(sw.trunk_lowbit_max_t, kDraftLowbitMaxT)
+                                           : sw.trunk_lowbit_max_t;
+            return bd.alloc_dense(n, k, mxfp8, f, max_t, split_q6);
         };
 
         // ---- Phase 1: Contiguous hot small weights for persisting L2 pinning (~17.7 MiB @ TP=2) ----

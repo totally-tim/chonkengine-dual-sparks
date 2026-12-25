@@ -2225,10 +2225,12 @@ void moe_route(const float* router_logits, const float* router_biases, std::int3
 void moe_group_decode(const std::int32_t* idx, std::int32_t M, const MoeDecodeWorkspace& ws,
                       cudaStream_t stream, const __nv_bfloat16* h_lat) {
     if (M <= 1) return;
+    const std::int32_t d_thresh   = moe_w2_dense_cnt_thresh();
+    const std::int32_t eff_thresh = (d_thresh <= M) ? d_thresh : (M * kTopK + 1);
     CUDA_CHECK(pdl_launch(moe_group_decode_kernel, dim3(1), dim3(256), 0, stream, idx, M,
-                          moe_w2_dense_cnt_thresh(), h_lat, ws.unique_e, ws.group_off,
-                          ws.group_cnt, ws.group_pairs, ws.num_unique, ws.h_lat_fp16,
-                          ws.h_lat_scale, ws.sparse_u, ws.dense_u, ws.num_sparse, ws.num_dense));
+                          eff_thresh, h_lat, ws.unique_e, ws.group_off, ws.group_cnt,
+                          ws.group_pairs, ws.num_unique, ws.h_lat_fp16, ws.h_lat_scale,
+                          ws.sparse_u, ws.dense_u, ws.num_sparse, ws.num_dense));
 }
 
 void moe_up_decode(const __nv_bfloat16* h_lat, std::int32_t M, const std::int32_t* idx,
