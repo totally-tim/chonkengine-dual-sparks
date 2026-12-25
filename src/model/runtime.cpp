@@ -105,12 +105,14 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
     if (comm_) {
         struct OverlayFlags {
             std::uint64_t overlay_digest;
+            std::int32_t prefill_chunk;
             std::uint8_t has_overlay;
             std::uint8_t has_eagle3;
-            std::uint8_t pad[6];
+            std::uint8_t pad[2];
         };
         const OverlayFlags local{
             sf.overlay_digest(),
+            options_.prefill_chunk,
             sf.has_overlay() ? std::uint8_t{1} : std::uint8_t{0},
             weights_.has_eagle3_fusion() ? std::uint8_t{1} : std::uint8_t{0},
             {},
@@ -131,6 +133,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
                 std::to_string(peer.has_eagle3) + ", digest=" +
                 std::to_string(peer.overlay_digest) +
                 "); ensure both ranks load the identical --mtp-overlay file");
+        }
+        if (peer.prefill_chunk != local.prefill_chunk) {
+            throw std::runtime_error(
+                "Effective prefill chunk differs between TP ranks (rank " +
+                std::to_string(options_.tp_rank) + ": " + std::to_string(local.prefill_chunk) +
+                ", peer: " + std::to_string(peer.prefill_chunk) +
+                "); ensure --prefill-chunk and CHONKENGINE_COLD_PREFILL_CHUNK match on both ranks");
         }
     }
 

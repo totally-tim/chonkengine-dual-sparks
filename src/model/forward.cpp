@@ -71,8 +71,9 @@ constexpr std::int32_t dsa_exchange_small_slot(std::int32_t cache_idx) noexcept 
 }  // namespace
 
 // Choose dedicated non-conflicting RDMA slot for AllReduce.
-// Small slots 0..127 hold up to 1 MiB. Large slots 128..129 hold up to 16 MiB and strictly
-// alternate on EVERY large collective so consecutive large ops never reuse a live slot!
+// Small slots 0..127 hold up to kSmallSlotBytes (1 MiB). Large slots 128..129 hold up to
+// kLargeSlotBytes (32 MiB) and strictly alternate on EVERY large collective so consecutive large
+// ops never reuse a live slot. Slot 130 (16 MiB) is reserved for TP=2 prefill indexer sharding.
 std::uint32_t Forward::pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept {
     return pick_exchange_slot(slot_id, elems * sizeof(__nv_bfloat16));
 }

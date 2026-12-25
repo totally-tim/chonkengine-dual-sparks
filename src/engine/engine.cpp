@@ -511,9 +511,15 @@ public:
         int32_t cold_prefill_chunk = static_cast<int32_t>(options_.prefill_chunk);
         if (const char* cold_env = std::getenv("CHONKENGINE_COLD_PREFILL_CHUNK");
             cold_env != nullptr && *cold_env != '\0') {
-            const int cold_val = std::atoi(cold_env);
+            char* endp         = nullptr;
+            const long cold_l  = std::strtol(cold_env, &endp, 10);
+            if (endp == cold_env || *endp != '\0' || cold_l <= 0 || (cold_l % 8) != 0) {
+                throw std::invalid_argument(
+                    "CHONKENGINE_COLD_PREFILL_CHUNK must be a positive multiple of 8");
+            }
+            const int32_t cold_val = static_cast<int32_t>(std::min<long>(cold_l, 4096));
             if (cold_val > cold_prefill_chunk) {
-                cold_prefill_chunk = std::min(cold_val, 4096);
+                cold_prefill_chunk = cold_val;
             }
         }
 

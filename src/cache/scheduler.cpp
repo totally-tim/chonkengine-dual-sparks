@@ -724,13 +724,23 @@ void Scheduler::admit_waiting() {
             break;
         }
 
-        // Order waiting indices by priority (Interactive < Normal < Batch), keeping preempted
-        // resumes ahead of fresh requests within the same priority and preserving FIFO order.
+        // Order waiting indices: starvation-promoted requests (hol_skip_count >= kMaxWaitingHolSkips)
+        // come first in strict FIFO arrival order; remaining requests order by priority
+        // (Interactive < Normal < Batch), keeping preempted resumes ahead of fresh requests within
+        // the same priority and preserving FIFO order.
         std::vector<std::size_t> order(waiting_.size());
         for (std::size_t i = 0; i < waiting_.size(); ++i) order[i] = i;
         std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            const auto& pa = waiting_[a];
-            const auto& pb = waiting_[b];
+            const auto& pa        = waiting_[a];
+            const auto& pb        = waiting_[b];
+            const bool a_promoted = pa.hol_skip_count >= kMaxWaitingHolSkips;
+            const bool b_promoted = pb.hol_skip_count >= kMaxWaitingHolSkips;
+            if (a_promoted != b_promoted) {
+                return a_promoted;
+            }
+            if (a_promoted) {
+                return false;  // both promoted: preserve strict FIFO order in waiting_
+            }
             if (pa.priority != pb.priority) {
                 return static_cast<std::uint8_t>(pa.priority) <
                        static_cast<std::uint8_t>(pb.priority);
@@ -782,7 +792,9 @@ void Scheduler::admit_waiting() {
                     : static_cast<std::size_t>(config_.reserve_pages_per_running);
             const std::size_t required_free = first_chunk_pages + headroom;
 
-            if (kv_alloc_.free_pages() < required_free) {
+            // Only the queue head (pos == 0) triggers prefix-cache eviction; bypass candidates
+            // admit only if enough pages are already free so failed probes never thrash cache.
+            if (pos == 0 && kv_alloc_.free_pages() < required_free) {
                 radix_.evict_kv_pages(required_free);
             }
             if (kv_alloc_.free_pages() < required_free) {
@@ -809,8 +821,10 @@ void Scheduler::admit_waiting() {
                 break;
             }
 
-            if (pos > 0) {
-                ++waiting_[head_idx].hol_skip_count;
+            // Credit a skip to every older waiting request bypassed by priority sort or KV bypass
+            // so lower-priority large requests age out of starvation in bounded steps.
+            for (std::size_t j = 0; j < idx; ++j) {
+                ++waiting_[j].hol_skip_count;
             }
 
             // Record prefix cache metrics once per original request admission (not double-counted

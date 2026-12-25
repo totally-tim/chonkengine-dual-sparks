@@ -3832,6 +3832,78 @@ void test_16_non_clamping_decode_and_priority_lanes() {
         require(kv_hol.used_pages() == 0 && gdn_hol.used_slots() == 0, "16B hol zero leaks");
     }
 
+    // 16B-starvation: continuous Interactive arrivals cannot starve an older waiting Batch request
+    // beyond kMaxWaitingHolSkips admissions, and failed bypass probes do not evict cached leaves.
+    {
+        KvBlockAllocator kv_st(256);
+        ActiveSlotPool act_st(1);
+        GdnCheckpointPool gdn_st(32);
+        DFlashTipCache tip_st(8);
+        RadixTree tree_st(kv_st, gdn_st, &tip_st, 64);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 1;
+        cfg.prefill_chunk_size = 512;
+        cfg.short_prefill_threshold = 256;
+        Scheduler sched_st(cfg, kv_st, act_st, gdn_st, tip_st, tree_st);
+
+        // Occupy the single running slot with a short request.
+        RequestSpec holder;
+        holder.prompt_tokens = make_tokens(16450, 32);
+        holder.max_new_tokens = 1;
+        holder.priority = RequestPriority::Interactive;
+        const std::uint64_t h_id = sched_st.submit_request(std::move(holder));
+        StepPlan p0 = sched_st.next_step();
+        require(p0.kind == StepPlan::Kind::PrefillChunk && p0.prefill.request_id == h_id,
+                "16B-starv holder admitted");
+
+        // Enqueue one Batch request while the slot is busy, then feed Interactive requests on every
+        // completion. The Batch request must be promoted and admitted after at most
+        // kMaxWaitingHolSkips (8) Interactive admissions.
+        RequestSpec batch;
+        batch.prompt_tokens = make_tokens(16451, 128);
+        batch.max_new_tokens = 1;
+        batch.priority = RequestPriority::Batch;
+        const std::uint64_t batch_id = sched_st.submit_request(std::move(batch));
+
+        sched_st.finish_prefill_chunk({h_id, dims::kEosToken});
+        (void)sched_st.take_completed();
+
+        bool batch_admitted = false;
+        int interactive_admitted = 0;
+        for (int round = 0; round < 12; ++round) {
+            RequestSpec inter;
+            inter.prompt_tokens = make_tokens(16500 + round, 32);
+            inter.max_new_tokens = 1;
+            inter.priority = RequestPriority::Interactive;
+            (void)sched_st.submit_request(std::move(inter));
+
+            StepPlan p = sched_st.next_step();
+            require(p.kind == StepPlan::Kind::PrefillChunk, "16B-starv prefill step");
+            const std::uint64_t rid = p.prefill.request_id;
+            sched_st.finish_prefill_chunk({rid, dims::kEosToken});
+            (void)sched_st.take_completed();
+            if (rid == batch_id) {
+                batch_admitted = true;
+                break;
+            }
+            ++interactive_admitted;
+        }
+        require(batch_admitted, "16B-starv Batch request must not starve under Interactive stream");
+        require(interactive_admitted <= 8,
+                "16B-starv Batch request admitted within kMaxWaitingHolSkips (8) skips");
+        // Drain remaining Interactive requests.
+        while (true) {
+            StepPlan p = sched_st.next_step();
+            if (p.kind == StepPlan::Kind::Idle) break;
+            sched_st.finish_prefill_chunk({p.prefill.request_id, dims::kEosToken});
+            (void)sched_st.take_completed();
+        }
+        sched_st.validate_invariants();
+        tree_st.evict_all_unlocked();
+        require(kv_st.used_pages() == 0 && gdn_st.used_slots() == 0, "16B-starv zero leaks");
+    }
+
     // 16C: Interactive decoder + Batch prefiller forces tighter mixed chunk (<= 256) & max DPR=6.
     {
         KvBlockAllocator kv(1024);
