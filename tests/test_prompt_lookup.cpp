@@ -2,6 +2,7 @@
 // 200K long-context <50us latency, rename recovery) and constrained_round seeded invariants.
 #include "engine/constrained_round.h"
 #include "engine/spec_policy.h"
+#include "kernels/common/spec_tree.h"
 #include "text/prompt_lookup.h"
 #include "text/suffix_automaton.h"
 
@@ -628,6 +629,48 @@ void test_sam_200k_build_query_speed_and_memory() {
     }
 }
 
+void test_hybrid_sam_mtp_tree_grafting() {
+    using namespace chonkengine::kernels;
+
+    // Medium-confidence SAM match (match_len = 4, below binary override floor = 6/8) grafts
+    // cleanly onto a neural MTP linear chain or Tree-4(2+1) with zero downside if SAM misses!
+    PromptLookup pl;
+    const auto ctx = make_repeat_context(20, 40, /*match_len=*/4, /*base_tok=*/7000);
+    std::array<TokenId, 4> sam_prop{};
+    const auto found = pl.propose(ctx, sam_prop);
+    CHECK(found == 4);
+    CHECK(pl.proposal_match_length() == 4);
+    CHECK(sam_prop[0] == 7004 && sam_prop[1] == 7005);
+
+    // 1. Disjoint SAM vs MTP at max_nodes = 4 (T <= 4 screened head) -> [root, a1, s0->s1]!
+    const std::int32_t mtp_drafts[3] = {90001, 90002, 90003};
+    SpecTreeDesc tree = spec_tree_make_linear(ctx.back(), mtp_drafts, 3, /*point_mass=*/false);
+    spec_tree_graft_lookup(tree, sam_prop.data(), 2, /*max_nodes=*/4,
+                           /*protect_primary_child0=*/true);
+    CHECK(tree.num_nodes == 4);
+    CHECK(tree.num_children[0] == 2);
+    CHECK(tree.tokens[tree.children[0][0]] == 90001);
+    CHECK(tree.child_is_point_mass[0][0] == 0);
+    CHECK(tree.tokens[tree.children[0][1]] == 7004);
+    CHECK(tree.child_is_point_mass[0][1] == 1);
+    const int s0_node = tree.children[0][1];
+    CHECK(tree.num_children[s0_node] == 1);
+    CHECK(tree.tokens[tree.children[s0_node][0]] == 7005);
+    CHECK(tree.child_is_point_mass[s0_node][0] == 1);
+    CHECK(spec_tree_finalize(tree) <= kSpecTreeMaxCheckpoints);
+
+    // 2. Disjoint SAM vs MTP at max_nodes = 7 (Wave D1 T <= 8 screened head) -> keeps full
+    //    depth-3 MTP spine [a1->a2->a3] AND full depth-3 SAM chain [s0->s1->s2]!
+    SpecTreeDesc wide = spec_tree_make_linear(ctx.back(), mtp_drafts, 3, /*point_mass=*/false);
+    spec_tree_graft_lookup(wide, sam_prop.data(), 3, /*max_nodes=*/7, true);
+    CHECK(wide.num_nodes == 7);
+    CHECK(wide.max_depth == 3);
+    CHECK(wide.linear_depth == 3);
+    CHECK(wide.num_children[0] == 2);
+    CHECK(wide.dist_slot[0] == 0 && wide.dist_slot[1] == 1 && wide.dist_slot[2] == 2);
+    CHECK(spec_tree_finalize(wide) <= kSpecTreeMaxCheckpoints);
+}
+
 }  // namespace
 
 int main() {
@@ -638,6 +681,7 @@ int main() {
     test_seeded_constrained_spec_invariants();
     test_sam_oracle_exactness_and_most_recent_endpos();
     test_sam_200k_build_query_speed_and_memory();
-    std::puts("[PASS] Online SAM + PromptLookup (deadlock-free EV, arbitrary longest-match, 200K <50ms build & <5us/step) + constrained_round invariants");
+    test_hybrid_sam_mtp_tree_grafting();
+    std::puts("[PASS] Online SAM + PromptLookup (deadlock-free EV, arbitrary longest-match, 200K <50ms build & <5us/step, hybrid SAM+MTP tree grafting) + constrained_round invariants");
     return 0;
 }
