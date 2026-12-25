@@ -1963,8 +1963,9 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_collect_kernel(
     }
     __syncthreads();
 
-    std::int32_t* out =
-        high_partials + (static_cast<std::int64_t>(row) * S + shard) * kFineBins;
+    std::int32_t* out = high_partials +
+                        static_cast<std::int64_t>(row) * S * kRadixHighBins +
+                        static_cast<std::int64_t>(shard) * kFineBins;
 #pragma unroll
     for (int b = tid; b < kFineBins; b += kRadixThreads) out[b] = s_mid[radix_slot(b)];
 }
@@ -2142,7 +2143,7 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_radix_par_finish_kernel(
         }
     } else {
         const std::int32_t* row_mp =
-            pdl_coherent(high_partials) + static_cast<std::int64_t>(row) * S * kFineBins;
+            pdl_coherent(high_partials) + static_cast<std::int64_t>(row) * S * kRadixHighBins;
         for (int b = tid; b < kFineBins; b += kRadixThreads) {
             int sum = 0;
             for (int sh = 0; sh < S; ++sh) {
@@ -2811,7 +2812,7 @@ __global__ __launch_bounds__(256) void dsa_indexer_reuse_update_kernel(
             block_tables ? (pdl_coherent(block_tables) +
                             static_cast<std::int64_t>(seq_id) * max_pages_per_seq)
                          : nullptr;
-        const int q_row = min(t, max(0, q_rows - 1));
+        const int q_row = min(seq_id, max(0, q_rows - 1));
         reuse_score_cached_2048(sel, pos, pdl_coherent(q_fp8), pdl_coherent(w_eff), q_row, cache,
                                 bt, s_q, s_w, s_scores, tid);
         // Protect local-window entries from eviction.
@@ -2940,6 +2941,7 @@ __global__ __launch_bounds__(256) void dsa_indexer_reuse_update_tree_kernel(
     __syncthreads();
 
     const unsigned present = s_present;
+    if (n_req == 0 || present == ((1u << n_req) - 1u)) return;
     if (q_fp8 != nullptr && w_eff != nullptr && cache.k_fp8 != nullptr && cache.k_scale != nullptr) {
         __shared__ float s_q[kIdxH][kIdxD];
         __shared__ float s_w[kIdxH];

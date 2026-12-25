@@ -3364,6 +3364,75 @@ void test_indexer_headpacked_mma_and_argmin_reuse(cudaStream_t stream) {
                 CHECK(got[i] == i - 5, "Plateau overflow lowest-pos tie-break mismatch!");
             }
         }
+
+        // Case D: Mixed compact + overflow batch (chunk = 5: rows 0..3 compact, row 4 plateau
+        // overflow with min_suffix != max_suffix) -> verifies per-row high_partials isolation!
+        {
+            constexpr int T_mix = 5;
+            const std::uint8_t pos_one =
+                static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(1.0f, __NV_SATFINITE, __NV_E4M3));
+            const std::uint8_t pos_two =
+                static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(2.0f, __NV_SATFINITE, __NV_E4M3));
+            std::uniform_real_distribution<float> scale_dist(1.0f, 1.06f);
+            for (int i = 0; i < N; ++i) {
+                h_ks[i] = scale_dist(rng);
+                h_kfp8[static_cast<std::size_t>(i) * idx_d + 0] = pos_one;
+                for (int d = 1; d < idx_d; ++d) {
+                    h_kfp8[static_cast<std::size_t>(i) * idx_d + d] = static_cast<std::uint8_t>(
+                        __nv_cvt_float_to_fp8(dist(rng), __NV_SATFINITE, __NV_E4M3));
+                }
+            }
+            std::vector<std::int32_t> winners = {5000, 12345, 25000, 39999, 40500};
+            for (int wp : winners) h_kfp8[static_cast<std::size_t>(wp) * idx_d + 0] = pos_two;
+
+            // Rows 0..3: random queries across all 128 dims (compact, pop_hi << 16384).
+            for (int r = 0; r < 4; ++r) {
+                for (int i = 0; i < idx_h * idx_d; ++i) {
+                    h_qfp8[static_cast<std::size_t>(r) * idx_h * idx_d + i] =
+                        static_cast<std::uint8_t>(
+                            __nv_cvt_float_to_fp8(dist(rng), __NV_SATFINITE, __NV_E4M3));
+                }
+                for (int h = 0; h < idx_h; ++h) {
+                    h_weff[r * idx_h + h] = 0.25f + std::fabs(dist(rng));
+                }
+            }
+            // Row 4: active only on d=0 -> 40,955 keys fall in [1.0, 1.06] (single 12-bit bin,
+            // pop_hi = 40955 > compact_cap, min_suffix != max_suffix -> mid_partials overflow!).
+            std::fill(h_qfp8.begin() + static_cast<std::size_t>(4) * idx_h * idx_d,
+                      h_qfp8.begin() + static_cast<std::size_t>(5) * idx_h * idx_d,
+                      static_cast<std::uint8_t>(0));
+            for (int h = 0; h < idx_h; ++h) {
+                h_qfp8[(static_cast<std::size_t>(4) * idx_h + h) * idx_d + 0] = pos_one;
+                h_weff[4 * idx_h + h] = 1.0f / static_cast<float>(idx_h);
+            }
+
+            CUDA_CHECK(cudaMemcpy(idx_cache.k_fp8, h_kfp8.data(), h_kfp8.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(idx_cache.k_scale, h_ks.data(), h_ks.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_qfp8.p, h_qfp8.data(), T_mix * idx_h * idx_d, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_weff.p, h_weff.data(), T_mix * idx_h * 4, cudaMemcpyHostToDevice));
+
+            std::vector<std::int32_t> h_pos(T_mix, N - 1);
+            DeviceBuffer d_pos(T_mix * 4);
+            CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+
+            dsa_indexer_score_topk(static_cast<const std::uint8_t*>(d_qfp8.p),
+                                   static_cast<const float*>(d_weff.p), idx_cache,
+                                   static_cast<const std::int32_t*>(d_pos.p), T_mix, N, d_ws.p,
+                                   d_ws.bytes, static_cast<std::int32_t*>(d_sel.p),
+                                   static_cast<std::int32_t*>(d_cnt.p), stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<std::int32_t> g_sel(T_mix * topk);
+            CUDA_CHECK(cudaMemcpy(g_sel.data(), d_sel.p, g_sel.size() * 4, cudaMemcpyDeviceToHost));
+            for (int r = 0; r < T_mix; ++r) {
+                auto ref = cpu_topk_ref(r, N, nullptr);
+                std::vector<std::int32_t> u_row(g_sel.begin() + r * topk,
+                                                g_sel.begin() + (r + 1) * topk);
+                std::sort(ref.begin(), ref.end());
+                std::sort(u_row.begin(), u_row.end());
+                CHECK(u_row == ref,
+                      "Mixed compact+overflow batch (chunk=5) top-2048 mismatch vs CPU ref!");
+            }
+        }
     }
 
     // 2. Wave D0 exact argmin score eviction in dsa_indexer_reuse_update & reuse_update_tree
@@ -3424,12 +3493,18 @@ void test_indexer_headpacked_mma_and_argmin_reuse(cudaStream_t stream) {
 
         // Also verify dsa_indexer_reuse_update_tree argmin eviction + dead-sibling scrub!
         SpecTreeDesc h_tree{};
-        h_tree.num_nodes   = 4;
-        h_tree.active_slot = 0;
-        h_tree.parent[0]   = -1;
-        h_tree.parent[1]   = 0;
-        h_tree.parent[2]   = 0;
-        h_tree.parent[3]   = 1;
+        spec_tree_init_root(h_tree, 0);
+        h_tree.num_nodes       = 4;
+        h_tree.pos0            = 3000;
+        h_tree.active_slot     = 0;
+        h_tree.parent[1]       = 0;
+        h_tree.parent[2]       = 0;
+        h_tree.parent[3]       = 1;
+        h_tree.num_children[0] = 2;
+        h_tree.children[0][0]  = 1;
+        h_tree.children[0][1]  = 2;
+        h_tree.num_children[1] = 1;
+        h_tree.children[1][0]  = 3;
         spec_tree_finalize(h_tree);
         std::vector<std::int32_t> h_tpos = {3000, 3001, 3002, 3003};
         std::vector<std::int32_t> h_tsel(4 * topk);
@@ -3458,6 +3533,10 @@ void test_indexer_headpacked_mma_and_argmin_reuse(cudaStream_t stream) {
         for (int p : {2997, 2998, 2999, 3000, 3001, 3003}) {
             CHECK(std::find(n3, n3 + topk, p) != n3 + topk,
                   "argmin reuse_update_tree missed required history/ancestor token!");
+        }
+        for (int s : weak_slots) {
+            CHECK(std::find(n3, n3 + topk, s) == n3 + topk,
+                  "argmin reuse_update_tree failed to evict lowest-scoring slot!");
         }
         for (int s = 2044; s < 2048; ++s) {
             CHECK(std::find(n3, n3 + topk, s) != n3 + topk,
@@ -3789,13 +3868,20 @@ void test_gdp_anchor0_inplace_and_fused_prefill(cudaStream_t stream) {
 
         // Also verify tree anchor0_in_place (M=4 tree, commit count=1 & count=3)
         SpecTreeDesc h_tree{};
-        h_tree.num_nodes   = 4;
-        h_tree.active_slot = 0;
-        h_tree.parent[0]   = -1;
-        h_tree.parent[1]   = 0;
-        h_tree.parent[2]   = 0;
-        h_tree.parent[3]   = 1;
+        spec_tree_init_root(h_tree, 0);
+        h_tree.num_nodes       = 4;
+        h_tree.active_slot     = 0;
+        h_tree.parent[1]       = 0;
+        h_tree.parent[2]       = 0;
+        h_tree.parent[3]       = 1;
+        h_tree.num_children[0] = 2;
+        h_tree.children[0][0]  = 1;
+        h_tree.children[0][1]  = 2;
+        h_tree.num_children[1] = 1;
+        h_tree.children[1][0]  = 3;
         spec_tree_finalize(h_tree);
+        CHECK(h_tree.max_depth == 2 && h_tree.dfs_order[0] == 0 && h_tree.dfs_order[3] == 3,
+              "anchor0_in_place test tree DFS order invalid!");
         DeviceBuffer d_tree(sizeof(SpecTreeDesc)), d_cm(sizeof(SpecTreeCommit));
         CUDA_CHECK(cudaMemcpy(d_tree.p, &h_tree, sizeof(SpecTreeDesc), cudaMemcpyHostToDevice));
         for (int commit_cnt : {1, 3}) {

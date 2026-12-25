@@ -1174,7 +1174,7 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
         if (max_k > kIndexerTopK) {
             if (reuse_selected_from_prev) {
                 k::dsa_indexer_reuse_update(pos_last, B, ws.dsa_selected, ws.dsa_counts, s,
-                                            ws.idx_q_fp8, ws.idx_w_eff, &st.indexer, block_tables,
+                                            nullptr, nullptr, nullptr, block_tables,
                                             max_pages_per_seq, 1, B);
             } else {
                 k::dsa_layernorm_3072(ws.norm_a, mw.dsa.idx_q_norm_w.data,
@@ -1213,7 +1213,7 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
         if (max_k > kIndexerTopK) {
             if (reuse_selected_from_prev) {
                 k::dsa_indexer_reuse_update(pos_last, 1, ws.dsa_selected, ws.dsa_counts, s,
-                                            ws.idx_q_fp8, ws.idx_w_eff, &st.indexer, block_table,
+                                            nullptr, nullptr, nullptr, block_table,
                                             0, 1, 1);
             } else {
                 k::dsa_layernorm_3072(x_last, mw.dsa.idx_q_norm_w.data, mw.dsa.idx_q_norm_b.data, 1,
