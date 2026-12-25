@@ -607,6 +607,30 @@ void test_synthetic_tekken_v15_wave_d0() {
         REQUIRE(!rej_filters.back().allows(seq_a.back()));
         REQUIRE(rej_filters.back().allows(fn_b_ids.back()));
 
+        // Named tool_choice sets both require_tool_call (forced header) and allowed_tool_names.
+        // When [TOOL_CALLS] commits in one round and the rest of the header is verified as
+        // speculative drafts in the next, the column after [ARGS] must not re-force the header.
+        {
+            OutputOptions named_opts;
+            named_opts.require_tool_call  = true;
+            named_opts.forced_tool_name   = "fn_b";
+            named_opts.allowed_tool_names = {"fn_b"};
+            auto s_named = frontend.make_output_session(prep, StopPolicy{}, named_opts);
+            std::vector<TokenId> round0{dims::kTokToolCalls};
+            (void)s_named.preview_model(round0, 128, FinishReason::OutputLimit);
+            (void)s_named.commit_preview();
+            std::vector<TokenId> rest(fn_b_ids.begin(), fn_b_ids.end());
+            rest.push_back(dims::kTokArgs);
+            const TokenId brace = frontend.tokenize_text("{}")[0];
+            rest.push_back(brace);
+            const auto named_filters = s_named.verify_filters(rest);
+            REQUIRE(named_filters.size() == rest.size() + 1);
+            const auto& after_args = named_filters[fn_b_ids.size() + 1];
+            REQUIRE(after_args.allows(brace));
+            REQUIRE(!(after_args.ids.size() == 1 && !after_args.exclude &&
+                      after_args.ids.front() == fn_b_ids.front()));
+        }
+
         // Cross-review P2-1: OutputSession::commit_preview() end-to-end streaming vs fallback
         // invariants for truncated tool calls:
         // (1) Single-round truncated tool call: never emits a broken unstarted tool_call_delta,

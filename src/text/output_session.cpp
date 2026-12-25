@@ -549,10 +549,15 @@ std::vector<TokenFilter> OutputSession::verify_filters(std::span<const TokenId> 
                 std::erase_if(headers, [&](const auto& header) { return header.at(pos) != token; });
                 // A header ends with [ARGS], so none is a prefix of another.
                 if (!headers.empty() && headers.front().size() == ++pos) headers.clear();
-            } else if (!auto_headers.empty()) {
+            }
+            // Advance allowed_tools headers in lockstep with preview_model(), which tracks them
+            // independently of required headers. A named tool_choice sets both, and a stale
+            // auto-header position would otherwise re-force the header after it completes.
+            if (!auto_headers.empty()) {
+                const std::size_t ap = auto_pos++;
                 std::erase_if(auto_headers,
-                              [&](const auto& header) { return header.at(auto_pos) != token; });
-                if (!auto_headers.empty() && auto_headers.front().size() == ++auto_pos) {
+                              [&](const auto& header) { return ap >= header.size() || header[ap] != token; });
+                if (!auto_headers.empty() && auto_headers.front().size() == auto_pos) {
                     auto_headers.clear();
                     auto_pos = 0;
                 }
