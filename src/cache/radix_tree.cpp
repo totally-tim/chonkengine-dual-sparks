@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <queue>
 #include <stdexcept>
 #include <string>
 
@@ -725,7 +726,7 @@ void RadixTree::erase_leaf_node(RadixNode* leaf) {
     nodes_.erase(leaf->id);
 }
 
-void RadixTree::remove_leaf_and_cascade(RadixNodeId leaf_id) {
+RadixNodeId RadixTree::remove_leaf_and_cascade(RadixNodeId leaf_id) {
     RadixNode* leaf = get_node_mut(leaf_id, "remove_leaf_and_cascade");
     RadixNodeId parent_id = leaf->parent;
     erase_leaf_node(leaf);
@@ -735,12 +736,13 @@ void RadixTree::remove_leaf_and_cascade(RadixNodeId leaf_id) {
     while (parent_id != kInvalidNodeId && parent_id != kRootNodeId) {
         RadixNode* parent = get_node_mut(parent_id, "remove_leaf_and_cascade");
         if (!parent->is_leaf() || parent->lock_ref != 0 || parent->has_checkpoint()) {
-            break;
+            return parent_id;
         }
         const RadixNodeId next_parent = parent->parent;
         erase_leaf_node(parent);
         parent_id = next_parent;
     }
+    return kInvalidNodeId;
 }
 
 std::size_t RadixTree::evict_gdn_checkpoints(std::size_t target_free) {
@@ -763,21 +765,35 @@ std::size_t RadixTree::evict_gdn_checkpoints(std::size_t target_free) {
                                         ? (access_clock_ - node->last_access_seq + 1)
                                         : 1ULL);
             const bool is_interior = node->has_descendant_checkpoint() || !node->is_leaf();
+            const std::size_t fanout = std::max<std::size_t>(1, node->children.size());
+            const bool is_fork = is_interior && fanout >= 2u;
             double protected_recompute_tokens = 0.0;
             if (is_interior) {
                 const std::uint32_t anc_depth = nearest_ancestor_ckpt_depth(node);
-                protected_recompute_tokens =
-                    static_cast<double>(node->depth_tokens - anc_depth);
+                const std::uint32_t span =
+                    (node->depth_tokens > anc_depth) ? (node->depth_tokens - anc_depth) : 1u;
+                // Protect shared fork checkpoints proportionally to their branch fanout while
+                // letting dense sub-interval linear interior turn checkpoints thin back to stride.
+                double structural_weight = 1.0;
+                if (is_fork) {
+                    structural_weight = static_cast<double>(fanout) * 2.0;
+                } else if (span < checkpoint_interval_tokens_) {
+                    structural_weight = 0.5;
+                }
+                protected_recompute_tokens = static_cast<double>(span) * structural_weight;
             } else {
                 protected_recompute_tokens = static_cast<double>(node->depth_tokens);
             }
             const ReuseProfile profile = reuse_profile(node);
-            // 4-band scan-resistant priority (higher band = evict first):
-            //   3: cold interior checkpoints (one-shot scan interior)
-            //   2: cold leaf tips (one-shot scan tip; cascades unreachable cold KV pages)
-            //   1: hot interior checkpoints (preserves hot session tips & KV pages)
+            // 6-band scan-resistant priority (higher band = evict first):
+            //   5: cold linear interior (one-shot scan interior)
+            //   4: cold fork interior (shared cold branch)
+            //   3: cold leaf tips (one-shot scan tip; cascades unreachable cold KV pages)
+            //   2: hot linear interior (thins dense multi-turn chains back to stride)
+            //   1: hot fork interior (shared system+tools / multi-session fork points)
             //   0: hot leaf tips (protected last)
-            const int band = (profile.is_hot ? 0 : 2) + (is_interior ? 1 : 0);
+            const int band =
+                (profile.is_hot ? 0 : 3) + (is_interior ? (is_fork ? 1 : 2) : 0);
             const double score =
                 age / (std::max(1.0, protected_recompute_tokens) * profile.freq_weight);
             if (best == nullptr || band > best_band ||
@@ -799,7 +815,7 @@ std::size_t RadixTree::evict_gdn_checkpoints(std::size_t target_free) {
         if (best->is_leaf()) {
             // Leaf checkpoint eviction cascades to its unshared KV pages (and any unlocked
             // checkpointless ancestor leaves).
-            remove_leaf_and_cascade(best->id);
+            (void)remove_leaf_and_cascade(best->id);
             ++freed;
         } else {
             // Interior checkpoint eviction frees only the GDN checkpoint slot and preserves KV
@@ -819,46 +835,69 @@ std::size_t RadixTree::evict_gdn_checkpoints(std::size_t target_free) {
 
 std::size_t RadixTree::evict_kv_pages(std::size_t target_free) {
     const std::size_t free_before = kv_alloc_.free_pages();
-    while (kv_alloc_.free_pages() < target_free) {
-        RadixNode* best = nullptr;
-        int best_band = -1;
-        double best_score = -1.0;
+    if (free_before >= target_free) {
+        return 0;
+    }
 
-        for (const auto& [id, uptr] : nodes_) {
-            if (id == kRootNodeId) {
-                continue;
+    struct LeafVictim {
+        int band = 0;
+        double score = 0.0;
+        std::uint64_t last_access_seq = 0;
+        RadixNodeId id = kInvalidNodeId;
+
+        // Higher eviction priority sorts to the top of std::priority_queue.
+        bool operator<(const LeafVictim& rhs) const noexcept {
+            if (band != rhs.band) return band < rhs.band;
+            if (score != rhs.score) return score < rhs.score;
+            if (last_access_seq != rhs.last_access_seq) {
+                return last_access_seq > rhs.last_access_seq;
             }
-            RadixNode* node = uptr.get();
-            if (!node->is_leaf() || node->lock_ref != 0) {
-                continue;
-            }
-            const double age =
-                static_cast<double>((access_clock_ >= node->last_access_seq)
-                                        ? (access_clock_ - node->last_access_seq + 1)
-                                        : 1ULL);
-            const ReuseProfile profile = reuse_profile(node);
-            // 2-band scan-resistant KV eviction:
-            //   1: cold/one-shot leaves (never reused or stale beyond kHotIdleRequestWindow)
-            //   0: hot/reused leaves (frequency-weighted state_cost)
-            const int band = profile.is_hot ? 0 : 1;
-            const double score =
-                age / (std::max(1.0, static_cast<double>(node->depth_tokens)) * profile.freq_weight);
-            if (best == nullptr || band > best_band ||
-                (band == best_band &&
-                 (score > best_score ||
-                  (score == best_score &&
-                   (node->last_access_seq < best->last_access_seq ||
-                    (node->last_access_seq == best->last_access_seq && node->id < best->id)))))) {
-                best = node;
-                best_band = band;
-                best_score = score;
+            return id > rhs.id;
+        }
+    };
+
+    auto make_victim = [&](const RadixNode* node) -> LeafVictim {
+        const double age =
+            static_cast<double>((access_clock_ >= node->last_access_seq)
+                                    ? (access_clock_ - node->last_access_seq + 1)
+                                    : 1ULL);
+        const ReuseProfile profile = reuse_profile(node);
+        // 2-band scan-resistant KV eviction:
+        //   1: cold/one-shot leaves (never reused or stale beyond kHotIdleRequestWindow)
+        //   0: hot/reused leaves (frequency-weighted state_cost)
+        const int band = profile.is_hot ? 0 : 1;
+        const double score =
+            age / (std::max(1.0, static_cast<double>(node->depth_tokens)) * profile.freq_weight);
+        return LeafVictim{band, score, node->last_access_seq, node->id};
+    };
+
+    std::vector<LeafVictim> initial;
+    initial.reserve(nodes_.size());
+    for (const auto& [id, uptr] : nodes_) {
+        if (id == kRootNodeId) continue;
+        const RadixNode* node = uptr.get();
+        if (node->is_leaf() && node->lock_ref == 0) {
+            initial.push_back(make_victim(node));
+        }
+    }
+    std::priority_queue<LeafVictim> heap(std::less<LeafVictim>{}, std::move(initial));
+
+    while (kv_alloc_.free_pages() < target_free && !heap.empty()) {
+        const LeafVictim top = heap.top();
+        heap.pop();
+
+        const auto it = nodes_.find(top.id);
+        if (it == nodes_.end()) continue;
+        const RadixNode* node = it->second.get();
+        if (!node->is_leaf() || node->lock_ref != 0) continue;
+
+        const RadixNodeId exposed_parent = remove_leaf_and_cascade(top.id);
+        if (exposed_parent != kInvalidNodeId && exposed_parent != kRootNodeId) {
+            const auto pit = nodes_.find(exposed_parent);
+            if (pit != nodes_.end() && pit->second->is_leaf() && pit->second->lock_ref == 0) {
+                heap.push(make_victim(pit->second.get()));
             }
         }
-
-        if (best == nullptr) {
-            break;
-        }
-        remove_leaf_and_cascade(best->id);
     }
     return kv_alloc_.free_pages() >= free_before ? (kv_alloc_.free_pages() - free_before) : 0;
 }
