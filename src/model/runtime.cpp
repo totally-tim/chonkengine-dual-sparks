@@ -472,7 +472,7 @@ void ModelRuntime::encode_vision(std::span<const VisionImageInput> images, int32
 void ModelRuntime::warmup_mtp_for_chunk(int32_t active_slot, const int32_t* d_tokens,
                                         const int32_t* d_positions, const __nv_bfloat16* d_hidden,
                                         int32_t start_pos, int32_t T, const int32_t* d_block_table,
-                                        bool had_prev_hidden) {
+                                        bool had_prev_hidden, int32_t pos_stage_off) {
     if (!weights_.has_mtp() || T <= 0) return;
 
     if (start_pos == 0 || !had_prev_hidden) {
@@ -501,7 +501,7 @@ void ModelRuntime::warmup_mtp_for_chunk(int32_t active_slot, const int32_t* d_to
                                            sizeof(__nv_bfloat16),
                                        cudaMemcpyDeviceToDevice, stream_));
         }
-        auto* pos_stage = static_cast<int32_t*>(mtp_pos_stage_->data());
+        auto* pos_stage = static_cast<int32_t*>(mtp_pos_stage_->data()) + pos_stage_off;
         for (int32_t i = 0; i < T; ++i) pos_stage[i] = start_pos - 1 + i;
         CUDA_CHECK(cudaMemcpyAsync(mtp_pos_buf_.p, pos_stage,
                                    static_cast<std::size_t>(T) * sizeof(int32_t),
@@ -533,6 +533,7 @@ void ModelRuntime::prefill_paged_chunk(
     }
     if (cold_start) {
         slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] = 0u;
+        slot_needs_mtp_cow_[static_cast<std::size_t>(active_slot)]   = 0u;
     }
 
     auto& ws = workspace_->get();
@@ -720,6 +721,7 @@ void ModelRuntime::prefill_packed_batch(
 
         if (r.cold_start) {
             slot_has_last_hidden_[static_cast<std::size_t>(r.active_slot)] = 0u;
+            slot_needs_mtp_cow_[static_cast<std::size_t>(r.active_slot)]   = 0u;
         }
         if (r.is_final_chunk && r.known_token < 0) {
             gather_tbl.row_indices[gather_tbl.num_rows++] = off + len - 1;
@@ -866,7 +868,7 @@ void ModelRuntime::prefill_packed_batch(
             warmup_mtp_for_chunk(r.active_slot, ws.tokens + off, ws.positions + off,
                                  ws.mtp_trunk_hidden() + static_cast<std::size_t>(off) * kHidden,
                                  r.start_pos, len, state_->block_table_slot(r.active_slot),
-                                 had_prev);
+                                 had_prev, /*pos_stage_off=*/off);
             off += len;
         }
     }

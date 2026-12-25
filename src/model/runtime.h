@@ -169,7 +169,7 @@ private:
     void warmup_mtp_for_chunk(int32_t active_slot, const int32_t* d_tokens,
                               const int32_t* d_positions, const __nv_bfloat16* d_hidden,
                               int32_t start_pos, int32_t T, const int32_t* d_block_table,
-                              bool had_prev_hidden);
+                              bool had_prev_hidden, int32_t pos_stage_off = 0);
 
     RuntimeOptions options_;
     ModelConfig config_;
