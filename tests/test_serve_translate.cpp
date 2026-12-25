@@ -542,6 +542,81 @@ void test_wave_d0_text_api_fixes() {
         }
         REQUIRE(saw_tc_finish);
     }
+
+    // Cross-review P1 & P2-1:
+    //  (a) Parallel second tool call truncated at OutputLimit after already starting to stream:
+    //      OpenAIChatStream::finish() MUST emit finish_reason "length" (NOT "tool_calls").
+    {
+        OpenAIChatStream stream(make_openai_chat_response_identity("mistral-5-nano"),
+                                /*include_usage=*/true, /*timings_per_token=*/false);
+        (void)stream.start();
+        (void)stream.tool_call_delta(
+            ToolCallDelta{.index = 0, .name = "get_weather", .arguments_delta = R"({"city": "Paris"})"});
+        (void)stream.tool_call_delta(
+            ToolCallDelta{.index = 1, .name = "get_time", .arguments_delta = R"({"city": "Ber)"});
+        // Even if a terminal fallback content string arrived after streaming tool calls began,
+        // content_delta() must suppress it cleanly without emitting raw markup.
+        REQUIRE(stream.content_delta(R"([TOOL_CALLS]get_time[ARGS]{"city": "Ber)").empty());
+
+        GenerationOutcome outcome;
+        outcome.text          = "";
+        outcome.finish_reason = FinishReason::OutputLimit;
+        outcome.tool_calls    = {
+            GeneratedToolCall{.name = "get_weather", .arguments_json = R"({"city": "Paris"})"},
+        };
+        const auto tail = stream.finish(outcome);
+        bool saw_length = false;
+        for (const std::string& ev : tail) {
+            REQUIRE(ev.find("\"finish_reason\":\"tool_calls\"") == std::string::npos);
+            REQUIRE(ev.find("[TOOL_CALLS]") == std::string::npos);
+            if (ev.find("\"finish_reason\":\"length\"") != std::string::npos) {
+                saw_length = true;
+            }
+        }
+        REQUIRE(saw_length);
+    }
+
+    //  (b) Single truncated streaming tool call (multi-round OutputLimit after streaming started):
+    //      Zero raw [TOOL_CALLS] leaks into content_delta() OR finish(), finish_reason is "length",
+    //      while non-streaming make_chat_completion_response() still preserves full fallback text.
+    {
+        OpenAIChatStream stream(make_openai_chat_response_identity("mistral-5-nano"),
+                                /*include_usage=*/false, /*timings_per_token=*/false);
+        (void)stream.start();
+        const std::string pre = stream.content_delta("Sure! ");
+        REQUIRE(pre.find("\"content\":\"Sure! \"") != std::string::npos);
+        const std::string td0 = stream.tool_call_delta(
+            ToolCallDelta{.index = 0, .name = "get_weather", .arguments_delta = R"({"city": )"});
+        REQUIRE(td0.find("\"name\":\"get_weather\"") != std::string::npos);
+        // Terminal round produces both the final partial arg delta and fallback content (for
+        // non-streaming). Streaming must suppress the raw fallback content and emit "length".
+        const std::string suppressed =
+            stream.content_delta(R"([TOOL_CALLS]get_weather[ARGS]{"city": "Par)");
+        REQUIRE(suppressed.empty());
+        const std::string td1 = stream.tool_call_delta(
+            ToolCallDelta{.index = 0, .name = "", .arguments_delta = R"("Par)"});
+        REQUIRE(td1.find("Par") != std::string::npos);
+
+        GenerationOutcome outcome;
+        outcome.text          = R"(Sure! [TOOL_CALLS]get_weather[ARGS]{"city": "Par)";
+        outcome.finish_reason = FinishReason::OutputLimit;
+        const auto tail       = stream.finish(outcome);
+        bool saw_length       = false;
+        for (const std::string& ev : tail) {
+            REQUIRE(ev.find("[TOOL_CALLS]") == std::string::npos);
+            REQUIRE(ev.find("\"finish_reason\":\"tool_calls\"") == std::string::npos);
+            if (ev.find("\"finish_reason\":\"length\"") != std::string::npos) {
+                saw_length = true;
+            }
+        }
+        REQUIRE(saw_length);
+
+        // Non-streaming response for the same outcome preserves the full fallback text.
+        const std::string agg = make_chat_completion_response(
+            make_openai_chat_response_identity("mistral-5-nano"), outcome);
+        REQUIRE(agg.find("[TOOL_CALLS]get_weather[ARGS]") != std::string::npos);
+        REQUIRE(agg.find("\"finish_reason\":\"length\"") != std::string::npos);
+    }
 }
 
 } // namespace

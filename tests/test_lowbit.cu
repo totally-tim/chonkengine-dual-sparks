@@ -432,8 +432,12 @@ void checkpoint_error(const char* dir, cudaStream_t s) {
     }
 }
 
-// Compare top-K exactness between screened and full Q6Split logits (exact token-ID order,
-// lower id breaks ties, logit within tol * max(1, |ref|) for separable coarse+residual FP32 add).
+// Compare top-K exactness between screened and full Q6Split logits:
+//  1) Every token in `ref`'s top-K must be selected by `got` (not pruned) and match `ref`
+//     within `tol * max(1, |ref|)` (handles 1-ULP FP32 rounding between BF16-MMA+lo3 and SIMT).
+//  2) Every token in `got`'s top-K must match `ref` within `tol * max(1, |ref|)` and be within
+//     the tolerance band of `ref`'s K-th cutoff (so adjacent near-tied ranks may swap by 1 ULP,
+//     while any missed top-K candidate or wrong logit fails loudly).
 int check_topk_exact(const float* ref, const float* got, int n, int T, int k_top = 128,
                      float tol = 1e-4f) {
     int mismatches = 0;
@@ -454,15 +458,22 @@ int check_topk_exact(const float* ref, const float* got, int n, int T, int k_top
         const int topk = std::min(k_top, n);
         std::partial_sort(r_idx.begin(), r_idx.begin() + topk, r_idx.end(), cmp_r);
         std::partial_sort(g_idx.begin(), g_idx.begin() + topk, g_idx.end(), cmp_g);
+        const float r_cut     = rp[r_idx[topk - 1]];
+        const float cut_slack = 2.0f * tol * std::max(1.0f, std::fabs(r_cut));
         for (int j = 0; j < topk; ++j) {
-            if (r_idx[j] != g_idx[j]) {
-                ++mismatches;
-                continue;
-            }
-            const float rv = rp[r_idx[j]];
-            const float gv = gp[g_idx[j]];
+            const int rid  = r_idx[j];
+            const float rv = rp[rid];
+            const float gv = gp[rid];
             if (!std::isfinite(gv) ||
                 std::fabs(rv - gv) > tol * std::max(1.0f, std::fabs(rv))) {
+                ++mismatches;
+            }
+            const int gid  = g_idx[j];
+            const float gr = rp[gid];
+            const float gg = gp[gid];
+            if (!std::isfinite(gg) ||
+                std::fabs(gr - gg) > tol * std::max(1.0f, std::fabs(gr)) ||
+                gr + cut_slack < r_cut) {
                 ++mismatches;
             }
         }

@@ -497,7 +497,6 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
 
     // 2 + 3. Sparse Indexer Top-K + Sparse MQA Attention.
     bool attn_done = false;
-#ifdef CHONKENGINE_COMM_EXCHANGE_TWO_PHASE
     // P3.2: TP=2 query-row sharded prefill indexer on dedicated slot 130 (kDsaPrefillExchangeSlot)
     // overlapping local T/2 dsa_attention behind the 8-16 MiB RoCEv2 selected-ID exchange!
     if (run_indexer && tp == 2 && dsa_tp_shard_ && !io.packed && !io.batched && io.tree == nullptr &&
@@ -542,7 +541,6 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
             attn_done = true;
         }
     }
-#endif
 
     if (!attn_done) {
         if (run_indexer) {
@@ -841,16 +839,10 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                     run_gdp(b, io, s, tx, prequant_a);
                 }
                 CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
-#ifdef CHONKENGINE_COMM_FUSED_LATENT_NORM
                 comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
                                                     to_comm_read(post_mixer_r1),
                                                     to_comm_read(post_mixer_r2), ws.y_lat_norm,
                                                     L.moe.latent_norm.data);
-#else
-                comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
-                                                    to_comm_read(post_mixer_r1),
-                                                    to_comm_read(post_mixer_r2), ws.y_lat);
-#endif
             } else {
                 // Allocate mixer_slot in exact stream execution order: for DSA layers, run_dsa
                 // finishes all sharded top-K exchanges FIRST, then allocates mixer_slot and writes
@@ -885,32 +877,19 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                                                           lat_bytes, lat_bytes, tr_lat);
                     comm::launch_tp2_wait_stripe(s, handle, tr_mix, 1u, mixer_bytes);
                     comm::launch_tp2_wait_stripe(s, handle, tr_lat, 0u, lat_bytes);
-#ifdef CHONKENGINE_COMM_FUSED_LATENT_NORM
                     comm::launch_tp2_wide_res_reduce_ready(s, handle, mixer_slot, ws.X, T, attn_ws,
                                                            to_comm_read(post_mixer_r1),
                                                            to_comm_read(post_mixer_r2),
                                                            ws.y_lat_norm, L.moe.latent_norm.data);
-#else
-                    comm::launch_tp2_wide_res_reduce_ready(s, handle, mixer_slot, ws.X, T, attn_ws,
-                                                           to_comm_read(post_mixer_r1),
-                                                           to_comm_read(post_mixer_r2), ws.y_lat);
-#endif
                 } else {
                     if (is_moe) {
                         run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
                     }
-#ifdef CHONKENGINE_COMM_FUSED_LATENT_NORM
                     comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
                                                         to_comm_read(post_mixer_r1),
                                                         to_comm_read(post_mixer_r2),
                                                         is_moe ? ws.y_lat_norm : nullptr,
                                                         is_moe ? L.moe.latent_norm.data : nullptr);
-#else
-                    comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
-                                                        to_comm_read(post_mixer_r1),
-                                                        to_comm_read(post_mixer_r2),
-                                                        is_moe ? ws.y_lat : nullptr);
-#endif
                 }
             }
         } else {
@@ -981,13 +960,8 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
             if (L.spec.ffn_kind == FfnKind::Dense) {
                 run_dense_ffn(tx);
             } else {
-#ifdef CHONKENGINE_COMM_FUSED_LATENT_NORM
-                constexpr bool kLatentNormFused = true;
-#else
-                constexpr bool kLatentNormFused = false;
-#endif
                 run_moe_finish(L.moe, b * 3 + 1, ws.norm_a, ws.y_lat, ws.out_a, T, can_overlap, s,
-                               prequant_a, tx, kLatentNormFused);
+                               prequant_a, tx, /*latent_norm_fused=*/true);
             }
             const comm::WideResWriteSpec ffn_ws{L.ffn_conn.write_logit.data,
                                                 L.ffn_conn.retention_logit.data,
@@ -1267,21 +1241,14 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
     }
 
     if (tp > 1) {
-#ifdef CHONKENGINE_COMM_FUSED_LATENT_NORM
         comm::launch_tp2_allreduce_mtp_add_rms_norm(
             s, handle, pslot, attn_dst, residual, rows, mw.ffn_norm.data, ws.norm_a, ws.y_lat_norm,
             mw.moe.latent_norm.data);
-        constexpr bool kMtpLatentNormFused = true;
-#else
-        comm::launch_tp2_allreduce_mtp_add_rms_norm(
-            s, handle, pslot, attn_dst, residual, rows, mw.ffn_norm.data, ws.norm_a, ws.y_lat);
-        constexpr bool kMtpLatentNormFused = false;
-#endif
         // run_moe_finish normally selects slot_id + 1 for the combined partial.
         const auto ffn_slot = pick_ar_slot(124, mixer_elems);
         auto* tx            = handle.tx_buf_as<__nv_bfloat16>(ffn_slot);
         run_moe_finish(mw.moe, 123, ws.norm_a, ws.y_lat, ws.out_a, rows, overlap, s, false, tx,
-                       kMtpLatentNormFused);
+                       /*latent_norm_fused=*/true);
         comm::launch_tp2_allreduce_mtp_add_rms_norm(
             s, handle, ffn_slot, tx, residual, rows, mw.final_norm.data, ws.mtp_hid);
     } else {

@@ -16,9 +16,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#define CHONKENGINE_HEAD_TOPK_STATS 1
-#define CHONKENGINE_HAS_PACKED_TOPK_STATS 1
-
 namespace chonkengine::kernels {
 
 // ---------------------------------------------------------------- embedding
@@ -87,6 +84,20 @@ struct SamplingConfig {
 
     __host__ __device__ bool uses_token_counts() const noexcept {
         return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
+    }
+
+    // Matches sampling_full_z_for_row(): true iff top_p < 1 uses exact full-vocab Z (not clipped
+    // at screened top-2048). Official Mistral default (min_p=0.005, top_p=1.0) returns false.
+    __host__ __device__ bool uses_full_vocab_z(int candidate_cap) const noexcept {
+        return temperature > 0.0f && min_p <= 0.0f && top_p < 1.0f &&
+               (top_k <= 0 || top_k >= candidate_cap);
+    }
+
+    // True iff screened Q6Split top-2048 head would miscompute logits/Z for this row:
+    // penalties, allowlist target_filter (exclusion filters only drop 1-2 IDs), or full-vocab Z.
+    __host__ __device__ bool needs_exact_logits(int candidate_cap) const noexcept {
+        return uses_token_counts() || (target_filter.size > 0 && !target_filter.exclude) ||
+               uses_full_vocab_z(candidate_cap);
     }
 };
 

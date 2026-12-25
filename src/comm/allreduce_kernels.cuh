@@ -9,9 +9,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#define CHONKENGINE_COMM_FUSED_LATENT_NORM 1
-#define CHONKENGINE_COMM_EXCHANGE_TWO_PHASE 1
-
 namespace chonkengine::comm {
 
 // TP=2 BF16 AllReduce (sum) over coherent dual-rail RDMA.

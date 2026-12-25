@@ -76,22 +76,12 @@ struct VisBump {
     }
 };
 
-template <class Transport>
-std::uint32_t alloc_large_ar_slot_from(Transport* comm, std::uint32_t& fallback_toggle) noexcept {
-    // Use RdmaTransport's shared 128/129 slot allocator when available so interleaved
-    // VisionEncoder and Forward large collectives never collide on the same RDMA slot.
-    if constexpr (requires(Transport& t) { t.alloc_large_ar_slot(); }) {
-        if (comm != nullptr) {
-            return static_cast<std::uint32_t>(comm->alloc_large_ar_slot());
-        }
-    }
-    return 128u + (fallback_toggle++ & 1u);
-}
-
 }  // namespace
 
 std::uint32_t VisionEncoder::alloc_large_ar_slot(comm::RdmaTransport* comm) noexcept {
-    return alloc_large_ar_slot_from(comm != nullptr ? comm : comm_, large_ar_toggle_);
+    comm::RdmaTransport* c = (comm != nullptr) ? comm : comm_;
+    if (c != nullptr) return static_cast<std::uint32_t>(c->alloc_large_ar_slot());
+    return 128u + (large_ar_toggle_++ & 1u);
 }
 
 std::unique_ptr<VisionEncoder> VisionEncoder::try_load(const SafetensorsModel& sf,

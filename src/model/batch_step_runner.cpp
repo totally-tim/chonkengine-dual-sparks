@@ -30,13 +30,7 @@ constexpr std::size_t align256(std::size_t v) noexcept { return (v + 255u) & ~st
 // Small RDMA slot (1 MiB) holds up to 170 BF16 rows of width kHidden (3072 * 2 = 6144 B/row).
 constexpr int32_t kSmallSlotMaxMtpRows = 170;
 
-// Target verify Top-K width: 128 (+8B LocalTopKStats) once Wave D0 head+workspace lands,
-// cleanly falling back to 32 when compiled standalone against base 0491f77 headers.
-#ifdef CHONKENGINE_HAS_PACKED_TOPK_STATS
 constexpr int32_t kTargetVerifyK = k::kSamplerCandidateCap;
-#else
-constexpr int32_t kTargetVerifyK = k::kDraftSupport;
-#endif
 
 bool parse_env_bool(const char* name, bool default_val) noexcept {
     const char* raw = std::getenv(name);
@@ -113,286 +107,19 @@ struct Bump {
     }
 };
 
-// -----------------------------------------------------------------------------
-// Cross-lane C++20 capability adapters (compile cleanly standalone against 0491f77
-// AND auto-activate every Wave D0/D1 head, comm, weights, forward, and GDP hook on merge).
-// -----------------------------------------------------------------------------
-
-template <typename WeightsT>
-inline const int32_t* get_mtp_id_map(const WeightsT& weights) noexcept {
-    if constexpr (requires { weights.mtp_id_map(); }) {
-        return weights.mtp_id_map();
-    } else {
-        return nullptr;
-    }
-}
-
 inline bool has_allowlist_filter(const k::SamplingConfig& cfg) noexcept {
     return cfg.target_filter.size > 0 && !cfg.target_filter.exclude;
 }
 
 inline bool requires_exact_head(const k::SamplingConfig& cfg) noexcept {
-    // Matches runtime.cpp:40 (Leak 2): exclusion filters (F6 --no-thinking, F7 tool_choice=none,
-    // F8 parallel_tool_calls=false) drop 1-2 IDs and remain safe on screened Q6Split; only
-    // penalties or allowlist filters can promote rank >2048 tokens into top-128.
-    return cfg.uses_token_counts() || has_allowlist_filter(cfg);
+    return cfg.needs_exact_logits(k::kSamplerCandidateCap);
 }
 
-template <typename IoT, typename TilesT>
-inline void bind_step_io_exact_row_mask(IoT& io, const TilesT& tiles_dev) noexcept {
-    if constexpr (requires {
-                      io.exact_row_mask_dev;
-                      tiles_dev.exact_row_mask;
-                  }) {
-        io.exact_row_mask_dev = &tiles_dev.exact_row_mask;
-    } else {
-        (void)io;
-        (void)tiles_dev;
-    }
+inline bool weights_support_screened_t5_plus(const ModelWeights& weights) noexcept {
+    return weights.screened_head() && weights.lm_head().lowbit_max_t >= 8;
 }
 
-template <typename TilesT>
-inline bool apply_head_tiles_per_row_exact(TilesT& tiles, std::uint32_t per_row_mask,
-                                           bool all_rows_exact) noexcept {
-    if constexpr (requires { tiles.exact_row_mask; }) {
-        if (all_rows_exact) {
-            tiles.set_all_exact();
-        } else {
-            // Keep force_exact == 0 so unconstrained/unpenalized rows remain on screened head.
-            tiles.select(nullptr, 0);
-            tiles.exact_row_mask = per_row_mask;
-        }
-        return true;
-    } else {
-        (void)per_row_mask;
-        (void)all_rows_exact;
-        // Standalone fallback without per-row exact_row_mask: conservatively force all exact
-        // so Leak 2 (penalties / target_filter / partial masks) stays 100% closed.
-        tiles.set_all_exact();
-        return false;
-    }
-}
-
-template <typename IoT>
-inline void set_step_io_anchor0_in_place(IoT& io, bool enable) noexcept {
-    if constexpr (requires { io.gdp_anchor0_in_place; }) {
-        io.gdp_anchor0_in_place = enable;
-    } else {
-        (void)io;
-        (void)enable;
-    }
-}
-
-template <typename WeightsT, typename IoT>
-inline bool weights_support_screened_t5_plus(const WeightsT& weights, const IoT&) noexcept {
-    if constexpr (requires { IoT{}.exact_row_mask_dev; }) {
-        return weights.screened_head() && weights.lm_head().lowbit_max_t >= 8;
-    } else {
-        (void)weights;
-        return false;
-    }
-}
-
-template <typename PoolT>
-inline void call_gdp_fold_batched(const PoolT& pool, const k::GdpRecords& rec,
-                                  int32_t B, int32_t T_per_seq, const int32_t* active_slots,
-                                  const int32_t* licensed_count, cudaStream_t s,
-                                  bool anchor0_in_place) {
-    if constexpr (requires {
-                      k::gdp_fold_batched(pool, rec, B, T_per_seq, active_slots, licensed_count, s,
-                                          static_cast<const int32_t*>(nullptr), anchor0_in_place);
-                  }) {
-        k::gdp_fold_batched(pool, rec, B, T_per_seq, active_slots, licensed_count, s, nullptr,
-                            anchor0_in_place);
-    } else {
-        (void)anchor0_in_place;
-        k::gdp_fold_batched(pool, rec, B, T_per_seq, active_slots, licensed_count, s);
-    }
-}
-
-template <typename PoolT>
-inline void call_gdp_tree_fold(const PoolT& pool, const k::GdpRecords& rec,
-                               const k::SpecTreeCommit* commit, cudaStream_t s,
-                               bool anchor0_in_place) {
-    if constexpr (requires {
-                      k::gdp_tree_fold(pool, rec, commit, s,
-                                       static_cast<const k::GdpStepControl*>(nullptr),
-                                       anchor0_in_place);
-                  }) {
-        k::gdp_tree_fold(pool, rec, commit, s, nullptr, anchor0_in_place);
-    } else {
-        (void)anchor0_in_place;
-        k::gdp_tree_fold(pool, rec, commit, s);
-    }
-}
-
-inline void call_target_head_verify_topk(const float* logits, int32_t rows, int32_t v_local,
-                                         int32_t v_off, int32_t K,
-                                         const k::SamplingConfig* cfgs, k::LocalTopKEntry* out,
-                                         void* ws, std::size_t ws_bytes, cudaStream_t s,
-                                         const k::SpecTreeDesc* tree, const int32_t* drafts,
-                                         int32_t width, const uint32_t* masks,
-                                         const int32_t* mask_rows) {
-#ifdef CHONKENGINE_HAS_PACKED_TOPK_STATS
-    auto* stats_out = k::topk_packed_stats(out, rows, K);
-    k::head_verify_topk(logits, rows, v_local, v_off, K, cfgs, out, ws, ws_bytes, s, tree, drafts,
-                        width, masks, mask_rows, /*id_map=*/nullptr, stats_out);
-#else
-    k::head_verify_topk(logits, rows, v_local, v_off, K, cfgs, out, ws, ws_bytes, s, tree, drafts,
-                        width, masks, mask_rows);
-#endif
-}
-
-inline void call_draft_head_verify_topk(const float* logits, int32_t rows, int32_t v_local,
-                                        int32_t v_off, int32_t K,
-                                        const k::SamplingConfig* cfgs, k::LocalTopKEntry* out,
-                                        void* ws, std::size_t ws_bytes, cudaStream_t s,
-                                        const int32_t* id_map) {
-#ifdef CHONKENGINE_HAS_PACKED_TOPK_STATS
-    k::head_verify_topk(logits, rows, v_local, v_off, K, cfgs, out, ws, ws_bytes, s, nullptr,
-                        nullptr, 1, nullptr, nullptr, id_map, /*stats_out=*/nullptr);
-#else
-    (void)id_map;
-    k::head_verify_topk(logits, rows, v_local, v_off, K, cfgs, out, ws, ws_bytes, s, nullptr);
-#endif
-}
-
-inline void call_draft_head_local_topk(const float* logits, int32_t rows, int32_t v_local,
-                                       int32_t v_off, int32_t K,
-                                       const k::SamplingConfig* cfgs, k::LocalTopKEntry* out,
-                                       cudaStream_t s, unsigned long long* split_ws,
-                                       const int32_t* id_map) {
-#ifdef CHONKENGINE_HAS_PACKED_TOPK_STATS
-    k::head_local_topk(logits, rows, v_local, v_off, K, cfgs, nullptr, out, s, nullptr, split_ws,
-                       nullptr, nullptr, 0, id_map, /*stats_out=*/nullptr);
-#else
-    (void)id_map;
-    k::head_local_topk(logits, rows, v_local, v_off, K, cfgs, nullptr, out, s, nullptr, split_ws);
-#endif
-}
-
-template <typename HandleT>
-inline void call_exchange_target_topk(cudaStream_t s, const HandleT& handle, uint32_t slot,
-                                      const k::LocalTopKEntry* local_topk,
-                                      k::LocalTopKEntry* peer_topk, int32_t rows, int32_t K) {
-#ifdef CHONKENGINE_HAS_PACKED_TOPK_STATS
-    if constexpr (requires {
-                      comm::launch_tp2_exchange_topk_with_stats(s, handle, slot, local_topk,
-                                                                peer_topk, rows, K);
-                  }) {
-        comm::launch_tp2_exchange_topk_with_stats(s, handle, slot, local_topk, peer_topk, rows, K);
-    } else {
-        // Identical packed byte count: rows * (K + 1) * 8 B.
-        comm::launch_tp2_exchange_topk(s, handle, slot,
-                                       reinterpret_cast<const comm::TopKPair*>(local_topk),
-                                       reinterpret_cast<comm::TopKPair*>(peer_topk), rows, K + 1);
-    }
-#else
-    comm::launch_tp2_exchange_topk(s, handle, slot,
-                                   reinterpret_cast<const comm::TopKPair*>(local_topk),
-                                   reinterpret_cast<comm::TopKPair*>(peer_topk), rows, K);
-#endif
-}
-
-template <typename InT>
-inline void call_batched_verify_accept(const k::LocalTopKEntry* local_topk,
-                                       const k::LocalTopKEntry* peer_topk, int32_t B,
-                                       int32_t T_per_seq, int32_t K, const InT* in,
-                                       const k::SamplingConfig* seq_cfgs, BatchStepOutDev* out,
-                                       const k::DraftDistribution* slot_draft_dists,
-                                       int32_t eos_token, cudaStream_t s) {
-#ifdef CHONKENGINE_HAS_PACKED_TOPK_STATS
-    const int32_t rows = B * T_per_seq;
-    const auto* lstats = k::topk_packed_stats(local_topk, rows, K);
-    const auto* pstats = peer_topk ? k::topk_packed_stats(peer_topk, rows, K) : nullptr;
-    if constexpr (requires {
-                      step_batched_verify_accept(local_topk, peer_topk, B, T_per_seq, K, in,
-                                                 seq_cfgs, out, slot_draft_dists, eos_token, s,
-                                                 lstats, pstats);
-                  }) {
-        step_batched_verify_accept(local_topk, peer_topk, B, T_per_seq, K, in, seq_cfgs, out,
-                                   slot_draft_dists, eos_token, s, lstats, pstats);
-        return;
-    }
-#endif
-    step_batched_verify_accept(local_topk, peer_topk, B, T_per_seq, K, in, seq_cfgs, out,
-                               slot_draft_dists, eos_token, s);
-}
-
-template <typename InT>
-inline void call_tree_verify_accept(const k::LocalTopKEntry* local_topk,
-                                    const k::LocalTopKEntry* peer_topk, int32_t M, int32_t K,
-                                    const InT* in, const k::SamplingConfig* seq_cfg,
-                                    const k::DraftDistribution* slot_tree_dists,
-                                    BatchStepOutDev* out, k::SpecTreeCommit* commit_out,
-                                    cudaStream_t s) {
-#ifdef CHONKENGINE_HAS_PACKED_TOPK_STATS
-    const auto* lstats = k::topk_packed_stats(local_topk, M, K);
-    const auto* pstats = peer_topk ? k::topk_packed_stats(peer_topk, M, K) : nullptr;
-    if constexpr (requires {
-                      step_tree_verify_accept(local_topk, peer_topk, M, K, in, seq_cfg,
-                                              slot_tree_dists, out, commit_out, s, lstats, pstats);
-                  }) {
-        step_tree_verify_accept(local_topk, peer_topk, M, K, in, seq_cfg, slot_tree_dists, out,
-                                commit_out, s, lstats, pstats);
-        return;
-    }
-#endif
-    step_tree_verify_accept(local_topk, peer_topk, M, K, in, seq_cfg, slot_tree_dists, out,
-                            commit_out, s);
-}
-
-constexpr bool has_fused_mtp_batch_stage0() noexcept {
-#ifdef CHONKENGINE_STEP_KERNELS_FUSED_MTP_BATCH
-    return true;
-#else
-    return false;
-#endif
-}
-
-template <typename IoT = StepIo>
-constexpr bool has_batched_mtp_last_row_only() noexcept {
-    return requires(IoT io) { io.exact_row_mask_dev; };
-}
-
-inline void call_mtp_batch_prep(const MtpBatchInDev* in_mapped, MtpBatchInDev* in_dev,
-                                int32_t B_bucket, int32_t nt_w, int32_t* slot_token_counts,
-                                const int32_t* state_block_tables, int32_t max_pages_per_seq,
-                                const __nv_bfloat16* slot_hidden_pool, int32_t* mtp_btable_out,
-                                __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* mtp_prev_h_out,
-                                k::SamplingConfig* mtp_cfg_out, cudaStream_t s,
-                                bool fused_stage0) {
-#ifdef CHONKENGINE_STEP_KERNELS_FUSED_MTP_BATCH
-    step_mtp_batch_prep(in_mapped, in_dev, B_bucket, nt_w, slot_token_counts, state_block_tables,
-                        max_pages_per_seq, slot_hidden_pool, mtp_btable_out, mtp_commit_h_out,
-                        mtp_prev_h_out, mtp_cfg_out, s, fused_stage0);
-#else
-    (void)fused_stage0;
-    step_mtp_batch_prep(in_mapped, in_dev, B_bucket, nt_w, slot_token_counts, state_block_tables,
-                        max_pages_per_seq, slot_hidden_pool, mtp_btable_out, mtp_commit_h_out,
-                        mtp_prev_h_out, mtp_cfg_out, s);
-#endif
-}
-
-template <typename InT>
-inline void set_batch_in_seq_meta(InT& in, int32_t b, int32_t remaining, int32_t eos_token) noexcept {
-    if constexpr (requires {
-                      in.remaining_tokens[0];
-                      in.has_seq_eos;
-                      in.seq_eos_tokens[0];
-                  }) {
-        in.remaining_tokens[b] = remaining;
-        in.has_seq_eos         = 1;
-        in.seq_eos_tokens[b]   = eos_token;
-    } else {
-        (void)in;
-        (void)b;
-        (void)remaining;
-        (void)eos_token;
-    }
-}
-
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080) && defined(CHONKENGINE_STEP_KERNELS_COND_API)
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
 template <typename NodeOutT, typename GraphT, typename DepsT, typename ParamsT>
 inline cudaError_t add_graph_node_compat(NodeOutT* node_out, GraphT graph, const DepsT* deps,
                                          std::size_t num_deps, ParamsT* params) {
@@ -708,7 +435,7 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
     const int32_t max_pages = st.max_pages_per_seq();
     const int32_t v_local   = rt_.weights().mtp_vocab_local();
     const int32_t v_off     = rt_.tp_rank() * v_local;
-    const int32_t* id_map   = get_mtp_id_map(rt_.weights());
+    const int32_t* id_map   = rt_.weights().mtp_id_map();
 
     step_mtp_prep(mtp_in_mapped_, mtp_in_dev_, slot_token_counts_dev_, st.block_tables_dev(),
                   max_pages, slot_mtp_hidden_dev_, mtp_btable_dev_, mtp_commit_h_dev_, mtp_cfg_dev_,
@@ -729,8 +456,9 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
                      /*cache_only=*/false, /*last_row_only=*/commit_count > 1);
     fwd.mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
 
-    call_draft_head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
-                                mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, id_map);
+    k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                        mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr, nullptr,
+                        1, nullptr, nullptr, id_map, nullptr);
     const k::LocalTopKEntry* peer = nullptr;
     if (rt_.tp_size() == 2) {
         comm::launch_tp2_exchange_topk(
@@ -751,9 +479,9 @@ void BatchStepRunner::enqueue_mtp_graph(int32_t commit_count, int32_t depth, int
                          /*cache_only=*/false, /*last_row_only=*/false,
                          /*reuse_selected_from_prev=*/true);
         fwd.mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
-        call_draft_head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
-                                    mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s,
-                                    id_map);
+        k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                            mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
+                            nullptr, 1, nullptr, nullptr, id_map, nullptr);
         if (rt_.tp_size() == 2) {
             comm::launch_tp2_exchange_topk(
                 s, rt_.comm()->device_handle(), /*slot=*/127u,
@@ -800,7 +528,7 @@ void BatchStepRunner::enqueue_mtp_pass0_graph(int32_t commit_count, int32_t max_
     auto& fwd             = rt_.forward();
     const int32_t v_local = rt_.weights().mtp_vocab_local();
     const int32_t v_off   = rt_.tp_rank() * v_local;
-    const int32_t* id_map = get_mtp_id_map(rt_.weights());
+    const int32_t* id_map = rt_.weights().mtp_id_map();
 
     step_mtp_prep(mtp_in_mapped_, mtp_in_dev_, slot_token_counts_dev_, st.block_tables_dev(),
                   st.max_pages_per_seq(), slot_mtp_hidden_dev_, mtp_btable_dev_, mtp_commit_h_dev_,
@@ -824,8 +552,9 @@ void BatchStepRunner::enqueue_mtp_pass0_graph(int32_t commit_count, int32_t max_
         (ws.sample_ws_bytes >= 64u * k::kDraftSupport * sizeof(unsigned long long))
             ? static_cast<unsigned long long*>(ws.sample_ws)
             : nullptr;
-    call_draft_head_local_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
-                               mtp_local_topk_dev_, s, split_ws, id_map);
+    k::head_local_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_, nullptr,
+                       mtp_local_topk_dev_, s, nullptr, split_ws, nullptr, nullptr, 0, id_map,
+                       nullptr);
     const k::LocalTopKEntry* peer = nullptr;
     if (rt_.tp_size() == 2) {
         comm::launch_tp2_exchange_topk(
@@ -871,7 +600,7 @@ void BatchStepRunner::enqueue_mtp_tail_lin_graph(int32_t depth, int32_t max_keys
     auto& fwd                     = rt_.forward();
     const int32_t v_local         = rt_.weights().mtp_vocab_local();
     const int32_t v_off           = rt_.tp_rank() * v_local;
-    const int32_t* id_map         = get_mtp_id_map(rt_.weights());
+    const int32_t* id_map         = rt_.weights().mtp_id_map();
     const k::LocalTopKEntry* peer = (rt_.tp_size() == 2) ? mtp_peer_topk_dev_ : nullptr;
 
     for (int32_t d = 1; d < depth; ++d) {
@@ -882,9 +611,9 @@ void BatchStepRunner::enqueue_mtp_tail_lin_graph(int32_t depth, int32_t max_keys
                          /*cache_only=*/false, /*last_row_only=*/false,
                          /*reuse_selected_from_prev=*/true);
         fwd.mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
-        call_draft_head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
-                                    mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s,
-                                    id_map);
+        k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                            mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
+                            nullptr, 1, nullptr, nullptr, id_map, nullptr);
         if (rt_.tp_size() == 2) {
             comm::launch_tp2_exchange_topk(
                 s, rt_.comm()->device_handle(), /*slot=*/127u,
@@ -932,7 +661,7 @@ void BatchStepRunner::enqueue_mtp_tail_tree_graph(int32_t M, int32_t max_keys, c
     auto& fwd                     = rt_.forward();
     const int32_t v_local         = rt_.weights().mtp_vocab_local();
     const int32_t v_off           = rt_.tp_rank() * v_local;
-    const int32_t* id_map         = get_mtp_id_map(rt_.weights());
+    const int32_t* id_map         = rt_.weights().mtp_id_map();
     const k::LocalTopKEntry* peer = (rt_.tp_size() == 2) ? mtp_peer_topk_dev_ : nullptr;
     int32_t* p1_in_toks           = mtp_tail_toks_dev_ + 0;
     int32_t* p1_out_toks          = mtp_tail_toks_dev_ + 2;
@@ -954,8 +683,9 @@ void BatchStepRunner::enqueue_mtp_tail_tree_graph(int32_t M, int32_t max_keys, c
                      /*cache_only=*/false, /*last_row_only=*/false,
                      /*reuse_selected_from_prev=*/true, &mtp_tail_in_dev_->tree_pass1);
     fwd.mtp_lm_head(ws.mtp_hid, 2, ws.logits, s);
-    call_draft_head_verify_topk(ws.logits, 2, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
-                                mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, id_map);
+    k::head_verify_topk(ws.logits, 2, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                        mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr, nullptr,
+                        1, nullptr, nullptr, id_map, nullptr);
     if (rt_.tp_size() == 2) {
         comm::launch_tp2_exchange_topk(
             s, rt_.comm()->device_handle(), /*slot=*/127u,
@@ -974,9 +704,9 @@ void BatchStepRunner::enqueue_mtp_tail_tree_graph(int32_t M, int32_t max_keys, c
                          /*cache_only=*/false, /*last_row_only=*/false,
                          /*reuse_selected_from_prev=*/true, &mtp_tail_in_dev_->tree_pass2);
         fwd.mtp_lm_head(ws.mtp_hid, T2, ws.logits, s);
-        call_draft_head_verify_topk(ws.logits, T2, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
-                                    mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s,
-                                    id_map);
+        k::head_verify_topk(ws.logits, T2, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                            mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
+                            nullptr, 1, nullptr, nullptr, id_map, nullptr);
         if (rt_.tp_size() == 2) {
             comm::launch_tp2_exchange_topk(
                 s, rt_.comm()->device_handle(), /*slot=*/127u,
@@ -1063,7 +793,7 @@ void BatchStepRunner::run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, in
 
     if (tree_eligible) {
         const bool screened_t5_plus =
-            weights_support_screened_t5_plus(rt_.weights(), StepIo{}) && (spec_tree_max_m_ >= 5);
+            weights_support_screened_t5_plus(rt_.weights()) && (spec_tree_max_m_ >= 5);
         const int32_t max_nodes_allowed =
             std::min<int32_t>(spec_tree_max_m_, std::min<int32_t>(7, max_pos - d0 + 1));
         const int32_t max_span = std::max(depth, std::min<int32_t>(5, max_pos - d0));
@@ -1294,17 +1024,14 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t W_c, int
     const int32_t max_pages       = st.max_pages_per_seq();
     const int32_t v_local         = rt_.weights().mtp_vocab_local();
     const int32_t v_off           = rt_.tp_rank() * v_local;
-    const int32_t* id_map         = get_mtp_id_map(rt_.weights());
+    const int32_t* id_map         = rt_.weights().mtp_id_map();
     const k::LocalTopKEntry* peer = (rt_.tp_size() == 2) ? mtp_peer_topk_dev_ : nullptr;
 
-    const bool use_fused_stage0 =
-        has_fused_mtp_batch_stage0() && (depth == 0 || has_batched_mtp_last_row_only()) &&
-        (W_c >= 2) && (B_bucket * W_c <= kSmallSlotMaxMtpRows);
-
-    // Case A: Batched depth == 0 cache_only refresh (slot 120, ~0.14-0.20 ms @ B=8!).
+    // Case A: Batched depth == 0 cache_only refresh (slot 120 for <=170 rows, alternating large
+    // slot above; ~0.14-0.20 ms @ B=8).
     if (depth == 0) {
         if (W_c <= 1) {
-            call_mtp_batch_prep(mtp_batch_in_mapped_, mtp_batch_in_dev_, B_bucket, /*nt_w=*/0,
+            step_mtp_batch_prep(mtp_batch_in_mapped_, mtp_batch_in_dev_, B_bucket, /*nt_w=*/0,
                                 slot_token_counts_dev_, st.block_tables_dev(), max_pages,
                                 slot_mtp_hidden_dev_, mtp_btable_dev_, mtp_commit_h_dev_,
                                 mtp_prev_h_dev_, mtp_cfg_dev_, s, /*fused_stage0=*/false);
@@ -1312,10 +1039,8 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t W_c, int
                              mtp_batch_in_dev_->dpos[0], B_bucket, nullptr, max_keys,
                              /*batched=*/true, B_bucket, 1, mtp_btable_dev_, max_pages, s,
                              /*cache_only=*/true, /*last_row_only=*/false);
-            return;
-        }
-        if (use_fused_stage0) {
-            call_mtp_batch_prep(mtp_batch_in_mapped_, mtp_batch_in_dev_, B_bucket, W_c,
+        } else {
+            step_mtp_batch_prep(mtp_batch_in_mapped_, mtp_batch_in_dev_, B_bucket, W_c,
                                 slot_token_counts_dev_, st.block_tables_dev(), max_pages,
                                 slot_mtp_hidden_dev_, mtp_btable_dev_, mtp_commit_h_dev_,
                                 mtp_prev_h_dev_, mtp_cfg_dev_, s, /*fused_stage0=*/true);
@@ -1323,29 +1048,24 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t W_c, int
                              mtp_batch_in_dev_->nt_pos, B_bucket * W_c, nullptr, max_keys,
                              /*batched=*/true, B_bucket, W_c, mtp_btable_dev_, max_pages, s,
                              /*cache_only=*/true, /*last_row_only=*/false);
-            return;
         }
-        // Standalone fallback (pre-merge without fused_stage0) for depth == 0 && W_c >= 2:
-        // avoid two back-to-back batched cache_only ops on slot 120 (TX-DMA race); handled via
-        // run_mtp_draft_batch serial fallback until CHONKENGINE_STEP_KERNELS_FUSED_MTP_BATCH lands.
-        throw std::logic_error(
-            "BatchStepRunner: batched depth=0 W_c>=2 graph requires fused_stage0");
+        return;
     }
 
     // Case B: Batched depth >= 1 drafting.
     if (W_c <= 1) {
-        call_mtp_batch_prep(mtp_batch_in_mapped_, mtp_batch_in_dev_, B_bucket, /*nt_w=*/0,
+        step_mtp_batch_prep(mtp_batch_in_mapped_, mtp_batch_in_dev_, B_bucket, /*nt_w=*/0,
                             slot_token_counts_dev_, st.block_tables_dev(), max_pages,
                             slot_mtp_hidden_dev_, mtp_btable_dev_, mtp_commit_h_dev_,
                             mtp_prev_h_dev_, mtp_cfg_dev_, s, /*fused_stage0=*/false);
         fwd.run_mtp_step(mtp_batch_in_dev_->term_toks, mtp_prev_h_dev_, mtp_batch_in_dev_->dpos[0],
                          B_bucket, nullptr, max_keys, /*batched=*/true, B_bucket, 1,
                          mtp_btable_dev_, max_pages, s);
-    } else if (use_fused_stage0) {
+    } else {
         // Fused Batched Depth-0 Stage A+B: ONE batched run_mtp_step(..., last_row_only=true)
         // updates KV/indexer for all B_bucket*W_c right-aligned rows and runs attn+MoE+norm ONLY
         // on the B_bucket terminal rows into ws.mtp_hid[0..B_bucket-1]!
-        call_mtp_batch_prep(mtp_batch_in_mapped_, mtp_batch_in_dev_, B_bucket, W_c,
+        step_mtp_batch_prep(mtp_batch_in_mapped_, mtp_batch_in_dev_, B_bucket, W_c,
                             slot_token_counts_dev_, st.block_tables_dev(), max_pages,
                             slot_mtp_hidden_dev_, mtp_btable_dev_, mtp_commit_h_dev_,
                             mtp_prev_h_dev_, mtp_cfg_dev_, s, /*fused_stage0=*/true);
@@ -1353,23 +1073,12 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t W_c, int
                          B_bucket * W_c, nullptr, max_keys, /*batched=*/true, B_bucket, W_c,
                          mtp_btable_dev_, max_pages, s, /*cache_only=*/false,
                          /*last_row_only=*/true);
-    } else {
-        const int32_t nt_w = W_c - 1;
-        call_mtp_batch_prep(mtp_batch_in_mapped_, mtp_batch_in_dev_, B_bucket, nt_w,
-                            slot_token_counts_dev_, st.block_tables_dev(), max_pages,
-                            slot_mtp_hidden_dev_, mtp_btable_dev_, mtp_commit_h_dev_,
-                            mtp_prev_h_dev_, mtp_cfg_dev_, s, /*fused_stage0=*/false);
-        fwd.run_mtp_step(mtp_batch_in_dev_->nt_toks, mtp_commit_h_dev_, mtp_batch_in_dev_->nt_pos,
-                         B_bucket * nt_w, nullptr, max_keys, /*batched=*/true, B_bucket, nt_w,
-                         mtp_btable_dev_, max_pages, s, /*cache_only=*/true);
-        fwd.run_mtp_step(mtp_batch_in_dev_->term_toks, mtp_prev_h_dev_, mtp_batch_in_dev_->dpos[0],
-                         B_bucket, nullptr, max_keys, /*batched=*/true, B_bucket, 1,
-                         mtp_btable_dev_, max_pages, s);
     }
 
     fwd.mtp_lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
-    call_draft_head_verify_topk(ws.logits, B_bucket, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
-                                mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, id_map);
+    k::head_verify_topk(ws.logits, B_bucket, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                        mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr, nullptr,
+                        1, nullptr, nullptr, id_map, nullptr);
     if (rt_.tp_size() == 2) {
         comm::launch_tp2_exchange_topk(s, rt_.comm()->device_handle(), /*slot=*/127u,
                                        reinterpret_cast<const comm::TopKPair*>(mtp_local_topk_dev_),
@@ -1387,9 +1096,9 @@ void BatchStepRunner::enqueue_mtp_batch_graph(int32_t B_bucket, int32_t W_c, int
                          B_bucket, 1, mtp_btable_dev_, max_pages, s, /*cache_only=*/false,
                          /*last_row_only=*/false, /*reuse_selected_from_prev=*/true);
         fwd.mtp_lm_head(ws.mtp_hid, B_bucket, ws.logits, s);
-        call_draft_head_verify_topk(ws.logits, B_bucket, v_local, v_off, k::kDraftSupport,
-                                    mtp_cfg_dev_, mtp_local_topk_dev_, ws.sample_ws,
-                                    ws.sample_ws_bytes, s, id_map);
+        k::head_verify_topk(ws.logits, B_bucket, v_local, v_off, k::kDraftSupport, mtp_cfg_dev_,
+                            mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
+                            nullptr, 1, nullptr, nullptr, id_map, nullptr);
         if (rt_.tp_size() == 2) {
             comm::launch_tp2_exchange_topk(
                 s, rt_.comm()->device_handle(), /*slot=*/127u,
@@ -1511,9 +1220,7 @@ int32_t BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) 
         const int32_t B_bucket = select_batch_bucket(G);
         const int32_t W_c      = std::clamp(max_commit, 1, kStepMaxTokens);
         const int32_t max_keys = k::select_mtp_keys_bucket(max_pos_overall, cap);
-        const bool use_fused =
-            has_fused_mtp_batch_stage0() && (group_depth == 0 || has_batched_mtp_last_row_only()) &&
-            (W_c >= 2) && (B_bucket * W_c <= kSmallSlotMaxMtpRows);
+        const bool use_fused   = (W_c >= 2);
         const bool can_graph =
             use_graphs_ && (B_bucket * W_c <= kSmallSlotMaxMtpRows);
 
@@ -1523,7 +1230,7 @@ int32_t BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) 
 
         auto& in     = *mtp_batch_in_host_;
         in.B_active  = G;
-        in.nt_w      = use_fused ? W_c : std::max(0, W_c - 1);
+        in.nt_w      = use_fused ? W_c : 0;
         in.max_depth = group_depth;
         constexpr std::size_t kNtCap = sizeof(in.nt_pos) / sizeof(int32_t);
 
@@ -1566,20 +1273,6 @@ int32_t BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) 
                             in.nt_pos[idx]    = j.mtp_start_pos + src;
                         }
                     }
-                } else if (W_c >= 2) {
-                    const int32_t nt_w = W_c - 1;
-                    const int32_t n_nt = j.commit_count - 1;
-                    for (int32_t r = 0; r < nt_w; ++r) {
-                        const std::size_t idx = static_cast<std::size_t>(b * nt_w + r);
-                        if (idx >= kNtCap) break;
-                        if (r < n_nt) {
-                            in.nt_toks[idx] = j.commit_toks[static_cast<std::size_t>(r)];
-                            in.nt_pos[idx]  = j.mtp_start_pos + r;
-                        } else {
-                            in.nt_toks[idx] = 0;
-                            in.nt_pos[idx]  = -1;
-                        }
-                    }
                 }
             } else {
                 in.slots[b]        = -1;
@@ -1590,12 +1283,13 @@ int32_t BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) 
                 in.draw_ctr[b]     = 0;
                 in.cfgs[b]         = k::SamplingConfig{};
                 for (int32_t d = 0; d < kMtpDrafts; ++d) in.dpos[d][b] = -1;
-                const int32_t stride = use_fused ? W_c : std::max(0, W_c - 1);
-                for (int32_t r = 0; r < stride; ++r) {
-                    const std::size_t idx = static_cast<std::size_t>(b * stride + r);
-                    if (idx >= kNtCap) break;
-                    in.nt_toks[idx] = 0;
-                    in.nt_pos[idx]  = -1;
+                if (use_fused) {
+                    for (int32_t r = 0; r < W_c; ++r) {
+                        const std::size_t idx = static_cast<std::size_t>(b * W_c + r);
+                        if (idx >= kNtCap) break;
+                        in.nt_toks[idx] = 0;
+                        in.nt_pos[idx]  = -1;
+                    }
                 }
             }
         }
@@ -1638,37 +1332,8 @@ int32_t BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) 
     }
 
     if (!cache_only.empty()) {
-        if (max_commit_co <= 1 || has_fused_mtp_batch_stage0()) {
-            // Batched CUDA-graphed d=0 cache_only refresh (1 single slot-120 op — handles B=8 d=0!).
-            populate_and_launch_batch(cache_only, max_commit_co, /*group_depth=*/0, max_pos_co);
-        } else {
-            // Standalone fallback (only before merge when W_c >= 2): run unbatched alternating
-            // large-slot cache_only appends so slot 120 is never reused consecutively.
-            auto& fwd = rt_.forward();
-            for (const auto& rj : cache_only) {
-                const auto& j          = jobs[static_cast<std::size_t>(rj.orig_idx)];
-                const int32_t max_keys = k::select_mtp_keys_bucket(rj.d0 + 1, cap);
-                mtp_in_host_->slot         = j.slot;
-                mtp_in_host_->commit_count = j.commit_count;
-                for (int32_t c = 0; c < j.commit_count; ++c) {
-                    mtp_in_host_->commit_toks[c] = j.commit_toks[static_cast<std::size_t>(c)];
-                    mtp_in_host_->pos0[c]        = j.mtp_start_pos + c;
-                }
-                for (int32_t d = 0; d < kMtpDrafts; ++d) mtp_in_host_->dpos[d] = rj.d0;
-                mtp_in_host_->draw_ctr = 0u;
-                mtp_in_host_->cfg      = j.sampling;
-                mtp_in_host_->cfg.seed = j.seed;
-                step_mtp_prep(mtp_in_mapped_, mtp_in_dev_, slot_token_counts_dev_,
-                              st.block_tables_dev(), max_pages, slot_mtp_hidden_dev_,
-                              mtp_btable_dev_, mtp_commit_h_dev_, mtp_cfg_dev_, s);
-                fwd.run_mtp_step(mtp_in_dev_->commit_toks, mtp_commit_h_dev_, mtp_in_dev_->pos0,
-                                 j.commit_count, mtp_btable_dev_, max_keys, /*batched=*/false, 1,
-                                 j.commit_count, nullptr, 0, s, /*cache_only=*/true,
-                                 /*last_row_only=*/false);
-                CUDA_CHECK(cudaStreamSynchronize(s));
-                clear_slot_drafts(j.slot);
-            }
-        }
+        // Batched CUDA-graphed d=0 cache_only refresh (1 single slot-120 op — handles B=8 d=0!).
+        populate_and_launch_batch(cache_only, max_commit_co, /*group_depth=*/0, max_pos_co);
     }
 
     return executed_depth;
@@ -1786,29 +1451,33 @@ void BatchStepRunner::enqueue_tree_step_graph(int32_t M, int32_t max_keys, cudaS
     io.compute_logits       = true;
     io.last_row_only        = false;
     io.allow_screened_head  = true;
-    // Leak 2 guard: tree_in_dev_->pad[0] is non-zero whenever penalties or target_filter apply.
+    // Leak 2 + full-Z guard: tree_in_dev_->pad[0] is non-zero whenever penalties/allowlist/full-Z apply.
     io.force_exact_head_dev = &tree_in_dev_->pad[0];
-    set_step_io_anchor0_in_place(io, true);
+    io.gdp_anchor0_in_place = true;
     fwd.run_trunk(io, s, nullptr);
 
     // 4. Tree-aware local Top-K extraction (target K=128 + stats) + optional TP=2 merge.
-    const k::LocalTopKEntry* peer = nullptr;
-    call_target_head_verify_topk(ws.logits, M, v_local, v_off, kTargetVerifyK, seq_cfgs_dev_,
-                                 ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s,
-                                 &tree_in_dev_->tree, nullptr, M, nullptr, nullptr);
+    auto* local_stats                   = k::topk_packed_stats(ws.local_topk, M, kTargetVerifyK);
+    const k::LocalTopKEntry* peer       = nullptr;
+    const k::LocalTopKStats* peer_stats = nullptr;
+    k::head_verify_topk(ws.logits, M, v_local, v_off, kTargetVerifyK, seq_cfgs_dev_, ws.local_topk,
+                        ws.sample_ws, ws.sample_ws_bytes, s, &tree_in_dev_->tree, nullptr, M,
+                        nullptr, nullptr, nullptr, local_stats);
     if (rt_.tp_size() == 2) {
-        call_exchange_target_topk(s, rt_.comm()->device_handle(), /*slot=*/126u, ws.local_topk,
-                                  ws.peer_topk, M, kTargetVerifyK);
-        peer = ws.peer_topk;
+        comm::launch_tp2_exchange_topk_with_stats(s, rt_.comm()->device_handle(), /*slot=*/126u,
+                                                  ws.local_topk, ws.peer_topk, M, kTargetVerifyK);
+        peer       = ws.peer_topk;
+        peer_stats = k::topk_packed_stats(ws.peer_topk, M, kTargetVerifyK);
     }
 
     // 5. 100% lossless greedy / SpecInfer without-replacement tree verify-accept + token_counts.
-    call_tree_verify_accept(ws.local_topk, peer, M, kTargetVerifyK, tree_in_dev_, seq_cfgs_dev_,
-                            slot_tree_dists_dev_, out_dev_, tree_commit_dev_, s);
+    step_tree_verify_accept(ws.local_topk, peer, M, kTargetVerifyK, tree_in_dev_, seq_cfgs_dev_,
+                            slot_tree_dists_dev_, out_dev_, tree_commit_dev_, s, local_stats,
+                            peer_stats);
 
     // 6. Commit winning branch GDP recurrent & conv state across all 32 GDP layers.
-    call_gdp_tree_fold(st.gdp_pool(), st.gdp_records(), tree_commit_dev_, s,
-                       /*anchor0_in_place=*/true);
+    k::gdp_tree_fold(st.gdp_pool(), st.gdp_records(), tree_commit_dev_, s, nullptr,
+                     /*anchor0_in_place=*/true);
 
     // 7. Compact winning branch DSA KV + Indexer K slots across all 8 trunk DSA layers.
     k::dsa_tree_commit_kv(st.trunk_dsa_commit_caches(), batch_block_tables_dev_, tree_commit_dev_,
@@ -1866,7 +1535,7 @@ void BatchStepRunner::enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, i
     const int32_t v_off     = rt_.tp_rank() * v_local;
     const int32_t mtp_vloc  = rt_.weights().mtp_vocab_local();
     const int32_t mtp_voff  = rt_.tp_rank() * mtp_vloc;
-    const int32_t* id_map   = get_mtp_id_map(rt_.weights());
+    const int32_t* id_map   = rt_.weights().mtp_id_map();
     const int32_t max_pages = st.max_pages_per_seq();
 
     // --- Stage 1: B=1 Trunk Verify + Sample + Accept + GDP Fold ---
@@ -1889,27 +1558,32 @@ void BatchStepRunner::enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, i
     io.compute_logits       = true;
     io.last_row_only        = false;
     io.force_exact_head_dev = &in_dev_->head_tiles.force_exact;
-    bind_step_io_exact_row_mask(io, in_dev_->head_tiles);
-    set_step_io_anchor0_in_place(io, W > 1);
+    io.exact_row_mask_dev   = &in_dev_->head_tiles.exact_row_mask;
+    io.gdp_anchor0_in_place = (W > 1);
     fwd.run_trunk(io, s, (rt_.tp_size() == 2) ? &in_dev_->head_tiles : nullptr);
 
+    auto* local_stats                    = k::topk_packed_stats(ws.local_topk, W, kTargetVerifyK);
     const k::LocalTopKEntry* verify_peer = nullptr;
-    call_target_head_verify_topk(ws.logits, W, v_local, v_off, kTargetVerifyK, row_cfgs_dev_,
-                                 ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
-                                 W > 1 ? in_dev_->drafts : nullptr, W,
-                                 static_cast<const uint32_t*>(mask_dev_.p), in_dev_->mask_row_idx);
+    const k::LocalTopKStats* peer_stats  = nullptr;
+    k::head_verify_topk(ws.logits, W, v_local, v_off, kTargetVerifyK, row_cfgs_dev_, ws.local_topk,
+                        ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
+                        W > 1 ? in_dev_->drafts : nullptr, W,
+                        static_cast<const uint32_t*>(mask_dev_.p), in_dev_->mask_row_idx, nullptr,
+                        local_stats);
     if (rt_.tp_size() == 2) {
-        call_exchange_target_topk(s, rt_.comm()->device_handle(), /*slot=*/126u, ws.local_topk,
-                                  ws.peer_topk, W, kTargetVerifyK);
+        comm::launch_tp2_exchange_topk_with_stats(s, rt_.comm()->device_handle(), /*slot=*/126u,
+                                                  ws.local_topk, ws.peer_topk, W, kTargetVerifyK);
         verify_peer = ws.peer_topk;
+        peer_stats  = k::topk_packed_stats(ws.peer_topk, W, kTargetVerifyK);
     }
 
-    call_batched_verify_accept(ws.local_topk, verify_peer, 1, W, kTargetVerifyK, in_dev_,
-                               seq_cfgs_dev_, out_dev_, slot_mtp_dists_dev_, dims::kTokEos, s);
+    step_batched_verify_accept(ws.local_topk, verify_peer, 1, W, kTargetVerifyK, in_dev_,
+                               seq_cfgs_dev_, out_dev_, slot_mtp_dists_dev_, dims::kTokEos, s,
+                               local_stats, peer_stats);
 
     if (W > 1) {
-        call_gdp_fold_batched(st.gdp_pool(), st.gdp_records(), 1, W, in_dev_->active_slots,
-                              out_dev_->licensed_count, s, /*anchor0_in_place=*/true);
+        k::gdp_fold_batched(st.gdp_pool(), st.gdp_records(), 1, W, in_dev_->active_slots,
+                            out_dev_->licensed_count, s, nullptr, /*anchor0_in_place=*/true);
     }
 
     step_save_committed_hidden(ws.mtp_trunk_hidden(), 1, W, in_dev_->active_slots,
@@ -1937,8 +1611,9 @@ void BatchStepRunner::enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, i
                      /*last_row_only=*/tail_w > 1);
 
     fwd.mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
-    call_draft_head_verify_topk(ws.logits, 1, mtp_vloc, mtp_voff, k::kDraftSupport, mtp_cfg_dev_,
-                                mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, id_map);
+    k::head_verify_topk(ws.logits, 1, mtp_vloc, mtp_voff, k::kDraftSupport, mtp_cfg_dev_,
+                        mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr, nullptr,
+                        1, nullptr, nullptr, id_map, nullptr);
     const k::LocalTopKEntry* mtp_peer = nullptr;
     if (rt_.tp_size() == 2) {
         comm::launch_tp2_exchange_topk(
@@ -1957,9 +1632,9 @@ void BatchStepRunner::enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, i
                          /*cache_only=*/false, /*last_row_only=*/false,
                          /*reuse_selected_from_prev=*/true);
         fwd.mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
-        call_draft_head_verify_topk(ws.logits, 1, mtp_vloc, mtp_voff, k::kDraftSupport,
-                                    mtp_cfg_dev_, mtp_local_topk_dev_, ws.sample_ws,
-                                    ws.sample_ws_bytes, s, id_map);
+        k::head_verify_topk(ws.logits, 1, mtp_vloc, mtp_voff, k::kDraftSupport, mtp_cfg_dev_,
+                            mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
+                            nullptr, 1, nullptr, nullptr, id_map, nullptr);
         if (rt_.tp_size() == 2) {
             comm::launch_tp2_exchange_topk(
                 s, rt_.comm()->device_handle(), /*slot=*/127u,
@@ -2024,7 +1699,7 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
     const CondGraphKey key{W, depth, max_keys, allow_tree4};
     if (auto* hit = cond_graphs_.find(key); hit != nullptr) return *hit;
 
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080) && defined(CHONKENGINE_STEP_KERNELS_COND_API)
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
     if (cond_graphs_.needs_eviction()) {
         CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
         cond_graphs_.evict_lru();
@@ -2053,7 +1728,7 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
     const int32_t v_off     = rt_.tp_rank() * v_local;
     const int32_t mtp_vloc  = rt_.weights().mtp_vocab_local();
     const int32_t mtp_voff  = rt_.tp_rank() * mtp_vloc;
-    const int32_t* id_map   = get_mtp_id_map(rt_.weights());
+    const int32_t* id_map   = rt_.weights().mtp_id_map();
     const int32_t max_pages = st.max_pages_per_seq();
     const int32_t cap       = st.capacity();
     cudaStream_t s          = rt_.stream();
@@ -2112,23 +1787,28 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
         io.compute_logits       = true;
         io.last_row_only        = false;
         io.force_exact_head_dev = &in_dev_->head_tiles.force_exact;
-        bind_step_io_exact_row_mask(io, in_dev_->head_tiles);
-        set_step_io_anchor0_in_place(io, W > 1);
+        io.exact_row_mask_dev   = &in_dev_->head_tiles.exact_row_mask;
+        io.gdp_anchor0_in_place = (W > 1);
         fwd.run_trunk(io, cs, (rt_.tp_size() == 2) ? &in_dev_->head_tiles : nullptr);
 
+        auto* local_stats                    = k::topk_packed_stats(ws.local_topk, W, kTargetVerifyK);
         const k::LocalTopKEntry* verify_peer = nullptr;
-        call_target_head_verify_topk(ws.logits, W, v_local, v_off, kTargetVerifyK, row_cfgs_dev_,
-                                     ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, cs, nullptr,
-                                     W > 1 ? in_dev_->drafts : nullptr, W,
-                                     static_cast<const uint32_t*>(mask_dev_.p),
-                                     in_dev_->mask_row_idx);
+        const k::LocalTopKStats* peer_stats  = nullptr;
+        k::head_verify_topk(ws.logits, W, v_local, v_off, kTargetVerifyK, row_cfgs_dev_,
+                            ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, cs, nullptr,
+                            W > 1 ? in_dev_->drafts : nullptr, W,
+                            static_cast<const uint32_t*>(mask_dev_.p), in_dev_->mask_row_idx,
+                            nullptr, local_stats);
         if (rt_.tp_size() == 2) {
-            call_exchange_target_topk(cs, rt_.comm()->device_handle(), /*slot=*/126u, ws.local_topk,
-                                      ws.peer_topk, W, kTargetVerifyK);
+            comm::launch_tp2_exchange_topk_with_stats(cs, rt_.comm()->device_handle(), /*slot=*/126u,
+                                                      ws.local_topk, ws.peer_topk, W,
+                                                      kTargetVerifyK);
             verify_peer = ws.peer_topk;
+            peer_stats  = k::topk_packed_stats(ws.peer_topk, W, kTargetVerifyK);
         }
-        call_batched_verify_accept(ws.local_topk, verify_peer, 1, W, kTargetVerifyK, in_dev_,
-                                   seq_cfgs_dev_, out_dev_, slot_mtp_dists_dev_, dims::kTokEos, cs);
+        step_batched_verify_accept(ws.local_topk, verify_peer, 1, W, kTargetVerifyK, in_dev_,
+                                   seq_cfgs_dev_, out_dev_, slot_mtp_dists_dev_, dims::kTokEos, cs,
+                                   local_stats, peer_stats);
         step_save_committed_hidden(ws.mtp_trunk_hidden(), 1, W, in_dev_->active_slots,
                                    out_dev_->licensed_count, slot_mtp_hidden_dev_, cs);
         step_copy_batch_out(out_mapped_, out_dev_, 1, W, cs);
@@ -2148,8 +1828,8 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
     // verify_node — overlaps GDP fold behind MTP Pass 0 with zero memory/state hazards!
     if (W > 1) {
         cudaGraph_t fold_child = capture_child(gdp_fold_stream_, [&](cudaStream_t fs) {
-            call_gdp_fold_batched(st.gdp_pool(), st.gdp_records(), 1, W, in_dev_->active_slots,
-                                  out_dev_->licensed_count, fs, /*anchor0_in_place=*/true);
+            k::gdp_fold_batched(st.gdp_pool(), st.gdp_records(), 1, W, in_dev_->active_slots,
+                                out_dev_->licensed_count, fs, nullptr, /*anchor0_in_place=*/true);
         });
         cudaGraphNode_t fold_node = nullptr;
         CUDA_CHECK(cudaGraphAddChildGraphNode(&fold_node, root, &verify_node, 1, fold_child));
@@ -2206,8 +1886,9 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
             (ws.sample_ws_bytes >= 64u * k::kDraftSupport * sizeof(unsigned long long))
                 ? static_cast<unsigned long long*>(ws.sample_ws)
                 : nullptr;
-        call_draft_head_local_topk(ws.logits, 1, mtp_vloc, mtp_voff, k::kDraftSupport, mtp_cfg_dev_,
-                                   mtp_local_topk_dev_, cs, split_ws, id_map);
+        k::head_local_topk(ws.logits, 1, mtp_vloc, mtp_voff, k::kDraftSupport, mtp_cfg_dev_,
+                           nullptr, mtp_local_topk_dev_, cs, nullptr, split_ws, nullptr, nullptr, 0,
+                           id_map, nullptr);
         if (rt_.tp_size() == 2) {
             comm::launch_tp2_exchange_topk(
                 cs, rt_.comm()->device_handle(), /*slot=*/127u,
@@ -2254,9 +1935,9 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
                              /*cache_only=*/false, /*last_row_only=*/false,
                              /*reuse_selected_from_prev=*/true);
             fwd.mtp_lm_head(ws.mtp_hid, 1, ws.logits, cs);
-            call_draft_head_verify_topk(ws.logits, 1, mtp_vloc, mtp_voff, k::kDraftSupport,
-                                        mtp_cfg_dev_, mtp_local_topk_dev_, ws.sample_ws,
-                                        ws.sample_ws_bytes, cs, id_map);
+            k::head_verify_topk(ws.logits, 1, mtp_vloc, mtp_voff, k::kDraftSupport, mtp_cfg_dev_,
+                                mtp_local_topk_dev_, ws.sample_ws, ws.sample_ws_bytes, cs, nullptr,
+                                nullptr, 1, nullptr, nullptr, id_map, nullptr);
             if (rt_.tp_size() == 2) {
                 comm::launch_tp2_exchange_topk(
                     cs, rt_.comm()->device_handle(), /*slot=*/127u,
@@ -2307,7 +1988,7 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
 
 bool BatchStepRunner::try_run_single_cond_verify_and_mtp_draft(const BatchDecodeEntry& e,
                                                                BatchDecodeOutput& r) {
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080) && defined(CHONKENGINE_STEP_KERNELS_COND_API)
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
     if (!cond_graph_ || !use_graphs_ || !rt_.has_mtp()) return false;
     if (e.active_slot < 0 || e.active_slot >= max_running_) return false;
     if (!e.enable_mtp || e.forced_token >= 0) return false;
@@ -2398,10 +2079,12 @@ bool BatchStepRunner::try_run_single_cond_verify_and_mtp_draft(const BatchDecode
     in_host_->draft_kind[0]    = use_mtp ? 1 : 0;
     in_host_->enable_mtp[0]    = 1;
     in_host_->seq_steps[0]     = rt_.next_seq();
-    in_host_->cfgs[0]          = e.sampling;
-    in_host_->cfgs[0].seed     = e.seed;
-    set_batch_in_seq_meta(*in_host_, 0, remaining, e.eos_token);
-    // Leak 2 guard: force exact full-vocab lm_head for penalties or allowlist target_filter.
+    in_host_->cfgs[0]             = e.sampling;
+    in_host_->cfgs[0].seed        = e.seed;
+    in_host_->remaining_tokens[0] = remaining;
+    in_host_->has_seq_eos         = 1;
+    in_host_->seq_eos_tokens[0]   = e.eos_token;
+    // Leak 2 + full-Z guard: force exact full-vocab lm_head for penalties, allowlist, or full-Z top_p.
     if (requires_exact_head(e.sampling)) {
         in_host_->head_tiles.set_all_exact();
     } else {
@@ -2554,34 +2237,39 @@ void BatchStepRunner::enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int
     io.compute_logits       = compute_logits;
     io.last_row_only        = false;
     io.force_exact_head_dev = &in_dev_->head_tiles.force_exact;
-    bind_step_io_exact_row_mask(io, in_dev_->head_tiles);
-    set_step_io_anchor0_in_place(io, T_bucket > 1);
+    io.exact_row_mask_dev   = &in_dev_->head_tiles.exact_row_mask;
+    io.gdp_anchor0_in_place = (T_bucket > 1);
     fwd.run_trunk(io, s, (rt_.tp_size() == 2) ? &in_dev_->head_tiles : nullptr);
 
     // 4. Local Top-K extraction (target K=128 + exact full-vocab stats) + optional TP=2 merge.
-    const k::LocalTopKEntry* peer = nullptr;
+    auto* local_stats                   = k::topk_packed_stats(ws.local_topk, M, kTargetVerifyK);
+    const k::LocalTopKEntry* peer       = nullptr;
+    const k::LocalTopKStats* peer_stats = nullptr;
     if (compute_logits) {
-        call_target_head_verify_topk(ws.logits, M, v_local, v_off, kTargetVerifyK, row_cfgs_dev_,
-                                     ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
-                                     T_bucket > 1 ? in_dev_->drafts : nullptr, T_bucket,
-                                     static_cast<const uint32_t*>(mask_dev_.p),
-                                     in_dev_->mask_row_idx);
+        k::head_verify_topk(ws.logits, M, v_local, v_off, kTargetVerifyK, row_cfgs_dev_,
+                            ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr,
+                            T_bucket > 1 ? in_dev_->drafts : nullptr, T_bucket,
+                            static_cast<const uint32_t*>(mask_dev_.p), in_dev_->mask_row_idx,
+                            nullptr, local_stats);
         if (rt_.tp_size() == 2) {
-            call_exchange_target_topk(s, rt_.comm()->device_handle(), /*slot=*/126u, ws.local_topk,
-                                      ws.peer_topk, M, kTargetVerifyK);
-            peer = ws.peer_topk;
+            comm::launch_tp2_exchange_topk_with_stats(s, rt_.comm()->device_handle(), /*slot=*/126u,
+                                                      ws.local_topk, ws.peer_topk, M,
+                                                      kTargetVerifyK);
+            peer       = ws.peer_topk;
+            peer_stats = k::topk_packed_stats(ws.peer_topk, M, kTargetVerifyK);
         }
     }
 
     // 5. Batched exact greedy / lossless Leviathan / block_verify accept + token_counts update.
-    call_batched_verify_accept(ws.local_topk, peer, B_bucket, T_bucket, kTargetVerifyK, in_dev_,
-                               seq_cfgs_dev_, out_dev_, slot_mtp_dists_dev_, dims::kTokEos, s);
+    step_batched_verify_accept(ws.local_topk, peer, B_bucket, T_bucket, kTargetVerifyK, in_dev_,
+                               seq_cfgs_dev_, out_dev_, slot_mtp_dists_dev_, dims::kTokEos, s,
+                               local_stats, peer_stats);
 
     // 6. Commit exact GDP recurrent/conv state for verify steps (T > 1).
     if (T_bucket > 1) {
-        call_gdp_fold_batched(st.gdp_pool(), st.gdp_records(), B_bucket, T_bucket,
-                              in_dev_->active_slots, out_dev_->licensed_count, s,
-                              /*anchor0_in_place=*/true);
+        k::gdp_fold_batched(st.gdp_pool(), st.gdp_records(), B_bucket, T_bucket,
+                            in_dev_->active_slots, out_dev_->licensed_count, s, nullptr,
+                            /*anchor0_in_place=*/true);
     }
 
     // 7. Save committed trunk hidden states into per-slot MTP buffer (when MTP is loaded).
@@ -2812,7 +2500,7 @@ bool BatchStepRunner::try_run_single_tree_verify_and_draft(const BatchDecodeEntr
 
     if (has_graft) {
         const bool screened_t5_plus =
-            weights_support_screened_t5_plus(rt_.weights(), StepIo{}) && (spec_tree_max_m_ >= 5);
+            weights_support_screened_t5_plus(rt_.weights()) && (spec_tree_max_m_ >= 5);
         int32_t max_nodes = screened_t5_plus ? spec_tree_max_m_ : 4;
         max_nodes         = std::min({max_nodes, max_pos - e.pos0, remaining, k::kSpecTreeMaxNodes});
         if (max_nodes < 3) return false;
@@ -3003,10 +2691,12 @@ bool BatchStepRunner::try_run_single_verify_and_mtp_draft(const BatchDecodeEntry
     in_host_->draft_kind[0]    = use_mtp ? 1 : 0;
     in_host_->enable_mtp[0]    = 1;
     in_host_->seq_steps[0]     = rt_.next_seq();
-    in_host_->cfgs[0]          = e.sampling;
-    in_host_->cfgs[0].seed     = e.seed;
-    set_batch_in_seq_meta(*in_host_, 0, remaining, e.eos_token);
-    // Leak 2 guard: force exact full-vocab lm_head for penalties or allowlist target_filter.
+    in_host_->cfgs[0]             = e.sampling;
+    in_host_->cfgs[0].seed        = e.seed;
+    in_host_->remaining_tokens[0] = remaining;
+    in_host_->has_seq_eos         = 1;
+    in_host_->seq_eos_tokens[0]   = e.eos_token;
+    // Leak 2 + full-Z guard: force exact full-vocab lm_head for penalties, allowlist, or full-Z top_p.
     if (requires_exact_head(e.sampling)) {
         in_host_->head_tiles.set_all_exact();
     } else {
@@ -3245,9 +2935,11 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step_two_graph(
             in_host_->draft_kind[b]    = p.use_mtp ? 1 : 0;
             in_host_->enable_mtp[b]    = (e.enable_mtp && rt_.has_mtp()) ? 1 : 0;
             in_host_->seq_steps[b]     = rt_.next_seq();
-            in_host_->cfgs[b]          = e.sampling;
-            in_host_->cfgs[b].seed     = e.seed;
-            set_batch_in_seq_meta(*in_host_, b, p.remaining, e.eos_token);
+            in_host_->cfgs[b]             = e.sampling;
+            in_host_->cfgs[b].seed        = e.seed;
+            in_host_->remaining_tokens[b] = p.remaining;
+            in_host_->has_seq_eos         = 1;
+            in_host_->seq_eos_tokens[b]   = e.eos_token;
 
             const bool seq_needs_exact = requires_exact_head(e.sampling);
 
@@ -3331,7 +3023,13 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step_two_graph(
     } else if (any_exact_needed) {
         const bool all_exact =
             exact_overflow_32 || (exact_active_rows >= B * T_bucket) || (M_bucket > 32);
-        (void)apply_head_tiles_per_row_exact(in_host_->head_tiles, per_row_exact, all_exact);
+        if (all_exact) {
+            in_host_->head_tiles.set_all_exact();
+        } else {
+            // Keep force_exact == 0 so unconstrained/unpenalized peers stay on screened Q6Split.
+            in_host_->head_tiles.select(nullptr, 0);
+            in_host_->head_tiles.exact_row_mask = per_row_exact;
+        }
     } else {
         in_host_->head_tiles.select(nullptr, 0);
     }

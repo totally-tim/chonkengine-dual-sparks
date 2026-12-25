@@ -342,6 +342,10 @@ std::string OpenAIChatStream::content_delta(const std::string& text) {
     if (!started_ || finished_) {
         throw std::logic_error("invalid OpenAI Chat content delta state");
     }
+    // Once incremental tool-call deltas have begun streaming, any trailing Content text from the
+    // terminal round is raw [TOOL_CALLS]... fallback markup intended only for non-streaming
+    // responses; suppress it here so raw markers never leak into SSE content deltas.
+    if (!streamed_tool_calls_.empty()) { return {}; }
     content_started_ = true;
     content_ += text;
     return chunk(identity_, Json{{"content", text}}, nullptr, include_usage_, live_timings_json());
@@ -430,7 +434,14 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
             events.push_back(chunk(identity_, Json{{"tool_calls", std::move(remaining_deltas)}},
                                    nullptr, include_usage_, output_timings));
         }
-        events.push_back(chunk(identity_, Json::object(), "tool_calls", include_usage_,
+        // If a subsequent streamed tool call was truncated or failed validation (e.g. OutputLimit
+        // hit mid-way through parallel call #1 after call #0 finished), report the underlying
+        // terminal finish_reason (e.g. "length") rather than "tool_calls" so clients do not treat
+        // the truncated call as complete.
+        const char* term_reason = (streamed_tool_calls_.size() > outcome.tool_calls.size())
+                                      ? finish_reason(outcome.finish_reason)
+                                      : "tool_calls";
+        events.push_back(chunk(identity_, Json::object(), term_reason, include_usage_,
                                include_usage_ ? Json(nullptr) : final_timings));
     } else {
         events.push_back(chunk(identity_, Json::object(), finish_reason(outcome.finish_reason),

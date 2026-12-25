@@ -216,7 +216,9 @@ struct Q6SplitWeight {
     [[nodiscard]] bool valid() const noexcept { return hi3_lo2 != nullptr; }
 };
 
-inline constexpr std::int32_t kQ6ScreenDefaultCand = 2048;
+// 32x oversampling for K=128 target sampler cap (>5 sigma even on flat IID Gaussian logits);
+// lo3-only Stage 2 reads 3.25 bits/wt (-48% vs full Q6Split), keeping Stage 2 DRAM <= old k_cand=2048.
+inline constexpr std::int32_t kQ6ScreenDefaultCand = 4096;
 inline constexpr std::int32_t kQ6ScreenMaxTokens   = 32;
 
 void quantize_bf16_to_q6_split(const __nv_bfloat16* src, const Q6SplitWeight& dst,

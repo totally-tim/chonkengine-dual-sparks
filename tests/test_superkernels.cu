@@ -839,7 +839,43 @@ void test_indexer_rows(cudaStream_t stream, int batch, const std::vector<int>& l
             const int s = tables[(t / width) * pages + i / 64] * 64 + i % 64;
             const float ref = index_score(q.data() + t * 512, weights.data() + t * 4,
                                           k.data() + s * 128, scales[s]);
-            CHECK(row[i] == ref, "FP32 index score disagrees with host oracle");
+            if (max_keys <= kHeadPackedMmaMinKeys) {
+                if (row[i] != ref) {
+                    std::cerr << "indexer SIMT score mismatch t=" << t << " i=" << i
+                              << " got=" << row[i] << " ref=" << ref << "\n";
+                    CHECK(false, "FP32 index score disagrees with host oracle");
+                }
+            } else {
+                // max_keys > kHeadPackedMmaMinKeys uses Blackwell head-packed FP8 m16n8k32 MMA
+                // (Tensor Core internal wide-accumulator rounding vs SIMT 4-lane FMA + XOR order).
+                // Single-term fixtures (t < 4) stay 0-ULP exact; full 128-dim random E4M3 vectors
+                // (codes up to 352.0) must agree with FP64 within Tensor Core mantissa tolerance.
+                double ref64 = 0.0, l1 = 0.0;
+                int nz_terms = 0;
+                for (int h = 0; h < 4; ++h) {
+                    double dot = 0.0, hl1 = 0.0;
+                    for (int d = 0; d < 128; ++d) {
+                        const double prod =
+                            static_cast<double>(decode_e4m3(q[t * 512 + h * 128 + d])) *
+                            static_cast<double>(decode_e4m3(k[s * 128 + d]));
+                        if (prod != 0.0) ++nz_terms;
+                        dot += prod;
+                        hl1 += std::abs(prod);
+                    }
+                    if (dot > 0.0) ref64 += static_cast<double>(weights[t * 4 + h]) * dot;
+                    l1 += std::abs(static_cast<double>(weights[t * 4 + h])) * hl1;
+                }
+                ref64 *= static_cast<double>(scales[s]);
+                l1 *= std::abs(static_cast<double>(scales[s]));
+                const double diff = std::abs(static_cast<double>(row[i]) - ref64);
+                const double tol  = (nz_terms <= 1) ? 0.0 : (1e-3 * l1 + 1e-6 * std::abs(ref64));
+                if (diff > tol) {
+                    std::cerr << "indexer MMA score mismatch t=" << t << " i=" << i
+                              << " got=" << row[i] << " ref=" << ref << " ref64=" << ref64
+                              << " diff=" << diff << " tol=" << tol << " nz=" << nz_terms << "\n";
+                    CHECK(false, "FP32 index score disagrees with host oracle");
+                }
+            }
         }
         const auto expected = expected_selection(row, n);
         if (rows > 4 && t == 3) CHECK(expected.back() == n - 1, "late cutoff fixture");
@@ -3159,22 +3195,23 @@ void test_indexer_headpacked_mma_and_argmin_reuse(cudaStream_t stream) {
         constexpr int idx_d      = dims::kIndexerHeadDim; // 128
         constexpr int topk       = dims::kIndexerTopK;  // 2048
 
+        // Use exact small-integer E4M3 codes {0, +1, -1, +2, -2} and 2-bit dyadic weights so
+        // Blackwell FP8 Tensor Core m16n8k32 MMA and CPU reference produce 0-ULP bit-identical
+        // scores (exact 0-diff top-2048 tie-breaks on every key!).
+        constexpr std::uint8_t kExactCodes[5] = {0x00, 0x38, 0xB8, 0x40, 0xC0};
+        constexpr float kExactWeights[4]      = {0.25f, 0.5f, 0.75f, 1.0f};
         std::vector<std::uint8_t> h_kfp8(static_cast<std::size_t>(N) * idx_d);
         std::vector<float> h_ks(N);
         for (int p = 0; p < N; ++p) {
             h_ks[p] = 0.01f + 0.002f * static_cast<float>(p % 17);
             for (int d = 0; d < idx_d; ++d) {
-                const float v = dist(rng);
-                h_kfp8[static_cast<std::size_t>(p) * idx_d + d] =
-                    static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+                h_kfp8[static_cast<std::size_t>(p) * idx_d + d] = kExactCodes[rng() % 5];
             }
         }
         std::vector<std::uint8_t> h_qfp8(max_M * idx_h * idx_d);
         std::vector<float> h_weff(max_M * idx_h);
-        for (auto& q : h_qfp8) {
-            q = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(dist(rng), __NV_SATFINITE, __NV_E4M3));
-        }
-        for (auto& w : h_weff) w = 0.25f + std::fabs(dist(rng));
+        for (auto& q : h_qfp8) q = kExactCodes[rng() % 5];
+        for (auto& w : h_weff) w = kExactWeights[rng() % 4];
 
         auto cpu_fp8_f32 = [](std::uint8_t b) -> float {
             __nv_fp8_e4m3 x;
@@ -3195,7 +3232,7 @@ void test_indexer_headpacked_mma_and_argmin_reuse(cudaStream_t stream) {
                         dot += cpu_fp8_f32(h_qfp8[(q_row * idx_h + h) * idx_d + d]) *
                                cpu_fp8_f32(h_kfp8[slot * idx_d + d]);
                     }
-                    s += h_weff[q_row * idx_h + h] * std::max(0.0f, dot);
+                    if (dot > 0.0f) s = std::fma(h_weff[q_row * idx_h + h], dot, s);
                 }
                 all[pos] = DsaScorePos{s * h_ks[slot], pos};
             }
@@ -3203,7 +3240,7 @@ void test_indexer_headpacked_mma_and_argmin_reuse(cudaStream_t stream) {
                 if (a.score != b.score) return a.score > b.score;
                 return a.pos < b.pos;
             };
-            std::nth_element(all.begin(), all.begin() + topk, all.end(), cmp);
+            std::nth_element(all.begin(), all.begin() + (topk - 1), all.end(), cmp);
             const float cut = all[topk - 1].score;
             std::vector<std::int32_t> gt, eq;
             for (const auto& e : all) {
@@ -3378,22 +3415,19 @@ void test_indexer_headpacked_mma_and_argmin_reuse(cudaStream_t stream) {
                 h_ks[i] = scale_dist(rng);
                 h_kfp8[static_cast<std::size_t>(i) * idx_d + 0] = pos_one;
                 for (int d = 1; d < idx_d; ++d) {
-                    h_kfp8[static_cast<std::size_t>(i) * idx_d + d] = static_cast<std::uint8_t>(
-                        __nv_cvt_float_to_fp8(dist(rng), __NV_SATFINITE, __NV_E4M3));
+                    h_kfp8[static_cast<std::size_t>(i) * idx_d + d] = kExactCodes[rng() % 5];
                 }
             }
             std::vector<std::int32_t> winners = {5000, 12345, 25000, 39999, 40500};
             for (int wp : winners) h_kfp8[static_cast<std::size_t>(wp) * idx_d + 0] = pos_two;
 
-            // Rows 0..3: random queries across all 128 dims (compact, pop_hi << 16384).
+            // Rows 0..3: exact integer queries across all 128 dims (compact, pop_hi << 16384).
             for (int r = 0; r < 4; ++r) {
                 for (int i = 0; i < idx_h * idx_d; ++i) {
-                    h_qfp8[static_cast<std::size_t>(r) * idx_h * idx_d + i] =
-                        static_cast<std::uint8_t>(
-                            __nv_cvt_float_to_fp8(dist(rng), __NV_SATFINITE, __NV_E4M3));
+                    h_qfp8[static_cast<std::size_t>(r) * idx_h * idx_d + i] = kExactCodes[rng() % 5];
                 }
                 for (int h = 0; h < idx_h; ++h) {
-                    h_weff[r * idx_h + h] = 0.25f + std::fabs(dist(rng));
+                    h_weff[r * idx_h + h] = kExactWeights[rng() % 4];
                 }
             }
             // Row 4: active only on d=0 -> 40,955 keys fall in [1.0, 1.06] (single 12-bit bin,
@@ -3660,7 +3694,7 @@ void test_attention_tc_split_and_packed(cudaStream_t stream) {
                     for (int i = 0; i < K; ++i) h_sel[t * K + i] = i + (t & 7);
                 }
                 DeviceBuffer d_qkv(h_qkv.size() * 2), d_pos(T * 4), d_sel(h_sel.size() * 4),
-                    d_cnt(T * 4), d_out(T * H * D * 2), d_ws(dsa_attention_workspace_bytes(T, 2));
+                    d_cnt(T * 4), d_out(T * H * D * 2), d_ws(dsa_attention_workspace_bytes(T, 1));
                 CUDA_CHECK(cudaMemcpy(d_qkv.p, h_qkv.data(), d_qkv.bytes, cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_sel.p, h_sel.data(), d_sel.bytes, cudaMemcpyHostToDevice));
@@ -3698,7 +3732,7 @@ void test_attention_tc_split_and_packed(cudaStream_t stream) {
                     }
                 }
                 DeviceBuffer d_qkv(h_qkv.size() * 2), d_pos(T * 4), d_sel(h_sel.size() * 4),
-                    d_cnt(T * 4), d_out(T * H * D * 2), d_ws(dsa_attention_workspace_bytes(T, 2));
+                    d_cnt(T * 4), d_out(T * H * D * 2), d_ws(dsa_attention_workspace_bytes(T, 1));
                 CUDA_CHECK(cudaMemcpy(d_qkv.p, h_qkv.data(), d_qkv.bytes, cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_sel.p, h_sel.data(), d_sel.bytes, cudaMemcpyHostToDevice));

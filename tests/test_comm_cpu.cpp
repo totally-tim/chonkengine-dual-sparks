@@ -232,10 +232,6 @@ void test_ring_slot_and_slab_math() {
     static_assert(offsetof(DeviceSeqState, wait_misses_accum) == 136);
     static_assert(sizeof(TopKPair) == 8);
     static_assert(sizeof(TopKRowStats) == 8);
-    static_assert(kCtrlRingSlots == 16u);
-    static_assert(kCtrlSlotBytes == 4096u);
-    static_assert(kCtrlMaxPayloadBytes == 4024u);
-    static_assert(sizeof(RdmaCtrlSlotHdr) == 64u);
     static_assert(verify_rdma_slot_map_disjoint());
 
     // Packed trailer tag round-trip & mismatch detection (including 32 MiB large slot & T=4 DSA).
@@ -298,8 +294,6 @@ void test_ring_slot_and_slab_math() {
     require(l.trailer_a_offset % kPageAlign == 0, "trailer_a page-aligned");
     require(l.trailer_b_offset % kPageAlign == 0, "trailer_b page-aligned");
     require(l.seq_state_offset % kPageAlign == 0, "seq_state page-aligned");
-    require(l.ctrl_tx_offset % kPageAlign == 0, "ctrl_tx page-aligned");
-    require(l.ctrl_rx_offset % kPageAlign == 0, "ctrl_rx page-aligned");
     require(l.total_bytes % kPageAlign == 0, "total_bytes page-aligned");
 
     // Verify monotonically ordered, non-overlapping regions.
@@ -317,12 +311,8 @@ void test_ring_slot_and_slab_math() {
             "trailer_a before trailer_b");
     require(l.trailer_b_offset + kTotalSlots * sizeof(SlotTrailer) <= l.seq_state_offset,
             "trailer_b before seq_state");
-    require(l.seq_state_offset + sizeof(DeviceSeqState) <= l.ctrl_tx_offset,
-            "seq_state before ctrl_tx");
-    require(l.ctrl_tx_offset + kCtrlRingSlots * kCtrlSlotBytes <= l.ctrl_rx_offset,
-            "ctrl_tx before ctrl_rx");
-    require(l.ctrl_rx_offset + kCtrlRingSlots * kCtrlSlotBytes <= l.total_bytes,
-            "ctrl_rx inside total_bytes");
+    require(l.seq_state_offset + sizeof(DeviceSeqState) <= l.total_bytes,
+            "seq_state inside total_bytes");
 
     // Verify per-slot offset functions & strict pairwise non-overlap across slots 128, 129, 130.
     for (std::uint32_t s = 0; s < kTotalSlots; ++s) {
@@ -346,22 +336,6 @@ void test_ring_slot_and_slab_math() {
     require(l.rx_offset(128u) + slot_capacity(128u) == l.rx_offset(129u), "128 -> 129 rx contiguous");
     require(l.rx_offset(129u) + slot_capacity(129u) == l.rx_offset(130u), "129 -> 130 rx contiguous");
     require(l.rx_offset(130u) + slot_capacity(130u) <= l.ring_offset, "130 rx ends before ring");
-
-    // Verify RDMA control ring framing & offset math (including 184 B B=1 DecodeStep inline wire size).
-    require(rdma_ctrl_wire_bytes(0u) == 72u, "0B ctrl payload wire bytes");
-    require(rdma_ctrl_wire_bytes(112u) == 184u, "112B DecodeStep payload wire bytes == 184B inline");
-    require(rdma_ctrl_wire_bytes(113u) == 192u, "unaligned ctrl payload pads tail to 8B");
-    require(rdma_ctrl_wire_bytes(kCtrlMaxPayloadBytes) == kCtrlSlotBytes,
-            "max ctrl payload fills exact 4096B slot");
-    for (std::uint32_t i = 0; i < kCtrlRingSlots * 2u; ++i) {
-        const std::size_t ctx = l.ctrl_tx_offset_for(i);
-        const std::size_t crx = l.ctrl_rx_offset_for(i);
-        require(ctx >= l.ctrl_tx_offset && ctx + kCtrlSlotBytes <= l.ctrl_rx_offset,
-                "ctrl_tx slot in bounds");
-        require(crx >= l.ctrl_rx_offset && crx + kCtrlSlotBytes <= l.total_bytes,
-                "ctrl_rx slot in bounds");
-        require(rdma_ctrl_index(i) == (i & kCtrlRingMask), "ctrl ring wraparound");
-    }
 
     std::cout << "  ring, slot & slab layout math ok (total_bytes=" << l.total_bytes << ")\n";
 }
@@ -482,9 +456,6 @@ void test_world_size_1_lifecycle() {
         require(ws.wait_ns == 0 && ws.wait_misses == 0 && ws.ar_ops == 0, "ws1 comm_wait_stats == 0");
         transport.reset_comm_wait_stats();
     }
-    require(!transport.rdma_control_ready(), "ws1 rdma_control_ready == false");
-    require(transport.rdma_control_tx_seq() == 0, "ws1 rdma_control_tx_seq == 0");
-    require(transport.rdma_control_rx_seq() == 0, "ws1 rdma_control_rx_seq == 0");
 
     // alloc_large_ar_slot() strictly alternates 128 <-> 129, never returning dedicated slot 130.
     for (int i = 0; i < 8; ++i) {
@@ -516,15 +487,6 @@ void test_world_size_1_lifecycle() {
                    "ws1 send_control(4B) throws");
     require_throws([&] { transport.recv_control(&dummy, sizeof(dummy)); },
                    "ws1 recv_control(4B) throws");
-    require_throws([&] { (void)transport.send_rdma_control(1u, &dummy, sizeof(dummy)); },
-                   "ws1 send_rdma_control throws");
-    {
-        std::uint32_t cmd = 0;
-        std::size_t n     = 0;
-        require_throws(
-            [&] { (void)transport.try_recv_rdma_control(cmd, &dummy, sizeof(dummy), n, 0); },
-            "ws1 try_recv_rdma_control throws");
-    }
 
     // A shutdown notification can race the owner's explicit teardown.
     std::jthread wake([&] { for (int i = 0; i < 128; ++i) transport.abort_control(); });

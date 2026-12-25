@@ -10,9 +10,6 @@
 #include "kernels/dsa/dsa.h"
 #include "kernels/gdp/gdp.h"
 
-#define CHONKENGINE_STATE_MTP_KV_FORMAT 1
-#define CHONKENGINE_HAS_MTP_KV_FORMAT 1
-
 #include <cuda_runtime.h>
 
 #include <cstddef>

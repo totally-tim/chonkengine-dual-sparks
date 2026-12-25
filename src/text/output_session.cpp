@@ -422,6 +422,7 @@ public:
     SemanticThinkingState preview_semantic;
     PublishedOutput preview_output;
     ToolCallOutputDecoder tool_call_output;
+    std::uint32_t committed_streamed_tool_calls = 0;
     std::vector<GeneratedToolCall> tool_calls;
     ToolCallParseDiagnostics tool_call_parse;
     bool preview_ready = false;
@@ -860,11 +861,16 @@ PublishedOutput OutputSession::commit_preview() {
     impl_->preview_output.clear();
     impl_->preview_ready = false;
 
+    const std::uint32_t prev_streamed_calls = impl_->committed_streamed_tool_calls;
+    std::uint32_t max_seen_calls            = prev_streamed_calls;
     for (OutputDelta& delta : output) {
         if (delta.channel == OutputChannel::Content) {
             auto res   = impl_->tool_call_output.feed_incremental(delta.text);
             delta.text = std::move(res.content);
             if (!res.tool_call_deltas.empty()) {
+                for (const ToolCallDelta& tc : res.tool_call_deltas) {
+                    max_seen_calls = std::max(max_seen_calls, tc.index + 1u);
+                }
                 delta.tool_call_deltas.insert(
                     delta.tool_call_deltas.end(),
                     std::make_move_iterator(res.tool_call_deltas.begin()),
@@ -873,9 +879,20 @@ PublishedOutput OutputSession::commit_preview() {
         }
     }
     if (impl_->state.terminal) {
-        auto terminal = impl_->tool_call_output.finish(impl_->state.model_eos);
-        impl_->tool_calls                            = std::move(terminal.tool_calls);
-        impl_->tool_call_parse                       = terminal.diagnostics;
+        auto terminal          = impl_->tool_call_output.finish(impl_->state.model_eos);
+        impl_->tool_calls      = std::move(terminal.tool_calls);
+        impl_->tool_call_parse = terminal.diagnostics;
+        // On a terminal round, drop any tool-call deltas for calls that had not begun streaming
+        // in an earlier round and failed final validation (e.g. a single-round truncated call or
+        // a trailing parallel call that both opened and truncated on the final round).
+        const auto valid_count = static_cast<std::uint32_t>(impl_->tool_calls.size());
+        for (OutputDelta& delta : output) {
+            if (delta.channel == OutputChannel::Content && !delta.tool_call_deltas.empty()) {
+                std::erase_if(delta.tool_call_deltas, [&](const ToolCallDelta& tc) {
+                    return tc.index >= prev_streamed_calls && tc.index >= valid_count;
+                });
+            }
+        }
         if (!terminal.content.empty() && !impl_->require_tool_call) {
             OutputDelta* content = nullptr;
             for (OutputDelta& delta : output) {
@@ -889,6 +906,7 @@ PublishedOutput OutputSession::commit_preview() {
             }
         }
     }
+    impl_->committed_streamed_tool_calls = max_seen_calls;
     return output;
 }
 

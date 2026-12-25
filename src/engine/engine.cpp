@@ -560,9 +560,7 @@ public:
             model::StateOptions unit{};
             unit.max_context    = rt_->state().capacity();
             unit.kv_format      = rt_->state().kv_format();
-#if defined(CHONKENGINE_STATE_MTP_KV_FORMAT) || defined(CHONKENGINE_HAS_MTP_KV_FORMAT)
             unit.mtp_kv_format  = rt_->state().mtp_kv_format();
-#endif
             unit.has_mtp        = rt_->has_mtp();
             unit.tp_size        = rt_->state().tp_size();
             unit.max_running    = rt_->state().max_running();

@@ -37,7 +37,7 @@ namespace chonkengine::comm {
 namespace {
 
 constexpr std::uint32_t kHandshakeMagic   = 0x51575450u; // "QWTP"
-constexpr std::uint32_t kHandshakeVersion = 6u;          // v6: dedicated RDMA control ring QP
+constexpr std::uint32_t kHandshakeVersion = 5u;          // v5: idle ping and acknowledged shutdown
 constexpr std::uint32_t kBarrierMagic     = 0x51574252u; // "QWBR"
 constexpr std::uint32_t kQpMaxSendWr      = 512u;
 constexpr std::uint32_t kQpMaxRecvWr      = 16u;
@@ -45,14 +45,6 @@ constexpr std::uint32_t kCqSize           = 1024u;
 constexpr std::uint32_t kReqInlineData    = 512u;
 constexpr std::uint64_t kSignalInterval   = 16ull;
 constexpr std::uint64_t kMaxInflightOps   = 128ull; // 256 WRs < kQpMaxSendWr (512)
-constexpr std::uint32_t kCtrlQpMaxSendWr  = 64u;
-constexpr std::uint32_t kCtrlCqSize       = 128u;
-constexpr std::uint64_t kCtrlSigInterval  = 4ull;
-constexpr std::uint64_t kCtrlMaxInflight  = 8ull;  // <= kCtrlRingSlots/2: guarantees TX DMA retires before slot wrap
-static_assert(kCtrlMaxInflight <= kCtrlRingSlots / 2u,
-              "kCtrlMaxInflight must not wrap kCtrlRingSlots before TX DMA completes");
-static_assert(kCtrlSigInterval <= kCtrlMaxInflight,
-              "kCtrlSigInterval must produce CQ completions before hitting kCtrlMaxInflight");
 constexpr int kOobConnectTimeoutSec       = 60;
 
 struct RailWireInfo {
@@ -73,13 +65,11 @@ struct HandshakeMsg {
     std::uint32_t version;
     std::uint64_t slab_bytes;
     std::uint32_t dual_rail_threshold_bytes;
-    std::uint32_t ctrl_qpn;
-    std::uint32_t ctrl_psn;
     std::uint32_t pad;
     RailWireInfo rail_a;
     RailWireInfo rail_b;
 };
-static_assert(sizeof(HandshakeMsg) == 128, "HandshakeMsg must have no implicit padding");
+static_assert(sizeof(HandshakeMsg) == 120, "HandshakeMsg must have no implicit padding");
 
 struct RailContext {
     std::string dev_name;
@@ -716,17 +706,6 @@ struct RdmaTransport::Impl {
     RailContext rail_a{};
     RailContext rail_b{};
 
-    // Dedicated host-only RDMA control ring QP on rail_a (never contends with proxy_loop's SQ).
-    ibv_cq* ctrl_cq              = nullptr;
-    ibv_qp* ctrl_qp              = nullptr;
-    std::uint32_t ctrl_local_psn = 0;
-    std::uint32_t ctrl_max_inline = 0;
-    std::uint64_t ctrl_posted_ops = 0;
-    std::uint64_t ctrl_completed_ops = 0;
-    std::atomic<std::uint64_t> ctrl_tx_seq{0};
-    std::atomic<std::uint64_t> ctrl_rx_seq{0};
-    bool ctrl_ready = false;
-
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> proxy_ready{false};
     std::atomic<std::uint64_t> posted_proxy_seq{0};
@@ -950,38 +929,6 @@ struct RdmaTransport::Impl {
         }
     }
 
-    bool drain_ctrl_cq() noexcept {
-        if (ctrl_cq == nullptr) { return true; }
-        ibv_wc wcs[16];
-        const int n = ibv_poll_cq(ctrl_cq, 16, wcs);
-        if (n < 0) {
-            record_fatal("ibv_poll_cq(ctrl) failed on " + rail_a.dev_name);
-            return false;
-        }
-        for (int i = 0; i < n; ++i) {
-            if (wcs[i].status != IBV_WC_SUCCESS) {
-                record_fatal("RDMA ctrl WC error on " + rail_a.dev_name + ": " +
-                             ibv_wc_status_str(wcs[i].status) + " (vendor_err=" +
-                             std::to_string(wcs[i].vendor_err) + ")");
-                return false;
-            }
-            if (wcs[i].wr_id > ctrl_completed_ops) { ctrl_completed_ops = wcs[i].wr_id; }
-        }
-        return true;
-    }
-
-    void destroy_ctrl_qp() noexcept {
-        ctrl_ready = false;
-        if (ctrl_qp != nullptr) {
-            (void)ibv_destroy_qp(ctrl_qp);
-            ctrl_qp = nullptr;
-        }
-        if (ctrl_cq != nullptr) {
-            (void)ibv_destroy_cq(ctrl_cq);
-            ctrl_cq = nullptr;
-        }
-    }
-
     void init_distributed() {
         // 1. Allocate page-aligned coherent slab, advise 2 MiB THP to minimize ConnectX-7 MTT &
         //    GPU/IOMMU TLB entries across the 320 MiB slab, mlock, and register with CUDA.
@@ -1028,20 +975,6 @@ struct RdmaTransport::Impl {
         init_rail_local(rail_a, config.rail_a_dev, config.gid_index, config.rank, 0u, slab_host,
                         layout.total_bytes, /*required=*/true);
 
-        // 2B. Create dedicated host-only RDMA control ring QP on Rail A PD/MR.
-        ctrl_local_psn =
-            (0x654321u ^ (static_cast<std::uint32_t>(config.rank) << 12) ^ 0xA0u) & 0xffffffu;
-        ctrl_cq = ibv_create_cq(rail_a.ctx, static_cast<int>(kCtrlCqSize), nullptr, nullptr, 0);
-        if (ctrl_cq == nullptr) {
-            throw std::runtime_error("ibv_create_cq(ctrl, '" + rail_a.dev_name + "') failed");
-        }
-        ctrl_qp = create_rc_qp_with_inline(rail_a.pd, ctrl_cq, kCtrlQpMaxSendWr, kQpMaxRecvWr,
-                                           ctrl_max_inline);
-        if (ctrl_qp == nullptr) {
-            throw std::runtime_error("ibv_create_qp(ctrl, '" + rail_a.dev_name + "') failed");
-        }
-        transition_qp_init(ctrl_qp, rail_a.dev_name + ":ctrl");
-
         const bool want_rail_b = !config.rail_b_dev.empty();
         if (want_rail_b) {
             init_rail_local(rail_b, config.rail_b_dev, config.gid_index, config.rank, 1u, slab_host,
@@ -1069,8 +1002,6 @@ struct RdmaTransport::Impl {
         local_msg.slab_bytes                = layout.total_bytes;
         local_msg.dual_rail_threshold_bytes = static_cast<std::uint32_t>(
             config.dual_rail_threshold_bytes);
-        local_msg.ctrl_qpn                  = ctrl_qp->qp_num;
-        local_msg.ctrl_psn                  = ctrl_local_psn;
         local_msg.rail_a                    = pack_wire_info(rail_a, slab_host);
         local_msg.rail_b                    = pack_wire_info(rail_b, slab_host);
 
@@ -1108,10 +1039,6 @@ struct RdmaTransport::Impl {
 
         // 5. Transition QPs INIT -> RTR -> RTS.
         connect_rail_rtr_rts(rail_a, remote_msg.rail_a, config.gid_index);
-        connect_qp_rtr_rts(ctrl_qp, rail_a.dev_name + ":ctrl", rail_a.active_mtu, ctrl_local_psn,
-                           remote_msg.rail_a, remote_msg.ctrl_qpn, remote_msg.ctrl_psn,
-                           config.gid_index);
-        ctrl_ready = true;
         if (dual_rail_active) {
             connect_rail_rtr_rts(rail_b, remote_msg.rail_b, config.gid_index);
         }
@@ -1176,7 +1103,6 @@ struct RdmaTransport::Impl {
             }
         }
 
-        destroy_ctrl_qp();
         destroy_rail(rail_b);
         destroy_rail(rail_a);
 
@@ -1309,162 +1235,6 @@ void RdmaTransport::reset_comm_wait_stats() noexcept {
     DeviceSeqState* st = impl_->sequence_state();
     __atomic_store_n(&st->wait_ns_accum, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&st->wait_misses_accum, 0ULL, __ATOMIC_RELEASE);
-}
-
-bool RdmaTransport::rdma_control_ready() const noexcept {
-    return impl_->ctrl_ready && !impl_->fatal_error.load(std::memory_order_acquire);
-}
-
-std::uint64_t RdmaTransport::rdma_control_tx_seq() const noexcept {
-    return impl_->ctrl_tx_seq.load(std::memory_order_acquire);
-}
-
-std::uint64_t RdmaTransport::rdma_control_rx_seq() const noexcept {
-    return impl_->ctrl_rx_seq.load(std::memory_order_acquire);
-}
-
-std::uint64_t RdmaTransport::send_rdma_control(std::uint32_t cmd,
-                                               const void* payload,
-                                               std::size_t bytes) {
-    if (impl_->config.world_size <= 1 || !impl_->ctrl_ready || impl_->ctrl_qp == nullptr) {
-        throw std::logic_error("RdmaTransport::send_rdma_control requires active TP=2 ctrl QP");
-    }
-    if (impl_->fatal_error.load(std::memory_order_acquire)) {
-        throw std::runtime_error("RdmaTransport::send_rdma_control: transport in fatal state");
-    }
-    if (bytes > kCtrlMaxPayloadBytes) {
-        throw std::invalid_argument("RdmaTransport::send_rdma_control: payload " +
-                                    std::to_string(bytes) + " exceeds kCtrlMaxPayloadBytes (" +
-                                    std::to_string(kCtrlMaxPayloadBytes) + ")");
-    }
-    if (bytes > 0 && payload == nullptr) {
-        throw std::invalid_argument("RdmaTransport::send_rdma_control: null payload");
-    }
-
-    while ((impl_->ctrl_posted_ops - impl_->ctrl_completed_ops) >= kCtrlMaxInflight) {
-        if (!impl_->drain_ctrl_cq()) {
-            throw std::runtime_error("RdmaTransport::send_rdma_control: ctrl CQ error");
-        }
-        if (impl_->stop_flag.load(std::memory_order_acquire)) {
-            throw std::runtime_error("RdmaTransport::send_rdma_control: transport stopped");
-        }
-    }
-
-    const std::uint64_t seq      = impl_->ctrl_tx_seq.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-    const std::uint32_t slot_idx = rdma_ctrl_index(seq);
-    const std::size_t tx_off     = impl_->layout.ctrl_tx_offset_for(slot_idx);
-    const std::size_t rx_off     = impl_->layout.ctrl_rx_offset_for(slot_idx);
-    const std::size_t tail_off   = rdma_ctrl_tail_offset(bytes);
-    const std::size_t wire_bytes = rdma_ctrl_wire_bytes(bytes);
-
-    auto* slot_ptr = static_cast<std::uint8_t*>(impl_->slab_host) + tx_off;
-    auto* hdr      = reinterpret_cast<RdmaCtrlSlotHdr*>(slot_ptr);
-    hdr->cmd           = cmd;
-    hdr->payload_bytes = static_cast<std::uint32_t>(bytes);
-    hdr->ctrl_seq      = seq;
-    if (bytes > 0) {
-        std::memcpy(slot_ptr + kCtrlHeaderBytes, payload, bytes);
-    }
-    const std::size_t payload_end = kCtrlHeaderBytes + bytes;
-    if (tail_off > payload_end) {
-        std::memset(slot_ptr + payload_end, 0, tail_off - payload_end);
-    }
-    *reinterpret_cast<std::uint64_t*>(slot_ptr + tail_off) = seq;
-
-    const std::uint64_t next_op = impl_->ctrl_posted_ops + 1ull;
-    const bool signal_this      = ((next_op % kCtrlSigInterval) == 0ull);
-
-    ibv_sge sge{};
-    sge.addr   = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(slot_ptr));
-    sge.length = static_cast<std::uint32_t>(wire_bytes);
-    sge.lkey   = impl_->rail_a.mr->lkey;
-
-    ibv_send_wr wr{};
-    wr.wr_id               = next_op;
-    wr.next                = nullptr;
-    wr.sg_list             = &sge;
-    wr.num_sge             = 1;
-    wr.opcode              = IBV_WR_RDMA_WRITE;
-    wr.send_flags          = (wire_bytes <= impl_->ctrl_max_inline ? IBV_SEND_INLINE : 0u) |
-                             (signal_this ? IBV_SEND_SIGNALED : 0u);
-    wr.wr.rdma.remote_addr = impl_->rail_a.remote_slab_addr + rx_off;
-    wr.wr.rdma.rkey        = impl_->rail_a.remote_rkey;
-
-    ibv_send_wr* bad_wr = nullptr;
-    const int rc        = ibv_post_send(impl_->ctrl_qp, &wr, &bad_wr);
-    if (rc != 0) {
-        impl_->record_fatal("ibv_post_send(ctrl) failed on " + impl_->rail_a.dev_name + ": " +
-                            std::strerror(rc));
-        throw std::runtime_error("RdmaTransport::send_rdma_control: ibv_post_send failed");
-    }
-    impl_->ctrl_posted_ops = next_op;
-    if (impl_->ctrl_posted_ops > impl_->ctrl_completed_ops && (next_op & 3ull) == 0ull) {
-        (void)impl_->drain_ctrl_cq();
-    }
-    return seq;
-}
-
-bool RdmaTransport::try_recv_rdma_control(std::uint32_t& cmd_out,
-                                          void* payload_out,
-                                          std::size_t max_bytes,
-                                          std::size_t& bytes_out,
-                                          std::uint64_t spin_us) {
-    if (impl_->config.world_size <= 1 || !impl_->ctrl_ready || impl_->slab_host == nullptr) {
-        throw std::logic_error("RdmaTransport::try_recv_rdma_control requires active TP=2 ctrl QP");
-    }
-    const std::uint64_t next_seq = impl_->ctrl_rx_seq.load(std::memory_order_relaxed) + 1ull;
-    const std::uint32_t slot_idx = rdma_ctrl_index(next_seq);
-    const auto* slot_ptr = static_cast<const std::uint8_t*>(impl_->slab_host) +
-                           impl_->layout.ctrl_rx_offset_for(slot_idx);
-    const auto* hdr = reinterpret_cast<const RdmaCtrlSlotHdr*>(slot_ptr);
-
-    if (__atomic_load_n(&hdr->ctrl_seq, __ATOMIC_ACQUIRE) != next_seq) {
-        if (spin_us == 0) { return false; }
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
-        std::uint32_t spins = 0;
-        while (__atomic_load_n(&hdr->ctrl_seq, __ATOMIC_ACQUIRE) != next_seq) {
-            if ((++spins & 63u) == 0u) {
-                if (impl_->stop_flag.load(std::memory_order_acquire) ||
-                    impl_->fatal_error.load(std::memory_order_acquire)) {
-                    throw std::runtime_error("RdmaTransport::try_recv_rdma_control: aborted");
-                }
-                if (std::chrono::steady_clock::now() >= deadline) { return false; }
-            }
-        }
-    }
-
-    const std::uint32_t cmd = __atomic_load_n(&hdr->cmd, __ATOMIC_RELAXED);
-    const std::uint32_t len = __atomic_load_n(&hdr->payload_bytes, __ATOMIC_RELAXED);
-    if (len > kCtrlMaxPayloadBytes) {
-        impl_->record_fatal("RDMA ctrl header corrupted: payload_bytes=" + std::to_string(len));
-        throw std::runtime_error("RdmaTransport::try_recv_rdma_control: invalid payload_bytes");
-    }
-    const auto* tail_ptr = reinterpret_cast<const std::uint64_t*>(
-        slot_ptr + rdma_ctrl_tail_offset(len));
-    std::uint32_t tail_spins = 0;
-    while (__atomic_load_n(tail_ptr, __ATOMIC_ACQUIRE) != next_seq) {
-        if ((++tail_spins & 63u) == 0u) {
-            if (impl_->stop_flag.load(std::memory_order_acquire) ||
-                impl_->fatal_error.load(std::memory_order_acquire)) {
-                throw std::runtime_error("RdmaTransport::try_recv_rdma_control: aborted waiting tail");
-            }
-        }
-    }
-    if (len > max_bytes) {
-        throw std::length_error("RdmaTransport::try_recv_rdma_control: buffer too small (" +
-                                std::to_string(max_bytes) + " < " + std::to_string(len) + ")");
-    }
-    if (len > 0) {
-        if (payload_out == nullptr) {
-            throw std::invalid_argument("RdmaTransport::try_recv_rdma_control: null payload_out");
-        }
-        std::memcpy(payload_out, slot_ptr + kCtrlHeaderBytes, len);
-    }
-    cmd_out   = cmd;
-    bytes_out = len;
-    impl_->ctrl_rx_seq.store(next_seq, std::memory_order_release);
-    return true;
 }
 
 bool RdmaTransport::has_fatal_error() const noexcept {

@@ -11,9 +11,6 @@
 
 #include <cstdint>
 
-#define CHONKENGINE_STEP_KERNELS_COND_API 1
-#define CHONKENGINE_STEP_KERNELS_FUSED_MTP_BATCH 1
-
 namespace chonkengine::model {
 
 inline constexpr int32_t kStepMaxTokens  = dims::kMaxStepTokens;  // 8

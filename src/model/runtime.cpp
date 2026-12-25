@@ -37,8 +37,7 @@ struct alignas(16) PrefillSampleDevLayout {
 };
 
 bool prefill_needs_exact_logits(const k::SamplingConfig& cfg) noexcept {
-    return cfg.uses_token_counts() ||
-           (cfg.target_filter.size > 0 && !cfg.target_filter.exclude);
+    return cfg.needs_exact_logits(k::kSamplerCandidateCap);
 }
 
 }  // namespace
@@ -156,9 +155,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
     StateOptions sopt{};
     sopt.max_context    = options_.max_context;
     sopt.kv_format      = options_.kv;
-#if defined(CHONKENGINE_STATE_MTP_KV_FORMAT) || defined(CHONKENGINE_HAS_MTP_KV_FORMAT)
     sopt.mtp_kv_format  = config_.mtp_fp8_kv_cache ? k::DsaKvFormat::Fp8 : k::DsaKvFormat::BF16;
-#endif
     sopt.has_mtp        = weights_.has_mtp();
     sopt.tp_size        = options_.tp_size;
     sopt.max_running    = options_.max_running;
@@ -615,8 +612,7 @@ void ModelRuntime::prefill_paged_chunk(
                                    cudaMemcpyHostToDevice, stream_));
 
         constexpr int32_t kTargetTopK = k::kSamplerCandidateCap;
-#if defined(CHONKENGINE_HEAD_TOPK_STATS) || defined(CHONKENGINE_HAS_PACKED_TOPK_STATS)
-        auto* local_stats = k::topk_packed_stats(sdev->local_topk, 1, kTargetTopK);
+        auto* local_stats             = k::topk_packed_stats(sdev->local_topk, 1, kTargetTopK);
         k::head_local_topk(ws.logits, 1, v_local, v_off, kTargetTopK, &sdev->cfgs[0], nullptr,
                            sdev->local_topk, stream_, nullptr,
                            static_cast<unsigned long long*>(ws.sample_ws), mask_dev_ptr,
@@ -626,35 +622,15 @@ void ModelRuntime::prefill_paged_chunk(
         const k::LocalTopKEntry* peer       = nullptr;
         const k::LocalTopKStats* peer_stats = nullptr;
         if (options_.tp_size == 2) {
-            comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), /*slot=*/126u,
-                                           reinterpret_cast<const comm::TopKPair*>(sdev->local_topk),
-                                           reinterpret_cast<comm::TopKPair*>(sdev->peer_topk), 1,
-                                           kTargetTopK + 1);
+            comm::launch_tp2_exchange_topk_with_stats(stream_, comm_->device_handle(), /*slot=*/126u,
+                                                      sdev->local_topk, sdev->peer_topk, 1,
+                                                      kTargetTopK);
             peer       = sdev->peer_topk;
             peer_stats = k::topk_packed_stats(sdev->peer_topk, 1, kTargetTopK);
         }
         k::head_sample_from_merged_topk(sdev->local_topk, peer, 1, kTargetTopK, &sdev->cfgs[0],
                                         seed, &sdev->counters[0], &sdev->sampled[0], nullptr,
                                         stream_, local_stats, peer_stats);
-#else
-        k::head_local_topk(ws.logits, 1, v_local, v_off, kTargetTopK, &sdev->cfgs[0], nullptr,
-                           sdev->local_topk, stream_, nullptr,
-                           static_cast<unsigned long long*>(ws.sample_ws), mask_dev_ptr,
-                           mask_dev_ptr ? &sdev->mask_rows[0] : nullptr,
-                           static_cast<int32_t>(prefill_mask_words_));
-
-        const k::LocalTopKEntry* peer = nullptr;
-        if (options_.tp_size == 2) {
-            comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), /*slot=*/126u,
-                                           reinterpret_cast<const comm::TopKPair*>(sdev->local_topk),
-                                           reinterpret_cast<comm::TopKPair*>(sdev->peer_topk), 1,
-                                           kTargetTopK);
-            peer = sdev->peer_topk;
-        }
-        k::head_sample_from_merged_topk(sdev->local_topk, peer, 1, kTargetTopK, &sdev->cfgs[0],
-                                        seed, &sdev->counters[0], &sdev->sampled[0], nullptr,
-                                        stream_);
-#endif
         CUDA_CHECK(cudaMemcpyAsync(&sampled_tok, &sdev->sampled[0], sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_));
     }
@@ -814,8 +790,7 @@ void ModelRuntime::prefill_packed_batch(
         const int32_t v_local         = kVocab / options_.tp_size;
         const int32_t v_off           = options_.tp_rank * v_local;
         constexpr int32_t kTargetTopK = k::kSamplerCandidateCap;
-#if defined(CHONKENGINE_HEAD_TOPK_STATS) || defined(CHONKENGINE_HAS_PACKED_TOPK_STATS)
-        auto* local_stats = k::topk_packed_stats(sdev->local_topk, n_final, kTargetTopK);
+        auto* local_stats             = k::topk_packed_stats(sdev->local_topk, n_final, kTargetTopK);
         k::head_local_topk_batched(ws.logits, n_final, v_local, v_off, kTargetTopK, sdev->cfgs,
                                    nullptr, sdev->local_topk, stream_, nullptr, 1,
                                    static_cast<unsigned long long*>(ws.sample_ws), mask_dev_ptr,
@@ -824,10 +799,9 @@ void ModelRuntime::prefill_packed_batch(
         const k::LocalTopKEntry* peer       = nullptr;
         const k::LocalTopKStats* peer_stats = nullptr;
         if (options_.tp_size == 2) {
-            comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), /*slot=*/126u,
-                                           reinterpret_cast<const comm::TopKPair*>(sdev->local_topk),
-                                           reinterpret_cast<comm::TopKPair*>(sdev->peer_topk),
-                                           n_final, kTargetTopK + 1);
+            comm::launch_tp2_exchange_topk_with_stats(stream_, comm_->device_handle(), /*slot=*/126u,
+                                                      sdev->local_topk, sdev->peer_topk, n_final,
+                                                      kTargetTopK);
             peer       = sdev->peer_topk;
             peer_stats = k::topk_packed_stats(sdev->peer_topk, n_final, kTargetTopK);
         }
@@ -835,24 +809,6 @@ void ModelRuntime::prefill_packed_batch(
                                                 sdev->cfgs, sdev->seeds, sdev->counters,
                                                 sdev->sampled, nullptr, stream_, local_stats,
                                                 peer_stats);
-#else
-        k::head_local_topk_batched(ws.logits, n_final, v_local, v_off, kTargetTopK, sdev->cfgs,
-                                   nullptr, sdev->local_topk, stream_, nullptr, 1,
-                                   static_cast<unsigned long long*>(ws.sample_ws), mask_dev_ptr,
-                                   mask_dev_ptr ? sdev->mask_rows : nullptr,
-                                   static_cast<int32_t>(prefill_mask_words_));
-        const k::LocalTopKEntry* peer = nullptr;
-        if (options_.tp_size == 2) {
-            comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), /*slot=*/126u,
-                                           reinterpret_cast<const comm::TopKPair*>(sdev->local_topk),
-                                           reinterpret_cast<comm::TopKPair*>(sdev->peer_topk),
-                                           n_final, kTargetTopK);
-            peer = sdev->peer_topk;
-        }
-        k::head_sample_from_merged_topk_batched(sdev->local_topk, peer, n_final, kTargetTopK,
-                                                sdev->cfgs, sdev->seeds, sdev->counters,
-                                                sdev->sampled, nullptr, stream_);
-#endif
         CUDA_CHECK(cudaMemcpyAsync(h_sampled.data(), sdev->sampled,
                                    static_cast<std::size_t>(n_final) * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_));

@@ -606,6 +606,92 @@ void test_synthetic_tekken_v15_wave_d0() {
         REQUIRE(rej_filters.size() == seq_a.size());
         REQUIRE(!rej_filters.back().allows(seq_a.back()));
         REQUIRE(rej_filters.back().allows(fn_b_ids.back()));
+
+        // Cross-review P2-1: OutputSession::commit_preview() end-to-end streaming vs fallback
+        // invariants for truncated tool calls:
+        // (1) Single-round truncated tool call: never emits a broken unstarted tool_call_delta,
+        //     preserves raw fallback text in delta.text (matching non-streaming identically).
+        {
+            auto s1 = frontend.make_output_session(prep, StopPolicy{}, OutputOptions{});
+            std::vector<TokenId> trunc{dims::kTokToolCalls};
+            for (TokenId id : frontend.tokenize_text("fn_a")) trunc.push_back(id);
+            trunc.push_back(dims::kTokArgs);
+            for (TokenId id : frontend.tokenize_text(R"({"x": )")) trunc.push_back(id);
+            const auto dec = s1.preview_model(trunc, static_cast<std::uint32_t>(trunc.size()),
+                                              FinishReason::OutputLimit);
+            REQUIRE(dec.finish_reason == FinishReason::OutputLimit);
+            const auto pub = s1.commit_preview();
+            REQUIRE(s1.take_tool_calls().empty());
+            std::string raw;
+            for (const auto& d : pub) {
+                REQUIRE(d.tool_call_deltas.empty());
+                raw += d.text;
+            }
+            REQUIRE(raw == R"([TOOL_CALLS]fn_a[ARGS]{"x": )");
+        }
+
+        // (2) Multi-round truncated single tool call: round 1 streams index-0 delta; terminal
+        //     round keeps final index-0 delta AND returns fallback text for Aggregate (which
+        //     OpenAIChatStream::content_delta suppresses because streamed_tool_calls_ is non-empty).
+        {
+            auto s2 = frontend.make_output_session(prep, StopPolicy{}, OutputOptions{});
+            std::vector<TokenId> r1{dims::kTokToolCalls};
+            for (TokenId id : frontend.tokenize_text("fn_a")) r1.push_back(id);
+            r1.push_back(dims::kTokArgs);
+            for (TokenId id : frontend.tokenize_text(R"({"x": )")) r1.push_back(id);
+            const auto d1 = s2.preview_model(r1, 100, FinishReason::OutputLimit);
+            REQUIRE(d1.finish_reason == FinishReason::None);
+            const auto p1 = s2.commit_preview();
+            REQUIRE(p1.size() == 1 && p1.begin()->text.empty());
+            REQUIRE(p1.begin()->tool_call_deltas.size() == 1);
+            REQUIRE(p1.begin()->tool_call_deltas[0].index == 0);
+
+            const auto r2 = frontend.tokenize_text("123");
+            const auto d2 = s2.preview_model(r2, static_cast<std::uint32_t>(r2.size()),
+                                             FinishReason::OutputLimit);
+            REQUIRE(d2.finish_reason == FinishReason::OutputLimit);
+            const auto p2 = s2.commit_preview();
+            REQUIRE(s2.take_tool_calls().empty());
+            bool saw_final_arg = false;
+            std::string agg_fallback;
+            for (const auto& d : p2) {
+                agg_fallback += d.text;
+                for (const auto& tc : d.tool_call_deltas) {
+                    if (tc.index == 0 && tc.arguments_delta == "123") saw_final_arg = true;
+                }
+            }
+            REQUIRE(saw_final_arg);
+            REQUIRE(agg_fallback == R"([TOOL_CALLS]fn_a[ARGS]{"x": 123)");
+        }
+
+        // (3) Parallel tool calls where call 0 completed in round 1 and call 1 opened AND truncated
+        //     in the final round: drops unstarted broken call 1 delta, returns valid call 0 cleanly.
+        {
+            auto s3 = frontend.make_output_session(prep, StopPolicy{}, OutputOptions{});
+            std::vector<TokenId> r1{dims::kTokToolCalls};
+            for (TokenId id : frontend.tokenize_text("fn_a")) r1.push_back(id);
+            r1.push_back(dims::kTokArgs);
+            for (TokenId id : frontend.tokenize_text("{}")) r1.push_back(id);
+            (void)s3.preview_model(r1, 100, FinishReason::OutputLimit);
+            const auto p1 = s3.commit_preview();
+            REQUIRE(p1.size() == 1 && p1.begin()->tool_call_deltas.size() == 1 &&
+                    p1.begin()->tool_call_deltas[0].index == 0);
+
+            std::vector<TokenId> r2{dims::kTokToolCalls};
+            for (TokenId id : frontend.tokenize_text("fn_b")) r2.push_back(id);
+            r2.push_back(dims::kTokArgs);
+            for (TokenId id : frontend.tokenize_text(R"({"k":)")) r2.push_back(id);
+            const auto d2 = s3.preview_model(r2, static_cast<std::uint32_t>(r2.size()),
+                                             FinishReason::OutputLimit);
+            REQUIRE(d2.finish_reason == FinishReason::OutputLimit);
+            const auto p2 = s3.commit_preview();
+            const auto tcs = s3.take_tool_calls();
+            REQUIRE(tcs.size() == 1 && tcs[0].name == "fn_a");
+            for (const auto& d : p2) {
+                REQUIRE(d.text.empty());
+                REQUIRE(d.tool_call_deltas.empty());
+            }
+        }
     }
 }
 

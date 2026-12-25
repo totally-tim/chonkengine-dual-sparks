@@ -215,44 +215,8 @@ static_assert(alignof(TopKRowStats) == 8, "TopKRowStats must be 8-byte aligned f
 static_assert(offsetof(TopKRowStats, max_logit) == 0, "TopKRowStats::max_logit at offset 0");
 static_assert(offsetof(TopKRowStats, sum_exp) == 4, "TopKRowStats::sum_exp at offset 4");
 
-// Host-only pinned RDMA control ring (replaces 2-syscall TCP frames on hot DecodeStep).
-// Each slot holds [RdmaCtrlSlotHdr (64 B) | payload (aligned up to 8 B) | tail_seq (8 B)],
-// written in one ordered RDMA_WRITE so observing hdr.ctrl_seq then tail_seq == ctrl_seq
-// guarantees full payload visibility with zero wraparound aliasing.
-inline constexpr std::uint32_t kCtrlRingSlots       = 16u;
-inline constexpr std::uint32_t kCtrlRingMask        = kCtrlRingSlots - 1u;
-inline constexpr std::size_t kCtrlSlotBytes         = 4096u;
-inline constexpr std::size_t kCtrlHeaderBytes       = 64u;
-inline constexpr std::size_t kCtrlTrailerBytes      = sizeof(std::uint64_t);
-inline constexpr std::size_t kCtrlMaxPayloadBytes   =
-    kCtrlSlotBytes - kCtrlHeaderBytes - kCtrlTrailerBytes;  // 4024 B
-static_assert((kCtrlRingSlots & kCtrlRingMask) == 0u, "kCtrlRingSlots must be power of two");
-
-struct alignas(64) RdmaCtrlSlotHdr {
-    std::uint32_t cmd;
-    std::uint32_t payload_bytes;
-    std::uint64_t ctrl_seq;
-    std::uint64_t pad[6];
-};
-static_assert(sizeof(RdmaCtrlSlotHdr) == kCtrlHeaderBytes);
-static_assert(offsetof(RdmaCtrlSlotHdr, cmd) == 0);
-static_assert(offsetof(RdmaCtrlSlotHdr, payload_bytes) == 4);
-static_assert(offsetof(RdmaCtrlSlotHdr, ctrl_seq) == 8);
-
 CHONKENGINE_COMM_HD std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
     return (value + alignment - 1) & ~(alignment - 1);
-}
-
-CHONKENGINE_COMM_HD std::uint32_t rdma_ctrl_index(std::uint64_t seq) noexcept {
-    return static_cast<std::uint32_t>(seq & static_cast<std::uint64_t>(kCtrlRingMask));
-}
-
-CHONKENGINE_COMM_HD std::size_t rdma_ctrl_tail_offset(std::size_t payload_bytes) noexcept {
-    return kCtrlHeaderBytes + align_up(payload_bytes, sizeof(std::uint64_t));
-}
-
-CHONKENGINE_COMM_HD std::size_t rdma_ctrl_wire_bytes(std::size_t payload_bytes) noexcept {
-    return rdma_ctrl_tail_offset(payload_bytes) + kCtrlTrailerBytes;
 }
 
 CHONKENGINE_COMM_HD std::uint32_t align_up_u32(std::uint32_t value, std::uint32_t alignment) noexcept {
@@ -315,8 +279,6 @@ struct SlabLayout {
     std::size_t trailer_a_offset = 0;
     std::size_t trailer_b_offset = 0;
     std::size_t seq_state_offset = 0;
-    std::size_t ctrl_tx_offset   = 0;
-    std::size_t ctrl_rx_offset   = 0;
     std::size_t total_bytes      = 0;
 
     CHONKENGINE_COMM_HD std::size_t large_slot_offset(std::uint32_t slot) const noexcept {
@@ -343,14 +305,6 @@ struct SlabLayout {
 
     CHONKENGINE_COMM_HD std::size_t trailer_b_offset_for(std::uint32_t slot) const noexcept {
         return trailer_b_offset + static_cast<std::size_t>(slot) * sizeof(SlotTrailer);
-    }
-
-    CHONKENGINE_COMM_HD std::size_t ctrl_tx_offset_for(std::uint32_t ctrl_idx) const noexcept {
-        return ctrl_tx_offset + static_cast<std::size_t>(ctrl_idx & kCtrlRingMask) * kCtrlSlotBytes;
-    }
-
-    CHONKENGINE_COMM_HD std::size_t ctrl_rx_offset_for(std::uint32_t ctrl_idx) const noexcept {
-        return ctrl_rx_offset + static_cast<std::size_t>(ctrl_idx & kCtrlRingMask) * kCtrlSlotBytes;
     }
 };
 
@@ -381,12 +335,6 @@ CHONKENGINE_COMM_HD SlabLayout make_slab_layout() noexcept {
 
     l.seq_state_offset = align_up(off, kPageAlign);
     off                = l.seq_state_offset + sizeof(DeviceSeqState);
-
-    l.ctrl_tx_offset = align_up(off, kPageAlign);
-    off              = l.ctrl_tx_offset + static_cast<std::size_t>(kCtrlRingSlots) * kCtrlSlotBytes;
-
-    l.ctrl_rx_offset = align_up(off, kPageAlign);
-    off              = l.ctrl_rx_offset + static_cast<std::size_t>(kCtrlRingSlots) * kCtrlSlotBytes;
 
     l.total_bytes = align_up(off, kPageAlign);
     return l;
