@@ -1,8 +1,9 @@
 // Modified for chonkengine from cinference:src/ops/kernel/speculative_round.cuh @ 383e5db. See NOTICE.
 // (Also merges cinference:src/ops/launcher/speculative_round.cu.)
 //
-// Single-request chain verification over FP32 logits [k+1][248320]. Trees, sparse proposals,
-// KV compaction and batch > 1 are not part of chonkengine.
+// Single-request chain verification over FP32 logits [k+1][dims::kVocab]. Uses exact top-128
+// target support with full-vocab online softmax (max_logit, sum_exp) while keeping DraftDistribution
+// decoupled at kDraftSupport = 32 (100% exact under Leviathan speculative sampling).
 
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -50,8 +51,8 @@ speculative_store_accept_result(const std::int32_t* drafts, std::int32_t k,
     }
 }
 
-// Per (tile, column): threshold-filtered exact warp-bitonic top-`cap` (cap <= 20) over
-// penalty-adjusted column logits. Uses <= 64 tiles per column (~8x fewer blocks & zero CUB sort).
+// Per (tile, column): threshold-filtered exact warp-bitonic top-`cap` (cap <= 128) over
+// penalty-adjusted column logits plus exact tile (max_logit, sum_exp).
 __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_topk_kernel(
     const float* logits, const std::int32_t* drafts, const std::int32_t* current_extent,
     const SamplingConfig* config, std::int32_t token_domain, std::int32_t physical_rows,
@@ -82,51 +83,78 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
         __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];
         unsigned long long best = 0ull;
         for (int v = t_begin + static_cast<int>(threadIdx.x); v < t_end; v += kSamplerBlock) {
-            const float raw      = logits[base + v];
-            const float adjusted = sampling_adjusted_logit(raw, v, cfg, drafts, col);
+            const float raw = logits[base + v];
+            float adjusted  = sampling_adjusted_logit(raw, v, cfg, drafts, col);
+            if (::isnan(adjusted)) adjusted = -CUDART_INF_F;
             const unsigned long long key = sampling_sort_key(adjusted, v);
             if (key > best) best = key;
         }
         best = sampling_block_max_key(best, greedy_warp_keys);
         if (threadIdx.x == 0) {
             workspace.partial_keys[sampling_partial_offset(workspace, col, tile, 0)] = best;
+            const int soff                  = sampling_partial_stat_offset(workspace, col, tile);
+            workspace.partial_max[soff]     = -CUDART_INF_F;
+            workspace.partial_sum_exp[soff] = 0.0f;
         }
         return;
     }
 
-    unsigned long long top20 = 0ull;
+    const float inv_t  = 1.0f / cfg.temperature;
+    LocalTopKStats lse = sampling_lse_zero();
+    WarpTop128 top128  = warp_top128_zero();
     for (int chunk = t_begin + warp * 32; chunk < t_end; chunk += kSamplerBlock) {
-        const int v = chunk + lane;
+        const int v            = chunk + lane;
         unsigned long long key = 0ull;
         if (v < t_end) {
             const float raw = logits[base + v];
-            const float adjusted =
+            float adjusted =
                 penalties ? sampling_adjusted_logit(raw, v, cfg, drafts, col) : raw;
+            if (::isnan(adjusted)) adjusted = -CUDART_INF_F;
+            sampling_lse_add(lse, adjusted, inv_t);
             key = sampling_sort_key(adjusted, v);
         }
-        top20 = sampling_warp_merge_top20_from32(top20, key, cap, lane);
+        top128 = warp_top128_merge_from32(top128, key, cap, lane);
     }
 
     __shared__ unsigned long long smem[kSamplerBlock / 32][kSamplerCandidateCap];
-    if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
+    __shared__ LocalTopKStats lse_warp[kSamplerBlock / 32];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        smem[warp][r * 32 + lane] = top128.k[r];
+    }
+    const LocalTopKStats block_lse = sampling_lse_block_reduce(lse, inv_t, lse_warp);
     __syncthreads();
 
     if (warp == 0) {
-        unsigned long long merged = (lane < kSamplerCandidateCap) ? smem[0][lane] : 0ull;
+        WarpTop128 merged;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) merged.k[r] = smem[0][r * 32 + lane];
 #pragma unroll
         for (int w = 1; w < kSamplerBlock / 32; ++w) {
-            const unsigned long long cand = (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
-            merged                        = sampling_warp_merge_top20(merged, cand, lane);
+            WarpTop128 cand;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) cand.k[r] = smem[w][r * 32 + lane];
+            merged = warp_top128_merge(merged, cand, lane);
         }
-        if (lane < cap) {
-            workspace.partial_keys[sampling_partial_offset(workspace, col, tile, lane)] = merged;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int idx = r * 32 + lane;
+            if (idx < cap) {
+                workspace.partial_keys[sampling_partial_offset(workspace, col, tile, idx)] =
+                    merged.k[r];
+            }
+        }
+        if (lane == 0) {
+            const int soff                  = sampling_partial_stat_offset(workspace, col, tile);
+            workspace.partial_max[soff]     = block_lse.max_logit;
+            workspace.partial_sum_exp[soff] = block_lse.sum_exp;
         }
     }
 }
 
-// One CTA per column merges all `num_tiles` (<= 64) tile top-20 lists via warp bitonic sort,
-// normalizes the truncated target distribution, and the last column to finish runs sequential
-// accept/commit.
+// One CTA per column merges all `num_tiles` (<= 64) tile top-128 lists via warp bitonic sort,
+// normalizes the truncated target distribution (using exact full-vocab Z for top_p when min_p=0),
+// and the last column to finish runs sequential accept/commit.
 __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group_finalize_kernel(
     const std::int32_t* target_tokens, const std::int32_t* drafts,
     const std::int32_t* current_extent, std::int32_t* length, std::int32_t* anchor,
@@ -157,6 +185,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     __shared__ int cand_idx[kSamplerCandidateCap];
     __shared__ float prob[kSamplerCandidateCap];
     __shared__ int n_support;
+    __shared__ float s_full_z;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int cap  = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
@@ -176,28 +205,62 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         }
         __syncthreads();
     } else {
-        unsigned long long top20 = 0ull;
+        const float inv_t = 1.0f / cfg.temperature;
+        WarpTop128 top128 = warp_top128_zero();
         for (int t = warp; t < num_tiles; t += (kSamplerGroupBlock / 32)) {
-            const unsigned long long cand =
-                (lane < cap)
-                    ? workspace.partial_keys[sampling_partial_offset(workspace, col, t, lane)]
-                    : 0ull;
-            top20 = sampling_warp_merge_top20(top20, cand, lane);
+            WarpTop128 cand;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int idx = r * 32 + lane;
+                cand.k[r] =
+                    (idx < cap)
+                        ? workspace.partial_keys[sampling_partial_offset(workspace, col, t, idx)]
+                        : 0ull;
+            }
+            top128 = warp_top128_merge(top128, cand, lane);
         }
         __shared__ unsigned long long smem[kSamplerGroupBlock / 32][kSamplerCandidateCap];
-        if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            smem[warp][r * 32 + lane] = top128.k[r];
+        }
         __syncthreads();
         if (warp == 0) {
-            unsigned long long merged = (lane < kSamplerCandidateCap) ? smem[0][lane] : 0ull;
+            WarpTop128 merged;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) merged.k[r] = smem[0][r * 32 + lane];
 #pragma unroll
             for (int w = 1; w < kSamplerGroupBlock / 32; ++w) {
-                const unsigned long long cand =
-                    (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
-                merged = sampling_warp_merge_top20(merged, cand, lane);
+                WarpTop128 cand;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) cand.k[r] = smem[w][r * 32 + lane];
+                merged = warp_top128_merge(merged, cand, lane);
             }
-            if (lane < cap) {
-                cand_val[lane] = sampling_key_float(merged);
-                cand_idx[lane] = sampling_key_index(merged);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int idx = r * 32 + lane;
+                if (idx < cap) {
+                    if (merged.k[r] != 0ull) {
+                        cand_val[idx] = sampling_key_float(merged.k[r]);
+                        cand_idx[idx] = sampling_key_index(merged.k[r]);
+                    } else {
+                        cand_val[idx] = -CUDART_INF_F;
+                        cand_idx[idx] = -1;
+                    }
+                }
+            }
+            LocalTopKStats st = sampling_lse_zero();
+            for (int t = lane; t < num_tiles; t += 32) {
+                const int soff = sampling_partial_stat_offset(workspace, col, t);
+                st             = sampling_lse_merge(
+                    st, LocalTopKStats{workspace.partial_max[soff], workspace.partial_sum_exp[soff]},
+                    inv_t);
+            }
+            st = sampling_lse_warp_reduce(st, inv_t);
+            if (lane == 0) {
+                s_full_z = (st.sum_exp > 0.0f && ::isfinite(st.max_logit) && ::isfinite(cand_val[0]))
+                               ? (st.sum_exp * __expf((st.max_logit - cand_val[0]) * inv_t))
+                               : 0.0f;
             }
         }
         __syncthreads();
@@ -230,7 +293,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         return;
     }
 
-    sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
+    sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap, s_full_z);
 
     if (tid == 0) {
         workspace.dist_support[col] = n_support;
@@ -254,8 +317,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
                 if (cfg.replay_seed) {
                     const float u = sampling_uniform(cfg.seed, L + i, kSamplePurposeDecode, 0u);
-                    float sum = 0.0f;
-                    tstar = dist_idx[n - 1];
+                    float sum     = 0.0f;
+                    tstar         = dist_idx[n - 1];
                     for (int j = 0; j < n; ++j) {
                         sum += dist_prob[j];
                         if (u < sum) { tstar = dist_idx[j]; break; }
@@ -317,7 +380,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
 void check_drafts(std::int32_t token_domain, std::int32_t k, const char* what) {
     if (k < 1 || token_domain > dims::kVocab || !sampler_route_ok(token_domain, k + 1)) {
         throw std::invalid_argument(std::string(what) +
-                                    ": token_domain must be in (256, 248320] and k in [1, 15]");
+                                    ": token_domain must be in (256, kVocab] and k in [1, 31]");
     }
 }
 
@@ -357,7 +420,7 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
         throw std::invalid_argument("speculative_accept: workspace too small");
     }
     const std::int32_t partial_blocks = sampler_partial_blocks(token_domain);
-    const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
+    const std::int32_t num_tiles      = partial_blocks < kSamplerMaxTiles ? partial_blocks : kSamplerMaxTiles;
     const SamplingWorkspace scratch   = layout.bind(workspace);
     const dim3 partial_grid(static_cast<unsigned int>(num_tiles),
                             static_cast<unsigned int>(cols));

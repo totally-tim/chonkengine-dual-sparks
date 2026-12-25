@@ -1,6 +1,7 @@
 #include "model/workspace.h"
 
 #include "core/device.h"
+#include "kernels/head/sampling_workspace.h"
 
 #include <algorithm>
 
@@ -109,19 +110,24 @@ std::size_t bind_workspace(const WorkspaceOptions& opt, void* memory, Workspace&
         ws.mtp_fused_hidden = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
     }
 
-    // Head & Top-K.
+    // Head & Top-K: sized for target K=128 + 1 trailing LocalTopKStats slot per row (129 * 8 B).
+    const std::size_t topk_elems =
+        static_cast<std::size_t>(l_r) * static_cast<std::size_t>(k::kSamplerCandidateCap + 1);
     ws.logits     = b.alloc<float>(static_cast<std::size_t>(l_r) * (kVocab / tp));
-    ws.local_topk = b.alloc<k::LocalTopKEntry>(static_cast<std::size_t>(l_r) * 32u);
-    ws.peer_topk  = b.alloc<k::LocalTopKEntry>(static_cast<std::size_t>(l_r) * 32u);
+    ws.local_topk = b.alloc<k::LocalTopKEntry>(topk_elems);
+    ws.peer_topk  = b.alloc<k::LocalTopKEntry>(topk_elems);
 
-    // Scratch pools (linear_ws covers both MXFP8 act quant and cuBLASLt 32 MiB + ClampedRelu2 FP32).
+    // Scratch pools (linear_ws covers MXFP8 act quant, cuBLASLt 32 MiB + ClampedRelu2 FP32, and
+    // screened Q6Split lm_head up to 32 tokens even when T <= 32 sets bf_ws == 0).
     const std::size_t max_k = std::max<std::size_t>(
         static_cast<std::size_t>(kDenseFfnInter / tp),
         opt.has_eagle3_fusion ? static_cast<std::size_t>(kEagle3Taps * kHidden) : 0u);
     const std::size_t mx_ws = k::linear_mxfp8_workspace_bytes(static_cast<std::int32_t>(max_k), T);
     const std::size_t bf_ws = k::linear_bf16_workspace_bytes(kDenseFfnInter / tp, kHidden,
                                                              k::LinearEpilogue::ClampedRelu2, T);
-    ws.linear_ws_bytes = std::max(mx_ws, bf_ws);
+    const std::size_t q6_screen_ws = k::linear_q6_split_screened_workspace_bytes(
+        kVocab / tp, std::min<std::int32_t>(l_r, 32));
+    ws.linear_ws_bytes = std::max({mx_ws, bf_ws, q6_screen_ws});
     ws.linear_ws       = b.take(ws.linear_ws_bytes);
 
     ws.score_ws_bytes = k::dsa_indexer_workspace_bytes(T, opt.max_context);
@@ -130,7 +136,8 @@ std::size_t bind_workspace(const WorkspaceOptions& opt, void* memory, Workspace&
     ws.attn_ws_bytes  = k::dsa_attention_workspace_bytes(T, tp);
     ws.attn_ws        = b.take(ws.attn_ws_bytes);
 
-    ws.sample_ws_bytes = k::sampling_workspace_bytes(kVocab, std::min<std::int32_t>(l_r, 16));
+    ws.sample_ws_bytes =
+        k::sampling_workspace_bytes(kVocab, std::min<std::int32_t>(l_r, k::kSamplerMaxColumns));
     ws.sample_ws       = b.take(ws.sample_ws_bytes);
 
     ws.accept_ws_bytes = k::speculative_accept_workspace_bytes(kVocab, 15);

@@ -3,10 +3,9 @@
 // Model head and token-selection kernels: embedding gather, FP32-logit argmax, sampling,
 // speculative verification/acceptance, and the MTP round transition.
 //
-// Logits are FP32 [T][dims::kVocab] (row stride 248320). Only vocabulary ids in
-// [0, token_domain) participate; token_domain must lie in (256, 248320]. T (the number of logit
-// columns) is at most 16. All launchers are CUDA-graph capturable: dynamic per-step values
-// (positions, lengths, extents, counts) are read from device memory.
+// Logits are FP32 [T][dims::kVocab]. Only vocabulary ids in [0, token_domain) participate;
+// token_domain must lie in (256, dims::kVocab]. All launchers are CUDA-graph capturable: dynamic
+// per-step values (positions, lengths, extents, counts) are read from device memory.
 #include <cuda_bf16.h>
 #include "kernels/common/spec_tree.h"
 
@@ -17,21 +16,23 @@
 #include <cstddef>
 #include <cstdint>
 
+#define CHONKENGINE_HEAD_TOPK_STATS 1
+#define CHONKENGINE_HAS_PACKED_TOPK_STATS 1
+
 namespace chonkengine::kernels {
 
 // ---------------------------------------------------------------- embedding
 
-// X[t][s][d] = float(table[tokens[t]][d]) for all 4 streams s; emb[t][d] = table[tokens[t]][d]
-// when emb is non-null. `table` is BF16 [248320][2560] and may be a host-mapped pointer
-// (zero-copy gather); it must be 16-byte aligned. tokens is device I32 [T] with ids in
-// [0, 248320). X is FP32 [T][4][2560].
+// X[t][s][d] = float(table[tokens[t]][d]) for all streams s; emb[t][d] = table[tokens[t]][d]
+// when emb is non-null. `table` is BF16 [vocab][hidden] and may be a host-mapped pointer
+// (zero-copy gather); it must be 16-byte aligned.
 void embed_gather(const __nv_bfloat16* table, const std::int32_t* tokens, std::int32_t T,
                   float* X, __nv_bfloat16* emb, cudaStream_t stream);
 
 // ---------------------------------------------------------------- argmax
 
-// out[t] = min argmax_{v < token_domain} logits[t][v] over FP32 [T][248320] logits (ties go to
-// the lower id).
+// out[t] = min argmax_{v < token_domain} logits[t][v] over FP32 [T][dims::kVocab] logits (ties go
+// to the lower id).
 void argmax(const float* logits, std::int32_t T, std::int32_t token_domain, std::int32_t* out,
             cudaStream_t stream);
 
@@ -64,18 +65,18 @@ struct SamplingTokenFilter {
 // sampling and acceptance kernels increment it for every token they emit.
 struct SamplingConfig {
     float temperature          = 0.0f; // <= 0 => greedy argmax
-    std::int32_t top_k         = 32;   // contract [1,32]; <=0 or >=32 keeps 32 candidates
+    std::int32_t top_k         = 0;    // contract [1,128]; <=0 or >=128 keeps 128 candidates
     float top_p                = 1.0f; // >= 1 => disabled
     float min_p                = 0.0f; // <= 0 => disabled
     float presence_penalty     = 0.0f;
     float frequency_penalty    = 0.0f;
     unsigned long long seed    = 0;
     std::int32_t* token_counts = nullptr;
-    float repetition_penalty = 1.0f;
-    bool replay_seed = false;
-    bool resumes_decode = false;
+    float repetition_penalty   = 1.0f;
+    bool replay_seed           = false;
+    bool resumes_decode        = false;
     // Verify sampled drafts as one block instead of token by token. Same output distribution.
-    bool block_verify = false;
+    bool block_verify          = false;
     SamplingTokenFilter target_filter{};
     // drafter proposal shaping per draft slot (0 = first draft). The block drafters
     // sample slot j from softmax(score / (temperature * draft_temp_scale[j])) cut to the shortest
@@ -89,7 +90,7 @@ struct SamplingConfig {
     }
 };
 
-// Workspace for sample() over at most `max_columns` (<= 16) columns.
+// Workspace for sample() over at most `max_columns` (<= 32) columns.
 [[nodiscard]] std::size_t sampling_workspace_bytes(std::int32_t token_domain,
                                                    std::int32_t max_columns);
 
@@ -98,12 +99,12 @@ struct SamplingConfig {
  * adjusted_v = logits[t][v] - presence_penalty*(c_v>0) - frequency_penalty*c_v with
  * c_v = token_counts[v] (0 when null). temperature <= 0: out[t] = min argmax adjusted_v.
  * Otherwise candidates are sorted by adjusted_v descending (lower id breaks ties); top_k keeps
- * min(top_k,20) of them; weights exp((adjusted_v - max)/temperature); min_p drops the suffix
- * below min_p*max_weight; top_p keeps the shortest prefix whose cumulative weight reaches
- * top_p times the total candidate weight; at least one candidate remains; the support is
- * renormalized and one id is drawn with the counter RNG keyed by
- * (seed, positions[t], purpose). Every selected token increments token_counts when non-null.
- * positions is device I32 [T]; out is device I32 [T].
+ * min(top_k, 128) of them (<=0 keeps 128); weights exp((adjusted_v - max)/temperature); min_p
+ * drops the suffix below min_p*max_weight; top_p keeps the shortest prefix whose cumulative weight
+ * reaches top_p times the exact full-vocab surviving weight (when min_p <= 0) or surviving top-K
+ * weight; at least one candidate remains; the support is renormalized and one id is drawn with the
+ * counter RNG keyed by (seed, positions[t], purpose). Every selected token increments token_counts
+ * when non-null. positions is device I32 [T]; out is device I32 [T].
  */
 void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             const SamplingConfig* config, const std::int32_t* positions, std::int32_t purpose,
@@ -111,6 +112,9 @@ void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             bool count_token = true, const std::uint32_t* logit_mask = nullptr);
 
 // The truncated distribution a draft token was drawn from (token ids, descending probability).
+// Decoupled from target kSamplerCandidateCap (128): keeping draft support at 32 is 100% exact
+// under Leviathan and Sun et al. block_verify (q(x) = 0 outside top-32) while keeping MTP RDMA
+// and DraftDistribution storage compact.
 // n == 0: the draft is a fixed choice (an argmax or a looked-up token), a one-hot proposal.
 inline constexpr std::int32_t kDraftSupport = 32;
 struct alignas(16) DraftDistribution {
@@ -125,8 +129,8 @@ struct alignas(16) DraftDistribution {
  * which is what token_counts and the penalty overlay refer to. Row r's overlay is
  * overlay[0..overlay_len): tokens that precede the draft and are not yet in token_counts.
  *   temperature <= 0: out[r] = token of the penalty-adjusted row argmax; dist[r].n = 0.
- *   Otherwise: row r's truncated distribution q_r (sample() rules) is stored in dist[r] and
- *     out[r] is drawn from it with the counter RNG keyed by
+ *   Otherwise: row r's truncated distribution q_r (capped to kDraftSupport = 32) is stored in
+ *     dist[r] and out[r] is drawn from it with the counter RNG keyed by
  *     (seed, positions[r] + position_offset, kSamplePurposeDraft, *draw). `draw` (device U32,
  *     or null for 0) separates repeated draws for one position: a draft redrawn after a
  *     rejection is then independent of the discarded one.
@@ -158,12 +162,12 @@ void speculative_prepare_verify_inputs(const std::int32_t* anchor, const std::in
                                        std::int32_t* verify_ids, std::int32_t* positions,
                                        cudaStream_t stream);
 
-// Workspace for speculative_accept() with up to `max_drafts` (<= 15) drafts.
+// Workspace for speculative_accept() with up to `max_drafts` (<= 31) drafts.
 [[nodiscard]] std::size_t speculative_accept_workspace_bytes(std::int32_t token_domain,
                                                              std::int32_t max_drafts);
 
 /**
- * Accepts a prefix of the k drafts against the verification logits FP32 [k+1][248320] and
+ * Accepts a prefix of the k drafts against the verification logits FP32 [k+1][dims::kVocab] and
  * emits one correction/bonus token. P = clamp(*current_extent, 0, k) drafts are live.
  *   Greedy (temperature <= 0): A = longest prefix with drafts[i] == argmax of column i
  *     (penalty-adjusted; without penalties target_tokens[i], the raw argmax, is used), terminal
@@ -224,12 +228,40 @@ static_assert(sizeof(LocalTopKEntry) == 8);
 static_assert(offsetof(LocalTopKEntry, logit) == 0);
 static_assert(offsetof(LocalTopKEntry, token_id) == 4);
 
-// Extracts the exact top-K (1 <= K <= 20) (adjusted_logit, vocab_offset + v) entries per row
-// t in [0, T) from local col-parallel logits FP32 [T][V_local]. Applies presence/frequency
-// penalties when `cfg_dev` is non-null and either `token_counts` (U32 [vocab]) or
-// `cfg_dev->token_counts` (I32 [vocab]) is non-null. When `split_ws` (>= 64 * 20 uint64_t) is
-// provided and T is small, splits V_local across multiple CTAs for full SM occupancy.
-// CUDA-graph capturable.
+// Binary-compatible with comm::TopKRowStats (4B float max_logit + 4B float sum_exp).
+// Holds per-rank exact online softmax summary over all finite allowed logits at cfg.temperature:
+//   sum_exp = sum_v exp((adjusted_logit[v] - max_logit) / cfg.temperature).
+// Merging local + peer via canonical max_logit order yields exact full-vocab Z bit-identically on
+// both TP=2 ranks.
+struct alignas(8) LocalTopKStats {
+    float max_logit;
+    float sum_exp;
+};
+static_assert(sizeof(LocalTopKStats) == sizeof(LocalTopKEntry));
+static_assert(alignof(LocalTopKStats) == alignof(LocalTopKEntry));
+static_assert(offsetof(LocalTopKStats, max_logit) == 0);
+static_assert(offsetof(LocalTopKStats, sum_exp) == 4);
+
+// Contiguous packed-tail pointer helper for [rows * K LocalTopKEntry | rows LocalTopKStats]
+// buffers (exchanged in 1 single RDMA op via comm::launch_tp2_exchange_topk_with_stats).
+inline LocalTopKStats* topk_packed_stats(LocalTopKEntry* base, std::int32_t rows,
+                                         std::int32_t K) noexcept {
+    return base ? reinterpret_cast<LocalTopKStats*>(
+                      base + static_cast<std::size_t>(rows) * static_cast<std::size_t>(K))
+                : nullptr;
+}
+inline const LocalTopKStats* topk_packed_stats(const LocalTopKEntry* base, std::int32_t rows,
+                                               std::int32_t K) noexcept {
+    return base ? reinterpret_cast<const LocalTopKStats*>(
+                      base + static_cast<std::size_t>(rows) * static_cast<std::size_t>(K))
+                : nullptr;
+}
+
+// Extracts the exact top-K (1 <= K <= 128) (adjusted_logit, global_id) entries per row
+// t in [0, T) from local col-parallel logits FP32 [T][V_local]. Global id is `id_map[v]` when
+// `id_map != nullptr`, else `vocab_offset + v`. Applies penalties when `cfg_dev` is non-null.
+// When `stats_out != nullptr` and `cfg.temperature > 0`, also records exact local (max_logit,
+// sum_exp) per row. CUDA-graph capturable.
 void head_local_topk(const float* logits, std::int32_t T, std::int32_t V_local,
                      std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
                      const std::uint32_t* token_counts, LocalTopKEntry* out_topk,
@@ -237,7 +269,9 @@ void head_local_topk(const float* logits, std::int32_t T, std::int32_t V_local,
                      unsigned long long* split_ws = nullptr,
                      const std::uint32_t* logit_masks = nullptr,
                      const std::int32_t* mask_row_indices = nullptr,
-                     std::int32_t mask_stride_words = 0);
+                     std::int32_t mask_stride_words = 0,
+                     const std::int32_t* id_map = nullptr,
+                     LocalTopKStats* stats_out = nullptr);
 
 // Batched multi-concurrency (B > 1) variant: row t uses `cfgs_per_row[t]` (if non-null) and
 // `token_counts_per_row[t]` (if non-null, else falls back to `cfgs_per_row[t].token_counts`).
@@ -250,37 +284,48 @@ void head_local_topk_batched(const float* logits, std::int32_t T, std::int32_t V
                              unsigned long long* split_ws = nullptr,
                              const std::uint32_t* logit_masks = nullptr,
                              const std::int32_t* mask_row_indices = nullptr,
-                             std::int32_t mask_stride_words = 0);
+                             std::int32_t mask_stride_words = 0,
+                             const std::int32_t* id_map = nullptr,
+                             LocalTopKStats* stats_out = nullptr);
 
 // Speculative tree variant: node u's penalty overlay walks its exact ancestor tokens
 // `tree->tokens[tree->ancestors[u][1..depth[u]]]` (bit-exact under presence/frequency penalties).
 void head_local_topk_tree(const float* logits, std::int32_t M, std::int32_t V_local,
                           std::int32_t vocab_offset, std::int32_t K, const SamplingConfig* cfg_dev,
                           const SpecTreeDesc* tree_dev, LocalTopKEntry* out_topk,
-                          cudaStream_t stream);
+                          cudaStream_t stream, const std::uint32_t* logit_masks = nullptr,
+                          const std::int32_t* mask_row_indices = nullptr,
+                          std::int32_t mask_stride_words = 0,
+                          const std::int32_t* id_map = nullptr,
+                          LocalTopKStats* stats_out = nullptr);
 
-// Only for speculative verification. Greedy rows may contain one winner and K-1
-// sentinels. Sampling rows retain all K entries. Tree rows share one configuration,
-// linear rows each use one configuration. Each local mask has ceil(local_vocab/32) words.
+// Fast split-V top-K extractor for speculative verification and MTP drafting.
+// Greedy rows emit one winner and K-1 sentinels; sampling rows retain all K entries.
+// Supports runtime `local_vocab % 32 == 0`, optional `id_map` (FR-Spec sharded shortlist),
+// optional `stats_out` (exact per-row full-shard online softmax `(max_logit, sum_exp)`), and
+// tree/linear masks on all architectures.
 void head_verify_topk(const float* logits, std::int32_t rows, std::int32_t local_vocab,
                       std::int32_t offset, std::int32_t k, const SamplingConfig* cfgs,
                       LocalTopKEntry* out, void* workspace, std::size_t workspace_bytes,
                       cudaStream_t stream, const SpecTreeDesc* tree,
                       const std::int32_t* drafts = nullptr, std::int32_t width = 1,
-                      const std::uint32_t* masks = nullptr, const std::int32_t* mask_rows = nullptr);
+                      const std::uint32_t* masks = nullptr, const std::int32_t* mask_rows = nullptr,
+                      const std::int32_t* id_map = nullptr,
+                      LocalTopKStats* stats_out = nullptr);
 
 // Merges `local_topk[t]` (K) + `peer_topk[t]` (K) into a bit-identical globally sorted Top-K
 // (ties broken deterministically by lower token_id, independent of rank ordering), then applies
-// temperature / top_k / min_p / top_p / greedy argmax with counter-based SplitMix64 RNG keyed by
-// (seed, logical position, Prefill), or Decode when resuming seeded generation.
-// Writes `sampled_tokens[t]` and optionally `sampled_probs[t]`.
+// temperature / top_k / min_p / top_p (using exact full-vocab Z from `local_stats` + `peer_stats`
+// when provided and `min_p <= 0`) / greedy argmax with counter-based SplitMix64 RNG.
 // Pure (does not mutate token_counts); CUDA-graph capturable.
 void head_sample_from_merged_topk(const LocalTopKEntry* local_topk,
                                   const LocalTopKEntry* peer_topk, std::int32_t T,
                                   std::int32_t K, const SamplingConfig* cfg_dev,
                                   std::uint64_t seed, const std::uint64_t* step_counter_dev,
                                   std::int32_t* sampled_tokens, float* sampled_probs,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  const LocalTopKStats* local_stats = nullptr,
+                                  const LocalTopKStats* peer_stats = nullptr);
 
 // Batched multi-concurrency (B > 1) variant: row t uses `cfgs_per_row[t]` (nullable -> greedy),
 // `seeds_per_row[t]` (nullable -> cfgs_per_row[t].seed or 0), and `step_counters_per_row[t]`
@@ -289,6 +334,8 @@ void head_sample_from_merged_topk_batched(
     const LocalTopKEntry* local_topk, const LocalTopKEntry* peer_topk, std::int32_t T,
     std::int32_t K, const SamplingConfig* cfgs_per_row, const std::uint64_t* seeds_per_row,
     const std::uint64_t* step_counters_per_row, std::int32_t* sampled_tokens,
-    float* sampled_probs, cudaStream_t stream);
+    float* sampled_probs, cudaStream_t stream,
+    const LocalTopKStats* local_stats = nullptr,
+    const LocalTopKStats* peer_stats = nullptr);
 
 } // namespace chonkengine::kernels
