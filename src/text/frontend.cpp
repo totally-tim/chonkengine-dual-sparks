@@ -178,9 +178,12 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
     if (any_image) result.image_memory.acquire(ImageMemory::kPreparation);
 
     const ChatEncodeOptions encode_opts{
-        .reasoning_effort = input.options.reasoning_effort,
-        .response_format  = input.options.response_format,
-        .tool_jsons       = input.options.tool_jsons,
+        .reasoning_effort        = input.options.reasoning_effort,
+        .strict_reasoning_effort = input.options.strict_reasoning_effort,
+        .preserve_thinking       = input.options.preserve_thinking,
+        .continue_final_message  = input.options.continue_final_message,
+        .response_format         = input.options.response_format,
+        .tool_jsons              = input.options.tool_jsons,
     };
     EncodedChat encoded = encode_mistral_v15_chat(*impl_->tokenizer, input.messages, encode_opts, control);
     const auto encoded_at = Clock::now();
@@ -219,9 +222,12 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
 
 std::string Frontend::render(const PromptInput& input, const PreparationControl& control) const {
     const ChatEncodeOptions encode_opts{
-        .reasoning_effort = input.options.reasoning_effort,
-        .response_format  = input.options.response_format,
-        .tool_jsons       = input.options.tool_jsons,
+        .reasoning_effort        = input.options.reasoning_effort,
+        .strict_reasoning_effort = input.options.strict_reasoning_effort,
+        .preserve_thinking       = input.options.preserve_thinking,
+        .continue_final_message  = input.options.continue_final_message,
+        .response_format         = input.options.response_format,
+        .tool_jsons              = input.options.tool_jsons,
     };
     const EncodedChat encoded =
         encode_mistral_v15_chat(*impl_->tokenizer, input.messages, encode_opts, control);
@@ -298,7 +304,7 @@ StructuredOutputMatcher Frontend::make_structured_matcher(const ResponseFormat& 
     if (!format.is_constrained()) return StructuredOutputMatcher{};
     auto schema = CompiledSchema::from_response_format(format);
     return StructuredOutputMatcher(impl_->vocab_index, std::move(schema), starts_in_reasoning,
-                                   preserve_specials(output));
+                                   preserve_specials(output), output.disallow_thinking);
 }
 
 std::span<const TokenId> Frontend::thinking_control_tokens() const noexcept {

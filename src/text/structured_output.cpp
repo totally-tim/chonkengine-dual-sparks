@@ -2333,13 +2333,15 @@ void CompiledSchema::validate_response_format(const ResponseFormat& format) {
 
 StructuredOutputMatcher::StructuredOutputMatcher(std::shared_ptr<const VocabIndex> vocab,
                                                  std::shared_ptr<const CompiledSchema> schema,
-                                                 bool starts_in_reasoning, bool preserve_special)
+                                                 bool starts_in_reasoning, bool preserve_special,
+                                                 bool disallow_thinking)
     : vocab_(std::move(vocab)),
       schema_(std::move(schema)),
       phase_(starts_in_reasoning
                  ? Phase::WaitingForThinkClose
-                 : (vocab_ && vocab_->think_open_token_id() >= 0 ? Phase::BeforeOutput
-                                                                 : Phase::Active)),
+                 : (!disallow_thinking && vocab_ && vocab_->think_open_token_id() >= 0
+                        ? Phase::BeforeOutput
+                        : Phase::Active)),
       preserve_special_(preserve_special) {
     if ((phase_ == Phase::Active || phase_ == Phase::BeforeOutput) && schema_ != nullptr) {
         init_active();

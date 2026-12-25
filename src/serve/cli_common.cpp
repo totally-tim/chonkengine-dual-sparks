@@ -157,7 +157,7 @@ bool parse_sampling_flag(std::string_view arg, const RequireValue& value,
         overrides.top_p = parse_float_in(value("--top-p"), "top-p", 0.0F, 1.0F);
     } else if (arg == "--top-k") {
         const int top_k = parse_nonnegative_int(value("--top-k"), "top-k");
-        if (top_k > 20) throw std::invalid_argument("top-k must be in [0,20]");
+        if (top_k > 128) throw std::invalid_argument("top-k must be in [0,128]");
         overrides.top_k = top_k;
     } else if (arg == "--min-p") {
         overrides.min_p = parse_float_in(value("--min-p"), "min-p", 0.0F, 1.0F);
@@ -233,7 +233,7 @@ std::string engine_flags_usage() {
 }
 
 std::string sampling_flags_usage() {
-    return "  --temperature F [0,2]  --top-p F [0,1]  --top-k N [0,20]  --min-p F [0,1]\n"
+    return "  --temperature F [0,2]  --top-p F [0,1]  --top-k N [0,128]  --min-p F [0,1]\n"
            "  --presence-penalty F [-2,2]  --frequency-penalty F [-2,2]  --seed N\n";
 }
 

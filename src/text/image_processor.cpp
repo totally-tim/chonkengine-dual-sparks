@@ -357,6 +357,167 @@ std::vector<uint16_t> replay_image_patches(const ProcessedImage& image) {
     return pack_pixtral_patches_bf16(f32.data(), dst_h, dst_w);
 }
 
+// ---------------------------------------------------------------------------
+// EXIF Orientation parsing (JPEG APP1 / WebP EXIF chunk) + 8-case dihedral
+// RGB transform, matching PIL.ImageOps.exif_transpose / mistral-common.
+// ---------------------------------------------------------------------------
+
+int parse_tiff_orientation(const uint8_t* tiff, std::size_t len) noexcept {
+    if (!tiff || len < 8u) return 1;
+    const bool le = (tiff[0] == 'I' && tiff[1] == 'I');
+    const bool be = (tiff[0] == 'M' && tiff[1] == 'M');
+    if (!le && !be) return 1;
+
+    const auto read_u16 = [&](std::size_t off) noexcept -> uint16_t {
+        if (le) {
+            return static_cast<uint16_t>(tiff[off]) |
+                   static_cast<uint16_t>(static_cast<uint16_t>(tiff[off + 1u]) << 8u);
+        }
+        return static_cast<uint16_t>(static_cast<uint16_t>(tiff[off]) << 8u) |
+               static_cast<uint16_t>(tiff[off + 1u]);
+    };
+    const auto read_u32 = [&](std::size_t off) noexcept -> uint32_t {
+        if (le) {
+            return static_cast<uint32_t>(tiff[off]) |
+                   (static_cast<uint32_t>(tiff[off + 1u]) << 8u) |
+                   (static_cast<uint32_t>(tiff[off + 2u]) << 16u) |
+                   (static_cast<uint32_t>(tiff[off + 3u]) << 24u);
+        }
+        return (static_cast<uint32_t>(tiff[off]) << 24u) |
+               (static_cast<uint32_t>(tiff[off + 1u]) << 16u) |
+               (static_cast<uint32_t>(tiff[off + 2u]) << 8u) |
+               static_cast<uint32_t>(tiff[off + 3u]);
+    };
+
+    if (read_u16(2u) != 42u) return 1;
+    const uint32_t ifd_off = read_u32(4u);
+    if (ifd_off > len || len - ifd_off < 2u) return 1;
+    const uint16_t entries = read_u16(ifd_off);
+    std::size_t cur        = static_cast<std::size_t>(ifd_off) + 2u;
+    for (uint16_t i = 0; i < entries; ++i) {
+        if (cur > len || len - cur < 12u) break;
+        const uint16_t tag   = read_u16(cur);
+        const uint16_t type  = read_u16(cur + 2u);
+        const uint32_t count = read_u32(cur + 4u);
+        if (tag == 0x0112u && type == 3u && count == 1u) {
+            const uint16_t val = read_u16(cur + 8u);
+            return (val >= 1u && val <= 8u) ? static_cast<int>(val) : 1;
+        }
+        cur += 12u;
+    }
+    return 1;
+}
+
+int extract_jpeg_exif_orientation(const uint8_t* data, std::size_t size) noexcept {
+    if (!data || size < 4u || data[0] != 0xFFu || data[1] != 0xD8u) return 1;
+    std::size_t pos = 2u;
+    while (pos < size) {
+        while (pos < size && data[pos] != 0xFFu) ++pos;
+        while (pos < size && data[pos] == 0xFFu) ++pos;
+        if (pos >= size) break;
+        const uint8_t marker = data[pos++];
+        if (marker == 0xD9u || marker == 0xDAu) break;  // EOI or SOS
+        if ((marker >= 0xD0u && marker <= 0xD8u) || marker == 0x01u) continue;
+        if (size - pos < 2u) break;
+        const std::size_t seg_len =
+            (static_cast<std::size_t>(data[pos]) << 8u) | static_cast<std::size_t>(data[pos + 1u]);
+        if (seg_len < 2u || seg_len > size - pos) break;
+        if (marker == 0xE1u && seg_len >= 8u &&
+            std::memcmp(data + pos + 2u, "Exif\0\0", 6u) == 0) {
+            const int orient = parse_tiff_orientation(data + pos + 8u, seg_len - 8u);
+            if (orient != 1) return orient;
+        }
+        pos += seg_len;
+    }
+    return 1;
+}
+
+int extract_webp_exif_orientation(const uint8_t* data, std::size_t size) noexcept {
+    if (!is_webp_header(data, size)) return 1;
+    std::size_t pos = 12u;
+    while (size - pos >= 8u) {
+        const uint8_t* hdr = data + pos;
+        const uint32_t chunk_size =
+            static_cast<uint32_t>(hdr[4]) | (static_cast<uint32_t>(hdr[5]) << 8u) |
+            (static_cast<uint32_t>(hdr[6]) << 16u) | (static_cast<uint32_t>(hdr[7]) << 24u);
+        pos += 8u;
+        if (chunk_size > size - pos) break;
+        if (std::memcmp(hdr, "EXIF", 4u) == 0) {
+            const uint8_t* payload = data + pos;
+            std::size_t plen       = chunk_size;
+            if (plen >= 6u && std::memcmp(payload, "Exif\0\0", 6u) == 0) {
+                payload += 6u;
+                plen -= 6u;
+            }
+            return parse_tiff_orientation(payload, plen);
+        }
+        pos += chunk_size;
+        if ((chunk_size & 1u) != 0u && pos < size) ++pos;
+    }
+    return 1;
+}
+
+void apply_exif_orientation_rgb(std::vector<uint8_t>& rgb, int32_t& w, int32_t& h,
+                                int orientation) {
+    if (orientation <= 1 || orientation > 8 || w <= 0 || h <= 0) return;
+    const bool swaps    = (orientation >= 5);
+    const int32_t dst_w = swaps ? h : w;
+    const int32_t dst_h = swaps ? w : h;
+    std::vector<uint8_t> out(rgb.size());
+    for (int32_t y = 0; y < h; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            int32_t dx = x;
+            int32_t dy = y;
+            switch (orientation) {
+            case 2:
+                dx = w - 1 - x;
+                dy = y;
+                break;
+            case 3:
+                dx = w - 1 - x;
+                dy = h - 1 - y;
+                break;
+            case 4:
+                dx = x;
+                dy = h - 1 - y;
+                break;
+            case 5:
+                dx = y;
+                dy = x;
+                break;
+            case 6:
+                dx = h - 1 - y;
+                dy = x;
+                break;
+            case 7:
+                dx = h - 1 - y;
+                dy = w - 1 - x;
+                break;
+            case 8:
+                dx = y;
+                dy = w - 1 - x;
+                break;
+            default:
+                break;
+            }
+            const std::size_t src_idx =
+                (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                 static_cast<std::size_t>(x)) *
+                3u;
+            const std::size_t dst_idx =
+                (static_cast<std::size_t>(dy) * static_cast<std::size_t>(dst_w) +
+                 static_cast<std::size_t>(dx)) *
+                3u;
+            out[dst_idx]      = rgb[src_idx];
+            out[dst_idx + 1u] = rgb[src_idx + 1u];
+            out[dst_idx + 2u] = rgb[src_idx + 2u];
+        }
+    }
+    rgb = std::move(out);
+    w   = dst_w;
+    h   = dst_h;
+}
+
 ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
                                    const ImageProcessOptions& options) {
     if (!data || size == 0) throw std::invalid_argument("empty image data");
@@ -366,14 +527,17 @@ ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
 
     int32_t src_w = 0, src_h = 0;
     std::vector<uint8_t> rgb;
+    int exif_orientation = 1;
 
     if (is_webp_header(data, size)) {
+        exif_orientation = extract_webp_exif_orientation(data, size);
         std::vector<uint8_t> rgba;
         if (!decode_webp_rgba(data, size, rgba, src_w, src_h)) {
             throw std::invalid_argument("WebP decoding failed (libwebp unavailable or corrupt)");
         }
         rgb = rgba_to_rgb_white(rgba.data(), src_w, src_h);
     } else {
+        exif_orientation = extract_jpeg_exif_orientation(data, size);
         int w = 0, h = 0, comp = 0;
         if (!stbi_info_from_memory(data, static_cast<int>(size), &w, &h, &comp) || w <= 0 || h <= 0) {
             throw std::invalid_argument("unsupported or corrupt image format");
@@ -394,6 +558,8 @@ ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
         src_h = h;
         rgb   = rgba_to_rgb_white(rgba_raw, src_w, src_h);
     }
+
+    apply_exif_orientation_rgb(rgb, src_w, src_h, exif_orientation);
 
     const PixtralGrid grid =
         pixtral_image_grid(src_h, src_w, options.max_image_size, options.patch_size, options.merge_size);

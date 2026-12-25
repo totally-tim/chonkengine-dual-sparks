@@ -594,9 +594,13 @@ def build_vision_tasks() -> list[dict[str, Any]]:
 # Task Executor
 # ---------------------------------------------------------------------------
 def run_task(task: dict[str, Any], base_url: str, model: str, effort: str,
-             temperature: float, top_p: float, min_p: float, seed: int | None) -> dict[str, Any]:
+             temperature: float, top_p: float, min_p: float, seed: int | None,
+             thinking_budget: int | None = None) -> dict[str, Any]:
     dom = task["domain"]
-    max_toks = (3072 if effort == "high" else 1024) if dom in ("math_cot", "python_code") else 512
+    high_or_max = effort in ("high", "max")
+    max_toks = (8192 if high_or_max else 1024) if dom in ("math_cot", "python_code") else (
+        2048 if high_or_max else 512
+    )
     payload: dict[str, Any] = {
         "model": model,
         "reasoning_effort": effort,
@@ -607,6 +611,8 @@ def run_task(task: dict[str, Any], base_url: str, model: str, effort: str,
     }
     if seed is not None:
         payload["seed"] = seed
+    if thinking_budget is not None:
+        payload["thinking_budget"] = thinking_budget
     if dom == "pixtral_vis":
         payload["messages"] = [{
             "role": "user",
@@ -705,10 +711,19 @@ def main() -> None:
     ap.add_argument("--min-p", type=float, default=0.005)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--no-seed", action="store_true", help="omit seed to exercise unseeded stochastic sampling")
+    ap.add_argument("--recommended-sampling", action="store_true",
+                    help="use Mistral 5 recommended sampling (temp=1.0, top_p=1.0, min_p=0.005, unseeded)")
+    ap.add_argument("--thinking-budget", type=int, default=None,
+                    help="optional thinking_budget token cap per request")
     ap.add_argument("--concurrency", type=int, default=8)
     ap.add_argument("--domains", default="all", help="comma-separated or 'all'")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.recommended_sampling:
+        args.temperature = 1.0
+        args.top_p = 1.0
+        args.min_p = 0.005
+        args.no_seed = True
 
     all_tasks = (
         build_math_tasks()
@@ -733,7 +748,8 @@ def main() -> None:
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as ex:
         futs = [
             ex.submit(run_task, t, args.base_url, args.model, args.effort,
-                      args.temperature, args.top_p, args.min_p, eff_seed)
+                      args.temperature, args.top_p, args.min_p, eff_seed,
+                      args.thinking_budget)
             for t in short_tasks
         ]
         for f in concurrent.futures.as_completed(futs):
@@ -741,7 +757,8 @@ def main() -> None:
 
     for t in long_tasks:
         results.append(run_task(t, args.base_url, args.model, args.effort,
-                                args.temperature, args.top_p, args.min_p, eff_seed))
+                                args.temperature, args.top_p, args.min_p, eff_seed,
+                                args.thinking_budget))
 
     wall_s = time.monotonic() - t0
     by_dom: dict[str, list[dict[str, Any]]] = {}

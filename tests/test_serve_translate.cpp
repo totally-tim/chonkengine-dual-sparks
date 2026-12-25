@@ -89,9 +89,11 @@ void test_tool_choice_none_translation(const Translated& with_auto, const Transl
     REQUIRE(with_auto.options.output.parse_tool_calls);
     REQUIRE(!with_none.options.output.parse_tool_calls);
     REQUIRE(!with_none.options.output.require_tool_call);
-    // Tool history keeps special tokens visible in both modes.
-    REQUIRE(with_auto.options.output.preserve_special_tokens);
-    REQUIRE(with_none.options.output.preserve_special_tokens);
+    REQUIRE(!with_auto.options.output.disallow_tool_calls);
+    REQUIRE(with_none.options.output.disallow_tool_calls);
+    // Special tokens are never blindly preserved (OutputSession whitelists tool markers when parsing).
+    REQUIRE(!with_auto.options.output.preserve_special_tokens);
+    REQUIRE(!with_none.options.output.preserve_special_tokens);
 }
 
 struct Generated {
@@ -139,10 +141,20 @@ void test_tool_choice_none_rendering(const std::filesystem::path& tekken_path,
     REQUIRE(parsed.tool_calls[0].name == "get_weather");
     REQUIRE(parsed.content.empty());
 
-    // tool_choice "none" returns the emitted text and no tool call.
+    // tool_choice "none" masks [TOOL_CALLS] at decode time and never leaks special markers.
+    {
+        const text::PreparedText prompt = frontend.prepare(with_none.input);
+        text::OutputSession session     = frontend.make_output_session(
+            prompt, with_none.options.stop, with_none.options.output,
+            with_none.options.execution.thinking);
+        const TokenFilter filter = session.next_token_filter();
+        REQUIRE(filter.exclude);
+        REQUIRE(!filter.allows(dims::kTokToolCalls));
+        REQUIRE(filter.allows(dims::kTokBeginThink));
+    }
     const Generated unparsed = generate_tool_call(frontend, with_none);
     REQUIRE(unparsed.tool_calls.empty());
-    REQUIRE(unparsed.content == R"([TOOL_CALLS]get_weather[ARGS]{"city": "Lyon"})");
+    REQUIRE(unparsed.content == R"(get_weather{"city": "Lyon"})");
 }
 
 std::string nested_arrays(std::size_t depth) {
@@ -311,12 +323,234 @@ void test_mtp_overlay_cli_flag() {
     REQUIRE(rejected_missing);
 }
 
+void test_wave_d0_text_api_fixes() {
+    auto parse_vec = [](std::vector<std::string> args) {
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& s : args) argv.push_back(s.data());
+        return parse_serve_options(static_cast<int>(argv.size()), argv.data());
+    };
+
+    // F3: [AVAILABLE_TOOLS] omits "strict" and puts name, description, parameters in V15 order.
+    {
+        const Translated t = translate(final_round_body("auto"));
+        REQUIRE(t.input.options.tool_jsons.size() == 1);
+        const std::string& raw = t.input.options.tool_jsons[0];
+        REQUIRE(raw.find("\"strict\"") == std::string::npos);
+        const auto pos_name = raw.find("\"name\"");
+        const auto pos_desc = raw.find("\"description\"");
+        const auto pos_parm = raw.find("\"parameters\"");
+        REQUIRE(pos_name != std::string::npos && pos_desc != std::string::npos &&
+                pos_parm != std::string::npos);
+        REQUIRE(pos_name < pos_desc && pos_desc < pos_parm);
+    }
+
+    // F2: OpenAI stop strings apply to Content only, never aborting inside [THINK] reasoning.
+    {
+        Json body = final_round_body("auto");
+        body["stop"] = Json::array({"\n\n", "Observation:"});
+        const Translated t = translate(body);
+        REQUIRE(t.options.stop.strings.size() == 2);
+        for (const auto& s : t.options.stop.strings) {
+            REQUIRE(s.channel == OutputChannel::Content);
+        }
+    }
+
+    // F5: Forced function and allowed_tools preserve output.tools identically for prefix caching.
+    {
+        Json body = final_round_body("auto");
+        body["tools"].push_back(
+            {{"type", "function"},
+             {"function",
+              {{"name", "get_time"},
+               {"description", "Current local time."},
+               {"parameters", {{"type", "object"}, {"properties", Json::object()}}}}}});
+        const Translated t_auto = translate(body);
+        REQUIRE(t_auto.input.options.tool_jsons.size() == 2);
+
+        Json forced_body = body;
+        forced_body["tool_choice"] = {{"type", "function"}, {"function", {{"name", "get_weather"}}}};
+        const Translated t_forced = translate(forced_body);
+        REQUIRE(t_forced.input.options.tool_jsons == t_auto.input.options.tool_jsons);
+        REQUIRE(t_forced.options.output.require_tool_call);
+        REQUIRE(t_forced.options.output.forced_tool_name == "get_weather");
+        REQUIRE(t_forced.options.output.allowed_tool_names == std::vector<std::string>{"get_weather"});
+
+        Json allowed_auto = body;
+        allowed_auto["tool_choice"] = {
+            {"type", "allowed_tools"},
+            {"mode", "auto"},
+            {"tools", Json::array({{{"type", "function"}, {"name", "get_time"}}})},
+        };
+        const Translated t_allowed_auto = translate(allowed_auto);
+        REQUIRE(t_allowed_auto.input.options.tool_jsons == t_auto.input.options.tool_jsons);
+        REQUIRE(!t_allowed_auto.options.output.require_tool_call);
+        REQUIRE(t_allowed_auto.options.output.allowed_tool_names == std::vector<std::string>{"get_time"});
+
+        Json allowed_empty = body;
+        allowed_empty["tool_choice"] = {
+            {"type", "allowed_tools"}, {"mode", "auto"}, {"tools", Json::array()}};
+        const Translated t_allowed_empty = translate(allowed_empty);
+        REQUIRE(t_allowed_empty.input.options.tool_jsons == t_auto.input.options.tool_jsons);
+        REQUIRE(!t_allowed_empty.options.output.parse_tool_calls);
+        REQUIRE(t_allowed_empty.options.output.disallow_tool_calls);
+    }
+
+    // F6 & F1: --no-thinking, --default-reasoning-effort, --strict-reasoning-effort, thinking_budget.
+    {
+        const ServeOptions srv = parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5",
+                                            "--default-reasoning-effort", "low",
+                                            "--strict-reasoning-effort", "--top-k", "128"});
+        REQUIRE(srv.default_reasoning_effort == ReasoningEffort::Low);
+        REQUIRE(srv.strict_reasoning_effort);
+        REQUIRE(srv.sampling_overrides.top_k == 128);
+
+        const ServeOptions no_think =
+            parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5", "--no-thinking",
+                       "--default-thinking-budget", "64"});
+        Json body = {{"model", "mistral-5-nano"},
+                     {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}};
+        const OpenAIChatRequest req = parse_chat_completion_request(body, RequestLimits{});
+        const ResolvedPromptSemantics sem = resolve_prompt_semantics(req.generation, no_think);
+        REQUIRE(sem.disallow_thinking);
+        REQUIRE(sem.reasoning_effort == ReasoningEffort::Low);
+        const RequestOptions opts = to_request_options(req.generation, no_think, sem);
+        REQUIRE(opts.output.disallow_thinking);
+        REQUIRE(!opts.execution.thinking.budget.has_value());
+
+        // Per-request thinking_budget preserved when thinking is enabled.
+        Json budget_body = body;
+        budget_body["thinking_budget"] = 32;
+        const Translated t_budget = translate(budget_body);
+        REQUIRE(t_budget.options.execution.thinking.budget == 32u);
+        REQUIRE(!t_budget.options.output.disallow_thinking);
+
+        // reasoning_effort="none" sets disallow_thinking=true.
+        Json none_body = body;
+        none_body["reasoning_effort"] = "none";
+        const Translated t_none_eff = translate(none_body);
+        REQUIRE(t_none_eff.options.output.disallow_thinking);
+        REQUIRE(t_none_eff.input.options.reasoning_effort == ReasoningEffort::None);
+
+        // Invalid --default-reasoning-effort rejected.
+        bool bad_eff = false;
+        try {
+            (void)parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5",
+                             "--default-reasoning-effort", "medium"});
+        } catch (const std::invalid_argument&) { bad_eff = true; }
+        REQUIRE(bad_eff);
+
+        // --top-k > 128 rejected.
+        bool bad_topk = false;
+        try {
+            (void)parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5", "--top-k", "129"});
+        } catch (const std::invalid_argument&) { bad_topk = true; }
+        REQUIRE(bad_topk);
+    }
+
+    // F9: continue_final_message, assistant prefix: true, and preserve_thinking: false.
+    {
+        Json body = {
+            {"model", "mistral-5-nano"},
+            {"messages",
+             Json::array({{{"role", "user"}, {"content", "Start"}},
+                          {{"role", "assistant"}, {"content", "Once upon"}}})},
+            {"continue_final_message", true},
+            {"preserve_thinking", false},
+        };
+        const Translated t = translate(body);
+        REQUIRE(t.input.options.continue_final_message);
+        REQUIRE(!t.input.options.preserve_thinking);
+
+        Json prefix_body = {
+            {"model", "mistral-5-nano"},
+            {"messages",
+             Json::array({{{"role", "user"}, {"content", "Start"}},
+                          {{"role", "assistant"}, {"content", "Once upon"}, {"prefix", true}}})},
+        };
+        const Translated t_pref = translate(prefix_body);
+        REQUIRE(t_pref.input.options.continue_final_message);
+
+        // continue_final_message on trailing user message -> 400.
+        Json bad_cont = {
+            {"model", "mistral-5-nano"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "Hi"}}})},
+            {"continue_final_message", true},
+        };
+        bool rejected = false;
+        try {
+            (void)parse_chat_completion_request(bad_cont, RequestLimits{});
+        } catch (const ApiException& e) { rejected = (e.error().status == 400); }
+        REQUIRE(rejected);
+    }
+
+    // F13: API top_k in [0, 128] and -1 -> 0; > 128 rejected.
+    {
+        Json body = {{"model", "mistral-5-nano"},
+                     {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                     {"top_k", -1}};
+        REQUIRE(translate(body).options.execution.sampling.top_k == 0);
+        body["top_k"] = 128;
+        REQUIRE(translate(body).options.execution.sampling.top_k == 128);
+        body["top_k"] = 129;
+        bool rejected = false;
+        try {
+            (void)translate(body);
+        } catch (const ApiException& e) { rejected = (e.error().status == 400); }
+        REQUIRE(rejected);
+    }
+
+    // F10 & F14: OpenAIChatStream timings_per_token without prior timing doesn't throw,
+    // and incremental tool_call_delta streams without duplicating at finish().
+    {
+        OpenAIChatStream stream(make_openai_chat_response_identity("mistral-5-nano"),
+                                /*include_usage=*/true, /*timings_per_token=*/true);
+        (void)stream.start();
+        // Delta before note_timing() must not throw std::logic_error (F14).
+        const std::string c0 = stream.content_delta("Checking.");
+        REQUIRE(c0.find("\"content\":\"Checking.\"") != std::string::npos);
+
+        // Stream 2 parallel tool calls incrementally.
+        const std::string d0a = stream.tool_call_delta(
+            ToolCallDelta{.index = 0, .name = "get_weather", .arguments_delta = "{\"city\": "});
+        const std::string d0b = stream.tool_call_delta(
+            ToolCallDelta{.index = 0, .name = "", .arguments_delta = "\"Paris\"}"});
+        const std::string d1a = stream.tool_call_delta(
+            ToolCallDelta{.index = 1, .name = "get_time", .arguments_delta = "{}"});
+        REQUIRE(d0a.find("\"name\":\"get_weather\"") != std::string::npos);
+        REQUIRE(d0b.find("\"name\"") == std::string::npos);
+        REQUIRE(d1a.find("\"index\":1") != std::string::npos);
+
+        GenerationOutcome outcome;
+        outcome.text          = "Checking.";
+        outcome.finish_reason = FinishReason::StopToken;
+        outcome.tool_calls    = {
+            GeneratedToolCall{.name = "get_weather", .arguments_json = R"({"city": "Paris"})"},
+            GeneratedToolCall{.name = "get_time", .arguments_json = "{}"},
+        };
+        const auto tail = stream.finish(outcome);
+        // Must NOT re-emit already streamed tool calls!
+        for (const std::string& ev : tail) {
+            REQUIRE(ev.find("\"get_weather\"") == std::string::npos);
+            REQUIRE(ev.find("\"get_time\"") == std::string::npos);
+        }
+        bool saw_tc_finish = false;
+        for (const std::string& ev : tail) {
+            if (ev.find("\"finish_reason\":\"tool_calls\"") != std::string::npos) {
+                saw_tc_finish = true;
+            }
+        }
+        REQUIRE(saw_tc_finish);
+    }
+}
+
 } // namespace
 
 int main() {
     test_json_depth_limit();
     test_strict_tools_and_parallel_tool_calls();
     test_mtp_overlay_cli_flag();
+    test_wave_d0_text_api_fixes();
     const Translated with_auto     = translate(final_round_body("auto"));
     const Translated with_none     = translate(final_round_body("none"));
     const Translated without_tools = translate(final_round_body(nullptr));

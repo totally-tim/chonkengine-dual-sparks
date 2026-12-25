@@ -24,7 +24,9 @@ std::string serve_usage_text(const char* argv0) {
            std::to_string(kDefaultMaxTokens) +
            ")\n"
            "  --default-thinking-budget N  cap model thinking tokens per request\n"
-           "  --no-thinking             default enable_thinking=false\n"
+           "  --default-reasoning-effort low|high|max  default reasoning_effort (model default: high)\n"
+           "  --strict-reasoning-effort    reject non-native reasoning_effort aliases with HTTP 400\n"
+           "  --no-thinking             default enable_thinking=false (bans opening [THINK])\n"
            "  --no-preserve-thinking    default preserve_thinking=false\n"
            "  --log-stats-interval-ms N periodic engine stats log (default 5000, 0 = off)\n"
            "  --cors                    permissive CORS headers\n"
@@ -98,6 +100,20 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--default-thinking-budget is out of range");
             }
             options.default_thinking_budget = static_cast<std::uint32_t>(budget);
+        } else if (arg == "--default-reasoning-effort") {
+            const std::string raw = value("--default-reasoning-effort");
+            if (raw == "low") {
+                options.default_reasoning_effort = chonkengine::ReasoningEffort::Low;
+            } else if (raw == "high") {
+                options.default_reasoning_effort = chonkengine::ReasoningEffort::High;
+            } else if (raw == "max") {
+                options.default_reasoning_effort = chonkengine::ReasoningEffort::Max;
+            } else {
+                throw std::invalid_argument(
+                    "--default-reasoning-effort must be one of low, high, max: " + raw);
+            }
+        } else if (arg == "--strict-reasoning-effort") {
+            options.strict_reasoning_effort = true;
         } else if (arg == "--no-thinking") {
             options.enable_thinking = false;
         } else if (arg == "--no-preserve-thinking") {

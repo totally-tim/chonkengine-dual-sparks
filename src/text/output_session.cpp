@@ -112,6 +112,7 @@ struct DecoderState {
     bool awaiting_think_open       = false;
     bool in_reasoning              = false;
     bool strip_content_leading     = false;
+    bool saw_tool_call             = false;
     bool terminal                  = false;
     bool model_eos                 = false;
     std::uint64_t decoded_bytes    = 0;
@@ -307,6 +308,29 @@ DecoderState terminal_state(DecoderState state) {
 
 class OutputSession::Impl {
 public:
+    static std::shared_ptr<const ToolCallOutputContract>
+    filter_tool_contract(std::shared_ptr<const ToolCallOutputContract> base,
+                         const OutputOptions& output) {
+        if (!base) return nullptr;
+        if (output.forced_tool_name.empty() && output.allowed_tool_names.empty()) {
+            return base;
+        }
+        auto filtered                    = std::make_shared<ToolCallOutputContract>();
+        filtered->enforce_declared_names = base->enforce_declared_names;
+        for (const auto& tool : base->tools) {
+            if (!output.forced_tool_name.empty() && tool.name != output.forced_tool_name) {
+                continue;
+            }
+            if (!output.allowed_tool_names.empty() &&
+                std::find(output.allowed_tool_names.begin(), output.allowed_tool_names.end(),
+                          tool.name) == output.allowed_tool_names.end()) {
+                continue;
+            }
+            filtered->tools.push_back(tool);
+        }
+        return filtered;
+    }
+
     Impl(std::shared_ptr<const Tokenizer> tokenizer_, StopPolicy policy_, OutputOptions output,
          bool starts_in_reasoning, ThinkingControlOptions thinking,
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
@@ -315,33 +339,46 @@ public:
           thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(preserve_specials(output)),
           require_tool_call(output.require_tool_call),
-          split_reasoning(starts_in_reasoning && !output.raw),
+          split_reasoning(!output.raw),
           parse_tools(!output.raw && output.parse_tool_calls && tool_call_output_ != nullptr),
-          tool_call_output(parse_tools ? tool_call_output_ : nullptr,
-                           output.tool_name_max_length) {
+          disallow_thinking(!output.raw && output.disallow_thinking),
+          disallow_tool_calls(!output.raw && output.disallow_tool_calls),
+          allow_parallel_tool_calls(output.allow_parallel_tool_calls),
+          effective_contract(parse_tools ? filter_tool_contract(std::move(tool_call_output_), output)
+                                         : nullptr),
+          tool_call_output(effective_contract, output.tool_name_max_length) {
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
         }
-        if (output.require_tool_call) {
-            if (!parse_tools || tool_call_output_->tools.empty())
-                throw std::invalid_argument("required tool choice needs declared tools");
-            for (const auto& tool : tool_call_output_->tools) {
-                if (!output.forced_tool_name.empty() && tool.name != output.forced_tool_name) {
-                    continue;
-                }
+        const auto build_headers = [&](const ToolCallOutputContract& contract) {
+            std::vector<std::vector<TokenId>> hdrs;
+            for (const auto& tool : contract.tools) {
                 std::vector<TokenId> hdr;
                 hdr.push_back(dims::kTokToolCalls);
                 const auto name_ids =
                     tokenizer->encode(tool.name, EncodeOptions{.parse_added_tokens = false});
                 hdr.insert(hdr.end(), name_ids.begin(), name_ids.end());
                 hdr.push_back(dims::kTokArgs);
-                tool_headers.push_back(std::move(hdr));
+                hdrs.push_back(std::move(hdr));
             }
-            if (tool_headers.empty()) {
-                throw std::invalid_argument("forced tool name was not declared in tools");
+            return hdrs;
+        };
+        if (output.require_tool_call) {
+            if (!parse_tools || !effective_contract || effective_contract->tools.empty()) {
+                throw std::invalid_argument(
+                    output.forced_tool_name.empty()
+                        ? "required tool choice needs declared tools"
+                        : "forced tool name was not declared in tools");
+            }
+            tool_headers = build_headers(*effective_contract);
+        }
+        if (parse_tools && effective_contract && !output.allowed_tool_names.empty()) {
+            if (effective_contract->tools.empty()) {
+                disallow_tool_calls = true;
+            } else {
+                allowed_auto_headers = build_headers(*effective_contract);
             }
         }
-        split_reasoning           = !output.raw;
         state.in_reasoning        = starts_in_reasoning && !output.raw;
         state.awaiting_think_open = !starts_in_reasoning && !output.raw;
         semantic.budget           = thinking.budget;
@@ -351,13 +388,23 @@ public:
     std::shared_ptr<const Tokenizer> tokenizer;
     StopPolicy policy;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
-    bool preserve_special  = false;
-    bool require_tool_call = false;
-    bool split_reasoning   = false;
-    bool parse_tools       = false;
+    bool preserve_special          = false;
+    bool require_tool_call         = false;
+    bool split_reasoning           = false;
+    bool parse_tools               = false;
+    bool disallow_thinking         = false;
+    bool disallow_tool_calls       = false;
+    bool allow_parallel_tool_calls = true;
+    std::shared_ptr<const ToolCallOutputContract> effective_contract;
     std::vector<std::vector<TokenId>> tool_headers;
     std::size_t header_position = 0;
     std::vector<TokenId> preview_header_tokens;
+    // Allowed tool headers for auto-mode `allowed_tools` (constrained once [TOOL_CALLS] begins).
+    std::vector<std::vector<TokenId>> allowed_auto_headers;
+    std::vector<std::vector<TokenId>> active_auto_headers;
+    std::size_t auto_header_position = 0;
+    std::vector<std::vector<TokenId>> preview_active_auto_headers;
+    std::size_t preview_auto_header_position = 0;
 
     std::string_view visible_bytes(const DecodedTokenView& token, bool reasoning) const {
         if (reasoning) return reasoning_bytes(token, preserve_special);
@@ -419,30 +466,73 @@ OutputSession::OutputSession(
 
 std::vector<TokenFilter> OutputSession::verify_filters(std::span<const TokenId> drafts) const {
     std::vector<TokenFilter> filters;
-    if (!impl_ || impl_->tool_headers.empty()) return filters;
-    auto scratch = impl_->state;
+    if (!impl_) return filters;
+
+    const bool has_tool_call_draft =
+        !drafts.empty() &&
+        std::find(drafts.begin(), drafts.end(), dims::kTokToolCalls) != drafts.end();
+    const bool may_constrain =
+        !impl_->tool_headers.empty() || !impl_->active_auto_headers.empty() ||
+        (impl_->disallow_thinking && impl_->state.awaiting_think_open) ||
+        impl_->disallow_tool_calls ||
+        (!impl_->allow_parallel_tool_calls && (impl_->state.saw_tool_call || has_tool_call_draft)) ||
+        (!impl_->allowed_auto_headers.empty() && has_tool_call_draft);
+    if (!may_constrain) return filters;
+
+    auto scratch      = impl_->state;
     PublishedOutput ignored;
-    auto headers = impl_->tool_headers;
-    auto pos     = impl_->header_position;
+    auto headers      = impl_->tool_headers;
+    auto pos          = impl_->header_position;
+    auto auto_headers = impl_->active_auto_headers;
+    auto auto_pos     = impl_->auto_header_position;
+    bool any_active   = false;
+
     while (true) {
         TokenFilter filter;
         if (scratch.in_reasoning) {
-            filter = {impl_->policy.token_ids, true};
+            if (!headers.empty()) {
+                filter = {impl_->policy.token_ids, true};
+            }
         } else if (!headers.empty()) {
             for (const auto& header : headers) filter.ids.push_back(header.at(pos));
-            if (scratch.awaiting_think_open) filter.ids.push_back(dims::kTokBeginThink);
+            if (scratch.awaiting_think_open && !impl_->disallow_thinking) {
+                filter.ids.push_back(dims::kTokBeginThink);
+            }
             std::sort(filter.ids.begin(), filter.ids.end());
             filter.ids.erase(std::unique(filter.ids.begin(), filter.ids.end()), filter.ids.end());
+        } else if (!auto_headers.empty()) {
+            for (const auto& header : auto_headers) filter.ids.push_back(header.at(auto_pos));
+            std::sort(filter.ids.begin(), filter.ids.end());
+            filter.ids.erase(std::unique(filter.ids.begin(), filter.ids.end()), filter.ids.end());
+        } else {
+            std::vector<TokenId> banned;
+            if (scratch.awaiting_think_open && impl_->disallow_thinking) {
+                banned.push_back(dims::kTokBeginThink);
+            }
+            if (impl_->disallow_tool_calls ||
+                (!impl_->allow_parallel_tool_calls && scratch.saw_tool_call)) {
+                banned.push_back(dims::kTokToolCalls);
+            }
+            if (!banned.empty()) {
+                std::sort(banned.begin(), banned.end());
+                banned.erase(std::unique(banned.begin(), banned.end()), banned.end());
+                filter = {std::move(banned), true};
+            }
         }
+        if (!filter.ids.empty()) any_active = true;
         const auto col = filters.size();
         filters.push_back(std::move(filter));
-        if (col == drafts.size() || !filters.back().allows(drafts[col])) return filters;
+        if (col == drafts.size() || !filters.back().allows(drafts[col])) {
+            if (!any_active) filters.clear();
+            return filters;
+        }
 
         const TokenId token = drafts[col];
         const auto decoded  = impl_->tokenizer->decoded_token(token);
         if (scratch.awaiting_think_open) {
             scratch.awaiting_think_open = false;
-            if (token == dims::kTokBeginThink || decoded.bytes == kThinkOpen) {
+            if (!impl_->disallow_thinking &&
+                (token == dims::kTokBeginThink || decoded.bytes == kThinkOpen)) {
                 scratch.in_reasoning = true;
                 continue;
             }
@@ -450,10 +540,29 @@ std::vector<TokenFilter> OutputSession::verify_filters(std::span<const TokenId> 
         if (scratch.in_reasoning) {
             feed_token_bytes(scratch, impl_->visible_bytes(decoded, true), {}, ignored,
                              static_cast<std::uint32_t>(col + 1), nullptr);
-        } else if (!headers.empty()) {
-            std::erase_if(headers, [&](const auto& header) { return header.at(pos) != token; });
-            // A header ends with [ARGS], so none is a prefix of another.
-            if (headers.front().size() == ++pos) headers.clear();
+        } else {
+            if (token == dims::kTokToolCalls) {
+                scratch.saw_tool_call = true;
+            }
+            if (!headers.empty()) {
+                std::erase_if(headers, [&](const auto& header) { return header.at(pos) != token; });
+                // A header ends with [ARGS], so none is a prefix of another.
+                if (!headers.empty() && headers.front().size() == ++pos) headers.clear();
+            } else if (!auto_headers.empty()) {
+                std::erase_if(auto_headers,
+                              [&](const auto& header) { return header.at(auto_pos) != token; });
+                if (!auto_headers.empty() && auto_headers.front().size() == ++auto_pos) {
+                    auto_headers.clear();
+                    auto_pos = 0;
+                }
+            } else if (token == dims::kTokToolCalls && !impl_->allowed_auto_headers.empty()) {
+                auto_headers = impl_->allowed_auto_headers;
+                auto_pos     = 1;
+                if (auto_headers.front().size() <= auto_pos) {
+                    auto_headers.clear();
+                    auto_pos = 0;
+                }
+            }
         }
     }
 }
@@ -484,8 +593,10 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
     }
 
     impl_->preview_header_tokens.clear();
-    impl_->preview_state            = impl_->state;
-    impl_->preview_semantic         = impl_->semantic;
+    impl_->preview_active_auto_headers  = impl_->active_auto_headers;
+    impl_->preview_auto_header_position = impl_->auto_header_position;
+    impl_->preview_state                = impl_->state;
+    impl_->preview_semantic             = impl_->semantic;
     impl_->preview_output.clear();
 
     const auto complete = [&](std::uint32_t count, FinishReason reason,
@@ -506,13 +617,52 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
 
         if (impl_->preview_state.awaiting_think_open) {
             impl_->preview_state.awaiting_think_open = false;
-            if (token == dims::kTokBeginThink || decoded.bytes == kThinkOpen) {
+            if (!impl_->disallow_thinking &&
+                (token == dims::kTokBeginThink || decoded.bytes == kThinkOpen)) {
                 impl_->preview_state.in_reasoning = true;
                 ++impl_->preview_state.reasoning_tokens;
                 if (impl_->preview_semantic.budget.has_value()) {
                     impl_->preview_semantic.in_reasoning = true;
                 }
                 continue;
+            }
+        }
+
+        // Belt-and-suspenders guard for parallel_tool_calls=false: if a second [TOOL_CALLS]
+        // ever appeared within the same speculative round as the first [TOOL_CALLS], terminate
+        // cleanly right before it without slicing post-commit.
+        if (!impl_->allow_parallel_tool_calls && !impl_->preview_state.in_reasoning &&
+            token == dims::kTokToolCalls) {
+            if (!impl_->preview_state.saw_tool_call) {
+                impl_->preview_state.saw_tool_call = true;
+            } else {
+                impl_->preview_state.model_eos = true;
+                terminalize(impl_->preview_state, impl_->policy, impl_->preview_output,
+                            static_cast<std::uint32_t>(index));
+                return complete(static_cast<std::uint32_t>(index), FinishReason::StopToken);
+            }
+        } else if (!impl_->preview_state.in_reasoning && token == dims::kTokToolCalls) {
+            impl_->preview_state.saw_tool_call = true;
+        }
+
+        if (!impl_->preview_state.in_reasoning) {
+            if (!impl_->preview_active_auto_headers.empty()) {
+                const std::size_t ap = impl_->preview_auto_header_position++;
+                std::erase_if(impl_->preview_active_auto_headers,
+                              [&](const auto& h) { return ap >= h.size() || h[ap] != token; });
+                if (!impl_->preview_active_auto_headers.empty() &&
+                    impl_->preview_active_auto_headers.front().size() ==
+                        impl_->preview_auto_header_position) {
+                    impl_->preview_active_auto_headers.clear();
+                    impl_->preview_auto_header_position = 0;
+                }
+            } else if (token == dims::kTokToolCalls && !impl_->allowed_auto_headers.empty()) {
+                impl_->preview_active_auto_headers  = impl_->allowed_auto_headers;
+                impl_->preview_auto_header_position = 1;
+                if (impl_->preview_active_auto_headers.front().size() <= 1) {
+                    impl_->preview_active_auto_headers.clear();
+                    impl_->preview_auto_header_position = 0;
+                }
             }
         }
 
@@ -579,8 +729,18 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
 
 std::uint32_t
 OutputSession::model_token_budget_remaining(std::uint32_t total_budget_remaining) const noexcept {
-    if (impl_ == nullptr || !impl_->semantic.budget || !impl_->semantic.in_reasoning ||
-        impl_->semantic.applied) {
+    if (impl_ == nullptr || !impl_->semantic.budget || impl_->semantic.applied) {
+        return total_budget_remaining;
+    }
+    if (!impl_->semantic.in_reasoning) {
+        // Mistral 5 enters reasoning dynamically when token 0 is [THINK]. Cap round-0 width to
+        // (budget + 1) so a single speculative round cannot verify [THINK] + (>budget) thinking
+        // tokens and overshoot the licensed thinking budget.
+        if (impl_->state.awaiting_think_open && !impl_->disallow_thinking) {
+            const std::uint64_t cap = static_cast<std::uint64_t>(*impl_->semantic.budget) + 1ULL;
+            return static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(total_budget_remaining, cap));
+        }
         return total_budget_remaining;
     }
     if (impl_->semantic.control_pending ||
@@ -612,8 +772,10 @@ OutputDecision OutputSession::preview_control(std::span<const TokenId> tokens,
         throw std::invalid_argument("thinking control span exceeds the remaining output budget");
     }
 
-    impl_->preview_state            = impl_->state;
-    impl_->preview_semantic         = impl_->semantic;
+    impl_->preview_active_auto_headers  = impl_->active_auto_headers;
+    impl_->preview_auto_header_position = impl_->auto_header_position;
+    impl_->preview_state                = impl_->state;
+    impl_->preview_semantic             = impl_->semantic;
     impl_->preview_output.clear();
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         const TokenId token                = tokens[index];
@@ -639,14 +801,20 @@ OutputDecision OutputSession::preview_control(std::span<const TokenId> tokens,
 
 void OutputSession::validate_generation_capacity(std::uint32_t effective_output_tokens) const {
     if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
-    if (!impl_->semantic.budget || !impl_->semantic.in_reasoning ||
-        effective_output_tokens <= *impl_->semantic.budget) {
-        return;
-    }
+    if (!impl_->semantic.budget) { return; }
+    const bool can_enter_reasoning =
+        impl_->semantic.in_reasoning ||
+        (impl_->state.awaiting_think_open && !impl_->disallow_thinking);
+    if (!can_enter_reasoning) { return; }
+    const std::uint64_t think_open_overhead =
+        (!impl_->semantic.in_reasoning && impl_->state.awaiting_think_open) ? 1ULL : 0ULL;
+    const std::uint64_t threshold =
+        static_cast<std::uint64_t>(*impl_->semantic.budget) + think_open_overhead;
+    if (effective_output_tokens <= threshold) { return; }
     const std::uint64_t remaining =
-        static_cast<std::uint64_t>(effective_output_tokens) - *impl_->semantic.budget;
+        static_cast<std::uint64_t>(effective_output_tokens) - threshold;
     const std::uint64_t required =
-        static_cast<std::uint64_t>(impl_->thinking_control_tokens->size()) + 1U;
+        static_cast<std::uint64_t>(impl_->thinking_control_tokens->size()) + 1ULL;
     if (remaining < required) {
         throw std::invalid_argument(
             "effective output capacity after the thinking budget must fit the complete control "
@@ -662,8 +830,10 @@ OutputDecision OutputSession::preview_terminal(FinishReason reason) {
         reason == FinishReason::StopToken) {
         throw std::invalid_argument("invalid between-round terminal decoder reason");
     }
-    impl_->preview_state            = impl_->state;
-    impl_->preview_semantic         = impl_->semantic;
+    impl_->preview_active_auto_headers  = impl_->active_auto_headers;
+    impl_->preview_auto_header_position = impl_->auto_header_position;
+    impl_->preview_state                = impl_->state;
+    impl_->preview_semantic             = impl_->semantic;
     impl_->preview_semantic.control_pending = false;
     impl_->preview_output.clear();
     terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0);
@@ -684,13 +854,22 @@ PublishedOutput OutputSession::commit_preview() {
     using std::swap;
     swap(impl_->state, impl_->preview_state);
     swap(impl_->semantic, impl_->preview_semantic);
+    swap(impl_->active_auto_headers, impl_->preview_active_auto_headers);
+    swap(impl_->auto_header_position, impl_->preview_auto_header_position);
     PublishedOutput output = std::move(impl_->preview_output);
     impl_->preview_output.clear();
     impl_->preview_ready = false;
 
     for (OutputDelta& delta : output) {
         if (delta.channel == OutputChannel::Content) {
-            delta.text = impl_->tool_call_output.feed(delta.text);
+            auto res   = impl_->tool_call_output.feed_incremental(delta.text);
+            delta.text = std::move(res.content);
+            if (!res.tool_call_deltas.empty()) {
+                delta.tool_call_deltas.insert(
+                    delta.tool_call_deltas.end(),
+                    std::make_move_iterator(res.tool_call_deltas.begin()),
+                    std::make_move_iterator(res.tool_call_deltas.end()));
+            }
         }
     }
     if (impl_->state.terminal) {

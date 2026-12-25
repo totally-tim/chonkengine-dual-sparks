@@ -65,6 +65,7 @@ struct StreamSink {
     std::function<void(const chonkengine::GenerationTimingObservation& timing)> on_timing;
     std::function<void(const std::string& delta_text)> on_content;
     std::function<void(const std::string& delta_text)> on_reasoning;
+    std::function<void(const chonkengine::ToolCallDelta& delta)> on_tool_call_delta;
     std::function<bool()> is_cancelled;
 };
 

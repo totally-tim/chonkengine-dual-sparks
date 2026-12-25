@@ -277,6 +277,157 @@ def main() -> None:
     )
     assert d_none["usage"]["prompt_tokens"] == d_auto["usage"]["prompt_tokens"]
     assert not none_msg.get("tool_calls")
+
+    # 10. Forced tool_choice & allowed_tools preserve [AVAILABLE_TOOLS] prompt prefix
+    two_tools = tools + [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_time",
+                "description": "Get the current local time for a city.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            },
+        }
+    ]
+    base_two = {
+        "model": args.model,
+        "messages": [{"role": "user", "content": "Weather in Munich in celsius?"}],
+        "tools": two_tools,
+        "reasoning_effort": "low",
+        "temperature": 0.0,
+        "max_tokens": 128,
+    }
+    d_two_auto, _ = req("/v1/chat/completions", {**base_two, "tool_choice": "auto"})
+    d_two_forced, _ = req(
+        "/v1/chat/completions",
+        {**base_two, "tool_choice": {"type": "function", "function": {"name": "get_weather"}}},
+    )
+    print(
+        f"[10] forced tool prefix parity: auto_pt={d_two_auto['usage']['prompt_tokens']} "
+        f"forced_pt={d_two_forced['usage']['prompt_tokens']}"
+    )
+    assert d_two_forced["usage"]["prompt_tokens"] == d_two_auto["usage"]["prompt_tokens"]
+    assert d_two_forced["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "get_weather"
+
+    # 11. thinking_budget enforcement produces non-empty content under high effort
+    d_tb, dt = req(
+        "/v1/chat/completions",
+        {
+            "model": args.model,
+            "messages": [{"role": "user", "content": "Prove whether 17 is prime in one sentence."}],
+            "reasoning_effort": "high",
+            "thinking_budget": 24,
+            "temperature": 0.0,
+            "max_tokens": 256,
+        },
+    )
+    tb_content = d_tb["choices"][0]["message"].get("content") or ""
+    print(f"[11] thinking_budget=24 ({dt:.2f}s): content={tb_content!r}")
+    assert len(tb_content.strip()) > 0
+
+    # 12. OpenAI stop strings do not abort inside [THINK] reasoning
+    d_stop, dt = req(
+        "/v1/chat/completions",
+        {
+            "model": args.model,
+            "messages": [{"role": "user", "content": "Think carefully, then write two paragraphs about cats."}],
+            "reasoning_effort": "low",
+            "stop": ["\n\n"],
+            "temperature": 0.0,
+            "max_tokens": 256,
+        },
+    )
+    stop_content = d_stop["choices"][0]["message"].get("content") or ""
+    print(f"[12] stop outside reasoning ({dt:.2f}s): content={stop_content[:80]!r}")
+    assert len(stop_content.strip()) > 0
+
+    # 13. Pragmatic reasoning_effort aliases ("medium", "none")
+    d_med, _ = req(
+        "/v1/chat/completions",
+        {
+            "model": args.model,
+            "messages": [{"role": "user", "content": "2+2=? One digit."}],
+            "reasoning_effort": "medium",
+            "temperature": 0.0,
+            "max_tokens": 64,
+        },
+    )
+    d_off, _ = req(
+        "/v1/chat/completions",
+        {
+            "model": args.model,
+            "messages": [{"role": "user", "content": "2+2=? One digit."}],
+            "reasoning_effort": "none",
+            "temperature": 0.0,
+            "max_tokens": 64,
+        },
+    )
+    print(
+        f"[13] effort aliases: medium={d_med['choices'][0]['message'].get('content')!r} "
+        f"none_rc={d_off['choices'][0]['message'].get('reasoning_content')!r}"
+    )
+    assert "4" in (d_med["choices"][0]["message"].get("content") or "")
+    assert not (d_off["choices"][0]["message"].get("reasoning_content") or "")
+
+    # 14. Incremental SSE tool_calls deltas + timings_per_token=true
+    sse_tc_body = {
+        "model": args.model,
+        "messages": [{"role": "user", "content": "Weather in Munich in celsius?"}],
+        "tools": tools,
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+        "reasoning_effort": "none",
+        "temperature": 0.0,
+        "max_tokens": 128,
+        "stream": True,
+        "timings_per_token": True,
+    }
+    r = urllib.request.Request(
+        base + "/v1/chat/completions",
+        data=json.dumps(sse_tc_body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    tc_chunks = 0
+    tc_args = ""
+    with urllib.request.urlopen(r, timeout=120) as resp:
+        for line in resp:
+            s = line.decode().strip()
+            if not s.startswith("data: ") or s == "data: [DONE]":
+                continue
+            ev = json.loads(s[6:])
+            for ch in ev.get("choices", []):
+                for tc_d in ch.get("delta", {}).get("tool_calls") or []:
+                    tc_chunks += 1
+                    tc_args += (tc_d.get("function") or {}).get("arguments") or ""
+    print(f"[14] incremental SSE tool_calls + timings_per_token: chunks={tc_chunks} args={tc_args!r}")
+    assert tc_chunks >= 1 and "Munich" in tc_args
+
+    # 15. Pixtral vision with [text, image] order (force_img_first)
+    d_v2, dt = req(
+        "/v1/chat/completions",
+        {
+            "model": args.model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What two colors are on the left and right halves?"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}},
+                    ],
+                }
+            ],
+            "reasoning_effort": "low",
+            "temperature": 0.0,
+            "max_tokens": 256,
+        },
+    )
+    vc2 = d_v2["choices"][0]["message"].get("content") or ""
+    print(f"[15] pixtral [text, image] force_img_first ({dt:.2f}s): {vc2!r}")
+    assert "red" in vc2.lower() and "blue" in vc2.lower()
+
     print("ALL E2E VERIFICATION TESTS PASSED!")
 
 

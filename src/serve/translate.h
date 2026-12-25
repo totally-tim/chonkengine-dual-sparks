@@ -14,6 +14,8 @@ struct ResolvedPromptSemantics {
     std::optional<bool> enable_thinking;
     std::optional<chonkengine::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
+    bool strict_reasoning_effort = false;
+    bool disallow_thinking       = false;
     std::string chat_template_kwargs_json;
 };
 

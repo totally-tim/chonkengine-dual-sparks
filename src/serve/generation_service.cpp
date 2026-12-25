@@ -81,11 +81,17 @@ public:
     }
 
     void publish(chonkengine::OutputDelta delta) override {
-        if (delta.text.empty()) { return; }
-        if (delta.channel == chonkengine::OutputChannel::Reasoning) {
-            if (sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
-        } else {
-            if (sink_->on_content) { sink_->on_content(delta.text); }
+        if (!delta.text.empty()) {
+            if (delta.channel == chonkengine::OutputChannel::Reasoning) {
+                if (sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
+            } else {
+                if (sink_->on_content) { sink_->on_content(delta.text); }
+            }
+        }
+        if (!delta.tool_call_deltas.empty() && sink_->on_tool_call_delta) {
+            for (const chonkengine::ToolCallDelta& tc : delta.tool_call_deltas) {
+                sink_->on_tool_call_delta(tc);
+            }
         }
     }
 
@@ -214,7 +220,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         };
         chonkengine::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
-        prepared.enable_thinking = prompt.summary().starts_in_reasoning;
+        prepared.enable_thinking = !semantics.disallow_thinking;
         if (!prepared.enable_thinking) {
             request_options.execution.thinking.budget.reset();
             prepared.thinking_budget.reset();
