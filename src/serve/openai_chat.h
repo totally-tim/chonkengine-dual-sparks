@@ -55,14 +55,22 @@ public:
     void note_timing(const chonkengine::GenerationTimingObservation& timing);
     std::string reasoning_delta(const std::string& text);
     std::string content_delta(const std::string& text);
+    std::string tool_call_delta(const chonkengine::ToolCallDelta& delta);
     std::vector<std::string> finish(const GenerationOutcome& outcome);
 
 private:
+    struct StreamedToolCall {
+        std::string id;
+        std::string name;
+        std::string arguments;
+    };
+
     nlohmann::json live_timings_json() const;
 
     OpenAIChatResponseIdentity identity_;
     std::string reasoning_;
     std::string content_;
+    std::vector<StreamedToolCall> streamed_tool_calls_;
     std::optional<chonkengine::GenerationTimingObservation> live_timing_;
     std::uint32_t prompt_tokens_            = 0;
     std::uint32_t cached_tokens_            = 0;

@@ -60,8 +60,12 @@ chonkengine::SamplingOverrides resolve_sampling_overrides(const SamplingParams& 
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
     }
-    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > 32)) {
-        invalid_sampling("top_k must be in [0,32]", "top_k");
+    if (sampling.top_k) {
+        if (*sampling.top_k == -1) {
+            sampling.top_k = 0;  // vLLM/SGLang convention: -1 disables top_k filtering
+        } else if (*sampling.top_k < 0 || *sampling.top_k > 128) {
+            invalid_sampling("top_k must be in [0,128] or -1", "top_k");
+        }
     }
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
         invalid_sampling("min_p must be in [0,1]", "min_p");
@@ -84,8 +88,13 @@ chonkengine::SamplingOverrides resolve_sampling_overrides(const SamplingParams& 
 std::string render_tool_definition(const ToolDefinition& tool) {
     using Json  = RequestJson;
     Json schema = Json::parse(tool.input_schema_json);
-    Json function{{"name", tool.name}, {"parameters", std::move(schema)}, {"strict", false}};
-    if (!tool.description.empty()) { function["description"] = tool.description; }
+    // Match official mistral-common InstructTokenizerV15._encode_available_tools:
+    //   tool.model_dump(exclude={"function": {"strict": True}})
+    // Pydantic Function field order is name, description, parameters (and strict is excluded).
+    Json function = Json::object();
+    function["name"]        = tool.name;
+    function["description"] = tool.description;
+    function["parameters"]  = std::move(schema);
     return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
 }
 
@@ -135,7 +144,10 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     kwargs.erase("reasoning_effort");
     ResolvedPromptSemantics result{
         .enable_thinking           = thinking ? thinking : server.enable_thinking,
+        .reasoning_effort          = server.default_reasoning_effort,
         .preserve_thinking         = preserve ? preserve : server.preserve_thinking,
+        .strict_reasoning_effort   = server.strict_reasoning_effort,
+        .disallow_thinking         = false,
         .chat_template_kwargs_json = kwargs.dump(),
     };
     if (effort) {
@@ -144,8 +156,15 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
             invalid_prompt_option("reasoning effort conflicts with enable_thinking",
                                   "reasoning_effort", "conflicting_template_option");
         // A request effort overrides the server's thinking default.
-        result.enable_thinking  = enables;
-        result.reasoning_effort = *effort;
+        result.enable_thinking   = enables;
+        result.reasoning_effort  = *effort;
+        result.disallow_thinking = !enables;
+    } else if (result.enable_thinking == false) {
+        // --no-thinking or enable_thinking=false: suppress opening [THINK] on step 0 while
+        // encoding valid "low" reasoning_effort into [MODEL_SETTINGS] so server warmup and
+        // non-thinking calls never fail with HTTP 400.
+        result.disallow_thinking = true;
+        result.reasoning_effort  = chonkengine::ReasoningEffort::Low;
     }
     return result;
 }
@@ -194,11 +213,11 @@ chonkengine::PromptInput to_prompt_input(const GenerationRequest& request,
         input.messages.push_back(std::move(message));
     }
 
-    input.options.reasoning_effort = semantics.reasoning_effort;
-    if (!input.options.reasoning_effort && semantics.enable_thinking == false) {
-        input.options.reasoning_effort = chonkengine::ReasoningEffort::None;
-    }
-    input.options.response_format = request.response_format;
+    input.options.reasoning_effort        = semantics.reasoning_effort;
+    input.options.strict_reasoning_effort = semantics.strict_reasoning_effort;
+    input.options.preserve_thinking       = semantics.preserve_thinking.value_or(true);
+    input.options.continue_final_message  = request.continue_final_message;
+    input.options.response_format         = request.response_format;
     // Tools are rendered for tool_choice "none" too, so the prompt prefix matches the tool rounds.
     input.options.tool_jsons.reserve(request.tools.size());
     for (const ToolDefinition& tool : request.tools) {
@@ -213,11 +232,11 @@ chonkengine::RequestOptions to_request_options(const GenerationRequest& request,
     chonkengine::RequestOptions options;
     options.execution.requested_output_tokens = static_cast<std::uint32_t>(request.max_tokens);
     options.execution.allow_prefix_reuse      = true;
-    if (request.thinking_budget && semantics.enable_thinking == false) {
+    if (request.thinking_budget && semantics.disallow_thinking) {
         invalid_prompt_option("thinking_budget requires thinking to be enabled", "thinking_budget",
                               "conflicting_template_option");
     }
-    if (semantics.enable_thinking != false) {
+    if (!semantics.disallow_thinking) {
         options.execution.thinking.budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
     }
@@ -225,9 +244,16 @@ chonkengine::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.require_tool_call       = request.tool_choice.mode == ToolChoiceMode::Required;
     options.output.parse_tool_calls        = request.tool_choice.mode != ToolChoiceMode::None;
+    options.output.disallow_thinking       = semantics.disallow_thinking;
+    options.output.disallow_tool_calls     =
+        (request.tool_choice.mode == ToolChoiceMode::None) &&
+        (!request.tools.empty() || request.has_tool_history());
     options.output.forced_tool_name        = request.tool_choice.forced_function_name;
+    options.output.allowed_tool_names      = request.tool_choice.allowed_tool_names;
     options.output.raw                     = false;
-    options.output.preserve_special_tokens = request.uses_tools() || request.has_tool_history();
+    // OutputSession whitelists [TOOL_CALLS]/[ARGS]/[CALL_ID] automatically when parse_tool_calls
+    // is true; setting preserve_special_tokens=true would leak stray control tokens into output.
+    options.output.preserve_special_tokens = false;
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);
     options.stop.strings.reserve(request.stop_strings.size() *
                                  (request.stop_strings_apply_to_reasoning ? 2U : 1U));

@@ -42,7 +42,9 @@ struct ServeOptions {
     std::optional<bool> enable_thinking;
     std::optional<bool> preserve_thinking;
     std::optional<std::uint32_t> default_thinking_budget;
-    int default_max_tokens = kDefaultMaxTokens;
+    std::optional<chonkengine::ReasoningEffort> default_reasoning_effort;
+    bool strict_reasoning_effort = false;
+    int default_max_tokens       = kDefaultMaxTokens;
     bool enable_cors       = false; // permissive CORS headers for browser UIs
     // Process-level overrides layered between model/mode defaults and request fields.
     SamplingOverrides sampling_overrides;

@@ -15,7 +15,6 @@
 #include "engine/constrained_round.h"
 #include "engine/pool_sizing.h"
 #include "engine/spec_policy.h"
-#include "engine/speculation.h"
 #include "engine/vision_sideband.h"
 #include "model/batch_step_runner.h"
 #include "model/runtime.h"
@@ -284,6 +283,7 @@ class PreparedPrompt::Impl {
 public:
     text::PreparedText text;
     PromptSummary summary;
+    std::unique_ptr<text::PromptLookup> lookup;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept = default;
@@ -346,9 +346,6 @@ struct RequestState {
     }
     std::string content_accum;
     std::string reasoning_accum;
-    bool single_tool_call     = false;
-    bool in_reasoning_scan    = false;
-    bool saw_tool_call_marker = false;
 
     model::EncodedVisionBatch encoded_vision;
     bool vision_encoded      = false;
@@ -372,9 +369,28 @@ struct RequestState {
     GenerationResult result;
     std::exception_ptr error;
 
+    static constexpr std::size_t kMaxQueuedEvents = 8192u;
+
     void push_event(Event ev) {
         std::lock_guard<std::mutex> lk(mu);
+        if (events.size() >= kMaxQueuedEvents) {
+            cancelled.store(true, std::memory_order_release);
+            cv.notify_one();
+            return;
+        }
         events.push_back(std::move(ev));
+        cv.notify_one();
+    }
+
+    void push_events(std::vector<Event>& batch) {
+        if (batch.empty()) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (events.size() + batch.size() > kMaxQueuedEvents) {
+            cancelled.store(true, std::memory_order_release);
+            cv.notify_one();
+            return;
+        }
+        for (auto& ev : batch) events.push_back(std::move(ev));
         cv.notify_one();
     }
 
@@ -492,10 +508,25 @@ public:
             throw std::invalid_argument("Context or cache capacity exceeds the supported index range");
         }
 
+        int32_t cold_prefill_chunk = static_cast<int32_t>(options_.prefill_chunk);
+        if (const char* cold_env = std::getenv("CHONKENGINE_COLD_PREFILL_CHUNK");
+            cold_env != nullptr && *cold_env != '\0') {
+            char* endp         = nullptr;
+            const long cold_l  = std::strtol(cold_env, &endp, 10);
+            if (endp == cold_env || *endp != '\0' || cold_l <= 0 || (cold_l % 8) != 0) {
+                throw std::invalid_argument(
+                    "CHONKENGINE_COLD_PREFILL_CHUNK must be a positive multiple of 8");
+            }
+            const int32_t cold_val = static_cast<int32_t>(std::min<long>(cold_l, 4096));
+            if (cold_val > cold_prefill_chunk) {
+                cold_prefill_chunk = cold_val;
+            }
+        }
+
         model::RuntimeOptions ropt{};
         ropt.model_dir      = options_.model_dir;
         ropt.max_context    = static_cast<int32_t>(options_.max_context);
-        ropt.prefill_chunk  = static_cast<int32_t>(options_.prefill_chunk);
+        ropt.prefill_chunk  = cold_prefill_chunk;
         ropt.kv             = (options_.kv_cache == KvCacheStorage::BF16)
                                   ? kernels::DsaKvFormat::BF16
                                   : kernels::DsaKvFormat::Fp8;
@@ -535,6 +566,7 @@ public:
             model::StateOptions unit{};
             unit.max_context    = rt_->state().capacity();
             unit.kv_format      = rt_->state().kv_format();
+            unit.mtp_kv_format  = rt_->state().mtp_kv_format();
             unit.has_mtp        = rt_->has_mtp();
             unit.tp_size        = rt_->state().tp_size();
             unit.max_running    = rt_->state().max_running();
@@ -550,9 +582,12 @@ public:
             gdp_cache_bytes_ = slot_bytes * static_cast<std::size_t>(rt_->state().gdp_ckpt_slots());
         }
 
+        // Reserve per-slot private MTP boundary CoW pages identically on BOTH TP ranks.
+        const int32_t usable_kv_pages = rt_->reserve_mtp_bridge_pages();
+
         // Cache + scheduler live on rank 0 (and standalone TP=1).
         if (options_.tp_rank == 0) {
-            kv_alloc_   = std::make_unique<cache::KvBlockAllocator>(rt_->state().kv_pages());
+            kv_alloc_   = std::make_unique<cache::KvBlockAllocator>(usable_kv_pages);
             gdp_pool_   = std::make_unique<cache::GdnCheckpointPool>(rt_->state().gdp_ckpt_slots());
             tip_cache_  = std::make_unique<cache::DFlashTipCache>(0);
             slot_pool_  = std::make_unique<cache::ActiveSlotPool>(rt_->state().max_running());
@@ -561,16 +596,21 @@ public:
                 static_cast<std::uint32_t>(options_.checkpoint_interval));
 
             cache::SchedulerConfig scfg{};
-            scfg.max_running               = rt_->state().max_running();
-            scfg.max_pending               = static_cast<int>(options_.max_pending_requests);
-            scfg.prefill_chunk_size        = static_cast<int>(options_.prefill_chunk);
-            scfg.mixed_prefill_chunk_size  = (scfg.prefill_chunk_size > 512) ? 512 : 0;
-            scfg.checkpoint_interval       = static_cast<int>(options_.checkpoint_interval);
-            scfg.decode_priority_ratio     = 2;
-            scfg.max_decode_priority_ratio = 6;
-            scfg.max_context               = static_cast<std::uint32_t>(rt_->state().capacity());
-            scfg.default_spec_width        = model::kStepMaxTokens;
-            scfg.high_batch_spec_width     = model::kMtpDrafts + 1;
+            scfg.max_running                    = rt_->state().max_running();
+            scfg.max_pending                    = static_cast<int>(options_.max_pending_requests);
+            scfg.prefill_chunk_size             = static_cast<int>(options_.prefill_chunk);
+            if (cold_prefill_chunk > scfg.prefill_chunk_size) {
+                scfg.cold_prefill_chunk_size = cold_prefill_chunk;
+            }
+            scfg.mixed_prefill_chunk_size           = (scfg.prefill_chunk_size > 512) ? 512 : 0;
+            scfg.high_load_mixed_prefill_chunk_size = (scfg.prefill_chunk_size > 256) ? 256 : 0;
+            scfg.high_load_decode_threshold         = 4;
+            scfg.checkpoint_interval                = static_cast<int>(options_.checkpoint_interval);
+            scfg.decode_priority_ratio              = 2;
+            scfg.max_decode_priority_ratio          = 6;
+            scfg.max_context                        = static_cast<std::uint32_t>(rt_->state().capacity());
+            scfg.default_spec_width                 = model::kStepMaxTokens;
+            scfg.high_batch_spec_width              = model::kMtpDrafts + 1;
             scheduler_ = std::make_unique<cache::Scheduler>(
                 scfg, *kv_alloc_, *slot_pool_, *gdp_pool_, *tip_cache_, *radix_tree_);
             refresh_live_stats();
@@ -635,12 +675,30 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
+    void preindex_lookup_off_engine(PreparedPrompt::Impl& impl) const {
+        if (options_.speculative.backend != SpeculativeBackend::Auto &&
+            options_.speculative.backend != SpeculativeBackend::Lookup) {
+            return;
+        }
+        impl.lookup = std::make_unique<text::PromptLookup>();
+        if (impl.text.token_ids.size() > text::PromptLookup::kSearchWindows.back()) {
+            // Build the Suffix Automaton on the caller/HTTP worker thread so decode step 1 of a
+            // 200K prompt is O(1) instead of stalling concurrent B > 1 GPU peers for 25-50 ms.
+            // Clear proposal_window_ via empty observe({}) so prefill's first token never scores
+            // a dummy pre-index proposal.
+            TokenId dummy = 0;
+            (void)impl.lookup->propose(impl.text.token_ids, std::span<TokenId>(&dummy, 1));
+            impl.lookup->observe({});
+        }
+    }
+
     PreparedPrompt prepare(PromptInput input, const PreparationControl& control) const {
         auto impl          = std::make_unique<PreparedPrompt::Impl>();
         impl->text         = frontend_->prepare(std::move(input), control);
         impl->summary.prompt_tokens = static_cast<std::uint32_t>(impl->text.token_ids.size());
         impl->summary.image_tokens  = impl->text.image_tokens;
         impl->summary.starts_in_reasoning = impl->text.starts_in_reasoning;
+        preindex_lookup_off_engine(*impl);
         return PreparedPrompt(std::move(impl));
     }
 
@@ -648,6 +706,7 @@ public:
         auto impl          = std::make_unique<PreparedPrompt::Impl>();
         impl->text         = frontend_->prepare_tokens(std::move(token_ids), allow_prefix_reuse);
         impl->summary.prompt_tokens = static_cast<std::uint32_t>(impl->text.token_ids.size());
+        preindex_lookup_off_engine(*impl);
         return PreparedPrompt(std::move(impl));
     }
 
@@ -717,12 +776,10 @@ public:
 
         if (options_.speculative.backend == SpeculativeBackend::Auto ||
             options_.speculative.backend == SpeculativeBackend::Lookup) {
-            st->lookup = std::make_unique<text::PromptLookup>();
+            st->lookup = prompt.impl_->lookup ? std::move(prompt.impl_->lookup)
+                                              : std::make_unique<text::PromptLookup>();
         }
         st->draft_depth = engine::DraftDepthPolicy(st->sampling.temperature > 0.0f ? 2 : 3);
-        st->single_tool_call =
-            !st->options.output.allow_parallel_tool_calls && st->options.output.parse_tool_calls;
-        st->in_reasoning_scan = st->prompt_summary.starts_in_reasoning;
 
         {
             std::lock_guard<std::mutex> lk(queue_mu_);
@@ -731,7 +788,9 @@ public:
                 throw RequestError(RequestErrorKind::Unavailable,
                                    "engine is stopping or unavailable");
             }
-            if (pending_.size() >= options_.max_pending_requests) {
+            const std::size_t queued =
+                pending_.size() + scheduler_waiting_.load(std::memory_order_acquire);
+            if (queued >= options_.max_pending_requests) {
                 throw RequestError(RequestErrorKind::Overloaded,
                                    "engine pending queue is full");
             }
@@ -792,6 +851,17 @@ public:
     }
     bool has_failed() const { return failed_.load(std::memory_order_acquire); }
 
+    void note_prepare_begin() const noexcept {
+        in_flight_prep_.fetch_add(1u, std::memory_order_acq_rel);
+    }
+
+    void note_prepare_end() const noexcept {
+        if (in_flight_prep_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            queue_cv_.notify_one();
+        }
+    }
+
 private:
     std::uint64_t next_random_seed() {
         std::lock_guard<std::mutex> lk(rng_mu_);
@@ -812,7 +882,8 @@ private:
 
     // Public option zero selects the default. Inside the runner a resolved
     // depth of zero always requests a cache-only append.
-    int32_t mtp_depth(std::size_t batch, const RequestState& req, int32_t ctx_len = 0) const {
+    int32_t mtp_depth(std::size_t batch, const RequestState& req, int32_t ctx_len = 0,
+                      bool allow_probe = false) const {
         const auto& spec = options_.speculative;
         int32_t depth = model::kMtpDrafts;
         if (spec.max_mtp_drafts > 0) {
@@ -820,7 +891,7 @@ private:
         }
         if (batch > 0) {
             const int32_t token_budget_depth =
-                std::max<int32_t>(1, model::kMaxBatchTokens / static_cast<int32_t>(batch) - 1);
+                std::max<int32_t>(0, model::kMaxBatchTokens / static_cast<int32_t>(batch) - 1);
             depth = std::min(depth, token_budget_depth);
         }
         if (spec.backend == SpeculativeBackend::Auto) {
@@ -829,11 +900,16 @@ private:
                                     ? ctx_len
                                     : static_cast<int32_t>(req.prompt.token_ids.size() +
                                                            req.generated_tokens.size());
-            const int32_t chosen =
-                dynamic ? spec_policy_.choose_depth(static_cast<int>(std::max<std::size_t>(1, batch)),
-                                                    ctx, req.draft_depth, depth)
+            const int b_int = static_cast<int>(std::max<std::size_t>(1, batch));
+            int32_t chosen =
+                dynamic ? spec_policy_.choose_depth(b_int, ctx, req.draft_depth, depth,
+                                                    /*allow_zero=*/true)
                         : std::min<int32_t>(depth, req.sampling.temperature > 0.0f ? 2 : 3);
-            depth = std::min(depth, batch > 4 ? 1 : chosen);
+            if (dynamic && allow_probe && depth > 0) {
+                chosen = spec_policy_.maybe_probe_depth(b_int, ctx, chosen, depth,
+                                                        /*allow_zero=*/true);
+            }
+            depth = std::min(depth, chosen);
         }
         return depth;
     }
@@ -878,7 +954,8 @@ private:
         return text::CompactBitmask::encode_shard(full_mask.data(), v_local_, v_local_);
     }
 
-    void execute_checkpoint_ops(const std::vector<cache::StepPlan::CheckpointOp>& ops) {
+    void execute_checkpoint_ops(const std::vector<cache::StepPlan::CheckpointOp>& ops,
+                                bool sync = false) {
         std::uint64_t restores = 0;
         for (const auto& op : ops) {
             if (op.type == cache::StepPlan::CheckpointOp::Save) {
@@ -900,7 +977,9 @@ private:
                 ++restores;
             }
         }
-        if (!ops.empty()) CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
+        // Checkpoint D2D copies execute on rt_->stream(), so CUDA stream ordering guarantees
+        // completion before any subsequent step mutates active_slot without a host sync stall.
+        if (sync && !ops.empty()) CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
         if (restores > 0) {
             std::lock_guard<std::mutex> lk(stats_mu_);
             stats_.snapshot_restores += restores;
@@ -919,7 +998,7 @@ private:
             w.put_bytes(pages.data(), pages.size() * sizeof(int32_t));
             send_frame(rt_->comm(), TpCmd::UploadBlockTable, w);
         }
-        rt_->state().upload_block_table(slot, pages, start_page, rt_->stream());
+        rt_->upload_block_table(slot, pages, start_page);
     }
 
     void broadcast_reset_slot(int32_t slot, std::span<const int32_t> prompt, bool clear_state,
@@ -964,65 +1043,10 @@ private:
                                : FinishReason::OutputLimit;
         const bool in_control = !req.output_session->pending_control_tokens().empty();
         text::PublishedOutput published;
-        text::OutputDecision dec{};
-
-        std::optional<std::size_t> second_tool_cut;
-        if (req.single_tool_call && !in_control) {
-            bool in_r   = req.in_reasoning_scan;
-            bool saw_tc = req.saw_tool_call_marker;
-            for (std::size_t i = 0; i < new_toks.size(); ++i) {
-                const TokenId tok = new_toks[i];
-                if (tok == dims::kTokBeginThink) {
-                    in_r = true;
-                } else if (tok == dims::kTokEndThink) {
-                    in_r = false;
-                } else if (!in_r && tok == dims::kTokToolCalls) {
-                    if (!saw_tc) {
-                        saw_tc = true;
-                    } else {
-                        second_tool_cut = i;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (second_tool_cut.has_value()) {
-            const std::size_t cut = *second_tool_cut;
-            if (req.stop_eos >= 0) {
-                std::vector<TokenId> synth;
-                synth.reserve(cut + 1u);
-                synth.insert(synth.end(), new_toks.begin(),
-                             new_toks.begin() + static_cast<std::ptrdiff_t>(cut));
-                synth.push_back(req.stop_eos);
-                dec = engine::publish_round(*req.output_session, req.control_cursor, synth,
-                                            remaining, limit, published);
-                dec.accepted_tokens =
-                    std::min<std::uint32_t>(static_cast<std::uint32_t>(cut), dec.accepted_tokens);
-                if (!dec.finished()) dec.finish_reason = FinishReason::StopToken;
-            } else {
-                if (cut > 0) {
-                    dec = engine::publish_round(*req.output_session, req.control_cursor,
-                                                new_toks.first(cut), remaining, limit, published);
-                }
-                if (!dec.finished()) {
-                    (void)req.output_session->preview_terminal(FinishReason::OutputLimit);
-                    auto term_pub = req.output_session->commit_preview();
-                    for (auto& d : term_pub) {
-                        if (d.text.empty()) continue;
-                        if (!published.empty() && published.back().channel == d.channel) {
-                            published.back().text += d.text;
-                        } else if (published.size() < 2u) {
-                            published.push_back(std::move(d));
-                        }
-                    }
-                    dec.finish_reason = FinishReason::StopToken;
-                }
-            }
-        } else {
-            dec = engine::publish_round(*req.output_session, req.control_cursor, new_toks,
-                                        remaining, limit, published);
-        }
+        // parallel_tool_calls=false enforcement lives directly in OutputSession::verify_filters
+        // and preview_model, avoiding post-spec truncation and keeping rolling checkpoints valid.
+        text::OutputDecision dec = engine::publish_round(*req.output_session, req.control_cursor,
+                                                         new_toks, remaining, limit, published);
 
         const std::uint32_t kept = dec.accepted_tokens;
 
@@ -1030,16 +1054,25 @@ private:
             const TokenId tok = new_toks[i];
             req.generated_tokens.push_back(tok);
             if (req.structured.valid()) req.structured.advance_token(tok);
-            if (tok == dims::kTokBeginThink) {
-                req.in_reasoning_scan = true;
-            } else if (tok == dims::kTokEndThink) {
-                req.in_reasoning_scan = false;
-            } else if (!req.in_reasoning_scan && tok == dims::kTokToolCalls) {
-                req.saw_tool_call_marker = true;
-            }
         }
         if (req.lookup && kept > 0) req.lookup->observe(new_toks.first(kept));
 
+        std::vector<Event> stream_events;
+        if (req.consumer_mode == OutputConsumerMode::Streaming) {
+            stream_events.reserve(published.size() + (req.observation.live_timings ? 1u : 0u));
+            if (req.observation.live_timings && kept > 0) {
+                Event tev{};
+                tev.kind                         = Event::Kind::Timing;
+                tev.timing.generated_tokens      = static_cast<std::uint32_t>(req.generated_tokens.size());
+                tev.timing.prompt_elapsed_ns     =
+                    static_cast<std::uint64_t>(std::max(0.0, req.prefill_seconds) * 1e9);
+                tev.timing.generation_elapsed_ns =
+                    (req.first_token_time != Clock::time_point{})
+                        ? ns_between(req.first_token_time, Clock::now())
+                        : 0ull;
+                stream_events.push_back(std::move(tev));
+            }
+        }
         for (auto& d : published) {
             if (d.channel == OutputChannel::Reasoning) req.reasoning_accum += d.text;
             else req.content_accum += d.text;
@@ -1047,9 +1080,10 @@ private:
                 Event ev{};
                 ev.kind  = Event::Kind::Delta;
                 ev.delta = std::move(d);
-                req.push_event(std::move(ev));
+                stream_events.push_back(std::move(ev));
             }
         }
+        if (!stream_events.empty()) req.push_events(stream_events);
 
         // A generated [THINK] can start reasoning after admission. The suffix
         // must fit in full and leave at least one post-close model token.
@@ -1117,7 +1151,7 @@ private:
         if (reason == FinishReason::Cancelled) stats_.cancelled_requests += 1;
     }
 
-    void refresh_live_stats() {
+    void refresh_live_stats_locked() {
         const auto rm = radix_tree_->metrics();
         const auto sm = scheduler_->metrics();
         std::uint64_t max_active_ctx = 0;
@@ -1127,7 +1161,6 @@ private:
                 static_cast<std::uint64_t>(st->generated_tokens.size());
             max_active_ctx = std::max(max_active_ctx, ctx);
         }
-        std::lock_guard<std::mutex> lk(stats_mu_);
         stats_.running_requests              = static_cast<std::uint32_t>(scheduler_->running_count());
         stats_.waiting_requests              = static_cast<std::uint32_t>(scheduler_->waiting_count());
         stats_.active_request                = !active_.empty();
@@ -1144,6 +1177,33 @@ private:
         stats_.max_active_context_tokens     = max_active_ctx;
     }
 
+    void refresh_live_stats() {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        refresh_live_stats_locked();
+    }
+
+    // Drain scheduler-initiated completions (e.g. ContextCapacity aborts from admit_waiting or
+    // ensure_kv_pages_for_request) so HTTP callers never hang and active_.empty() stays accurate
+    // for IdleHeartbeat.
+    void drain_scheduler_completed() {
+        const auto completed = scheduler_->take_completed();
+        for (const auto& info : completed) {
+            const auto it = active_.find(info.request_id);
+            if (it == active_.end()) continue;
+            auto req_ptr = std::move(it->second);
+            active_.erase(it);
+            if (info.finish_reason == FinishReason::ContextCapacity &&
+                req_ptr->generated_tokens.empty()) {
+                req_ptr->prompt.release_images();
+                req_ptr->finish_err(std::make_exception_ptr(RequestError(
+                    RequestErrorKind::ContextLengthExceeded,
+                    "request exceeded available KV cache capacity")));
+            } else {
+                complete_request(*req_ptr, info.finish_reason);
+            }
+        }
+    }
+
     // Main continuous-batching scheduler loop (Rank 0 / TP=1).
     void run_scheduler_loop() {
         while (!stopping_.load(std::memory_order_acquire)) {
@@ -1153,7 +1213,8 @@ private:
                 break;
             }
 
-            // 1. Drain newly submitted requests into Scheduler.
+            // 1. Drain newly submitted requests into Scheduler, coalescing simultaneous cold-start
+            // arrivals finishing prepare() and enforcing pending_deadline + waiting_ capacity.
             {
                 std::unique_lock<std::mutex> lk(queue_mu_);
                 if (pending_.empty() && active_.empty()) {
@@ -1161,13 +1222,43 @@ private:
                         return !pending_.empty() || stopping_.load(std::memory_order_acquire);
                     });
                 }
+                if (active_.empty() && !pending_.empty() &&
+                    in_flight_prep_.load(std::memory_order_acquire) > 0u) {
+                    // Brief burst coalescing strictly when sibling HTTP requests are already in
+                    // prepare(); adds 0.0 ms to solo B=1 requests (in_flight_prep_ == 0).
+                    queue_cv_.wait_for(lk, std::chrono::microseconds(1500), [&] {
+                        return in_flight_prep_.load(std::memory_order_acquire) == 0u ||
+                               pending_.size() >= options_.max_running_requests ||
+                               stopping_.load(std::memory_order_acquire);
+                    });
+                }
+                const auto now = Clock::now();
                 while (!pending_.empty()) {
-                    auto req = std::move(pending_.front());
-                    pending_.pop_front();
-                    if (req->cancelled.load(std::memory_order_acquire)) {
+                    auto& front = pending_.front();
+                    if (front->cancelled.load(std::memory_order_acquire)) {
+                        auto req = std::move(front);
+                        pending_.pop_front();
                         complete_request(*req, FinishReason::Cancelled);
                         continue;
                     }
+                    if (front->pending_deadline != Clock::time_point{} &&
+                        now >= front->pending_deadline) {
+                        auto req = std::move(front);
+                        pending_.pop_front();
+                        req->prompt.release_images();
+                        req->finish_err(std::make_exception_ptr(RequestError(
+                            RequestErrorKind::QueueTimeout,
+                            "request timed out while waiting in pending queue")));
+                        continue;
+                    }
+                    if (scheduler_->waiting_count() >= options_.max_pending_requests) {
+                        // Preemption can push victims back into scheduler_->waiting_; hold
+                        // additional requests safely in pending_ until a waiting slot opens.
+                        break;
+                    }
+
+                    auto req = std::move(front);
+                    pending_.pop_front();
                     const std::size_t n_pages =
                         (req->prompt.token_ids.size() + cache::kPageSize - 1u) / cache::kPageSize;
                     std::vector<std::uint64_t> page_vhashes;
@@ -1200,16 +1291,34 @@ private:
                     spec.enable_dflash      = rt_->has_mtp();
                     spec.enable_lookup      = req->lookup != nullptr;
                     spec.has_vision         = req->prompt.has_vision();
+                    if (req->prompt_summary.prompt_tokens <= 2048u) {
+                        spec.priority = cache::RequestPriority::Interactive;
+                    } else if (req->prompt_summary.prompt_tokens >= 32768u) {
+                        spec.priority = cache::RequestPriority::Batch;
+                    } else {
+                        spec.priority = cache::RequestPriority::Normal;
+                    }
 
-                    active_.emplace(req->request_id, req);
-                    (void)scheduler_->submit_request(std::move(spec));
+                    try {
+                        (void)scheduler_->submit_request(std::move(spec));
+                        active_.emplace(req->request_id, std::move(req));
+                    } catch (const RequestError& e) {
+                        if (e.kind() == RequestErrorKind::Overloaded) {
+                            pending_.push_front(std::move(req));
+                            break;
+                        }
+                        req->prompt.release_images();
+                        req->finish_err(std::current_exception());
+                    }
                 }
+                scheduler_waiting_.store(scheduler_->waiting_count(), std::memory_order_release);
             }
 
             if (active_.empty()) continue;
 
-            // 2. Check cancellations for active requests.
-            bool any_cancelled = false;
+            // 2. Check cancellations and pre-start queue timeouts for active requests.
+            const auto check_now = Clock::now();
+            bool any_removed = false;
             for (auto it = active_.begin(); it != active_.end();) {
                 if (it->second->cancelled.load(std::memory_order_acquire)) {
                     const std::uint64_t rid = it->first;
@@ -1217,15 +1326,29 @@ private:
                     it                      = active_.erase(it);
                     (void)scheduler_->cancel_request(rid);
                     complete_request(*req, FinishReason::Cancelled);
-                    any_cancelled = true;
+                    any_removed = true;
+                } else if (!it->second->start_emitted &&
+                           it->second->pending_deadline != Clock::time_point{} &&
+                           check_now >= it->second->pending_deadline) {
+                    const std::uint64_t rid = it->first;
+                    auto req                = std::move(it->second);
+                    it                      = active_.erase(it);
+                    (void)scheduler_->cancel_request(rid);
+                    req->prompt.release_images();
+                    req->finish_err(std::make_exception_ptr(RequestError(
+                        RequestErrorKind::QueueTimeout,
+                        "request timed out while waiting for KV admission")));
+                    any_removed = true;
                 } else {
                     ++it;
                 }
             }
             if (active_.empty()) {
-                if (any_cancelled) {
+                if (any_removed) {
                     (void)scheduler_->next_step();
-                    (void)scheduler_->take_completed();
+                    drain_scheduler_completed();
+                    scheduler_waiting_.store(scheduler_->waiting_count(),
+                                             std::memory_order_release);
                     refresh_live_stats();
                 }
                 continue;
@@ -1233,22 +1356,26 @@ private:
 
             // 3. Plan next step!
             cache::StepPlan plan = scheduler_->next_step();
+            drain_scheduler_completed();
             execute_checkpoint_ops(plan.pre_ops);
 
             // 4. Execute prefill (single chunk or packed batch) or decode batch.
+            bool stats_refreshed = false;
             if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
                 execute_prefill_chunk(plan.prefill);
             } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
                 execute_prefill_packed(plan.prefill_batch);
             } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
                 execute_decode_step(plan.decode_entries);
+                stats_refreshed = true;
             }
 
             execute_checkpoint_ops(plan.post_ops);
-            (void)scheduler_->take_completed();
+            drain_scheduler_completed();
+            scheduler_waiting_.store(scheduler_->waiting_count(), std::memory_order_release);
 
-            // Update live stats snapshot.
-            refresh_live_stats();
+            // Update live stats snapshot (decode step already merged its refresh under 1 lock).
+            if (!stats_refreshed) refresh_live_stats();
         }
 
         fail_all_requests(std::make_exception_ptr(
@@ -1631,9 +1758,35 @@ private:
                 d = static_cast<int32_t>(std::min<std::uint32_t>(options_.speculative.max_mtp_drafts, d));
             }
             const int32_t token_budget_depth =
-                std::max<int32_t>(1, model::kMaxBatchTokens / static_cast<int32_t>(B) - 1);
+                std::max<int32_t>(0, model::kMaxBatchTokens / static_cast<int32_t>(B) - 1);
             return std::min(d, token_budget_depth);
         }();
+
+        // Precompute per-slot target MTP depth and baseline ready draft counts across the batch so
+        // choose_lookup_for_batch() receives accurate peer `other_drafts` instead of -1.
+        std::vector<int32_t> slot_depths(B, 0);
+        std::vector<int32_t> peer_base_drafts(B, 0);
+        for (std::size_t b = 0; b < B; ++b) {
+            const auto& de       = decode_entries[b];
+            const auto& req      = *active_.at(de.request_id);
+            const auto constr    = req.constraints();
+            const bool may_draft = (constrained_spec() && engine::allow_constrained_spec(req.sampling)) ||
+                                   !constr.active();
+            const int32_t model_tokens = req.remaining_model_tokens();
+            const int32_t budget =
+                constr.control().empty() ? model_tokens : req.remaining_output_tokens();
+            const int32_t room =
+                std::max(0, std::min(rt_->state().capacity() - static_cast<int32_t>(de.pos), budget) - 1);
+            const int32_t max_sched = may_draft ? std::clamp(de.spec_width - 1, 0, room) : 0;
+            const int32_t depth =
+                (rt_->has_mtp() && de.enable_dflash && may_draft)
+                    ? mtp_depth(B, req, static_cast<int32_t>(de.pos), /*allow_probe=*/b == 0)
+                    : 0;
+            slot_depths[b] = depth;
+            const auto cached = runner_->peek_slot_drafts(de.active_slot);
+            peer_base_drafts[b] = static_cast<int32_t>(std::min<std::size_t>(
+                cached.size(), static_cast<std::size_t>(std::min(max_sched, depth))));
+        }
 
         for (std::size_t b = 0; b < B; ++b) {
             const auto& de = decode_entries[b];
@@ -1665,8 +1818,7 @@ private:
             const int32_t max_sched_drafts =
                 may_draft ? std::clamp(de.spec_width - 1, 0, room) : 0;
             // A disabled batch policy suppresses new drafts but keeps KV warm.
-            const int32_t depth =
-                e.enable_mtp && de.enable_dflash && may_draft ? mtp_depth(B, req, e.pos0) : 0;
+            const int32_t depth = slot_depths[b];
             // A fully accepted round can enter forced control. Keep the MTP cache continuous even
             // when no new draft fits.
             const auto next_drafts = [&](int32_t verified) {
@@ -1711,6 +1863,7 @@ private:
                     // The model predicted the forced tokens, so its later drafts are usable too.
                     e.max_valid_drafts = constrain(ready, count);
                     e.next_mtp_drafts  = next_drafts(e.max_valid_drafts);
+                    peer_base_drafts[b] = e.max_valid_drafts;
                 } else {
                     forced_drafts[b].assign(run.begin(), run.begin() + static_cast<std::ptrdiff_t>(count));
                     (void)constrain(forced_drafts[b], count);
@@ -1718,6 +1871,7 @@ private:
                     e.next_mtp_drafts = !ends ? 0
                                         : control.empty() ? next_drafts(e.forced_count)
                                                           : depth;
+                    peer_base_drafts[b] = e.forced_count;
                 }
                 continue;
             }
@@ -1743,16 +1897,22 @@ private:
                 const auto found = ctx.empty() ? 0u : req.lookup->propose(ctx, proposal);
                 const bool sampled_req = req.sampling.temperature > 0.0f;
                 if (gate) {
+                    int32_t other_drafts = 0;
+                    for (std::size_t j = 0; j < B; ++j) {
+                        if (j != b) other_drafts = std::max(other_drafts, peer_base_drafts[j]);
+                    }
                     const auto choice = spec_policy_.choose_lookup_for_batch(
                         static_cast<int>(B), e.pos0, static_cast<int>(found),
                         req.lookup->expected_accept_rate(),
-                        std::min({req.ready_drafts, max_sched_drafts, depth}),
-                        req.draft_depth.acceptance(), depth, /*other_drafts=*/-1,
+                        static_cast<int>(ready.size()),
+                        req.draft_depth.acceptance(), depth,
+                        B > 1 ? other_drafts : -1,
                         static_cast<int>(req.lookup->proposal_match_length()), sampled_req);
                     if (choice.tokens > 0) {
                         proposal.resize(static_cast<std::size_t>(choice.tokens));
                         proposal.resize(static_cast<std::size_t>(constrain(proposal, 0)));
                         e.override_drafts = proposal;
+                        peer_base_drafts[b] = static_cast<int32_t>(proposal.size());
                         if (choice.draft_mtp && depth > 0) {
                             e.next_mtp_drafts = next_drafts(static_cast<int32_t>(proposal.size()));
                         }
@@ -1911,9 +2071,11 @@ private:
             if (o.used_mtp) {
                 req.spec_stats.backend = SpeculativeBackend::Mtp;
                 req.spec_stats.mtp_rounds += 1;
-                // Larger batches (B > 4) cap drafts to 1, which says nothing about deeper drafts.
-                if (B <= 4 && offered > 0) {
-                    req.draft_depth.observe(static_cast<int>(accepted), static_cast<int>(offered));
+                if (offered > 0) {
+                    req.draft_depth.observe(
+                        static_cast<int>(accepted), static_cast<int>(offered),
+                        spec_policy_.cost(static_cast<int>(B), outs[0].max_keys_bucket),
+                        batch_max_mtp_cap, /*allow_zero=*/true);
                 }
                 req.spec_stats.mtp_drafted += offered;
                 req.spec_stats.mtp_accepted += accepted;
@@ -1973,6 +2135,7 @@ private:
                 stats_.plain_rounds[static_cast<std::size_t>(plain_cause[b])] += 1;
             }
         }
+        refresh_live_stats_locked();
     }
 
     // TP=2 Rank 1 lockstep command loop!
@@ -1998,14 +2161,12 @@ private:
                 const auto active = rd.get<int32_t>();
                 const auto ckpt   = rd.get<int32_t>();
                 rt_->save_checkpoint(active, ckpt);
-                CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
                 break;
             }
             case TpCmd::CheckpointRestore: {
                 const auto ckpt   = rd.get<int32_t>();
                 const auto active = rd.get<int32_t>();
                 rt_->restore_checkpoint(ckpt, active);
-                CUDA_CHECK(cudaStreamSynchronize(rt_->stream()));
                 break;
             }
             case TpCmd::ClearSlot: {
@@ -2033,7 +2194,7 @@ private:
                 const auto n          = rd.get<std::uint32_t>();
                 std::vector<int32_t> pages(n);
                 rd.get_bytes(pages.data(), pages.size() * sizeof(int32_t));
-                rt_->state().upload_block_table(slot, pages, start_page, rt_->stream());
+                rt_->upload_block_table(slot, pages, start_page);
                 break;
             }
             case TpCmd::EncodeVision: {
@@ -2214,14 +2375,16 @@ private:
     std::unique_ptr<cache::ActiveSlotPool> slot_pool_;
     std::unique_ptr<cache::RadixTree> radix_tree_;
     std::unique_ptr<cache::Scheduler> scheduler_;
-    engine::SpecPolicy spec_policy_;
+    mutable engine::SpecPolicy spec_policy_;
 
-    std::mutex queue_mu_;
-    std::condition_variable queue_cv_;
+    mutable std::mutex queue_mu_;
+    mutable std::condition_variable queue_cv_;
     std::deque<std::shared_ptr<RequestState>> pending_;
     std::unordered_map<std::uint64_t, std::shared_ptr<RequestState>> active_;
     std::uint64_t next_req_id_ = 1;
     Clock::time_point next_ping_{};
+    std::atomic<std::size_t> scheduler_waiting_{0};
+    mutable std::atomic<std::uint32_t> in_flight_prep_{0};
 
     mutable std::mutex stats_mu_;
     RuntimeStats stats_;
@@ -2284,7 +2447,11 @@ void Engine::request_stop() {
     if (impl_) impl_->request_stop();
 }
 void Engine::reset_memory_peaks() noexcept {}
-void Engine::note_prepare_begin() const noexcept {}
-void Engine::note_prepare_end() const noexcept {}
+void Engine::note_prepare_begin() const noexcept {
+    if (impl_) impl_->note_prepare_begin();
+}
+void Engine::note_prepare_end() const noexcept {
+    if (impl_) impl_->note_prepare_end();
+}
 
 }  // namespace chonkengine

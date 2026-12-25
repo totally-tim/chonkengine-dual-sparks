@@ -42,7 +42,7 @@ constexpr std::uint32_t kBarrierMagic     = 0x51574252u; // "QWBR"
 constexpr std::uint32_t kQpMaxSendWr      = 512u;
 constexpr std::uint32_t kQpMaxRecvWr      = 16u;
 constexpr std::uint32_t kCqSize           = 1024u;
-constexpr std::uint32_t kReqInlineData    = 64u;
+constexpr std::uint32_t kReqInlineData    = 512u;
 constexpr std::uint64_t kSignalInterval   = 16ull;
 constexpr std::uint64_t kMaxInflightOps   = 128ull; // 256 WRs < kQpMaxSendWr (512)
 constexpr int kOobConnectTimeoutSec       = 60;
@@ -69,6 +69,7 @@ struct HandshakeMsg {
     RailWireInfo rail_a;
     RailWireInfo rail_b;
 };
+static_assert(sizeof(HandshakeMsg) == 120, "HandshakeMsg must have no implicit padding");
 
 struct RailContext {
     std::string dev_name;
@@ -274,6 +275,127 @@ int open_oob(const TpConfig& config) {
     }
 }
 
+void check_rocev2_gid_type(const std::string& dev_name, int gid_index) noexcept {
+#if defined(__linux__)
+    char path[256];
+    std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/1/gid_attrs/types/%d",
+                  dev_name.c_str(), gid_index);
+    std::FILE* f = std::fopen(path, "r");
+    if (f == nullptr) { return; }
+    char buf[64]{};
+    const bool ok = (std::fgets(buf, sizeof(buf), f) != nullptr);
+    std::fclose(f);
+    if (!ok) { return; }
+    if (std::strstr(buf, "RoCE v2") == nullptr) {
+        std::size_t n = std::strlen(buf);
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) { buf[--n] = '\0'; }
+        std::fprintf(stderr,
+                     "[chonkengine::comm] warn: '%s' gid[%d] type is '%s' (expected 'RoCE v2')\n",
+                     dev_name.c_str(), gid_index, buf);
+    }
+#else
+    static_cast<void>(dev_name);
+    static_cast<void>(gid_index);
+#endif
+}
+
+ibv_qp* create_rc_qp_with_inline(ibv_pd* pd,
+                                 ibv_cq* cq,
+                                 std::uint32_t max_send_wr,
+                                 std::uint32_t max_recv_wr,
+                                 std::uint32_t& granted_inline_out) noexcept {
+    constexpr std::uint32_t kInlineLadder[] = {kReqInlineData, 256u, 128u, 64u, 0u};
+    for (std::uint32_t req_inline : kInlineLadder) {
+        ibv_qp_init_attr qp_init{};
+        qp_init.send_cq             = cq;
+        qp_init.recv_cq             = cq;
+        qp_init.qp_type             = IBV_QPT_RC;
+        qp_init.sq_sig_all          = 0; // selective signaling
+        qp_init.cap.max_send_wr     = max_send_wr;
+        qp_init.cap.max_recv_wr     = max_recv_wr;
+        qp_init.cap.max_send_sge    = 2;
+        qp_init.cap.max_recv_sge    = 1;
+        qp_init.cap.max_inline_data = req_inline;
+
+        ibv_qp* qp = ibv_create_qp(pd, &qp_init);
+        if (qp != nullptr) {
+            granted_inline_out = qp_init.cap.max_inline_data;
+            return qp;
+        }
+    }
+    granted_inline_out = 0u;
+    return nullptr;
+}
+
+void transition_qp_init(ibv_qp* qp, const std::string& label) {
+    ibv_qp_attr init_attr{};
+    init_attr.qp_state        = IBV_QPS_INIT;
+    init_attr.pkey_index      = 0;
+    init_attr.port_num        = 1;
+    init_attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+
+    const int rc = ibv_modify_qp(
+        qp, &init_attr,
+        IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+    if (rc != 0) {
+        throw std::runtime_error("ibv_modify_qp(INIT, '" + label +
+                                 "') failed: " + std::strerror(rc));
+    }
+}
+
+void connect_qp_rtr_rts(ibv_qp* qp,
+                        const std::string& label,
+                        ibv_mtu local_mtu,
+                        std::uint32_t local_psn,
+                        const RailWireInfo& remote,
+                        std::uint32_t remote_qpn,
+                        std::uint32_t remote_psn,
+                        int gid_index) {
+    ibv_qp_attr rtr{};
+    rtr.qp_state              = IBV_QPS_RTR;
+    rtr.path_mtu              = std::min(local_mtu, static_cast<ibv_mtu>(remote.mtu));
+    rtr.dest_qp_num           = remote_qpn;
+    rtr.rq_psn                = remote_psn;
+    rtr.max_dest_rd_atomic    = 1;
+    rtr.min_rnr_timer         = 12;
+    rtr.ah_attr.is_global     = 1;
+    std::memcpy(rtr.ah_attr.grh.dgid.raw, remote.gid, sizeof(remote.gid));
+    rtr.ah_attr.grh.sgid_index    = static_cast<std::uint8_t>(gid_index);
+    rtr.ah_attr.grh.hop_limit     = 64;
+    rtr.ah_attr.grh.traffic_class = 0;
+    rtr.ah_attr.grh.flow_label    = 0;
+    rtr.ah_attr.dlid              = remote.lid;
+    rtr.ah_attr.sl                = 0;
+    rtr.ah_attr.src_path_bits     = 0;
+    rtr.ah_attr.port_num          = 1;
+
+    int rc = ibv_modify_qp(
+        qp, &rtr,
+        IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+            IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER);
+    if (rc != 0) {
+        throw std::runtime_error("ibv_modify_qp(RTR, '" + label +
+                                 "') failed: " + std::strerror(rc));
+    }
+
+    ibv_qp_attr rts{};
+    rts.qp_state      = IBV_QPS_RTS;
+    rts.timeout       = 11; // 4.096 us * 2^11 = 8.4 ms (fast RoCEv2 tail recovery on direct 200GbE)
+    rts.retry_cnt     = 7;
+    rts.rnr_retry     = 7;
+    rts.sq_psn        = local_psn;
+    rts.max_rd_atomic = 1;
+
+    rc = ibv_modify_qp(
+        qp, &rts,
+        IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
+            IBV_QP_MAX_QP_RD_ATOMIC);
+    if (rc != 0) {
+        throw std::runtime_error("ibv_modify_qp(RTS, '" + label +
+                                 "') failed: " + std::strerror(rc));
+    }
+}
+
 bool init_rail_local(RailContext& rail,
                      const std::string& dev_name,
                      int gid_index,
@@ -354,6 +476,8 @@ bool init_rail_local(RailContext& rail,
         return false;
     }
 
+    check_rocev2_gid_type(dev_name, gid_index);
+
     rail.active_mtu = port_attr.active_mtu;
     rail.local_lid  = port_attr.lid;
     rail.local_psn  = (0x123456u ^ (static_cast<std::uint32_t>(rank) << 12) ^ (rail_idx << 4)) &
@@ -386,42 +510,21 @@ bool init_rail_local(RailContext& rail,
         return false;
     }
 
-    ibv_qp_init_attr qp_init{};
-    qp_init.send_cq             = rail.cq;
-    qp_init.recv_cq             = rail.cq;
-    qp_init.qp_type             = IBV_QPT_RC;
-    qp_init.sq_sig_all          = 0; // selective signaling
-    qp_init.cap.max_send_wr     = kQpMaxSendWr;
-    qp_init.cap.max_recv_wr     = kQpMaxRecvWr;
-    qp_init.cap.max_send_sge    = 2;
-    qp_init.cap.max_recv_sge    = 1;
-    qp_init.cap.max_inline_data = kReqInlineData;
-
-    rail.qp = ibv_create_qp(rail.pd, &qp_init);
+    rail.qp = create_rc_qp_with_inline(rail.pd, rail.cq, kQpMaxSendWr, kQpMaxRecvWr,
+                                       rail.max_inline);
     if (rail.qp == nullptr) {
         destroy_rail(rail);
         if (required) { throw std::runtime_error("ibv_create_qp('" + dev_name + "') failed"); }
         return false;
     }
 
-    rail.max_inline         = qp_init.cap.max_inline_data;
     rail.can_inline_trailer = (rail.max_inline >= sizeof(std::uint64_t));
 
-    ibv_qp_attr init_attr{};
-    init_attr.qp_state        = IBV_QPS_INIT;
-    init_attr.pkey_index      = 0;
-    init_attr.port_num        = 1;
-    init_attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
-
-    const int rc = ibv_modify_qp(
-        rail.qp, &init_attr,
-        IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
-    if (rc != 0) {
+    try {
+        transition_qp_init(rail.qp, dev_name);
+    } catch (...) {
         destroy_rail(rail);
-        if (required) {
-            throw std::runtime_error("ibv_modify_qp(INIT, '" + dev_name +
-                                     "') failed: " + std::strerror(rc));
-        }
+        if (required) { throw; }
         return false;
     }
 
@@ -446,50 +549,8 @@ RailWireInfo pack_wire_info(const RailContext& rail, void* slab_host) noexcept {
 void connect_rail_rtr_rts(RailContext& rail, const RailWireInfo& remote, int gid_index) {
     rail.remote_slab_addr = remote.slab_addr;
     rail.remote_rkey      = remote.rkey;
-
-    ibv_qp_attr rtr{};
-    rtr.qp_state              = IBV_QPS_RTR;
-    rtr.path_mtu              = std::min(rail.active_mtu, static_cast<ibv_mtu>(remote.mtu));
-    rtr.dest_qp_num           = remote.qpn;
-    rtr.rq_psn                = remote.psn;
-    rtr.max_dest_rd_atomic    = 1;
-    rtr.min_rnr_timer         = 12;
-    rtr.ah_attr.is_global     = 1;
-    std::memcpy(rtr.ah_attr.grh.dgid.raw, remote.gid, sizeof(remote.gid));
-    rtr.ah_attr.grh.sgid_index    = static_cast<std::uint8_t>(gid_index);
-    rtr.ah_attr.grh.hop_limit     = 64;
-    rtr.ah_attr.grh.traffic_class = 0;
-    rtr.ah_attr.grh.flow_label    = 0;
-    rtr.ah_attr.dlid              = remote.lid;
-    rtr.ah_attr.sl                = 0;
-    rtr.ah_attr.src_path_bits     = 0;
-    rtr.ah_attr.port_num          = 1;
-
-    int rc = ibv_modify_qp(
-        rail.qp, &rtr,
-        IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
-            IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER);
-    if (rc != 0) {
-        throw std::runtime_error("ibv_modify_qp(RTR, '" + rail.dev_name +
-                                 "') failed: " + std::strerror(rc));
-    }
-
-    ibv_qp_attr rts{};
-    rts.qp_state      = IBV_QPS_RTS;
-    rts.timeout       = 14;
-    rts.retry_cnt     = 7;
-    rts.rnr_retry     = 7;
-    rts.sq_psn        = rail.local_psn;
-    rts.max_rd_atomic = 1;
-
-    rc = ibv_modify_qp(
-        rail.qp, &rts,
-        IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
-            IBV_QP_MAX_QP_RD_ATOMIC);
-    if (rc != 0) {
-        throw std::runtime_error("ibv_modify_qp(RTS, '" + rail.dev_name +
-                                 "') failed: " + std::strerror(rc));
-    }
+    connect_qp_rtr_rts(rail.qp, rail.dev_name, rail.active_mtu, rail.local_psn, remote,
+                       remote.qpn, remote.psn, gid_index);
 }
 
 #if defined(__linux__)
@@ -851,10 +912,19 @@ struct RdmaTransport::Impl {
             // Off-critical-path housekeeping while polling for the next GPU RingCmd.
             ++idle_spins;
             if ((idle_spins & 63u) == 0u) {
-                if (!drain_cq(rail_a)) { return; }
-                if (dual_rail_active && !drain_cq(rail_b)) { return; }
+                if (rail_a.posted_ops > rail_a.completed_ops && !drain_cq(rail_a)) { return; }
+                if (dual_rail_active && rail_b.posted_ops > rail_b.completed_ops &&
+                    !drain_cq(rail_b)) {
+                    return;
+                }
                 if (stop_flag.load(std::memory_order_acquire)) { return; }
                 if ((idle_spins & 65535u) == 0 && peer_lost()) return;
+                // Yield Cortex-X925 TDP only during long request-idle gaps (> ~2-5 ms),
+                // never during active decode/prefill steps (idle_spins resets on every op).
+                if (idle_spins > 1'000'000u && rail_a.posted_ops == rail_a.completed_ops &&
+                    (!dual_rail_active || rail_b.posted_ops == rail_b.completed_ops)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
             }
         }
     }
@@ -1148,6 +1218,23 @@ std::uint64_t RdmaTransport::posted_proxy_seq() const noexcept {
 std::uint64_t RdmaTransport::device_ar_seq() const noexcept {
     if (impl_->slab_host == nullptr) { return 0; }
     return __atomic_load_n(&impl_->sequence_state()->ar_seq, __ATOMIC_ACQUIRE);
+}
+
+CommWaitStats RdmaTransport::comm_wait_stats() const noexcept {
+    if (impl_->slab_host == nullptr) { return {}; }
+    const DeviceSeqState* st = impl_->sequence_state();
+    CommWaitStats out{};
+    out.wait_ns     = __atomic_load_n(&st->wait_ns_accum, __ATOMIC_ACQUIRE);
+    out.wait_misses = __atomic_load_n(&st->wait_misses_accum, __ATOMIC_ACQUIRE);
+    out.ar_ops      = __atomic_load_n(&st->ar_seq, __ATOMIC_ACQUIRE);
+    return out;
+}
+
+void RdmaTransport::reset_comm_wait_stats() noexcept {
+    if (impl_->slab_host == nullptr) { return; }
+    DeviceSeqState* st = impl_->sequence_state();
+    __atomic_store_n(&st->wait_ns_accum, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->wait_misses_accum, 0ULL, __ATOMIC_RELEASE);
 }
 
 bool RdmaTransport::has_fatal_error() const noexcept {

@@ -94,10 +94,10 @@ struct Workspace {
         return mtp_fused_hidden ? mtp_fused_hidden : hidden;
     }
 
-    // Head & sampling.
+    // Head & sampling: [logit_rows * 128 entries | logit_rows LocalTopKStats] = logit_rows * 129.
     float* logits                       = nullptr;  // [logit_rows][262144 / tp]
-    kernels::LocalTopKEntry* local_topk = nullptr;  // [max_decode_tokens][32]
-    kernels::LocalTopKEntry* peer_topk  = nullptr;  // [max_decode_tokens][32]
+    kernels::LocalTopKEntry* local_topk = nullptr;  // [max_decode_tokens * (kSamplerCandidateCap + 1)]
+    kernels::LocalTopKEntry* peer_topk  = nullptr;  // [max_decode_tokens * (kSamplerCandidateCap + 1)]
 
     // Kernel workspaces.
     void* linear_ws = nullptr; std::size_t linear_ws_bytes = 0;

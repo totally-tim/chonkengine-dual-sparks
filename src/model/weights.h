@@ -29,7 +29,7 @@ namespace chonkengine::model {
 enum class WeightFormat : std::int32_t { Fp8, Q6, Nvfp4 };
 
 // Widest step for which the 4-bit GEMV of the draft head and MTP layer beats MXFP8.
-inline constexpr std::int32_t kDraftLowbitMaxT = 4;
+inline constexpr std::int32_t kDraftLowbitMaxT = 8;
 
 // A dense projection stored either in OCP MXFP8 (mxfp8.codes != nullptr) or BF16 (bf16.data != nullptr).
 struct DenseWeight {
@@ -159,6 +159,10 @@ struct WeightSwitches {
     WeightFormat trunk_head;        // CHONKENGINE_TRUNK_HEAD, fp8 or q6
     std::int32_t screened_head;     // CHONKENGINE_SCREENED_HEAD, 1 = 2-stage hi3 screened Q6 lm_head
     std::int32_t trunk_lowbit_max_t;  // CHONKENGINE_TRUNK_LOWBIT_MAX_T, 1..32, widest step reading them
+    std::int32_t nvfp4_46;          // CHONKENGINE_NVFP4_46, 1 = 4/6 NVFP4 block scale search
+    std::uint32_t gdp_qkv_nvfp4_mask;  // CHONKENGINE_GDP_QKV_LAYERS, bitmask of GDP layers [0..31] in NVFP4
+    std::uint32_t reserved_pad;     // explicit zero padding for deterministic TCP/RDMA control exchange
+    std::uint64_t mtp_id_map_hash;  // FNV-1a hash of CHONKENGINE_MTP_ID_MAP (0 = contiguous)
 
     static WeightSwitches from_env();
     [[nodiscard]] std::string describe() const;
@@ -204,8 +208,10 @@ public:
     [[nodiscard]] const DenseWeight& lm_head() const noexcept { return lm_head_; }
     // Draft-only head. Without a valid() base it falls back to lm_head() for wide batches.
     [[nodiscard]] const DenseWeight& mtp_lm_head() const noexcept { return mtp_lm_head_; }
-    // Draft-head rows on this rank, covering token ids [rank * n, (rank + 1) * n).
+    // Draft-head rows on this rank, covering token ids [rank * n, (rank + 1) * n) when mtp_id_map() == nullptr.
     [[nodiscard]] std::int32_t mtp_vocab_local() const noexcept { return mtp_vocab_local_; }
+    // Optional FR-Spec device token-ID map [mtp_vocab_local()] (nullptr => contiguous rank * n + i).
+    [[nodiscard]] const std::int32_t* mtp_id_map() const noexcept { return mtp_id_map_dev_; }
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
     [[nodiscard]] const EmbeddingTable& embedding() const noexcept { return embedding_; }
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.loaded; }
@@ -233,6 +239,7 @@ private:
     DenseWeight lm_head_;
     DenseWeight mtp_lm_head_{};
     std::int32_t mtp_vocab_local_ = 0;
+    const std::int32_t* mtp_id_map_dev_ = nullptr;
     MtpWeights mtp_;
     EmbeddingTable embedding_;
     int tp_size_ = 1;

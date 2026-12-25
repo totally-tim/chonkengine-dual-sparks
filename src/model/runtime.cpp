@@ -6,6 +6,7 @@
 #include "core/safetensors.h"
 #include "kernels/head/head.h"
 #include "kernels/head/head_tiles.h"
+#include "kernels/head/sampling_workspace.h"
 #include "model/step_kernels.h"
 
 #include <spdlog/spdlog.h>
@@ -29,9 +30,15 @@ struct alignas(16) PrefillSampleDevLayout {
     int32_t sampled[kMaxBatchSeqs];
     k::HeadTiles head_tiles;
     int32_t mask_rows[kMaxBatchSeqs];
-    k::LocalTopKEntry local_topk[kMaxBatchSeqs * k::kDraftSupport];
-    k::LocalTopKEntry peer_topk[kMaxBatchSeqs * k::kDraftSupport];
+    // Extra +1 entry/row holds packed LocalTopKStats (8 B/row) alongside kSamplerCandidateCap
+    // candidates so TP=2 exchange transfers both in one RDMA op with zero OOB.
+    k::LocalTopKEntry local_topk[kMaxBatchSeqs * (k::kSamplerCandidateCap + 1)];
+    k::LocalTopKEntry peer_topk[kMaxBatchSeqs * (k::kSamplerCandidateCap + 1)];
 };
+
+bool prefill_needs_exact_logits(const k::SamplingConfig& cfg) noexcept {
+    return cfg.needs_exact_logits(k::kSamplerCandidateCap);
+}
 
 }  // namespace
 
@@ -98,12 +105,14 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
     if (comm_) {
         struct OverlayFlags {
             std::uint64_t overlay_digest;
+            std::int32_t prefill_chunk;
             std::uint8_t has_overlay;
             std::uint8_t has_eagle3;
-            std::uint8_t pad[6];
+            std::uint8_t pad[2];
         };
         const OverlayFlags local{
             sf.overlay_digest(),
+            options_.prefill_chunk,
             sf.has_overlay() ? std::uint8_t{1} : std::uint8_t{0},
             weights_.has_eagle3_fusion() ? std::uint8_t{1} : std::uint8_t{0},
             {},
@@ -124,6 +133,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
                 std::to_string(peer.has_eagle3) + ", digest=" +
                 std::to_string(peer.overlay_digest) +
                 "); ensure both ranks load the identical --mtp-overlay file");
+        }
+        if (peer.prefill_chunk != local.prefill_chunk) {
+            throw std::runtime_error(
+                "Effective prefill chunk differs between TP ranks (rank " +
+                std::to_string(options_.tp_rank) + ": " + std::to_string(local.prefill_chunk) +
+                ", peer: " + std::to_string(peer.prefill_chunk) +
+                "); ensure --prefill-chunk and CHONKENGINE_COLD_PREFILL_CHUNK match on both ranks");
         }
     }
 
@@ -148,6 +164,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
     StateOptions sopt{};
     sopt.max_context    = options_.max_context;
     sopt.kv_format      = options_.kv;
+    sopt.mtp_kv_format  = config_.mtp_fp8_kv_cache ? k::DsaKvFormat::Fp8 : k::DsaKvFormat::BF16;
     sopt.has_mtp        = weights_.has_mtp();
     sopt.tp_size        = options_.tp_size;
     sopt.max_running    = options_.max_running;
@@ -183,11 +200,17 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
     CUDA_CHECK(cudaMemsetAsync(slot_last_hidden_.p, 0, slot_last_hidden_.bytes, stream_));
     slot_has_last_hidden_.assign(static_cast<std::size_t>(options_.max_running), 0u);
     ckpt_has_last_hidden_.assign(static_cast<std::size_t>(std::max<int32_t>(0, state_->gdp_ckpt_slots())), 0u);
+    slot_needs_mtp_cow_.assign(static_cast<std::size_t>(options_.max_running), 0u);
+    slot_bt_shadow_.resize(static_cast<std::size_t>(options_.max_running));
 
     if (weights_.has_mtp()) {
         mtp_prev_hidden_buf_ = DeviceBuffer(
             static_cast<std::size_t>(wsopt.max_tokens) * kHidden * sizeof(__nv_bfloat16));
-        mtp_pos_buf_ = DeviceBuffer(static_cast<std::size_t>(wsopt.max_tokens) * sizeof(int32_t));
+        mtp_pos_buf_   = DeviceBuffer(static_cast<std::size_t>(wsopt.max_tokens) * sizeof(int32_t));
+        mtp_pos_stage_ = std::make_unique<PinnedHostBuffer>(
+            static_cast<std::size_t>(wsopt.max_tokens) * sizeof(int32_t));
+        cow_patch_stage_ = std::make_unique<PinnedHostBuffer>(
+            static_cast<std::size_t>(options_.max_running) * sizeof(int32_t));
     }
 
     prefill_sample_dev_ = DeviceBuffer(sizeof(PrefillSampleDevLayout));
@@ -239,6 +262,112 @@ void ModelRuntime::save_checkpoint(int32_t active_slot, int32_t ckpt_slot) {
     }
 }
 
+int32_t ModelRuntime::reserve_mtp_bridge_pages() noexcept {
+    const int32_t total = state_->kv_pages();
+    if (!weights_.has_mtp() || total <= options_.max_running * 2) {
+        cow_page_base_ = -1;
+        return total;
+    }
+    cow_page_base_ = total - options_.max_running;
+    return cow_page_base_;
+}
+
+void ModelRuntime::upload_block_table(int32_t active_slot, std::span<const int32_t> pages,
+                                      int32_t start_logical_page) {
+    if (pages.empty()) return;
+    state_->upload_block_table(active_slot, pages, start_logical_page, stream_);
+    if (active_slot >= 0 && active_slot < static_cast<int32_t>(slot_bt_shadow_.size()) &&
+        start_logical_page >= 0) {
+        auto& shadow = slot_bt_shadow_[static_cast<std::size_t>(active_slot)];
+        const std::size_t end_p =
+            static_cast<std::size_t>(start_logical_page) + pages.size();
+        if (start_logical_page == 0) {
+            shadow.assign(pages.begin(), pages.end());
+        } else {
+            if (shadow.size() < end_p) shadow.resize(end_p, -1);
+            std::copy(pages.begin(), pages.end(),
+                      shadow.begin() + static_cast<std::ptrdiff_t>(start_logical_page));
+        }
+    }
+}
+
+void ModelRuntime::cow_boundary_page_for_mtp(int32_t active_slot, int32_t bridge_logical_page) {
+    if (cow_page_base_ < 0 || active_slot < 0 ||
+        active_slot >= static_cast<int32_t>(slot_needs_mtp_cow_.size())) {
+        return;
+    }
+    if (slot_needs_mtp_cow_[static_cast<std::size_t>(active_slot)] == 0u) return;
+    slot_needs_mtp_cow_[static_cast<std::size_t>(active_slot)] = 0u;
+
+    auto& shadow = slot_bt_shadow_[static_cast<std::size_t>(active_slot)];
+    if (bridge_logical_page < 0 ||
+        static_cast<std::size_t>(bridge_logical_page) >= shadow.size()) {
+        return;
+    }
+    const int32_t src_phys = shadow[static_cast<std::size_t>(bridge_logical_page)];
+    const int32_t dst_phys = cow_page_base_ + active_slot;
+    if (src_phys < 0 || src_phys == dst_phys) return;
+
+    // Copy the single shared boundary page into this slot's private CoW page across all DSA
+    // caches (trunk 0..7 + MTP layer 8, honoring both FP8 and BF16 KV layouts) so writing
+    // MTP position `start_pos - 1` never mutates a shared RadixTree page.
+    for (int32_t c = 0; c < state_->num_dsa_caches(); ++c) {
+        const auto& dsa = state_->dsa(c);
+        const std::size_t elem_bytes =
+            (dsa.kv.format == k::DsaKvFormat::BF16) ? sizeof(__nv_bfloat16) : sizeof(std::uint8_t);
+        const std::size_t kv_page_bytes =
+            static_cast<std::size_t>(k::kDsaPageTokens) * kDsaHeadDim * elem_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(
+            static_cast<std::uint8_t*>(dsa.kv.k) +
+                static_cast<std::size_t>(dst_phys) * kv_page_bytes,
+            static_cast<const std::uint8_t*>(dsa.kv.k) +
+                static_cast<std::size_t>(src_phys) * kv_page_bytes,
+            kv_page_bytes, cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(
+            static_cast<std::uint8_t*>(dsa.kv.v) +
+                static_cast<std::size_t>(dst_phys) * kv_page_bytes,
+            static_cast<const std::uint8_t*>(dsa.kv.v) +
+                static_cast<std::size_t>(src_phys) * kv_page_bytes,
+            kv_page_bytes, cudaMemcpyDeviceToDevice, stream_));
+        if (dsa.kv.format == k::DsaKvFormat::Fp8 && dsa.kv.k_scale && dsa.kv.v_scale) {
+            const std::size_t sc_page_bytes =
+                static_cast<std::size_t>(k::kDsaPageTokens) * 2u * sizeof(float);
+            CUDA_CHECK(cudaMemcpyAsync(
+                reinterpret_cast<std::uint8_t*>(dsa.kv.k_scale) +
+                    static_cast<std::size_t>(dst_phys) * sc_page_bytes,
+                reinterpret_cast<const std::uint8_t*>(dsa.kv.k_scale) +
+                    static_cast<std::size_t>(src_phys) * sc_page_bytes,
+                sc_page_bytes, cudaMemcpyDeviceToDevice, stream_));
+            CUDA_CHECK(cudaMemcpyAsync(
+                reinterpret_cast<std::uint8_t*>(dsa.kv.v_scale) +
+                    static_cast<std::size_t>(dst_phys) * sc_page_bytes,
+                reinterpret_cast<const std::uint8_t*>(dsa.kv.v_scale) +
+                    static_cast<std::size_t>(src_phys) * sc_page_bytes,
+                sc_page_bytes, cudaMemcpyDeviceToDevice, stream_));
+        }
+        const std::size_t idx_k_bytes =
+            static_cast<std::size_t>(k::kDsaPageTokens) * kIndexerHeadDim * sizeof(std::uint8_t);
+        const std::size_t idx_s_bytes =
+            static_cast<std::size_t>(k::kDsaPageTokens) * sizeof(float);
+        CUDA_CHECK(cudaMemcpyAsync(
+            dsa.indexer.k_fp8 + static_cast<std::size_t>(dst_phys) * idx_k_bytes,
+            dsa.indexer.k_fp8 + static_cast<std::size_t>(src_phys) * idx_k_bytes,
+            idx_k_bytes, cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(
+            dsa.indexer.k_scale + static_cast<std::size_t>(dst_phys) * k::kDsaPageTokens,
+            dsa.indexer.k_scale + static_cast<std::size_t>(src_phys) * k::kDsaPageTokens,
+            idx_s_bytes, cudaMemcpyDeviceToDevice, stream_));
+    }
+
+    shadow[static_cast<std::size_t>(bridge_logical_page)] = dst_phys;
+    // Patch the single device block-table entry directly from pinned memory (never calling
+    // state_->upload_block_table at logical page 0, which would shrink slot_valid_pages_ to 1!).
+    auto* staged = static_cast<int32_t*>(cow_patch_stage_->data()) + active_slot;
+    *staged      = dst_phys;
+    CUDA_CHECK(cudaMemcpyAsync(state_->block_table_slot(active_slot) + bridge_logical_page, staged,
+                               sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+}
+
 void ModelRuntime::restore_checkpoint(int32_t ckpt_slot, int32_t active_slot) {
     state_->restore_checkpoint(ckpt_slot, active_slot, stream_);
     if (active_slot >= 0 && active_slot < static_cast<int32_t>(slot_has_last_hidden_.size())) {
@@ -252,6 +381,7 @@ void ModelRuntime::restore_checkpoint(int32_t ckpt_slot, int32_t active_slot) {
         } else {
             slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] = 0u;
         }
+        slot_needs_mtp_cow_[static_cast<std::size_t>(active_slot)] = 1u;
     }
 }
 
@@ -259,6 +389,8 @@ void ModelRuntime::clear_active_slot(int32_t active_slot) {
     state_->clear_active_slot(active_slot, stream_);
     if (active_slot >= 0 && active_slot < static_cast<int32_t>(slot_has_last_hidden_.size())) {
         slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] = 0u;
+        slot_needs_mtp_cow_[static_cast<std::size_t>(active_slot)]   = 0u;
+        slot_bt_shadow_[static_cast<std::size_t>(active_slot)].clear();
     }
 }
 
@@ -346,7 +478,7 @@ void ModelRuntime::encode_vision(std::span<const VisionImageInput> images, int32
 void ModelRuntime::warmup_mtp_for_chunk(int32_t active_slot, const int32_t* d_tokens,
                                         const int32_t* d_positions, const __nv_bfloat16* d_hidden,
                                         int32_t start_pos, int32_t T, const int32_t* d_block_table,
-                                        bool had_prev_hidden) {
+                                        bool had_prev_hidden, int32_t pos_stage_off) {
     if (!weights_.has_mtp() || T <= 0) return;
 
     if (start_pos == 0 || !had_prev_hidden) {
@@ -359,7 +491,12 @@ void ModelRuntime::warmup_mtp_for_chunk(int32_t active_slot, const int32_t* d_to
         }
     } else {
         // Bridge previous chunk's last hidden state with tokens[0] at position start_pos - 1,
-        // plus tokens[1..T-1] with d_hidden[0..T-2] at [start_pos .. start_pos + T - 2]!
+        // plus tokens[1..T-1] with d_hidden[0..T-2] at [start_pos .. start_pos + T - 2].
+        // Copy-on-write the shared boundary page on post-restore chunks so concurrent branches
+        // never race on shared RadixTree MTP KV slot 63.
+        if (start_pos >= k::kDsaPageTokens && (start_pos % k::kDsaPageTokens) == 0) {
+            cow_boundary_page_for_mtp(active_slot, (start_pos / k::kDsaPageTokens) - 1);
+        }
         auto* prev_h = static_cast<__nv_bfloat16*>(mtp_prev_hidden_buf_.p);
         CUDA_CHECK(cudaMemcpyAsync(prev_h, slot_last_hidden(active_slot),
                                    kHidden * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice,
@@ -370,9 +507,9 @@ void ModelRuntime::warmup_mtp_for_chunk(int32_t active_slot, const int32_t* d_to
                                            sizeof(__nv_bfloat16),
                                        cudaMemcpyDeviceToDevice, stream_));
         }
-        std::vector<int32_t> h_mtp_pos(static_cast<std::size_t>(T));
-        for (int32_t i = 0; i < T; ++i) h_mtp_pos[static_cast<std::size_t>(i)] = start_pos - 1 + i;
-        CUDA_CHECK(cudaMemcpyAsync(mtp_pos_buf_.p, h_mtp_pos.data(),
+        auto* pos_stage = static_cast<int32_t*>(mtp_pos_stage_->data()) + pos_stage_off;
+        for (int32_t i = 0; i < T; ++i) pos_stage[i] = start_pos - 1 + i;
+        CUDA_CHECK(cudaMemcpyAsync(mtp_pos_buf_.p, pos_stage,
                                    static_cast<std::size_t>(T) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream_));
         forward_->run_mtp_step(d_tokens, prev_h, static_cast<const int32_t*>(mtp_pos_buf_.p), T,
@@ -398,10 +535,11 @@ void ModelRuntime::prefill_paged_chunk(
     if (T <= 0) return;
 
     if (!block_table.empty()) {
-        state_->upload_block_table(active_slot, block_table, block_table_offset, stream_);
+        upload_block_table(active_slot, block_table, block_table_offset);
     }
     if (cold_start) {
         slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] = 0u;
+        slot_needs_mtp_cow_[static_cast<std::size_t>(active_slot)]   = 0u;
     }
 
     auto& ws = workspace_->get();
@@ -460,7 +598,8 @@ void ModelRuntime::prefill_paged_chunk(
     io.last_position    = start_pos + T - 1;
     io.compute_logits      = need_logits;
     io.last_row_only       = true;
-    io.allow_screened_head = (local_logit_mask == nullptr);
+    io.allow_screened_head =
+        (local_logit_mask == nullptr) && (!sample_cfg || !prefill_needs_exact_logits(*sample_cfg));
     io.vision_embeds    = vis_count > 0 ? vision->vision_embeds : nullptr;
     io.vision_chunk_pos = vis_count > 0 ? ws.vision_chunk_pos : nullptr;
     io.vision_count     = vis_count;
@@ -481,23 +620,26 @@ void ModelRuntime::prefill_paged_chunk(
         CUDA_CHECK(cudaMemcpyAsync(&sdev->mask_rows[0], &mask_row0, sizeof(mask_row0),
                                    cudaMemcpyHostToDevice, stream_));
 
-        k::head_local_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport, &sdev->cfgs[0], nullptr,
+        constexpr int32_t kTargetTopK = k::kSamplerCandidateCap;
+        auto* local_stats             = k::topk_packed_stats(sdev->local_topk, 1, kTargetTopK);
+        k::head_local_topk(ws.logits, 1, v_local, v_off, kTargetTopK, &sdev->cfgs[0], nullptr,
                            sdev->local_topk, stream_, nullptr,
                            static_cast<unsigned long long*>(ws.sample_ws), mask_dev_ptr,
                            mask_dev_ptr ? &sdev->mask_rows[0] : nullptr,
-                           static_cast<int32_t>(prefill_mask_words_));
+                           static_cast<int32_t>(prefill_mask_words_), nullptr, local_stats);
 
-        const k::LocalTopKEntry* peer = nullptr;
+        const k::LocalTopKEntry* peer       = nullptr;
+        const k::LocalTopKStats* peer_stats = nullptr;
         if (options_.tp_size == 2) {
-            comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), /*slot=*/126u,
-                                           reinterpret_cast<const comm::TopKPair*>(sdev->local_topk),
-                                           reinterpret_cast<comm::TopKPair*>(sdev->peer_topk), 1,
-                                           k::kDraftSupport);
-            peer = sdev->peer_topk;
+            comm::launch_tp2_exchange_topk_with_stats(stream_, comm_->device_handle(), /*slot=*/126u,
+                                                      sdev->local_topk, sdev->peer_topk, 1,
+                                                      kTargetTopK);
+            peer       = sdev->peer_topk;
+            peer_stats = k::topk_packed_stats(sdev->peer_topk, 1, kTargetTopK);
         }
-        k::head_sample_from_merged_topk(sdev->local_topk, peer, 1, k::kDraftSupport, &sdev->cfgs[0],
+        k::head_sample_from_merged_topk(sdev->local_topk, peer, 1, kTargetTopK, &sdev->cfgs[0],
                                         seed, &sdev->counters[0], &sdev->sampled[0], nullptr,
-                                        stream_);
+                                        stream_, local_stats, peer_stats);
         CUDA_CHECK(cudaMemcpyAsync(&sampled_tok, &sdev->sampled[0], sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_));
     }
@@ -564,6 +706,7 @@ void ModelRuntime::prefill_packed_batch(
 
         if (r.cold_start) {
             slot_has_last_hidden_[static_cast<std::size_t>(r.active_slot)] = 0u;
+            slot_needs_mtp_cow_[static_cast<std::size_t>(r.active_slot)]   = 0u;
         }
         if (r.is_final_chunk && r.known_token < 0) {
             gather_tbl.row_indices[gather_tbl.num_rows++] = off + len - 1;
@@ -644,26 +787,37 @@ void ModelRuntime::prefill_packed_batch(
                                    static_cast<std::size_t>(n_final) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream_));
 
+        bool any_exact_row = false;
+        for (int32_t f = 0; f < n_final; ++f) {
+            if (prefill_needs_exact_logits(h_cfgs[static_cast<std::size_t>(f)])) {
+                any_exact_row = true;
+                break;
+            }
+        }
         forward_->lm_head(ws.out_a, n_final, ws.logits, stream_, nullptr,
-                          /*allow_screened=*/mask_dev_ptr == nullptr);
-        const int32_t v_local = kVocab / options_.tp_size;
-        const int32_t v_off   = options_.tp_rank * v_local;
-        k::head_local_topk_batched(ws.logits, n_final, v_local, v_off, k::kDraftSupport, sdev->cfgs,
+                          /*allow_screened=*/(mask_dev_ptr == nullptr) && !any_exact_row);
+        const int32_t v_local         = kVocab / options_.tp_size;
+        const int32_t v_off           = options_.tp_rank * v_local;
+        constexpr int32_t kTargetTopK = k::kSamplerCandidateCap;
+        auto* local_stats             = k::topk_packed_stats(sdev->local_topk, n_final, kTargetTopK);
+        k::head_local_topk_batched(ws.logits, n_final, v_local, v_off, kTargetTopK, sdev->cfgs,
                                    nullptr, sdev->local_topk, stream_, nullptr, 1,
                                    static_cast<unsigned long long*>(ws.sample_ws), mask_dev_ptr,
                                    mask_dev_ptr ? sdev->mask_rows : nullptr,
-                                   static_cast<int32_t>(prefill_mask_words_));
-        const k::LocalTopKEntry* peer = nullptr;
+                                   static_cast<int32_t>(prefill_mask_words_), nullptr, local_stats);
+        const k::LocalTopKEntry* peer       = nullptr;
+        const k::LocalTopKStats* peer_stats = nullptr;
         if (options_.tp_size == 2) {
-            comm::launch_tp2_exchange_topk(stream_, comm_->device_handle(), /*slot=*/126u,
-                                           reinterpret_cast<const comm::TopKPair*>(sdev->local_topk),
-                                           reinterpret_cast<comm::TopKPair*>(sdev->peer_topk),
-                                           n_final, k::kDraftSupport);
-            peer = sdev->peer_topk;
+            comm::launch_tp2_exchange_topk_with_stats(stream_, comm_->device_handle(), /*slot=*/126u,
+                                                      sdev->local_topk, sdev->peer_topk, n_final,
+                                                      kTargetTopK);
+            peer       = sdev->peer_topk;
+            peer_stats = k::topk_packed_stats(sdev->peer_topk, n_final, kTargetTopK);
         }
-        k::head_sample_from_merged_topk_batched(sdev->local_topk, peer, n_final, k::kDraftSupport,
+        k::head_sample_from_merged_topk_batched(sdev->local_topk, peer, n_final, kTargetTopK,
                                                 sdev->cfgs, sdev->seeds, sdev->counters,
-                                                sdev->sampled, nullptr, stream_);
+                                                sdev->sampled, nullptr, stream_, local_stats,
+                                                peer_stats);
         CUDA_CHECK(cudaMemcpyAsync(h_sampled.data(), sdev->sampled,
                                    static_cast<std::size_t>(n_final) * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_));
@@ -679,7 +833,7 @@ void ModelRuntime::prefill_packed_batch(
             warmup_mtp_for_chunk(r.active_slot, ws.tokens + off, ws.positions + off,
                                  ws.mtp_trunk_hidden() + static_cast<std::size_t>(off) * kHidden,
                                  r.start_pos, len, state_->block_table_slot(r.active_slot),
-                                 had_prev);
+                                 had_prev, /*pos_stage_off=*/off);
             off += len;
         }
     }

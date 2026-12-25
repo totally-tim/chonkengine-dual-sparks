@@ -325,10 +325,7 @@ void OpenAIChatStream::note_timing(const chonkengine::GenerationTimingObservatio
 }
 
 Json OpenAIChatStream::live_timings_json() const {
-    if (!timings_per_token_) { return nullptr; }
-    if (!live_timing_ || !admitted_) {
-        throw std::logic_error("OpenAI Chat output has no committed timing observation");
-    }
+    if (!timings_per_token_ || !live_timing_ || !admitted_) { return nullptr; }
     return timings_json(observation_timings(prompt_tokens_, cached_tokens_, *live_timing_));
 }
 
@@ -345,9 +342,39 @@ std::string OpenAIChatStream::content_delta(const std::string& text) {
     if (!started_ || finished_) {
         throw std::logic_error("invalid OpenAI Chat content delta state");
     }
+    // Once incremental tool-call deltas have begun streaming, any trailing Content text from the
+    // terminal round is raw [TOOL_CALLS]... fallback markup intended only for non-streaming
+    // responses; suppress it here so raw markers never leak into SSE content deltas.
+    if (!streamed_tool_calls_.empty()) { return {}; }
     content_started_ = true;
     content_ += text;
     return chunk(identity_, Json{{"content", text}}, nullptr, include_usage_, live_timings_json());
+}
+
+std::string OpenAIChatStream::tool_call_delta(const chonkengine::ToolCallDelta& delta) {
+    if (!started_ || finished_) {
+        throw std::logic_error("invalid OpenAI Chat tool-call delta state");
+    }
+    content_started_ = true;
+    const std::size_t idx = static_cast<std::size_t>(delta.index);
+    Json fn               = Json::object();
+    Json item             = {{"index", static_cast<int>(delta.index)}};
+    if (idx >= streamed_tool_calls_.size()) {
+        streamed_tool_calls_.resize(idx + 1u);
+    }
+    StreamedToolCall& slot = streamed_tool_calls_[idx];
+    if (slot.id.empty()) {
+        slot.id   = new_openai_chat_tool_call_id();
+        slot.name = delta.name;
+        item["id"]   = slot.id;
+        item["type"] = "function";
+        fn["name"]   = slot.name;
+    }
+    slot.arguments.append(delta.arguments_delta);
+    fn["arguments"]  = delta.arguments_delta;
+    item["function"] = std::move(fn);
+    return chunk(identity_, Json{{"tool_calls", Json::array({std::move(item)})}}, nullptr,
+                 include_usage_, live_timings_json());
 }
 
 std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outcome) {
@@ -370,16 +397,51 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
                                include_usage_, output_timings));
     }
     const std::string content_suffix = outcome.text.substr(content_.size());
-    if (!content_suffix.empty()) {
+    // If SSE already streamed incremental tool-call deltas for a call that later failed final
+    // JSON validation (e.g. OutputLimit mid-arguments), avoid duplicating raw [TOOL_CALLS] markup
+    // into the content channel; non-streaming responses still preserve the full fallback text.
+    const bool suppress_raw_tool_fallback =
+        !streamed_tool_calls_.empty() && outcome.tool_calls.empty();
+    if (!content_suffix.empty() && !suppress_raw_tool_fallback) {
         events.push_back(chunk(identity_, Json{{"content", content_suffix}}, nullptr,
                                include_usage_, output_timings));
     }
 
     if (!outcome.tool_calls.empty()) {
-        const std::vector<ToolCall> calls = materialize_tool_calls(outcome.tool_calls);
-        events.push_back(chunk(identity_, Json{{"tool_calls", tool_calls_json(calls, true)}},
-                               nullptr, include_usage_, output_timings));
-        events.push_back(chunk(identity_, Json::object(), "tool_calls", include_usage_,
+        Json remaining_deltas = Json::array();
+        for (std::size_t i = 0; i < outcome.tool_calls.size(); ++i) {
+            const auto& call = outcome.tool_calls[i];
+            if (i < streamed_tool_calls_.size() && !streamed_tool_calls_[i].id.empty()) {
+                const auto& streamed = streamed_tool_calls_[i].arguments;
+                if (call.arguments_json.starts_with(streamed)) {
+                    const std::string suffix = call.arguments_json.substr(streamed.size());
+                    if (!suffix.empty()) {
+                        remaining_deltas.push_back(
+                            Json{{"index", static_cast<int>(i)},
+                                 {"function", Json{{"arguments", suffix}}}});
+                    }
+                }
+            } else {
+                remaining_deltas.push_back(
+                    Json{{"index", static_cast<int>(i)},
+                         {"id", new_openai_chat_tool_call_id()},
+                         {"type", "function"},
+                         {"function",
+                          Json{{"name", call.name}, {"arguments", call.arguments_json}}}});
+            }
+        }
+        if (!remaining_deltas.empty()) {
+            events.push_back(chunk(identity_, Json{{"tool_calls", std::move(remaining_deltas)}},
+                                   nullptr, include_usage_, output_timings));
+        }
+        // If a subsequent streamed tool call was truncated or failed validation (e.g. OutputLimit
+        // hit mid-way through parallel call #1 after call #0 finished), report the underlying
+        // terminal finish_reason (e.g. "length") rather than "tool_calls" so clients do not treat
+        // the truncated call as complete.
+        const char* term_reason = (streamed_tool_calls_.size() > outcome.tool_calls.size())
+                                      ? finish_reason(outcome.finish_reason)
+                                      : "tool_calls";
+        events.push_back(chunk(identity_, Json::object(), term_reason, include_usage_,
                                include_usage_ ? Json(nullptr) : final_timings));
     } else {
         events.push_back(chunk(identity_, Json::object(), finish_reason(outcome.finish_reason),

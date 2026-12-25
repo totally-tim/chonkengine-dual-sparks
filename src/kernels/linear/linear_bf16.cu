@@ -1,6 +1,6 @@
-// BF16 projections for Mistral 5 Nano: CUDA-core GEMV for T <= 16, cuBLASLt (BF16 x BF16 -> FP32
-// accumulate) plus epilogue above that. Supports StoreBf16, StoreF32, and ClampedRelu2 for any
-// (N, K) with K % 8 == 0.
+// BF16 projections for Mistral 5 Nano: CUDA-core GEMV (T <= 8), zero-workspace LBF12/BF16 Tensor
+// Core MMA (9 <= T <= 32), cuBLASLt (BF16 x BF16 -> FP32 accumulate) plus epilogue above that.
+// Supports StoreBf16, AddBf16, StoreF32, ClampedRelu2, Bf16GateDown, and GdpDecayBetaGatingOutput.
 
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -37,22 +37,22 @@ using detail::EpilogueTraits;
 template <int R, int RW, int KS, bool TwoPacks = false, class Output>
 void launch_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
                  Output output, cudaStream_t stream) {
-    using Rows = detail::Bf16IdentityRows;
+    using Rows  = detail::Bf16IdentityRows;
     const int n = std::is_same_v<Output, detail::Bf16GateDown>
                       ? dims::kExperts + dims::kExpertLatent
                       : w.n;
     const int blocks = div_up(n, RW * R);
-    // The packed form of the same weights. The fused gate/down kernel reads two matrices and stays raw.
-    constexpr bool kPackable = !std::is_same_v<Output, detail::Bf16GateDown>;
-    const bool packed = w.has_lbf12() && (w.k & 31) == 0 && ((w.k / KS) & 31) == 0;
+    bool packed      = w.has_lbf12() && (w.k & 31) == 0 && ((w.k / KS) & 31) == 0;
+    if constexpr (std::is_same_v<Output, detail::Bf16GateDown>) {
+        packed = packed && (output.down_sm != nullptr);
+    }
     auto launch = [&]<int Tokens, bool Full>() {
-        if constexpr (kPackable) {
-            if (packed) {
-                CUDA_CHECK(pdl_launch(detail::lbf12_gemv_kernel<Tokens, R, RW, KS, Output, Full>,
-                                      dim3(blocks), dim3(RW * KS * 32), 0, stream, x, w.data,
-                                      w.lbf12_sm, w.lbf12_ec, w.lbf12_ebase, n, w.k, tokens, output));
-                return;
-            }
+        if (packed) {
+            CUDA_CHECK(pdl_launch(
+                detail::lbf12_gemv_kernel<Tokens, R, RW, KS, Output, Full, TwoPacks>, dim3(blocks),
+                dim3(RW * KS * 32), 0, stream, x, w.data, w.lbf12_sm, w.lbf12_ec, w.lbf12_ebase, n,
+                w.k, tokens, output));
+            return;
         }
         CUDA_CHECK(pdl_launch(
             detail::bf16_gemv_kernel<Tokens, R, RW, KS, Output, Rows, false, Full, TwoPacks>,
@@ -64,24 +64,118 @@ void launch_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
     if (tokens == 2) return launch.template operator()<2, true>();
     if (tokens == 3) return launch.template operator()<3, true>();
     if (tokens == 4) return launch.template operator()<4, true>();
-    if (tokens < 8)  return launch.template operator()<8, false>();
+    if (tokens == 5) return launch.template operator()<5, true>();
+    if (tokens == 6) return launch.template operator()<6, true>();
+    if (tokens == 7) return launch.template operator()<7, true>();
     if (tokens == 8) return launch.template operator()<8, true>();
     if (tokens < 16) return launch.template operator()<16, false>();
     return launch.template operator()<16, true>();
+}
+
+template <class Output>
+void launch_gemv_k384(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
+                      Output output, cudaStream_t stream) {
+    constexpr int kRW = 4;
+    const int blocks  = div_up(w.n, kRW * 2);
+    const bool packed = w.has_lbf12();
+    auto launch = [&]<int Tokens, bool Full>() {
+        if (packed) {
+            CUDA_CHECK(pdl_launch(detail::bf16_gemv_k384_kernel<Tokens, kRW, Output, Full, true>,
+                                  dim3(blocks), dim3(kRW * 32), 0, stream, x, w.data, w.lbf12_sm,
+                                  w.lbf12_ec, w.lbf12_ebase, w.n, tokens, output));
+        } else {
+            CUDA_CHECK(pdl_launch(detail::bf16_gemv_k384_kernel<Tokens, kRW, Output, Full, false>,
+                                  dim3(blocks), dim3(kRW * 32), 0, stream, x, w.data, w.lbf12_sm,
+                                  w.lbf12_ec, w.lbf12_ebase, w.n, tokens, output));
+        }
+    };
+    if (tokens == 1) return launch.template operator()<1, true>();
+    if (tokens == 2) return launch.template operator()<2, true>();
+    if (tokens == 3) return launch.template operator()<3, true>();
+    if (tokens == 4) return launch.template operator()<4, true>();
+    if (tokens == 5) return launch.template operator()<5, true>();
+    if (tokens == 6) return launch.template operator()<6, true>();
+    if (tokens == 7) return launch.template operator()<7, true>();
+    return launch.template operator()<8, true>();
+}
+
+template <int RowWarps, int KSplit, class Output>
+void launch_mma_cfg(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w, Output output,
+                    cudaStream_t stream) {
+    const int n = std::is_same_v<Output, detail::Bf16GateDown>
+                      ? dims::kExperts + dims::kExpertLatent
+                      : w.n;
+    const int blocks = div_up(n, RowWarps * 8);
+    bool packed      = w.has_lbf12() && (w.k & 31) == 0;
+    if constexpr (std::is_same_v<Output, detail::Bf16GateDown>) {
+        packed = packed && (output.down_sm != nullptr);
+    }
+    auto go = [&]<int MTiles>() {
+        if (packed) {
+            CUDA_CHECK(pdl_launch(
+                detail::lbf12_mma_small_m_kernel<MTiles, RowWarps, KSplit, Output, true>,
+                dim3(blocks), dim3(RowWarps * KSplit * 32), 0, stream, x, w.data, w.lbf12_sm,
+                w.lbf12_ec, w.lbf12_ebase, n, w.k, tokens, output));
+        } else {
+            CUDA_CHECK(pdl_launch(
+                detail::lbf12_mma_small_m_kernel<MTiles, RowWarps, KSplit, Output, false>,
+                dim3(blocks), dim3(RowWarps * KSplit * 32), 0, stream, x, w.data, w.lbf12_sm,
+                w.lbf12_ec, w.lbf12_ebase, n, w.k, tokens, output));
+        }
+    };
+    if (tokens <= 16) return go.template operator()<1>();
+    return go.template operator()<2>();
+}
+
+template <class Output>
+void launch_mma_small_m(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
+                        Output output, cudaStream_t stream) {
+    const int n = std::is_same_v<Output, detail::Bf16GateDown>
+                      ? dims::kExperts + dims::kExpertLatent
+                      : w.n;
+    if (w.k <= 512) return launch_mma_cfg<4, 1>(x, tokens, w, output, stream);
+    if (n <= 128)   return launch_mma_cfg<1, 4>(x, tokens, w, output, stream);
+    if (n <= 1536)  return launch_mma_cfg<2, 2>(x, tokens, w, output, stream);
+    return launch_mma_cfg<4, 2>(x, tokens, w, output, stream);
 }
 
 template <LinearEpilogue Kind>
 void launch_projection(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
                        const LinearEpilogueParams& ep, cudaStream_t stream) {
     const auto output = EpilogueTraits<Kind>::make(ep, w.n);
+    // GEMV stays faster through T = 16 on GB10 (LBF12 gate/down at T=16: 1.6 vs 2.8 ms with the
+    // MMA kernel), so the small-M MMA path only takes T = 17..32.
+    if (tokens > 16 && (w.k & 31) == 0) {
+        return launch_mma_small_m(x, tokens, w, output, stream);
+    }
+    if (tokens > 16) {
+        // Rare fallback when K % 32 != 0 and 17 <= T <= 32: chunk into 16-token GEMVs.
+        for (std::int32_t off = 0; off < tokens; off += 16) {
+            const std::int32_t chunk = (tokens - off > 16) ? 16 : (tokens - off);
+            auto sub_ep              = ep;
+            if constexpr (Kind == LinearEpilogue::StoreF32) {
+                sub_ep.out = static_cast<float*>(ep.out) + static_cast<std::int64_t>(off) * w.n;
+            } else {
+                sub_ep.out =
+                    static_cast<__nv_bfloat16*>(ep.out) + static_cast<std::int64_t>(off) * w.n;
+            }
+            launch_gemv<2, 2, 4>(x + static_cast<std::int64_t>(off) * w.k, chunk, w,
+                                 EpilogueTraits<Kind>::make(sub_ep, w.n), stream);
+        }
+        return;
+    }
     // ClampedRelu2 has always used four slices. Retain its reduction order.
     if constexpr (Kind != LinearEpilogue::ClampedRelu2) {
         if (w.k == dims::kHidden && w.n <= 64) {
             // GDP decay/beta at TP=2 has 48 rows. Give each row its own six-warp CTA.
             return launch_gemv<1, 1, 6, true>(x, tokens, w, output, stream);
         }
+        if (w.k == 384 && tokens <= 8) return launch_gemv_k384(x, tokens, w, output, stream);
         if (w.k <= 512) return launch_gemv<2, 4, 2>(x, tokens, w, output, stream);
-        if (w.n <= 768) return launch_gemv<2, 1, 6>(x, tokens, w, output, stream);
+        if (w.n <= 768) {
+            if (w.k == dims::kHidden) return launch_gemv<2, 1, 6, true>(x, tokens, w, output, stream);
+            return launch_gemv<2, 1, 6>(x, tokens, w, output, stream);
+        }
     }
     return launch_gemv<2, 2, 4>(x, tokens, w, output, stream);
 }
@@ -93,6 +187,24 @@ __global__ __launch_bounds__(256) void apply_clamped_relu2_kernel(
     if (idx < count) {
         dst[idx] = __float2bfloat16_rn(mx::clamped_relu2_f32(src[idx], clamp_scale));
     }
+}
+
+__global__ __launch_bounds__(256) void apply_gdp_gating_kernel(
+    const float* __restrict__ decay_beta, const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias, float* __restrict__ g_out, float* __restrict__ beta_out,
+    std::int32_t tokens, std::int32_t H) {
+    const std::int32_t idx = static_cast<std::int32_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= tokens * H) return;
+    const std::int32_t t = idx / H;
+    const std::int32_t h = idx % H;
+    const float* row     = decay_beta + static_cast<std::int64_t>(t) * (4 * H);
+    const float x        = row[h] + dt_bias[h];
+    const float sp       = (x <= 20.0f) ? log1pf(__expf(x)) : x;
+    g_out[idx]           = -expf(A_log[h]) * sp;
+    const float* b_in    = row + H + h * 3;
+    float* b_out         = beta_out + static_cast<std::int64_t>(t) * (3 * H) + h * 3;
+#pragma unroll
+    for (int u = 0; u < 3; ++u) b_out[u] = 1.0f / (1.0f + __expf(-b_in[u]));
 }
 
 }  // namespace
@@ -133,13 +245,57 @@ void linear_bf16_gate_down(const __nv_bfloat16* x, std::int32_t tokens, const Bf
     if (tokens <= 0) return;
     if (tokens <= kLinearBf16GemvMaxTokens && gate.n == dims::kExperts &&
         down_proj.n == dims::kExpertLatent && gate.k == dims::kHidden && down_proj.k == dims::kHidden) {
-        // 256 gate CTAs followed by 384 latent CTAs, all sharing the same activation.
-        const detail::Bf16GateDown output{down_proj.data, router, h_lat};
-        return launch_gemv<2, 1, 6, true>(x, tokens, gate, output, stream);
+        const detail::Bf16GateDown output{down_proj.data, down_proj.lbf12_sm, down_proj.lbf12_ec,
+                                          down_proj.lbf12_ebase, router, h_lat};
+        if (tokens <= 8) {
+            // 256 gate CTAs followed by 384 latent CTAs, sharing x + LBF12 TwoPacks preload.
+            return launch_gemv<2, 1, 6, true>(x, tokens, gate, output, stream);
+        }
+        return launch_mma_cfg<2, 2>(x, tokens, gate, output, stream);
     }
 
     linear_bf16(x, tokens, gate, linear_store_f32(router), cublas, workspace, workspace_bytes, stream);
     linear_bf16(x, tokens, down_proj, linear_store_bf16(h_lat), cublas, workspace, workspace_bytes, stream);
+}
+
+void linear_bf16_gdp_decay_beta_gating(const __nv_bfloat16* x, std::int32_t tokens,
+                                       const Bf16Weight& w_decay_beta,
+                                       const float* A_log, const float* dt_bias,
+                                       float* g_out, float* beta_out,
+                                       CublasLtContext* cublas, void* workspace,
+                                       std::size_t workspace_bytes, cudaStream_t stream) {
+    if (tokens <= 0) return;
+    if (w_decay_beta.n <= 0 || (w_decay_beta.n & 3) != 0) {
+        throw std::invalid_argument("linear_bf16_gdp_decay_beta_gating: n must be multiple of 4");
+    }
+    const std::int32_t H = w_decay_beta.n >> 2;
+    if (tokens <= kLinearBf16GemvMaxTokens) {
+        const detail::GdpDecayBetaGatingOutput output{A_log, dt_bias, g_out, beta_out, H};
+        if (tokens <= 8) {
+            if (w_decay_beta.k == dims::kHidden && w_decay_beta.n <= 64) {
+                return launch_gemv<1, 1, 6, true>(x, tokens, w_decay_beta, output, stream);
+            }
+            return launch_gemv<2, 2, 4>(x, tokens, w_decay_beta, output, stream);
+        }
+        if ((w_decay_beta.k & 31) == 0) {
+            return launch_mma_small_m(x, tokens, w_decay_beta, output, stream);
+        }
+    }
+
+    const std::size_t cublas_ws_sz = align256(kCublasWorkspaceBytes);
+    const std::size_t tmp_bytes =
+        align256(static_cast<std::size_t>(tokens) * w_decay_beta.n * sizeof(float));
+    if (workspace == nullptr || workspace_bytes < cublas_ws_sz + tmp_bytes) {
+        throw std::invalid_argument("linear_bf16_gdp_decay_beta_gating: insufficient workspace");
+    }
+    auto* decay_beta_tmp =
+        reinterpret_cast<float*>(static_cast<std::uint8_t*>(workspace) + cublas_ws_sz);
+    linear_bf16(x, tokens, w_decay_beta, linear_store_f32(decay_beta_tmp), cublas, workspace,
+                cublas_ws_sz, stream);
+    const std::int32_t total = tokens * H;
+    apply_gdp_gating_kernel<<<div_up(total, 256), 256, 0, stream>>>(
+        decay_beta_tmp, A_log, dt_bias, g_out, beta_out, tokens, H);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,
@@ -162,7 +318,7 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
     }
 
     if (cublas == nullptr) {
-        throw std::invalid_argument("linear_bf16: cublas context required for tokens > 16");
+        throw std::invalid_argument("linear_bf16: cublas context required for tokens > 32");
     }
     const std::size_t need = linear_bf16_workspace_bytes(weight.n, weight.k, epilogue.kind, tokens);
     if (workspace == nullptr || workspace_bytes < need) {

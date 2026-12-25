@@ -18,18 +18,25 @@
 namespace chonkengine::comm {
 
 // Slot pool geometry:
-// - 128 small slots x 1 MiB each (handles T <= 256 tokens at H = 2048 BF16).
-// - 2 large slots x 16 MiB each (handles prefill T <= 4096 at H = 2048 BF16, double-buffered).
+// - 128 small slots x 1 MiB each (handles decode/verify and small collectives up to 1 MiB).
+// - 2 alternating large AR slots (128, 129) x 32 MiB each (handles prefill T <= 4096 packed
+//   30 MiB MoE + 24 MiB FFN collectives, double-buffered).
+// - 1 dedicated 16 MiB large slot (130) for TP=2 query-row sharded DSA prefill ID exchange
+//   (8 MiB @ T=2048, 16 MiB @ T=4096), keeping slots 128 <-> 129 strictly alternating so local
+//   TX DMA from layer b-1 FFN never races with block b's aux_stream MoE or DSA exchange.
 // Note: Callers must not reuse the exact same slot index on two immediately consecutive ops
 // (seq and seq+1). Alternating >= 2 slots guarantees both TX DMA and RX consumption are 100%
 // hazard-free without extra barriers.
-inline constexpr std::uint32_t kSmallSlots          = 128;
-inline constexpr std::size_t kSmallSlotBytes        = 1024ULL * 1024ULL;
-inline constexpr std::uint32_t kLargeSlots          = 2;
-inline constexpr std::size_t kLargeSlotBytes        = 16ULL * 1024ULL * 1024ULL;
-inline constexpr std::uint32_t kTotalSlots          = kSmallSlots + kLargeSlots;
+inline constexpr std::uint32_t kSmallSlots             = 128;
+inline constexpr std::size_t kSmallSlotBytes           = 1024ULL * 1024ULL;
+inline constexpr std::uint32_t kLargeArSlots           = 2;
+inline constexpr std::uint32_t kLargeSlots             = 3;
+inline constexpr std::size_t kLargeSlotBytes           = 32ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint32_t kDsaPrefillExchangeSlot = kSmallSlots + kLargeArSlots; // 130
+inline constexpr std::size_t kDsaPrefillSlotBytes      = 16ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint32_t kTotalSlots             = kSmallSlots + kLargeSlots;   // 131
 
-// Canonical RDMA slot map (130 slots total, 0..129), shared by Forward, AllReduce, and
+// Canonical RDMA slot map (131 slots total, 0..130), shared by Forward, AllReduce, and
 // compile-time disjointness checks so no call site can drift into a slot collision.
 inline constexpr std::uint32_t kR2TrailerStripes    = 4u;
 inline constexpr std::uint32_t kR2TrailerStride     = 3u;
@@ -74,13 +81,14 @@ inline constexpr bool verify_rdma_slot_map_disjoint() noexcept {
     for (std::uint32_t d = 0; d < 8; ++d) {
         if (!claim(dsa_exchange_small_slot(d))) return false;
     }
-    for (std::uint32_t ls = kSmallSlots; ls < kTotalSlots; ++ls) {
+    for (std::uint32_t ls = kSmallSlots; ls < kSmallSlots + kLargeArSlots; ++ls) {
         if (!claim(ls)) return false;
         for (std::uint32_t j = 0; j < kR2TrailerStripes; ++j) {
             if (!claim(r2_trailer_base(ls) + j * kR2TrailerStride)) return false;
         }
         if (!claim(r1_trailer_mixer(ls)) || !claim(r1_trailer_latent(ls))) return false;
     }
+    if (!claim(kDsaPrefillExchangeSlot)) return false;
     for (std::uint32_t s : {kMtpCacheOnlySlot, kMtpLinearSlot, kMtpPackedSlot, 123u, kMtpFfnSlot,
                             kMtpDsaExchangeSlot, kTopKVerifySlot, kTopKMtpSlot}) {
         if (!claim(s)) return false;
@@ -133,17 +141,19 @@ struct alignas(64) SlotTrailer {
 static_assert(sizeof(SlotTrailer) == 64, "SlotTrailer must occupy exactly one 64-byte cache line");
 
 // Packed 64-bit RDMA trailer tag:
-//   bits [63:26] = low 38 bits of monotonic collective seq (~274B ops before wrap)
-//   bit  [25]    = 1 if dual-rail split is active for this collective
-//   bits [24:0]  = collective payload byte count (up to kLargeSlotBytes = 16 MiB)
+//   bits [63:27] = low 37 bits of monotonic collective seq (~137B ops before wrap)
+//   bit  [26]    = 1 if dual-rail split is active for this collective
+//   bits [25:0]  = collective payload byte count (up to 64 MiB - 1, covering 32 MiB large slots)
 // Carried atomically in the existing 8-byte inline RDMA trailer so peer mismatches on payload
 // length or rail mode trap immediately instead of silently mixing rows or timing out after 60 s.
-inline constexpr std::uint32_t kTrailerBytesBits = 25u;
-inline constexpr std::uint32_t kTrailerDualBit   = 25u;
-inline constexpr std::uint32_t kTrailerSeqShift  = 26u;
+inline constexpr std::uint32_t kTrailerBytesBits = 26u;
+inline constexpr std::uint32_t kTrailerDualBit   = 26u;
+inline constexpr std::uint32_t kTrailerSeqShift  = 27u;
 inline constexpr std::uint64_t kTrailerBytesMask = (1ull << kTrailerBytesBits) - 1ull;
 inline constexpr std::uint64_t kTrailerDualMask  = 1ull << kTrailerDualBit;
 inline constexpr std::uint64_t kTrailerSeqMask   = (1ull << (64u - kTrailerSeqShift)) - 1ull;
+static_assert(kLargeSlotBytes <= kTrailerBytesMask,
+              "kLargeSlotBytes must fit within trailer tag bytes field");
 
 CHONKENGINE_COMM_HD std::uint64_t make_trailer_tag(std::uint64_t seq,
                                                 std::uint32_t bytes,
@@ -166,14 +176,22 @@ CHONKENGINE_COMM_HD bool trailer_tag_dual_rail(std::uint64_t tag) noexcept {
 }
 
 // Mapped, zeroed once when the transport is created. Only the GPU writes
-// ar_seq and wait_epoch. The CPU permanently latches abort on a fatal error.
+// ar_seq, wait_epoch, and wait_*_accum. The CPU permanently latches abort on a fatal error.
 struct alignas(64) DeviceSeqState {
     std::uint64_t ar_seq;
     // Keep host polling off the GPU's hot all-reduce counter line.
     alignas(64) std::uint64_t wait_epoch;
     std::uint64_t abort;
+    // Separate cache line for RDMA trailer-wait telemetry (updated only on first-load misses).
+    alignas(64) std::uint64_t wait_ns_accum;
+    std::uint64_t wait_misses_accum;
 };
-static_assert(sizeof(DeviceSeqState) == 128);
+static_assert(sizeof(DeviceSeqState) == 192);
+static_assert(offsetof(DeviceSeqState, ar_seq) == 0);
+static_assert(offsetof(DeviceSeqState, wait_epoch) == 64);
+static_assert(offsetof(DeviceSeqState, abort) == 72);
+static_assert(offsetof(DeviceSeqState, wait_ns_accum) == 128);
+static_assert(offsetof(DeviceSeqState, wait_misses_accum) == 136);
 
 // Logit + token ID pair exchanged across TP=2 ranks for distributed sampling/argmax.
 // Binary- and alignment-compatible with kernels::LocalTopKEntry.
@@ -185,6 +203,17 @@ static_assert(sizeof(TopKPair) == 8, "TopKPair must be tightly packed 8 bytes");
 static_assert(alignof(TopKPair) == 8, "TopKPair must be 8-byte aligned for uint64_t copies");
 static_assert(offsetof(TopKPair, logit) == 0, "TopKPair::logit at offset 0");
 static_assert(offsetof(TopKPair, token_id) == 4, "TopKPair::token_id at offset 4");
+
+// Per-row full-vocab normalization summary exchanged alongside target Top-K candidates so
+// top_p/min_p truncation remains exact across TP=2 shards.
+struct alignas(8) TopKRowStats {
+    float max_logit;
+    float sum_exp;
+};
+static_assert(sizeof(TopKRowStats) == 8, "TopKRowStats must be tightly packed 8 bytes");
+static_assert(alignof(TopKRowStats) == 8, "TopKRowStats must be 8-byte aligned for uint64_t copies");
+static_assert(offsetof(TopKRowStats, max_logit) == 0, "TopKRowStats::max_logit at offset 0");
+static_assert(offsetof(TopKRowStats, sum_exp) == 4, "TopKRowStats::sum_exp at offset 4");
 
 CHONKENGINE_COMM_HD std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
     return (value + alignment - 1) & ~(alignment - 1);
@@ -203,8 +232,13 @@ CHONKENGINE_COMM_HD bool is_valid_slot(std::uint32_t slot) noexcept {
 }
 
 CHONKENGINE_COMM_HD std::size_t slot_capacity(std::uint32_t slot) noexcept {
-    return slot < kSmallSlots ? kSmallSlotBytes : kLargeSlotBytes;
+    if (slot < kSmallSlots) return kSmallSlotBytes;
+    if (slot == kDsaPrefillExchangeSlot) return kDsaPrefillSlotBytes;
+    return kLargeSlotBytes;
 }
+
+inline constexpr std::size_t kLargeBankBytes =
+    static_cast<std::size_t>(kLargeArSlots) * kLargeSlotBytes + kDsaPrefillSlotBytes;
 
 inline std::size_t collective_bytes(std::size_t count, std::size_t element_size) {
     if (element_size && count > std::numeric_limits<std::size_t>::max() / element_size) {
@@ -247,18 +281,22 @@ struct SlabLayout {
     std::size_t seq_state_offset = 0;
     std::size_t total_bytes      = 0;
 
+    CHONKENGINE_COMM_HD std::size_t large_slot_offset(std::uint32_t slot) const noexcept {
+        return (slot == kDsaPrefillExchangeSlot)
+                   ? static_cast<std::size_t>(kLargeArSlots) * kLargeSlotBytes
+                   : static_cast<std::size_t>(slot - kSmallSlots) * kLargeSlotBytes;
+    }
+
     CHONKENGINE_COMM_HD std::size_t tx_offset(std::uint32_t slot) const noexcept {
         return slot < kSmallSlots
                    ? tx_small_offset + static_cast<std::size_t>(slot) * kSmallSlotBytes
-                   : tx_large_offset +
-                         static_cast<std::size_t>(slot - kSmallSlots) * kLargeSlotBytes;
+                   : tx_large_offset + large_slot_offset(slot);
     }
 
     CHONKENGINE_COMM_HD std::size_t rx_offset(std::uint32_t slot) const noexcept {
         return slot < kSmallSlots
                    ? rx_small_offset + static_cast<std::size_t>(slot) * kSmallSlotBytes
-                   : rx_large_offset +
-                         static_cast<std::size_t>(slot - kSmallSlots) * kLargeSlotBytes;
+                   : rx_large_offset + large_slot_offset(slot);
     }
 
     CHONKENGINE_COMM_HD std::size_t trailer_a_offset_for(std::uint32_t slot) const noexcept {
@@ -281,10 +319,10 @@ CHONKENGINE_COMM_HD SlabLayout make_slab_layout() noexcept {
     off += static_cast<std::size_t>(kSmallSlots) * kSmallSlotBytes;
 
     l.tx_large_offset = off;
-    off += static_cast<std::size_t>(kLargeSlots) * kLargeSlotBytes;
+    off += kLargeBankBytes;
 
     l.rx_large_offset = off;
-    off += static_cast<std::size_t>(kLargeSlots) * kLargeSlotBytes;
+    off += kLargeBankBytes;
 
     l.ring_offset = align_up(off, kPageAlign);
     off           = l.ring_offset + static_cast<std::size_t>(kRingSize) * sizeof(RingCmd);

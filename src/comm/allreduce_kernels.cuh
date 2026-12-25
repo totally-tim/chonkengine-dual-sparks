@@ -46,6 +46,23 @@ void launch_tp2_exchange_bytes(cudaStream_t stream,
                                void* peer,
                                std::size_t bytes);
 
+// Two-phase asynchronous TP=2 byte exchange (for overlapping local compute such as P3.2 local
+// dsa_attention behind an 8-16 MiB RoCEv2 exchange on dedicated slot 130).
+// - Caller MUST issue both publish and wait on the SAME stream with NO intervening RDMA ops
+//   between them (so handle.d_seq->ar_seq stays strictly matched across ranks).
+// - Zero-copy TX when local == handle.tx_buf(slot); zero-copy RX when peer == handle.rx_buf(slot).
+void launch_tp2_exchange_publish(cudaStream_t stream,
+                                 const DeviceCommHandle& handle,
+                                 std::uint32_t slot,
+                                 const void* local,
+                                 std::size_t bytes);
+
+void launch_tp2_exchange_wait(cudaStream_t stream,
+                              const DeviceCommHandle& handle,
+                              std::uint32_t slot,
+                              void* peer,
+                              std::size_t bytes);
+
 // TP=2 exchange of T * K TopKPair entries via RDMA so both ranks hold local_topk and peer_topk
 // in GPU memory. 100% CUDA-Graph-native. No-op when world_size <= 1 or T * K == 0.
 inline void launch_tp2_exchange_topk(cudaStream_t stream,
@@ -58,6 +75,22 @@ inline void launch_tp2_exchange_topk(cudaStream_t stream,
     if (T <= 0 || K <= 0 || handle.world_size <= 1) return;
     launch_tp2_exchange_bytes(stream, handle, slot, local_topk, peer_topk,
                               collective_bytes(std::size_t(T) * K, sizeof(TopKPair)));
+}
+
+// TP=2 exchange of T rows carrying K TopKPair entries + 1 TopKRowStats (8 B) per row in a single
+// contiguous RDMA collective (compatible with both per-row interleaved and planar layouts).
+inline void launch_tp2_exchange_topk_with_stats(cudaStream_t stream,
+                                                const DeviceCommHandle& handle,
+                                                std::uint32_t slot,
+                                                const void* local_buf,
+                                                void* peer_buf,
+                                                int T,
+                                                int K) {
+    if (T <= 0 || K <= 0 || handle.world_size <= 1) return;
+    const std::size_t row_bytes =
+        collective_bytes(static_cast<std::size_t>(K), sizeof(TopKPair)) + sizeof(TopKRowStats);
+    launch_tp2_exchange_bytes(stream, handle, slot, local_buf, peer_buf,
+                              collective_bytes(static_cast<std::size_t>(T), row_bytes));
 }
 
 // Fused TP=2 BF16 AllReduce + 4-stream GR residual write:
@@ -195,8 +228,11 @@ struct WideResWriteSpec {
 // Fused TP=2 BF16 AllReduce + 3-stream WideRes write + 1-or-2 reads + RMSNorm (+ optional MXFP8 quant).
 // Payload in partial_in / slot TX buffer is:
 //   - When y_lat_out == nullptr: T * 3072 BF16 elements (mixer or FFN partial).
-//   - When y_lat_out != nullptr: packed [T * 3072 mixer | T * 768 y_lat] = T * 3840 BF16 elements,
-//     writing the reduced [T * 768] BF16 vector into y_lat_out!
+//   - When y_lat_out != nullptr && y_lat_norm_w == nullptr: packed [T * 3072 | T * 768] BF16,
+//     writing the reduced [T * 768] BF16 vector into y_lat_out.
+//   - When y_lat_out != nullptr && y_lat_norm_w != nullptr: fuses bit-exact moe_latent_rms_norm
+//     directly in registers and writes this rank's [T * (768 / world_size)] BF16 slice into
+//     y_lat_out (pass ws.y_lat_norm + L.moe.latent_norm.data to eliminate standalone norm + events).
 // Zero-copy TX when partial_in == handle.tx_buf(slot).
 // Uses PDL-enabled fused low-latency wait for T <= 32 (up to kSmallSlotBytes) and 4-stripe
 // row-pipelined prefill AllReduce + WideRes for T >= 512 (T % 4 == 0, large slots, no y_lat).
@@ -210,10 +246,12 @@ void launch_tp2_allreduce_wide_res(cudaStream_t stream,
                                    const WideResWriteSpec& write_spec,
                                    const WideResReadSpec& r1,
                                    const WideResReadSpec& r2 = {},
-                                   __nv_bfloat16* y_lat_out = nullptr);
+                                   __nv_bfloat16* y_lat_out = nullptr,
+                                   const float* y_lat_norm_w = nullptr);
 
-// Fused 3-stream WideRes write + dual read + RMSNorm + optional y_lat reduction for a slot whose
-// TX/RX ranges have ALREADY been exchanged via launch_tp2_signal_stripes_range + wait_stripe.
+// Fused 3-stream WideRes write + dual read + RMSNorm + optional y_lat reduction (and optional
+// fused moe_latent_rms_norm when y_lat_norm_w != nullptr) for a slot whose TX/RX ranges have
+// ALREADY been exchanged via launch_tp2_signal_stripes_range + wait_stripe.
 void launch_tp2_wide_res_reduce_ready(cudaStream_t stream,
                                       const DeviceCommHandle& handle,
                                       std::uint32_t slot,
@@ -222,7 +260,8 @@ void launch_tp2_wide_res_reduce_ready(cudaStream_t stream,
                                       const WideResWriteSpec& write_spec,
                                       const WideResReadSpec& r1,
                                       const WideResReadSpec& r2 = {},
-                                      __nv_bfloat16* y_lat_out = nullptr);
+                                      __nv_bfloat16* y_lat_out = nullptr,
+                                      const float* y_lat_norm_w = nullptr);
 
 // TP=2 only. Reduce [T][3072] to BF16 residual and normalize it with one or two
 // weights. Both MTP launches accept the slot's TX base or an input outside
@@ -235,11 +274,14 @@ void launch_tp2_allreduce_mtp_rms_norm(cudaStream_t stream, const DeviceCommHand
                                        const float* norm_w2 = nullptr, __nv_bfloat16* out2 = nullptr);
 
 // TP=2 only. Add the BF16 reduction to residual in place, round to BF16, then
-// normalize. A non-null y_lat_out also reduces the packed [T][768] suffix.
+// normalize. A non-null y_lat_out also reduces the packed [T][768] suffix; when
+// y_lat_norm_w is also non-null, fuses bit-exact moe_latent_rms_norm and writes
+// this rank's [T][768 / world_size] slice directly into y_lat_out.
 void launch_tp2_allreduce_mtp_add_rms_norm(cudaStream_t stream, const DeviceCommHandle& handle,
                                            std::uint32_t slot, const __nv_bfloat16* partial_in,
                                            __nv_bfloat16* residual, std::int32_t T,
                                            const float* norm_w, __nv_bfloat16* out,
-                                           __nv_bfloat16* y_lat_out = nullptr);
+                                           __nv_bfloat16* y_lat_out = nullptr,
+                                           const float* y_lat_norm_w = nullptr);
 
 } // namespace chonkengine::comm

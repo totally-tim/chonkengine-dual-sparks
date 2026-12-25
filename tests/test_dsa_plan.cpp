@@ -100,20 +100,28 @@ void test_k_slab_plan() {
 void test_parallel_radix_plan() {
     constexpr std::size_t kMiB = std::size_t{1} << 20;
 
-    // With ample workspace at 215K, shard count fills all 48 SMs: S = 48 / chunk.
+    // With ample workspace at 215K, shard count fills 48 SMs across ceil(chunk / 4)
+    // head-packed MMA query tiles (S = 48 / ceil(chunk / 4) for chunk <= 32, 1 for chunk > 32).
     CHECK(dsa_parallel_radix_shards(1, 215040, 64 * kMiB) == 48);
-    CHECK(dsa_parallel_radix_shards(2, 215040, 64 * kMiB) == 24);
-    CHECK(dsa_parallel_radix_shards(3, 215040, 64 * kMiB) == 16);
-    CHECK(dsa_parallel_radix_shards(4, 215040, 64 * kMiB) == 12);
-    CHECK(dsa_parallel_radix_shards(6, 215040, 64 * kMiB) == 8);
-    CHECK(dsa_parallel_radix_shards(8, 215040, 64 * kMiB) == 6);
-    CHECK(dsa_parallel_radix_shards(16, 215040, 64 * kMiB) == 3);
-    CHECK(dsa_parallel_radix_shards(24, 215040, 64 * kMiB) == 2);
+    CHECK(dsa_parallel_radix_shards(2, 215040, 64 * kMiB) == 48);
+    CHECK(dsa_parallel_radix_shards(3, 215040, 64 * kMiB) == 48);
+    CHECK(dsa_parallel_radix_shards(4, 215040, 64 * kMiB) == 48);
+    CHECK(dsa_parallel_radix_shards(6, 215040, 64 * kMiB) == 24);
+    CHECK(dsa_parallel_radix_shards(8, 215040, 64 * kMiB) == 24);
+    CHECK(dsa_parallel_radix_shards(12, 215040, 64 * kMiB) == 16);
+    CHECK(dsa_parallel_radix_shards(16, 215040, 64 * kMiB) == 12);
+    CHECK(dsa_parallel_radix_shards(24, 215040, 64 * kMiB) == 8);
+    CHECK(dsa_parallel_radix_shards(32, 215040, 64 * kMiB) == 6);
+    CHECK(dsa_parallel_radix_shards(33, 215040, 64 * kMiB) == 1);
     CHECK(dsa_parallel_radix_shards(48, 215040, 64 * kMiB) == 1);
     CHECK(dsa_parallel_radix_shards(64, 215040, 64 * kMiB) == 1);
+    for (int chunk = 1; chunk <= 64; ++chunk) {
+        const int want = (chunk <= 32) ? (kParallelRadixMaxShards / ((chunk + 3) / 4)) : 1;
+        CHECK(dsa_parallel_radix_shards(chunk, 215040, 64 * kMiB) == want);
+    }
 
     // Tight workspace with zero headroom beyond score rows falls back cleanly to S = 1.
-    for (int chunk : {1, 2, 4, 8}) {
+    for (int chunk : {1, 2, 4, 8, 16, 32}) {
         const std::size_t exact = static_cast<std::size_t>(chunk) * 215040 * sizeof(float);
         CHECK(dsa_parallel_radix_shards(chunk, 215040, exact) == 1);
     }
@@ -125,7 +133,7 @@ void test_parallel_radix_plan() {
 
     // Every selected shard count fits strictly inside workspace_bytes after aligned score rows.
     for (int stride : {4096, 16384, 65536, 215040, 512000}) {
-        for (int chunk : {1, 2, 3, 4, 8, 12, 16}) {
+        for (int chunk : {1, 2, 3, 4, 8, 12, 16, 24, 32, 48, 64}) {
             for (std::size_t extra : {std::size_t{0}, std::size_t{256} << 10, std::size_t{1} << 20, std::size_t{8} << 20}) {
                 const std::size_t sc = dsa_plan_align256(static_cast<std::size_t>(chunk) * stride * sizeof(float));
                 const std::size_t ws = sc + extra;

@@ -62,6 +62,8 @@ struct StepIo {
     bool last_row_only                       = false;    // prefill: only compute lm_head for last row
     bool allow_screened_head                 = true;     // false whenever any row has a sampler logit mask
     const std::int32_t* force_exact_head_dev = nullptr;  // device flag inside captured graphs
+    const std::uint32_t* exact_row_mask_dev  = nullptr;  // device bitmask: bit t == 1 => exact lm_head for row t
+    bool gdp_anchor0_in_place                = false;    // verify: commit token 0 / tree root 0 in-place
 };
 
 struct ForwardContext {
@@ -106,16 +108,18 @@ public:
     // Project `rows` BF16 hidden vectors [rows][3072] through lm_head -> FP32 logits [rows][V/tp].
     void lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits, cudaStream_t s,
                  const kernels::HeadTiles* tiles = nullptr, bool allow_screened = true,
-                 const std::int32_t* force_exact_dev = nullptr);
+                 const std::int32_t* force_exact_dev = nullptr,
+                 const std::uint32_t* exact_row_mask_dev = nullptr);
     void mtp_lm_head(const __nv_bfloat16* hidden, std::int32_t rows, float* logits, cudaStream_t s);
 
     // Run one built-in MTP step (mtp_layers.0):
     //   tokens [T] + prev_hidden [T][3072] at `positions` -> post-mtp_norm hidden in ws.mtp_hid.
     //   - cache_only: only populate MTP KV + indexer K cache (prompt warmup; skips attn+MoE!).
     //   - last_row_only: populate KV + indexer K for all T rows, then run attn+MoE+final_norm ONLY
-    //     on row T-1 into ws.mtp_hid[0] (Depth 0 multi-token commit!).
+    //     on terminal row(s) — row T-1 into ws.mtp_hid[0] when !batched, or all B terminal rows
+    //     `b * T_per_seq + T_per_seq - 1` into ws.mtp_hid[0..B-1] when batched!
     //   - reuse_selected_from_prev: reuse ws.dsa_selected from d=0 (updating newest [pos-3..pos]
-    //     positions) to skip redundant long-context indexer scans on autoregressive drafts d >= 1.
+    //     positions via exact argmin eviction) to skip redundant long-context indexer scans.
     void run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev_hidden,
                       const std::int32_t* positions, std::int32_t T,
                       const std::int32_t* block_table, std::int32_t max_keys,
@@ -160,7 +164,7 @@ private:
     void run_moe_finish(const MoeWeights& w, std::int32_t slot_id, const __nv_bfloat16* ffn_in,
                         const __nv_bfloat16* y_lat, __nv_bfloat16* combined_out, std::int32_t T,
                         bool overlap, cudaStream_t s, bool prequant_a = false,
-                        __nv_bfloat16* defer_ar_dst = nullptr);
+                        __nv_bfloat16* defer_ar_dst = nullptr, bool y_lat_already_normed = false);
 
     ForwardContext ctx_{};
     PathCounts paths_{};

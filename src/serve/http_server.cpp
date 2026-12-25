@@ -175,8 +175,15 @@ void HttpServer::run_stats_reporter() {
                 effective_running_requests(current), current.waiting_requests);
         }
 #if defined(__linux__)
-        // Return freed small-object heap pages (nlohmann::json ASTs, token vectors) to the OS.
-        (void)::malloc_trim(0);
+        // Avoid grabbing glibc arena locks mid-decode on every 5s tick; trim only when
+        // fragmented free heap crosses 64 MiB (or 16 MiB while idle).
+        const auto mi = ::mallinfo2();
+        const bool idle =
+            effective_running_requests(current) == 0U && prefill == 0 && decode == 0;
+        const std::size_t trim_threshold = idle ? (16ULL << 20) : (64ULL << 20);
+        if (mi.fordblks >= trim_threshold) {
+            (void)::malloc_trim(0);
+        }
 #endif
         previous      = current;
         previous_time = now;

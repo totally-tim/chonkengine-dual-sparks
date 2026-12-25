@@ -839,7 +839,43 @@ void test_indexer_rows(cudaStream_t stream, int batch, const std::vector<int>& l
             const int s = tables[(t / width) * pages + i / 64] * 64 + i % 64;
             const float ref = index_score(q.data() + t * 512, weights.data() + t * 4,
                                           k.data() + s * 128, scales[s]);
-            CHECK(row[i] == ref, "FP32 index score disagrees with host oracle");
+            if (max_keys <= kHeadPackedMmaMinKeys) {
+                if (row[i] != ref) {
+                    std::cerr << "indexer SIMT score mismatch t=" << t << " i=" << i
+                              << " got=" << row[i] << " ref=" << ref << "\n";
+                    CHECK(false, "FP32 index score disagrees with host oracle");
+                }
+            } else {
+                // max_keys > kHeadPackedMmaMinKeys uses Blackwell head-packed FP8 m16n8k32 MMA
+                // (Tensor Core internal wide-accumulator rounding vs SIMT 4-lane FMA + XOR order).
+                // Single-term fixtures (t < 4) stay 0-ULP exact; full 128-dim random E4M3 vectors
+                // (codes up to 352.0) must agree with FP64 within Tensor Core mantissa tolerance.
+                double ref64 = 0.0, l1 = 0.0;
+                int nz_terms = 0;
+                for (int h = 0; h < 4; ++h) {
+                    double dot = 0.0, hl1 = 0.0;
+                    for (int d = 0; d < 128; ++d) {
+                        const double prod =
+                            static_cast<double>(decode_e4m3(q[t * 512 + h * 128 + d])) *
+                            static_cast<double>(decode_e4m3(k[s * 128 + d]));
+                        if (prod != 0.0) ++nz_terms;
+                        dot += prod;
+                        hl1 += std::abs(prod);
+                    }
+                    if (dot > 0.0) ref64 += static_cast<double>(weights[t * 4 + h]) * dot;
+                    l1 += std::abs(static_cast<double>(weights[t * 4 + h])) * hl1;
+                }
+                ref64 *= static_cast<double>(scales[s]);
+                l1 *= std::abs(static_cast<double>(scales[s]));
+                const double diff = std::abs(static_cast<double>(row[i]) - ref64);
+                const double tol  = (nz_terms <= 1) ? 0.0 : (1e-3 * l1 + 1e-6 * std::abs(ref64));
+                if (diff > tol) {
+                    std::cerr << "indexer MMA score mismatch t=" << t << " i=" << i
+                              << " got=" << row[i] << " ref=" << ref << " ref64=" << ref64
+                              << " diff=" << diff << " tol=" << tol << " nz=" << nz_terms << "\n";
+                    CHECK(false, "FP32 index score disagrees with host oracle");
+                }
+            }
         }
         const auto expected = expected_selection(row, n);
         if (rows > 4 && t == 3) CHECK(expected.back() == n - 1, "late cutoff fixture");
@@ -2880,6 +2916,1229 @@ void test_eagle3_fusion(cudaStream_t stream) {
     std::cout << "[PASS] EAGLE-3 3-layer concat RMSNorm + fc_fuse[3072x9216] + residual add (T=1,4,33; BF16/MXFP8/NVFP4 + zero-init bit-exact!)\n";
 }
 
+// =============================================================================
+// Wave D1 Kernel Parity Tests (P1.1..P1.4, P2.2..P2.4, Wave D0 argmin eviction)
+// =============================================================================
+
+void test_dsa_layernorm_mxfp8_and_fused_prep(cudaStream_t stream) {
+    std::mt19937 rng(9101);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+    // 1. dsa_layernorm_3072_mxfp8 vs dsa_layernorm_3072 + quantize_activations_mxfp8 (0-diff!)
+    {
+        constexpr int T = 17;
+        constexpr int H = dims::kHidden;  // 3072
+        std::vector<__nv_bfloat16> h_x(T * H);
+        std::vector<float> h_w(H), h_b(H);
+        for (auto& v : h_x) v = f2bf(dist(rng));
+        for (auto& v : h_w) v = 0.5f + 0.25f * dist(rng);
+        for (auto& v : h_b) v = 0.1f * dist(rng);
+
+        DeviceBuffer d_x(T * H * 2), d_w(H * 4), d_b(H * 4), d_ln(T * H * 2);
+        DeviceBuffer d_c_ref(T * H), d_s_ref(T * (H / 32));
+        DeviceBuffer d_c_got(T * H), d_s_got(T * (H / 32));
+        CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w.p, h_w.data(), d_w.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_b.p, h_b.data(), d_b.bytes, cudaMemcpyHostToDevice));
+
+        dsa_layernorm_3072(static_cast<const __nv_bfloat16*>(d_x.p),
+                           static_cast<const float*>(d_w.p), static_cast<const float*>(d_b.p), T,
+                           static_cast<__nv_bfloat16*>(d_ln.p), stream);
+        quantize_activations_mxfp8(static_cast<const __nv_bfloat16*>(d_ln.p), T, H,
+                                   static_cast<std::uint8_t*>(d_c_ref.p),
+                                   static_cast<std::uint8_t*>(d_s_ref.p), stream);
+        dsa_layernorm_3072_mxfp8(static_cast<const __nv_bfloat16*>(d_x.p),
+                                 static_cast<const float*>(d_w.p),
+                                 static_cast<const float*>(d_b.p), T,
+                                 static_cast<std::uint8_t*>(d_c_got.p),
+                                 static_cast<std::uint8_t*>(d_s_got.p), stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<std::uint8_t> c_ref(T * H), c_got(T * H), s_ref(T * (H / 32)), s_got(T * (H / 32));
+        CUDA_CHECK(cudaMemcpy(c_ref.data(), d_c_ref.p, d_c_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(c_got.data(), d_c_got.p, d_c_got.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(s_ref.data(), d_s_ref.p, d_s_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(s_got.data(), d_s_got.p, d_s_got.bytes, cudaMemcpyDeviceToHost));
+        CHECK(c_ref == c_got, "dsa_layernorm_3072_mxfp8 codes mismatch vs unfused!");
+        CHECK(s_ref == s_got, "dsa_layernorm_3072_mxfp8 scales mismatch vs unfused!");
+    }
+
+    // 2. dsa_kv_and_indexer_prepare{,_batched,_packed} vs separate kv_append + indexer_prepare (0-diff!)
+    for (DsaKvFormat fmt : {DsaKvFormat::Fp8, DsaKvFormat::BF16}) {
+        constexpr int q_heads   = 16;
+        constexpr int q_dim     = q_heads * dims::kDsaHeadDim;
+        constexpr int qkv_ld    = q_dim + 2 * dims::kDsaKvDim;
+        constexpr int num_pages = 8;
+        constexpr int T         = 12;
+
+        std::vector<__nv_bfloat16> h_qkv(T * qkv_ld), h_q(T * dims::kIndexerQRows),
+            h_kw(T * dims::kIndexerKwRows);
+        std::vector<float> h_knw(dims::kIndexerHeadDim), h_knb(dims::kIndexerHeadDim);
+        for (auto& v : h_qkv) v = f2bf(dist(rng));
+        for (auto& v : h_q) v = f2bf(dist(rng));
+        for (auto& v : h_kw) v = f2bf(dist(rng));
+        for (auto& v : h_knw) v = 0.8f + 0.1f * dist(rng);
+        for (auto& v : h_knb) v = 0.05f * dist(rng);
+
+        std::vector<std::int32_t> h_pos(T), h_bt = {3, 1, 5, 0, 7, 2, 6, 4};
+        for (int t = 0; t < T; ++t) h_pos[t] = 58 + t * 5;
+
+        DeviceBuffer d_qkv(h_qkv.size() * 2), d_q(h_q.size() * 2), d_kw(h_kw.size() * 2);
+        DeviceBuffer d_knw(h_knw.size() * 4), d_knb(h_knb.size() * 4);
+        DeviceBuffer d_pos(T * 4), d_bt(h_bt.size() * 4);
+        CUDA_CHECK(cudaMemcpy(d_qkv.p, h_qkv.data(), d_qkv.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_q.p, h_q.data(), d_q.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_kw.p, h_kw.data(), d_kw.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_knw.p, h_knw.data(), d_knw.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_knb.p, h_knb.data(), d_knb.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bt.p, h_bt.data(), d_bt.bytes, cudaMemcpyHostToDevice));
+
+        const std::size_t kv_bytes  = dsa_kv_layer_bytes(fmt, num_pages);
+        const std::size_t idx_bytes = dsa_indexer_cache_bytes(num_pages);
+        DeviceBuffer d_kv_ref(kv_bytes), d_kv_got(kv_bytes);
+        DeviceBuffer d_idx_ref(idx_bytes), d_idx_got(idx_bytes);
+        DeviceBuffer d_qf_ref(T * dims::kIndexerQRows), d_qf_got(T * dims::kIndexerQRows);
+        DeviceBuffer d_we_ref(T * dims::kIndexerHeads * 4), d_we_got(T * dims::kIndexerHeads * 4);
+        auto kv_ref  = dsa_kv_cache_bind(fmt, d_kv_ref.p, d_kv_ref.bytes, num_pages);
+        auto kv_got  = dsa_kv_cache_bind(fmt, d_kv_got.p, d_kv_got.bytes, num_pages);
+        auto idx_ref = dsa_indexer_cache_bind(d_idx_ref.p, d_idx_ref.bytes, num_pages);
+        auto idx_got = dsa_indexer_cache_bind(d_idx_got.p, d_idx_got.bytes, num_pages);
+
+        auto verify_equal = [&](const char* tag, bool check_q) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<std::uint8_t> a(kv_bytes), b(kv_bytes);
+            CUDA_CHECK(cudaMemcpy(a.data(), d_kv_ref.p, kv_bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(b.data(), d_kv_got.p, kv_bytes, cudaMemcpyDeviceToHost));
+            CHECK(a == b, std::string(tag) + ": kv cache mismatch!");
+            a.resize(idx_bytes); b.resize(idx_bytes);
+            CUDA_CHECK(cudaMemcpy(a.data(), d_idx_ref.p, idx_bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(b.data(), d_idx_got.p, idx_bytes, cudaMemcpyDeviceToHost));
+            CHECK(a == b, std::string(tag) + ": indexer cache mismatch!");
+            if (check_q) {
+                a.resize(d_qf_ref.bytes); b.resize(d_qf_got.bytes);
+                CUDA_CHECK(cudaMemcpy(a.data(), d_qf_ref.p, d_qf_ref.bytes, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(b.data(), d_qf_got.p, d_qf_got.bytes, cudaMemcpyDeviceToHost));
+                CHECK(a == b, std::string(tag) + ": q_fp8 mismatch!");
+                a.resize(d_we_ref.bytes); b.resize(d_we_got.bytes);
+                CUDA_CHECK(cudaMemcpy(a.data(), d_we_ref.p, d_we_ref.bytes, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(b.data(), d_we_got.p, d_we_got.bytes, cudaMemcpyDeviceToHost));
+                CHECK(a == b, std::string(tag) + ": w_eff mismatch!");
+            }
+        };
+
+        // Single-sequence (both q != null and q == null)
+        for (bool with_q : {true, false}) {
+            CUDA_CHECK(cudaMemsetAsync(d_kv_ref.p, 0, kv_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(d_kv_got.p, 0, kv_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(d_idx_ref.p, 0, idx_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(d_idx_got.p, 0, idx_bytes, stream));
+            dsa_kv_append(kv_ref, static_cast<const __nv_bfloat16*>(d_qkv.p), q_dim,
+                          static_cast<const std::int32_t*>(d_pos.p), T, stream,
+                          static_cast<const std::int32_t*>(d_bt.p));
+            dsa_indexer_prepare(with_q ? static_cast<const __nv_bfloat16*>(d_q.p) : nullptr,
+                                static_cast<const __nv_bfloat16*>(d_kw.p),
+                                static_cast<const float*>(d_knw.p),
+                                static_cast<const float*>(d_knb.p),
+                                static_cast<const std::int32_t*>(d_pos.p), T, idx_ref,
+                                with_q ? static_cast<std::uint8_t*>(d_qf_ref.p) : nullptr,
+                                with_q ? static_cast<float*>(d_we_ref.p) : nullptr, stream,
+                                static_cast<const std::int32_t*>(d_bt.p));
+            dsa_kv_and_indexer_prepare(kv_got, static_cast<const __nv_bfloat16*>(d_qkv.p), q_dim,
+                                       with_q ? static_cast<const __nv_bfloat16*>(d_q.p) : nullptr,
+                                       static_cast<const __nv_bfloat16*>(d_kw.p),
+                                       static_cast<const float*>(d_knw.p),
+                                       static_cast<const float*>(d_knb.p),
+                                       static_cast<const std::int32_t*>(d_pos.p), T, idx_got,
+                                       with_q ? static_cast<std::uint8_t*>(d_qf_got.p) : nullptr,
+                                       with_q ? static_cast<float*>(d_we_got.p) : nullptr, stream,
+                                       static_cast<const std::int32_t*>(d_bt.p));
+            verify_equal("dsa_kv_and_indexer_prepare", with_q);
+        }
+
+        // Batched (B=3, T_per_seq=4)
+        {
+            std::vector<std::int32_t> h_bts = {0, 1, 2, 3, 4, 5};
+            std::vector<std::int32_t> h_bpos = {10, 11, 12, 13, 60, 61, 62, 63, 70, 71, 72, 73};
+            DeviceBuffer d_bts(h_bts.size() * 4), d_bpos(h_bpos.size() * 4);
+            CUDA_CHECK(cudaMemcpy(d_bts.p, h_bts.data(), d_bts.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_bpos.p, h_bpos.data(), d_bpos.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemsetAsync(d_kv_ref.p, 0, kv_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(d_kv_got.p, 0, kv_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(d_idx_ref.p, 0, idx_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(d_idx_got.p, 0, idx_bytes, stream));
+            dsa_kv_append_batched(kv_ref, static_cast<const __nv_bfloat16*>(d_qkv.p), q_dim,
+                                  static_cast<const std::int32_t*>(d_bpos.p),
+                                  static_cast<const std::int32_t*>(d_bts.p), 2, 3, 4, stream);
+            dsa_indexer_prepare_batched(static_cast<const __nv_bfloat16*>(d_q.p),
+                                        static_cast<const __nv_bfloat16*>(d_kw.p),
+                                        static_cast<const float*>(d_knw.p),
+                                        static_cast<const float*>(d_knb.p),
+                                        static_cast<const std::int32_t*>(d_bpos.p),
+                                        static_cast<const std::int32_t*>(d_bts.p), 2, 3, 4, idx_ref,
+                                        static_cast<std::uint8_t*>(d_qf_ref.p),
+                                        static_cast<float*>(d_we_ref.p), stream);
+            dsa_kv_and_indexer_prepare_batched(kv_got, static_cast<const __nv_bfloat16*>(d_qkv.p),
+                                               q_dim, static_cast<const __nv_bfloat16*>(d_q.p),
+                                               static_cast<const __nv_bfloat16*>(d_kw.p),
+                                               static_cast<const float*>(d_knw.p),
+                                               static_cast<const float*>(d_knb.p),
+                                               static_cast<const std::int32_t*>(d_bpos.p),
+                                               static_cast<const std::int32_t*>(d_bts.p), 2, 3, 4,
+                                               idx_got, static_cast<std::uint8_t*>(d_qf_got.p),
+                                               static_cast<float*>(d_we_got.p), stream);
+            verify_equal("dsa_kv_and_indexer_prepare_batched", true);
+
+            // Packed (2 sequences: len 5 + len 7)
+            DsaPackedSeqTable ptab{};
+            ptab.num_seqs           = 2;
+            ptab.seqs[0]            = {0, 5, 10, static_cast<const std::int32_t*>(d_bts.p)};
+            ptab.seqs[1]            = {5, 7, 60, static_cast<const std::int32_t*>(d_bts.p) + 2};
+            std::vector<std::int32_t> h_ppos(12);
+            for (int i = 0; i < 5; ++i) h_ppos[i] = 10 + i;
+            for (int i = 0; i < 7; ++i) h_ppos[5 + i] = 60 + i;
+            CUDA_CHECK(cudaMemcpy(d_bpos.p, h_ppos.data(), d_bpos.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemsetAsync(d_kv_ref.p, 0, kv_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(d_kv_got.p, 0, kv_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(d_idx_ref.p, 0, idx_bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(d_idx_got.p, 0, idx_bytes, stream));
+            dsa_kv_append_packed(kv_ref, static_cast<const __nv_bfloat16*>(d_qkv.p), q_dim,
+                                 static_cast<const std::int32_t*>(d_bpos.p), ptab, stream);
+            dsa_indexer_prepare_packed(static_cast<const __nv_bfloat16*>(d_q.p),
+                                       static_cast<const __nv_bfloat16*>(d_kw.p),
+                                       static_cast<const float*>(d_knw.p),
+                                       static_cast<const float*>(d_knb.p),
+                                       static_cast<const std::int32_t*>(d_bpos.p), ptab, idx_ref,
+                                       static_cast<std::uint8_t*>(d_qf_ref.p),
+                                       static_cast<float*>(d_we_ref.p), stream);
+            dsa_kv_and_indexer_prepare_packed(kv_got, static_cast<const __nv_bfloat16*>(d_qkv.p),
+                                              q_dim, static_cast<const __nv_bfloat16*>(d_q.p),
+                                              static_cast<const __nv_bfloat16*>(d_kw.p),
+                                              static_cast<const float*>(d_knw.p),
+                                              static_cast<const float*>(d_knb.p),
+                                              static_cast<const std::int32_t*>(d_bpos.p), ptab,
+                                              idx_got, static_cast<std::uint8_t*>(d_qf_got.p),
+                                              static_cast<float*>(d_we_got.p), stream);
+            verify_equal("dsa_kv_and_indexer_prepare_packed", true);
+        }
+    }
+
+    // 3. dsa_gather_batched_last_rows (in-place race-free gather across B={1,4,8} x T_per_seq={2,4})
+    for (int B : {1, 4, 8}) {
+        for (int Tps : {2, 4}) {
+            const int T      = B * Tps;
+            const int qkv_ld = 18 * dims::kDsaHeadDim;
+            std::vector<__nv_bfloat16> h_res(T * dims::kHidden), h_na(T * dims::kHidden),
+                h_qkv(T * qkv_ld), h_kw(T * dims::kIndexerKwRows);
+            std::vector<std::int32_t> h_pos(T);
+            for (auto& v : h_res) v = f2bf(dist(rng));
+            for (auto& v : h_na) v = f2bf(dist(rng));
+            for (auto& v : h_qkv) v = f2bf(dist(rng));
+            for (auto& v : h_kw) v = f2bf(dist(rng));
+            for (int t = 0; t < T; ++t) h_pos[t] = 100 + t * 7;
+
+            DeviceBuffer d_res(h_res.size() * 2), d_na(h_na.size() * 2), d_qkv(h_qkv.size() * 2),
+                d_kw(h_kw.size() * 2), d_pin(T * 4), d_pout(B * 4);
+            CUDA_CHECK(cudaMemcpy(d_res.p, h_res.data(), d_res.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_na.p, h_na.data(), d_na.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_qkv.p, h_qkv.data(), d_qkv.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_kw.p, h_kw.data(), d_kw.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_pin.p, h_pos.data(), d_pin.bytes, cudaMemcpyHostToDevice));
+
+            dsa_gather_batched_last_rows(static_cast<__nv_bfloat16*>(d_res.p),
+                                         static_cast<__nv_bfloat16*>(d_na.p),
+                                         static_cast<__nv_bfloat16*>(d_qkv.p), qkv_ld,
+                                         static_cast<__nv_bfloat16*>(d_kw.p),
+                                         static_cast<const std::int32_t*>(d_pin.p),
+                                         static_cast<std::int32_t*>(d_pout.p), B, Tps, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<__nv_bfloat16> g_res(B * dims::kHidden), g_na(B * dims::kHidden),
+                g_qkv(B * qkv_ld), g_kw(B * dims::kIndexerKwRows);
+            std::vector<std::int32_t> g_pos(B);
+            CUDA_CHECK(cudaMemcpy(g_res.data(), d_res.p, g_res.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_na.data(), d_na.p, g_na.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_qkv.data(), d_qkv.p, g_qkv.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_kw.data(), d_kw.p, g_kw.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_pos.data(), d_pout.p, g_pos.size() * 4, cudaMemcpyDeviceToHost));
+            for (int b = 0; b < B; ++b) {
+                const int src = b * Tps + (Tps - 1);
+                CHECK(g_pos[b] == h_pos[src], "dsa_gather_batched_last_rows pos mismatch!");
+                CHECK(std::memcmp(&g_res[b * dims::kHidden], &h_res[src * dims::kHidden],
+                                  dims::kHidden * 2) == 0,
+                      "dsa_gather_batched_last_rows mtp_res mismatch!");
+                CHECK(std::memcmp(&g_na[b * dims::kHidden], &h_na[src * dims::kHidden],
+                                  dims::kHidden * 2) == 0,
+                      "dsa_gather_batched_last_rows norm_a mismatch!");
+                CHECK(std::memcmp(&g_qkv[b * qkv_ld], &h_qkv[src * qkv_ld], qkv_ld * 2) == 0,
+                      "dsa_gather_batched_last_rows dsa_qkv mismatch!");
+                CHECK(std::memcmp(&g_kw[b * dims::kIndexerKwRows], &h_kw[src * dims::kIndexerKwRows],
+                                  dims::kIndexerKwRows * 2) == 0,
+                      "dsa_gather_batched_last_rows idx_kw mismatch!");
+            }
+        }
+    }
+    std::cout << "[PASS] DSA LayerNorm-3072+MXFP8, fused KV+indexer prepare (single/batched/packed), & batched MTP last-row gather (0-diff!)\n";
+}
+
+void test_indexer_headpacked_mma_and_argmin_reuse(cudaStream_t stream) {
+    std::mt19937 rng(9202);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    // 1. Head-Packed FP8 MMA + Fused 12-bit Hist + 1-Read Collect/SMEM Finish + Plateau Overflow
+    //    at N = 40,960 (640 pages), covering B=1 T=4, B=4 T=4 shared-prefix, and TP=2 sharded merge!
+    {
+        constexpr int N          = 40960;
+        constexpr int num_pages  = N / kDsaPageTokens;  // 640
+        constexpr int max_M      = 16;                  // B=4 x T=4
+        constexpr int idx_h      = dims::kIndexerHeads; // 4
+        constexpr int idx_d      = dims::kIndexerHeadDim; // 128
+        constexpr int topk       = dims::kIndexerTopK;  // 2048
+
+        // Use exact small-integer E4M3 codes {0, +1, -1, +2, -2} and 2-bit dyadic weights so
+        // Blackwell FP8 Tensor Core m16n8k32 MMA and CPU reference produce 0-ULP bit-identical
+        // scores (exact 0-diff top-2048 tie-breaks on every key!).
+        constexpr std::uint8_t kExactCodes[5] = {0x00, 0x38, 0xB8, 0x40, 0xC0};
+        constexpr float kExactWeights[4]      = {0.25f, 0.5f, 0.75f, 1.0f};
+        std::vector<std::uint8_t> h_kfp8(static_cast<std::size_t>(N) * idx_d);
+        std::vector<float> h_ks(N);
+        for (int p = 0; p < N; ++p) {
+            h_ks[p] = 0.01f + 0.002f * static_cast<float>(p % 17);
+            for (int d = 0; d < idx_d; ++d) {
+                h_kfp8[static_cast<std::size_t>(p) * idx_d + d] = kExactCodes[rng() % 5];
+            }
+        }
+        std::vector<std::uint8_t> h_qfp8(max_M * idx_h * idx_d);
+        std::vector<float> h_weff(max_M * idx_h);
+        for (auto& q : h_qfp8) q = kExactCodes[rng() % 5];
+        for (auto& w : h_weff) w = kExactWeights[rng() % 4];
+
+        auto cpu_fp8_f32 = [](std::uint8_t b) -> float {
+            __nv_fp8_e4m3 x;
+            x.__x = b;
+            return static_cast<float>(x);
+        };
+        auto cpu_topk_ref = [&](int q_row, int n, const std::int32_t* bt) {
+            std::vector<DsaScorePos> all(n);
+            for (int pos = 0; pos < n; ++pos) {
+                const int lp   = pos / kDsaPageTokens;
+                const int po   = pos % kDsaPageTokens;
+                const int pp   = bt ? bt[lp] : lp;
+                const std::size_t slot = static_cast<std::size_t>(pp) * kDsaPageTokens + po;
+                float s        = 0.0f;
+                for (int h = 0; h < idx_h; ++h) {
+                    float dot = 0.0f;
+                    for (int d = 0; d < idx_d; ++d) {
+                        dot += cpu_fp8_f32(h_qfp8[(q_row * idx_h + h) * idx_d + d]) *
+                               cpu_fp8_f32(h_kfp8[slot * idx_d + d]);
+                    }
+                    if (dot > 0.0f) s = std::fma(h_weff[q_row * idx_h + h], dot, s);
+                }
+                all[pos] = DsaScorePos{s * h_ks[slot], pos};
+            }
+            auto cmp = [](const DsaScorePos& a, const DsaScorePos& b) {
+                if (a.score != b.score) return a.score > b.score;
+                return a.pos < b.pos;
+            };
+            std::nth_element(all.begin(), all.begin() + (topk - 1), all.end(), cmp);
+            const float cut = all[topk - 1].score;
+            std::vector<std::int32_t> gt, eq;
+            for (const auto& e : all) {
+                if (e.score > cut) gt.push_back(e.pos);
+                else if (e.score == cut) eq.push_back(e.pos);
+            }
+            std::sort(gt.begin(), gt.end());
+            std::sort(eq.begin(), eq.end());
+            gt.insert(gt.end(), eq.begin(), eq.begin() + (topk - static_cast<int>(gt.size())));
+            return gt;
+        };
+
+        DeviceBuffer d_idx_mem(dsa_indexer_cache_bytes(num_pages));
+        auto idx_cache = dsa_indexer_cache_bind(d_idx_mem.p, d_idx_mem.bytes, num_pages);
+        CUDA_CHECK(cudaMemcpy(idx_cache.k_fp8, h_kfp8.data(), h_kfp8.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(idx_cache.k_scale, h_ks.data(), h_ks.size() * 4, cudaMemcpyHostToDevice));
+
+        DeviceBuffer d_qfp8(h_qfp8.size()), d_weff(h_weff.size() * 4);
+        CUDA_CHECK(cudaMemcpy(d_qfp8.p, h_qfp8.data(), d_qfp8.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_weff.p, h_weff.data(), d_weff.bytes, cudaMemcpyHostToDevice));
+
+        DeviceBuffer d_ws(dsa_indexer_workspace_bytes(max_M, N));
+        DeviceBuffer d_sel(max_M * topk * 4), d_cnt(max_M * 4);
+        DeviceBuffer d_p0(max_M * topk * sizeof(DsaScorePos)), d_p1(max_M * topk * sizeof(DsaScorePos));
+        DeviceBuffer d_sel_s(max_M * topk * 4), d_cnt_s(max_M * 4);
+
+        // Case A: B=1, T=4 unsharded + TP=2 sharded at N = 36,123
+        {
+            std::vector<std::int32_t> h_pos = {36119, 36120, 36121, 36122};
+            DeviceBuffer d_pos(4 * 4);
+            CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+
+            dsa_indexer_score_topk(static_cast<const std::uint8_t*>(d_qfp8.p),
+                                   static_cast<const float*>(d_weff.p), idx_cache,
+                                   static_cast<const std::int32_t*>(d_pos.p), 4, 36123, d_ws.p,
+                                   d_ws.bytes, static_cast<std::int32_t*>(d_sel.p),
+                                   static_cast<std::int32_t*>(d_cnt.p), stream);
+            dsa_indexer_score_topk_sharded(static_cast<const std::uint8_t*>(d_qfp8.p),
+                                           static_cast<const float*>(d_weff.p), idx_cache,
+                                           static_cast<const std::int32_t*>(d_pos.p), 4, 36123, 0,
+                                           d_ws.p, d_ws.bytes, static_cast<DsaScorePos*>(d_p0.p),
+                                           stream);
+            dsa_indexer_score_topk_sharded(static_cast<const std::uint8_t*>(d_qfp8.p),
+                                           static_cast<const float*>(d_weff.p), idx_cache,
+                                           static_cast<const std::int32_t*>(d_pos.p), 4, 36123, 1,
+                                           d_ws.p, d_ws.bytes, static_cast<DsaScorePos*>(d_p1.p),
+                                           stream);
+            dsa_indexer_merge_topk_pairs(static_cast<const DsaScorePos*>(d_p0.p),
+                                         static_cast<const DsaScorePos*>(d_p1.p),
+                                         static_cast<const std::int32_t*>(d_pos.p), 4,
+                                         static_cast<std::int32_t*>(d_sel_s.p),
+                                         static_cast<std::int32_t*>(d_cnt_s.p), stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<std::int32_t> g_sel(4 * topk), g_sel_s(4 * topk);
+            CUDA_CHECK(cudaMemcpy(g_sel.data(), d_sel.p, g_sel.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_sel_s.data(), d_sel_s.p, g_sel_s.size() * 4, cudaMemcpyDeviceToHost));
+            for (int r = 0; r < 4; ++r) {
+                auto ref = cpu_topk_ref(r, h_pos[r] + 1, nullptr);
+                std::vector<std::int32_t> u_row(g_sel.begin() + r * topk, g_sel.begin() + (r + 1) * topk);
+                std::vector<std::int32_t> s_row(g_sel_s.begin() + r * topk, g_sel_s.begin() + (r + 1) * topk);
+                std::sort(ref.begin(), ref.end());
+                std::sort(u_row.begin(), u_row.end());
+                std::sort(s_row.begin(), s_row.end());
+                CHECK(u_row == ref, "Head-packed FP8 MMA B=1 T=4 top-2048 mismatch vs CPU ref!");
+                CHECK(s_row == ref, "TP=2 sharded head-packed FP8 MMA B=1 T=4 top-2048 mismatch!");
+            }
+        }
+
+        // Case B: B=4, T_per_seq=4 (M=16) shared-prefix (pages 0..511 shared, 512..639 distinct)
+        {
+            constexpr int B = 4, Tps = 4, max_p = 544;
+            std::vector<std::int32_t> h_bts(B * max_p), h_pos(B * Tps);
+            for (int b = 0; b < B; ++b) {
+                for (int p = 0; p < 512; ++p) h_bts[b * max_p + p] = p;
+                for (int p = 512; p < max_p; ++p) h_bts[b * max_p + p] = 512 + b * 32 + (p - 512);
+                const int base_pos = 512 * kDsaPageTokens + (b + 1) * 190;
+                for (int t = 0; t < Tps; ++t) h_pos[b * Tps + t] = base_pos + t;
+            }
+            DeviceBuffer d_bts(h_bts.size() * 4), d_pos(h_pos.size() * 4);
+            CUDA_CHECK(cudaMemcpy(d_bts.p, h_bts.data(), d_bts.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+
+            dsa_indexer_score_topk_batched(static_cast<const std::uint8_t*>(d_qfp8.p),
+                                           static_cast<const float*>(d_weff.p), idx_cache,
+                                           static_cast<const std::int32_t*>(d_pos.p),
+                                           static_cast<const std::int32_t*>(d_bts.p), max_p, B, Tps,
+                                           max_p * kDsaPageTokens, d_ws.p, d_ws.bytes,
+                                           static_cast<std::int32_t*>(d_sel.p),
+                                           static_cast<std::int32_t*>(d_cnt.p), stream);
+            dsa_indexer_score_topk_sharded_batched(
+                static_cast<const std::uint8_t*>(d_qfp8.p), static_cast<const float*>(d_weff.p),
+                idx_cache, static_cast<const std::int32_t*>(d_pos.p),
+                static_cast<const std::int32_t*>(d_bts.p), max_p, B, Tps, max_p * kDsaPageTokens, 0,
+                d_ws.p, d_ws.bytes, static_cast<DsaScorePos*>(d_p0.p), stream);
+            dsa_indexer_score_topk_sharded_batched(
+                static_cast<const std::uint8_t*>(d_qfp8.p), static_cast<const float*>(d_weff.p),
+                idx_cache, static_cast<const std::int32_t*>(d_pos.p),
+                static_cast<const std::int32_t*>(d_bts.p), max_p, B, Tps, max_p * kDsaPageTokens, 1,
+                d_ws.p, d_ws.bytes, static_cast<DsaScorePos*>(d_p1.p), stream);
+            dsa_indexer_merge_topk_pairs(static_cast<const DsaScorePos*>(d_p0.p),
+                                         static_cast<const DsaScorePos*>(d_p1.p),
+                                         static_cast<const std::int32_t*>(d_pos.p), B * Tps,
+                                         static_cast<std::int32_t*>(d_sel_s.p),
+                                         static_cast<std::int32_t*>(d_cnt_s.p), stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<std::int32_t> g_sel(B * Tps * topk), g_sel_s(B * Tps * topk);
+            CUDA_CHECK(cudaMemcpy(g_sel.data(), d_sel.p, g_sel.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g_sel_s.data(), d_sel_s.p, g_sel_s.size() * 4, cudaMemcpyDeviceToHost));
+            for (int r = 0; r < B * Tps; ++r) {
+                const int b = r / Tps;
+                auto ref    = cpu_topk_ref(r, h_pos[r] + 1, h_bts.data() + b * max_p);
+                std::vector<std::int32_t> u_row(g_sel.begin() + r * topk, g_sel.begin() + (r + 1) * topk);
+                std::vector<std::int32_t> s_row(g_sel_s.begin() + r * topk, g_sel_s.begin() + (r + 1) * topk);
+                std::sort(ref.begin(), ref.end());
+                std::sort(u_row.begin(), u_row.end());
+                std::sort(s_row.begin(), s_row.end());
+                CHECK(u_row == ref, "Shared-prefix B=4 T=4 head-packed MMA top-2048 mismatch!");
+                CHECK(s_row == ref, "Shared-prefix B=4 T=4 TP=2 sharded top-2048 mismatch!");
+            }
+        }
+
+        // Case C: Plateau overflow (>32K tied keys) -> triggers dsa_radix_par_overflow_emit_kernel!
+        {
+            std::fill(h_kfp8.begin(), h_kfp8.end(), static_cast<std::uint8_t>(0));
+            std::fill(h_ks.begin(), h_ks.end(), 1.0f);
+            const std::uint8_t pos_one =
+                static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(1.0f, __NV_SATFINITE, __NV_E4M3));
+            std::fill(h_qfp8.begin(), h_qfp8.begin() + idx_h * idx_d, pos_one);
+            for (int h = 0; h < idx_h; ++h) h_weff[h] = 1.0f;
+            std::vector<std::int32_t> winners = {5000, 12345, 25000, 39999, 40500};
+            for (int wp : winners) {
+                std::fill(h_kfp8.begin() + static_cast<std::size_t>(wp) * idx_d,
+                          h_kfp8.begin() + static_cast<std::size_t>(wp + 1) * idx_d, pos_one);
+            }
+            CUDA_CHECK(cudaMemcpy(idx_cache.k_fp8, h_kfp8.data(), h_kfp8.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(idx_cache.k_scale, h_ks.data(), h_ks.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_qfp8.p, h_qfp8.data(), idx_h * idx_d, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_weff.p, h_weff.data(), idx_h * 4, cudaMemcpyHostToDevice));
+
+            std::int32_t h_pos = N - 1;
+            DeviceBuffer d_pos(4);
+            CUDA_CHECK(cudaMemcpy(d_pos.p, &h_pos, 4, cudaMemcpyHostToDevice));
+            dsa_indexer_score_topk(static_cast<const std::uint8_t*>(d_qfp8.p),
+                                   static_cast<const float*>(d_weff.p), idx_cache,
+                                   static_cast<const std::int32_t*>(d_pos.p), 1, N, d_ws.p,
+                                   d_ws.bytes, static_cast<std::int32_t*>(d_sel.p),
+                                   static_cast<std::int32_t*>(d_cnt.p), stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<std::int32_t> got(topk);
+            CUDA_CHECK(cudaMemcpy(got.data(), d_sel.p, topk * 4, cudaMemcpyDeviceToHost));
+            // First 5 MUST be winners in ascending order, remaining 2043 MUST be 0..2042!
+            for (int i = 0; i < 5; ++i) {
+                CHECK(got[i] == winners[i], "Plateau overflow strict winner order mismatch!");
+            }
+            for (int i = 5; i < topk; ++i) {
+                CHECK(got[i] == i - 5, "Plateau overflow lowest-pos tie-break mismatch!");
+            }
+        }
+
+        // Case D: Mixed compact + overflow batch (chunk = 5: rows 0..3 compact, row 4 plateau
+        // overflow with min_suffix != max_suffix) -> verifies per-row high_partials isolation!
+        {
+            constexpr int T_mix = 5;
+            const std::uint8_t pos_one =
+                static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(1.0f, __NV_SATFINITE, __NV_E4M3));
+            const std::uint8_t pos_two =
+                static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(2.0f, __NV_SATFINITE, __NV_E4M3));
+            std::uniform_real_distribution<float> scale_dist(1.0f, 1.06f);
+            for (int i = 0; i < N; ++i) {
+                h_ks[i] = scale_dist(rng);
+                h_kfp8[static_cast<std::size_t>(i) * idx_d + 0] = pos_one;
+                for (int d = 1; d < idx_d; ++d) {
+                    h_kfp8[static_cast<std::size_t>(i) * idx_d + d] = kExactCodes[rng() % 5];
+                }
+            }
+            std::vector<std::int32_t> winners = {5000, 12345, 25000, 39999, 40500};
+            for (int wp : winners) h_kfp8[static_cast<std::size_t>(wp) * idx_d + 0] = pos_two;
+
+            // Rows 0..3: exact integer queries across all 128 dims (compact, pop_hi << 16384).
+            for (int r = 0; r < 4; ++r) {
+                for (int i = 0; i < idx_h * idx_d; ++i) {
+                    h_qfp8[static_cast<std::size_t>(r) * idx_h * idx_d + i] = kExactCodes[rng() % 5];
+                }
+                for (int h = 0; h < idx_h; ++h) {
+                    h_weff[r * idx_h + h] = kExactWeights[rng() % 4];
+                }
+            }
+            // Row 4: active only on d=0 -> 40,955 keys fall in [1.0, 1.06] (single 12-bit bin,
+            // pop_hi = 40955 > compact_cap, min_suffix != max_suffix -> mid_partials overflow!).
+            std::fill(h_qfp8.begin() + static_cast<std::size_t>(4) * idx_h * idx_d,
+                      h_qfp8.begin() + static_cast<std::size_t>(5) * idx_h * idx_d,
+                      static_cast<std::uint8_t>(0));
+            for (int h = 0; h < idx_h; ++h) {
+                h_qfp8[(static_cast<std::size_t>(4) * idx_h + h) * idx_d + 0] = pos_one;
+                h_weff[4 * idx_h + h] = 1.0f / static_cast<float>(idx_h);
+            }
+
+            CUDA_CHECK(cudaMemcpy(idx_cache.k_fp8, h_kfp8.data(), h_kfp8.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(idx_cache.k_scale, h_ks.data(), h_ks.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_qfp8.p, h_qfp8.data(), T_mix * idx_h * idx_d, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_weff.p, h_weff.data(), T_mix * idx_h * 4, cudaMemcpyHostToDevice));
+
+            std::vector<std::int32_t> h_pos(T_mix, N - 1);
+            DeviceBuffer d_pos(T_mix * 4);
+            CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+
+            dsa_indexer_score_topk(static_cast<const std::uint8_t*>(d_qfp8.p),
+                                   static_cast<const float*>(d_weff.p), idx_cache,
+                                   static_cast<const std::int32_t*>(d_pos.p), T_mix, N, d_ws.p,
+                                   d_ws.bytes, static_cast<std::int32_t*>(d_sel.p),
+                                   static_cast<std::int32_t*>(d_cnt.p), stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<std::int32_t> g_sel(T_mix * topk);
+            CUDA_CHECK(cudaMemcpy(g_sel.data(), d_sel.p, g_sel.size() * 4, cudaMemcpyDeviceToHost));
+            for (int r = 0; r < T_mix; ++r) {
+                auto ref = cpu_topk_ref(r, N, nullptr);
+                std::vector<std::int32_t> u_row(g_sel.begin() + r * topk,
+                                                g_sel.begin() + (r + 1) * topk);
+                std::sort(ref.begin(), ref.end());
+                std::sort(u_row.begin(), u_row.end());
+                CHECK(u_row == ref,
+                      "Mixed compact+overflow batch (chunk=5) top-2048 mismatch vs CPU ref!");
+            }
+        }
+    }
+
+    // 2. Wave D0 exact argmin score eviction in dsa_indexer_reuse_update & reuse_update_tree
+    {
+        constexpr int num_pages = 64;
+        constexpr int N         = num_pages * kDsaPageTokens;  // 4096
+        constexpr int idx_h     = dims::kIndexerHeads;
+        constexpr int idx_d     = dims::kIndexerHeadDim;
+        constexpr int topk      = dims::kIndexerTopK;
+
+        const std::uint8_t fp8_one =
+            static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(1.0f, __NV_SATFINITE, __NV_E4M3));
+        std::vector<std::uint8_t> h_kfp8(N * idx_d, fp8_one);
+        std::vector<float> h_ks(N, 10.0f);  // default high score
+        std::vector<std::int32_t> weak_slots = {10, 50, 100, 200};
+        for (int s : weak_slots) h_ks[s] = 0.01f;  // lowest-scoring cached keys!
+        // Make tail slots 2044..2047 VERY high scoring so naive tail eviction would fail!
+        for (int s = 2044; s < 2048; ++s) h_ks[s] = 100.0f;
+
+        std::vector<std::uint8_t> h_qfp8(idx_h * idx_d, fp8_one);
+        std::vector<float> h_weff(idx_h, 1.0f);
+        std::vector<std::int32_t> h_sel(topk);
+        std::iota(h_sel.begin(), h_sel.end(), 0);
+
+        DeviceBuffer d_idx_mem(dsa_indexer_cache_bytes(num_pages));
+        auto idx_cache = dsa_indexer_cache_bind(d_idx_mem.p, d_idx_mem.bytes, num_pages);
+        CUDA_CHECK(cudaMemcpy(idx_cache.k_fp8, h_kfp8.data(), h_kfp8.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(idx_cache.k_scale, h_ks.data(), h_ks.size() * 4, cudaMemcpyHostToDevice));
+
+        DeviceBuffer d_qfp8(h_qfp8.size()), d_weff(h_weff.size() * 4);
+        DeviceBuffer d_sel(topk * 4), d_cnt(4), d_pos(4);
+        CUDA_CHECK(cudaMemcpy(d_qfp8.p, h_qfp8.data(), d_qfp8.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_weff.p, h_weff.data(), d_weff.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sel.p, h_sel.data(), d_sel.bytes, cudaMemcpyHostToDevice));
+        std::int32_t cur_pos = 3000;
+        CUDA_CHECK(cudaMemcpy(d_pos.p, &cur_pos, 4, cudaMemcpyHostToDevice));
+
+        dsa_indexer_reuse_update(static_cast<const std::int32_t*>(d_pos.p), 1,
+                                 static_cast<std::int32_t*>(d_sel.p),
+                                 static_cast<std::int32_t*>(d_cnt.p), stream,
+                                 static_cast<const std::uint8_t*>(d_qfp8.p),
+                                 static_cast<const float*>(d_weff.p), &idx_cache, nullptr, 0, 1, 1);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<std::int32_t> got(topk);
+        CUDA_CHECK(cudaMemcpy(got.data(), d_sel.p, d_sel.bytes, cudaMemcpyDeviceToHost));
+        for (int p = 2997; p <= 3000; ++p) {
+            CHECK(std::find(got.begin(), got.end(), p) != got.end(),
+                  "argmin reuse_update missed recent token!");
+        }
+        for (int s : weak_slots) {
+            CHECK(std::find(got.begin(), got.end(), s) == got.end(),
+                  "argmin reuse_update failed to evict lowest-scoring slot!");
+        }
+        for (int s = 2044; s < 2048; ++s) {
+            CHECK(std::find(got.begin(), got.end(), s) != got.end(),
+                  "argmin reuse_update evicted high-scoring tail key!");
+        }
+
+        // Also verify dsa_indexer_reuse_update_tree argmin eviction + dead-sibling scrub!
+        SpecTreeDesc h_tree{};
+        spec_tree_init_root(h_tree, 0);
+        h_tree.num_nodes       = 4;
+        h_tree.pos0            = 3000;
+        h_tree.active_slot     = 0;
+        h_tree.parent[1]       = 0;
+        h_tree.parent[2]       = 0;
+        h_tree.parent[3]       = 1;
+        h_tree.num_children[0] = 2;
+        h_tree.children[0][0]  = 1;
+        h_tree.children[0][1]  = 2;
+        h_tree.num_children[1] = 1;
+        h_tree.children[1][0]  = 3;
+        spec_tree_finalize(h_tree);
+        std::vector<std::int32_t> h_tpos = {3000, 3001, 3002, 3003};
+        std::vector<std::int32_t> h_tsel(4 * topk);
+        for (int r = 0; r < 4; ++r) {
+            std::iota(h_tsel.begin() + r * topk, h_tsel.begin() + (r + 1) * topk, 0);
+            // Plant a dead sibling (3002) into node 3's selected list to verify scrubbing!
+            if (r == 3) h_tsel[r * topk + 500] = 3002;
+        }
+        DeviceBuffer d_tree(sizeof(SpecTreeDesc)), d_tpos(4 * 4), d_tsel(4 * topk * 4), d_tcnt(4 * 4);
+        CUDA_CHECK(cudaMemcpy(d_tree.p, &h_tree, sizeof(SpecTreeDesc), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tpos.p, h_tpos.data(), d_tpos.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tsel.p, h_tsel.data(), d_tsel.bytes, cudaMemcpyHostToDevice));
+        dsa_indexer_reuse_update_tree(static_cast<const std::int32_t*>(d_tpos.p), 4,
+                                      static_cast<const SpecTreeDesc*>(d_tree.p),
+                                      static_cast<std::int32_t*>(d_tsel.p),
+                                      static_cast<std::int32_t*>(d_tcnt.p), stream,
+                                      static_cast<const std::uint8_t*>(d_qfp8.p),
+                                      static_cast<const float*>(d_weff.p), &idx_cache, nullptr, 1);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<std::int32_t> g_tsel(4 * topk);
+        CUDA_CHECK(cudaMemcpy(g_tsel.data(), d_tsel.p, d_tsel.bytes, cudaMemcpyDeviceToHost));
+        // Node 3 has ancestors {3000, 3001, 3003} and MUST NOT contain dead sibling 3002!
+        auto* n3 = g_tsel.data() + 3 * topk;
+        CHECK(std::find(n3, n3 + topk, 3002) == n3 + topk,
+              "argmin reuse_update_tree failed to scrub dead sibling 3002!");
+        for (int p : {2997, 2998, 2999, 3000, 3001, 3003}) {
+            CHECK(std::find(n3, n3 + topk, p) != n3 + topk,
+                  "argmin reuse_update_tree missed required history/ancestor token!");
+        }
+        for (int s : weak_slots) {
+            CHECK(std::find(n3, n3 + topk, s) == n3 + topk,
+                  "argmin reuse_update_tree failed to evict lowest-scoring slot!");
+        }
+        for (int s = 2044; s < 2048; ++s) {
+            CHECK(std::find(n3, n3 + topk, s) != n3 + topk,
+                  "argmin reuse_update_tree evicted high-scoring tail key!");
+        }
+    }
+    std::cout << "[PASS] Head-Packed FP8 MMA + 1-read radix + shared-prefix B=4xT=4 + >32K plateau overflow + Wave D0 argmin eviction!\n";
+}
+
+void test_attention_tc_split_and_packed(cudaStream_t stream) {
+    std::mt19937 rng(9303);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    constexpr int H   = 16;
+    constexpr int D   = dims::kDsaHeadDim;  // 256
+    constexpr int K   = dims::kIndexerTopK; // 2048
+    constexpr int N   = 2304;
+    constexpr int P   = N / kDsaPageTokens; // 36
+    const float sm_sc = 1.0f / std::sqrt(static_cast<float>(D));
+
+    for (DsaKvFormat fmt : {DsaKvFormat::Fp8, DsaKvFormat::BF16}) {
+        // Test normal magnitudes AND adversarial tiny v_scale = 2^-20 (guards against FP16 underflow!)
+        for (float v_amp : {1.0f, 1.0f / 1048576.0f}) {
+            if (fmt == DsaKvFormat::BF16 && v_amp < 0.5f) continue;
+
+            std::vector<__nv_bfloat16> h_kv_qkv(N * (H + 2) * D);
+            for (int t = 0; t < N; ++t) {
+                for (int d = 0; d < H * D; ++d) h_kv_qkv[t * (H + 2) * D + d] = f2bf(dist(rng));
+                for (int d = 0; d < D; ++d) {
+                    h_kv_qkv[t * (H + 2) * D + H * D + d]     = f2bf(dist(rng));
+                    h_kv_qkv[t * (H + 2) * D + (H + 1) * D + d] = f2bf(v_amp * dist(rng));
+                }
+            }
+            std::vector<std::int32_t> h_all_pos(N);
+            std::iota(h_all_pos.begin(), h_all_pos.end(), 0);
+
+            DeviceBuffer d_kv_mem(dsa_kv_layer_bytes(fmt, P));
+            auto kv = dsa_kv_cache_bind(fmt, d_kv_mem.p, d_kv_mem.bytes, P);
+            {
+                DeviceBuffer d_tmp(h_kv_qkv.size() * 2), d_p(N * 4);
+                CUDA_CHECK(cudaMemcpy(d_tmp.p, h_kv_qkv.data(), d_tmp.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_p.p, h_all_pos.data(), d_p.bytes, cudaMemcpyHostToDevice));
+                dsa_kv_append(kv, static_cast<const __nv_bfloat16*>(d_tmp.p), H * D,
+                              static_cast<const std::int32_t*>(d_p.p), N, stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+
+            // Read back quantized KV for exact FP64 oracle
+            std::vector<float> ref_k(N * D), ref_v(N * D);
+            if (fmt == DsaKvFormat::BF16) {
+                std::vector<__nv_bfloat16> bk(N * D), bv(N * D);
+                CUDA_CHECK(cudaMemcpy(bk.data(), kv.k, N * D * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(bv.data(), kv.v, N * D * 2, cudaMemcpyDeviceToHost));
+                for (int i = 0; i < N * D; ++i) { ref_k[i] = bf2f(bk[i]); ref_v[i] = bf2f(bv[i]); }
+            } else {
+                std::vector<std::uint8_t> fk(N * D), fv(N * D);
+                std::vector<float> ks(N * 2), vs(N * 2);
+                CUDA_CHECK(cudaMemcpy(fk.data(), kv.k, N * D, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(fv.data(), kv.v, N * D, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ks.data(), kv.k_scale, N * 8, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(vs.data(), kv.v_scale, N * 8, cudaMemcpyDeviceToHost));
+                for (int t = 0; t < N; ++t) {
+                    for (int d = 0; d < D; ++d) {
+                        __nv_fp8_e4m3 ek, ev;
+                        ek.__x = fk[t * D + d];
+                        ev.__x = fv[t * D + d];
+                        ref_k[t * D + d] = static_cast<float>(ek) * ks[t * 2 + (d >> 7)];
+                        ref_v[t * D + d] = static_cast<float>(ev) * vs[t * 2 + (d >> 7)];
+                    }
+                }
+            }
+
+            auto check_attn = [&](int T, const std::vector<std::int32_t>& pos,
+                                  const std::vector<std::int32_t>& sel, bool null_counts,
+                                  const std::vector<__nv_bfloat16>& qkv,
+                                  const std::vector<__nv_bfloat16>& got, const char* tag) {
+                const float tol = (fmt == DsaKvFormat::Fp8 ? 1.5e-2f : 8e-3f) * v_amp;
+                for (int t = 0; t < T; ++t) {
+                    const int n = pos[t] + 1;
+                    const int cnt = std::min(n, K);
+                    for (int h = 0; h < H; ++h) {
+                        std::vector<double> scores(cnt);
+                        double mx = -1e30;
+                        for (int i = 0; i < cnt; ++i) {
+                            const int kp = (n <= K) ? i : sel[t * K + i];
+                            double dot   = 0.0;
+                            for (int d = 0; d < D; ++d) {
+                                dot += static_cast<double>(bf2f(qkv[t * (H + 2) * D + h * D + d])) *
+                                       static_cast<double>(ref_k[kp * D + d]);
+                            }
+                            scores[i] = dot * sm_sc;
+                            mx        = std::max(mx, scores[i]);
+                        }
+                        double den = 0.0;
+                        for (int i = 0; i < cnt; ++i) {
+                            scores[i] = std::exp(scores[i] - mx);
+                            den += scores[i];
+                        }
+                        for (int d = 0; d < D; ++d) {
+                            double acc = 0.0;
+                            for (int i = 0; i < cnt; ++i) {
+                                const int kp = (n <= K) ? i : sel[t * K + i];
+                                acc += (scores[i] / den) * static_cast<double>(ref_v[kp * D + d]);
+                            }
+                            const float err = std::fabs(bf2f(got[t * H * D + h * D + d]) - static_cast<float>(acc));
+                            CHECK(err <= tol, std::string(tag) + ": TC attention error exceeded tol!");
+                        }
+                    }
+                }
+                (void)null_counts;
+            };
+
+            // Verify T = 1 (decode), T = 4 (splits=12 verify!), T = 64 (split-K boundary), T = 70 (prefill)
+            for (int T : {1, 4, 64, 70}) {
+                if (v_amp < 0.5f && T != 4) continue;
+                std::vector<__nv_bfloat16> h_qkv(T * (H + 2) * D);
+                for (auto& x : h_qkv) x = f2bf(dist(rng));
+                std::vector<std::int32_t> h_pos(T), h_sel(T * K), h_cnt(T);
+                for (int t = 0; t < T; ++t) {
+                    h_pos[t] = (t == 0 && T == 4) ? 299 : (N - T + t);
+                    h_cnt[t] = std::min(h_pos[t] + 1, K);
+                    for (int i = 0; i < K; ++i) h_sel[t * K + i] = i + (t & 7);
+                }
+                DeviceBuffer d_qkv(h_qkv.size() * 2), d_pos(T * 4), d_sel(h_sel.size() * 4),
+                    d_cnt(T * 4), d_out(T * H * D * 2), d_ws(dsa_attention_workspace_bytes(T, 1));
+                CUDA_CHECK(cudaMemcpy(d_qkv.p, h_qkv.data(), d_qkv.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_sel.p, h_sel.data(), d_sel.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_cnt.p, h_cnt.data(), d_cnt.bytes, cudaMemcpyHostToDevice));
+
+                const bool pass_null_cnt = (T == 70);
+                dsa_attention(kv, static_cast<const __nv_bfloat16*>(d_qkv.p), H,
+                              static_cast<const std::int32_t*>(d_pos.p),
+                              static_cast<const std::int32_t*>(d_sel.p),
+                              pass_null_cnt ? nullptr : static_cast<const std::int32_t*>(d_cnt.p),
+                              T, d_ws.p, d_ws.bytes, static_cast<__nv_bfloat16*>(d_out.p), stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<__nv_bfloat16> got(T * H * D);
+                CUDA_CHECK(cudaMemcpy(got.data(), d_out.p, d_out.bytes, cudaMemcpyDeviceToHost));
+                check_attn(T, h_pos, h_sel, pass_null_cnt, h_qkv, got, "dsa_attention_tc");
+            }
+
+            // Single-launch packed attention (3 mixed dense+sparse sequences: lengths 3, 19, 40)
+            if (v_amp > 0.5f) {
+                constexpr int T = 62;
+                std::vector<__nv_bfloat16> h_qkv(T * (H + 2) * D);
+                for (auto& x : h_qkv) x = f2bf(dist(rng));
+                std::vector<std::int32_t> h_pos(T), h_sel(T * K), h_cnt(T);
+                DsaPackedSeqTable ptab{};
+                ptab.num_seqs = 3;
+                ptab.seqs[0]  = {0, 3, 100, nullptr};
+                ptab.seqs[1]  = {3, 19, 2100, nullptr};
+                ptab.seqs[2]  = {22, 40, 2200, nullptr};
+                for (int s = 0; s < 3; ++s) {
+                    for (int i = 0; i < ptab.seqs[s].length; ++i) {
+                        const int t = ptab.seqs[s].offset + i;
+                        h_pos[t]    = ptab.seqs[s].start_pos + i;
+                        h_cnt[t]    = std::min(h_pos[t] + 1, K);
+                        for (int j = 0; j < K; ++j) h_sel[t * K + j] = j + (i & 3);
+                    }
+                }
+                DeviceBuffer d_qkv(h_qkv.size() * 2), d_pos(T * 4), d_sel(h_sel.size() * 4),
+                    d_cnt(T * 4), d_out(T * H * D * 2), d_ws(dsa_attention_workspace_bytes(T, 1));
+                CUDA_CHECK(cudaMemcpy(d_qkv.p, h_qkv.data(), d_qkv.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_sel.p, h_sel.data(), d_sel.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_cnt.p, h_cnt.data(), d_cnt.bytes, cudaMemcpyHostToDevice));
+                dsa_attention_packed(kv, static_cast<const __nv_bfloat16*>(d_qkv.p), H,
+                                     static_cast<const std::int32_t*>(d_pos.p),
+                                     static_cast<const std::int32_t*>(d_sel.p),
+                                     static_cast<const std::int32_t*>(d_cnt.p), ptab, d_ws.p,
+                                     d_ws.bytes, static_cast<__nv_bfloat16*>(d_out.p), stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<__nv_bfloat16> got(T * H * D);
+                CUDA_CHECK(cudaMemcpy(got.data(), d_out.p, d_out.bytes, cudaMemcpyDeviceToHost));
+                check_attn(T, h_pos, h_sel, false, h_qkv, got, "dsa_attention_packed");
+            }
+        }
+    }
+    std::cout << "[PASS] Tensor Core Split-K dsa_attention (T=1,4[splits=12],64,70 + FP8 tiny v_scale=2^-20 + BF16 + single-launch packed)!\n";
+}
+
+void test_gdp_anchor0_inplace_and_fused_prefill(cudaStream_t stream) {
+    std::mt19937 rng(9404);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+    constexpr int tp = 2;
+    constexpr int H  = gdp_dims::heads(tp);          // 12
+    constexpr int C  = gdp_dims::conv_channels(tp);  // 8448
+    constexpr int LD = gdp_dims::qkv_gate_ld(tp);    // 9216
+    constexpr int OD = gdp_dims::out_dim(tp);        // 768
+
+    std::vector<float> h_cw(C * 4), h_al(H), h_dt(H), h_onw(OD);
+    for (auto& v : h_cw) v = dist(rng);
+    for (auto& v : h_al) v = -0.5f + 0.2f * dist(rng);
+    for (auto& v : h_dt) v = -0.3f + 0.2f * dist(rng);
+    for (auto& v : h_onw) v = 0.8f + 0.2f * dist(rng);
+    DeviceBuffer d_cw(h_cw.size() * 4), d_al(H * 4), d_dt(H * 4), d_onw(OD * 4);
+    CUDA_CHECK(cudaMemcpy(d_cw.p, h_cw.data(), d_cw.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_al.p, h_al.data(), d_al.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dt.p, h_dt.data(), d_dt.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_onw.p, h_onw.data(), d_onw.bytes, cudaMemcpyHostToDevice));
+
+    // 1. gdp_out_norm_mxfp8 vs gdp_out_norm + quantize_activations_mxfp8 (0-diff!)
+    {
+        constexpr int T = 17;
+        std::vector<__nv_bfloat16> h_core(T * OD), h_qg(T * LD);
+        for (auto& v : h_core) v = f2bf(dist(rng));
+        for (auto& v : h_qg) v = f2bf(dist(rng));
+        DeviceBuffer d_core(h_core.size() * 2), d_qg(h_qg.size() * 2), d_norm(T * OD * 2);
+        DeviceBuffer d_c_ref(T * OD), d_s_ref(T * (OD / 32));
+        DeviceBuffer d_c_got(T * OD), d_s_got(T * (OD / 32));
+        CUDA_CHECK(cudaMemcpy(d_core.p, h_core.data(), d_core.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_qg.p, h_qg.data(), d_qg.bytes, cudaMemcpyHostToDevice));
+
+        gdp_out_norm(static_cast<const __nv_bfloat16*>(d_core.p),
+                     static_cast<const __nv_bfloat16*>(d_qg.p), T,
+                     static_cast<const float*>(d_onw.p), static_cast<__nv_bfloat16*>(d_norm.p),
+                     stream, tp);
+        quantize_activations_mxfp8(static_cast<const __nv_bfloat16*>(d_norm.p), T, OD,
+                                   static_cast<std::uint8_t*>(d_c_ref.p),
+                                   static_cast<std::uint8_t*>(d_s_ref.p), stream);
+        gdp_out_norm_mxfp8(static_cast<const __nv_bfloat16*>(d_core.p),
+                           static_cast<const __nv_bfloat16*>(d_qg.p), T,
+                           static_cast<const float*>(d_onw.p),
+                           static_cast<std::uint8_t*>(d_c_got.p),
+                           static_cast<std::uint8_t*>(d_s_got.p), stream, tp);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<std::uint8_t> c_ref(T * OD), c_got(T * OD), s_ref(T * (OD / 32)), s_got(T * (OD / 32));
+        CUDA_CHECK(cudaMemcpy(c_ref.data(), d_c_ref.p, d_c_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(c_got.data(), d_c_got.p, d_c_got.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(s_ref.data(), d_s_ref.p, d_s_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(s_got.data(), d_s_got.p, d_s_got.bytes, cudaMemcpyDeviceToHost));
+        CHECK(c_ref == c_got, "gdp_out_norm_mxfp8 codes mismatch vs unfused!");
+        CHECK(s_ref == s_got, "gdp_out_norm_mxfp8 scales mismatch vs unfused!");
+    }
+
+    // 2. P2.2 Anchor-0 In-Place Commit (batched verify+fold with commit={1,2,0,4} & slot=-1 skip)
+    {
+        constexpr int B = 4, Tps = 4, T = B * Tps;
+        DeviceBuffer d_pool_ref(gdp_state_pool_bytes(4, tp)), d_pool_ip(gdp_state_pool_bytes(4, tp));
+        DeviceBuffer d_rec_mem(gdp_records_bytes(tp, B));
+        auto pool_ref = gdp_state_pool_bind(d_pool_ref.p, d_pool_ref.bytes, 4, tp);
+        auto pool_ip  = gdp_state_pool_bind(d_pool_ip.p, d_pool_ip.bytes, 4, tp);
+        auto recs     = gdp_records_bind(d_rec_mem.p, d_rec_mem.bytes, tp, B);
+
+        // Seed initial states identically in pool_ref and pool_ip
+        std::vector<float> init_rec(gdp_dims::recurrent_layer_elems(tp));
+        std::vector<__nv_bfloat16> init_conv(gdp_dims::conv_layer_elems(tp));
+        for (int s = 0; s < 3; ++s) {
+            for (auto& v : init_rec) v = dist(rng);
+            for (auto& v : init_conv) v = f2bf(dist(rng));
+            CUDA_CHECK(cudaMemcpy(gdp_recurrent_state(pool_ref, s, 0), init_rec.data(),
+                                  init_rec.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(gdp_recurrent_state(pool_ip, s, 0), init_rec.data(),
+                                  init_rec.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(gdp_conv_state(pool_ref, s, 0), init_conv.data(),
+                                  init_conv.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(gdp_conv_state(pool_ip, s, 0), init_conv.data(),
+                                  init_conv.size() * 2, cudaMemcpyHostToDevice));
+        }
+
+        std::vector<__nv_bfloat16> h_qg(T * LD);
+        std::vector<float> h_db(T * 4 * H);
+        for (auto& v : h_qg) v = f2bf(dist(rng));
+        for (auto& v : h_db) v = dist(rng);
+        std::vector<std::int32_t> h_slots = {0, 1, -1, 2}, h_commits = {1, 2, 0, 4};
+
+        DeviceBuffer d_qg(h_qg.size() * 2), d_db(h_db.size() * 4), d_g(T * H * 4),
+            d_b(T * 3 * H * 4), d_co_ref(T * C * 2), d_co_ip(T * C * 2),
+            d_core_ref(T * OD * 2), d_core_ip(T * OD * 2), d_slots(B * 4), d_commits(B * 4);
+        CUDA_CHECK(cudaMemcpy(d_qg.p, h_qg.data(), d_qg.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_db.p, h_db.data(), d_db.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_slots.p, h_slots.data(), d_slots.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_commits.p, h_commits.data(), d_commits.bytes, cudaMemcpyHostToDevice));
+
+        gdp_gating(static_cast<const float*>(d_db.p), static_cast<const float*>(d_al.p),
+                   static_cast<const float*>(d_dt.p), static_cast<float*>(d_g.p),
+                   static_cast<float*>(d_b.p), T, stream, tp);
+
+        // Reference: anchor0_in_place = false
+        gdp_conv_record_batched(static_cast<const __nv_bfloat16*>(d_qg.p),
+                                static_cast<const float*>(d_cw.p), pool_ref, 0, B, Tps,
+                                static_cast<const std::int32_t*>(d_slots.p), recs,
+                                static_cast<__nv_bfloat16*>(d_co_ref.p), stream, false);
+        gdp_recurrent_record_batched(static_cast<const __nv_bfloat16*>(d_co_ref.p),
+                                     static_cast<const float*>(d_g.p),
+                                     static_cast<const float*>(d_b.p), pool_ref, 0, B, Tps,
+                                     static_cast<const std::int32_t*>(d_slots.p), recs,
+                                     static_cast<__nv_bfloat16*>(d_core_ref.p), stream, false);
+        gdp_fold_batched(pool_ref, recs, B, Tps, static_cast<const std::int32_t*>(d_slots.p),
+                         static_cast<const std::int32_t*>(d_commits.p), stream, nullptr, false);
+
+        // Anchor-0 in-place: anchor0_in_place = true
+        gdp_conv_record_batched(static_cast<const __nv_bfloat16*>(d_qg.p),
+                                static_cast<const float*>(d_cw.p), pool_ip, 0, B, Tps,
+                                static_cast<const std::int32_t*>(d_slots.p), recs,
+                                static_cast<__nv_bfloat16*>(d_co_ip.p), stream, true);
+        gdp_recurrent_record_batched(static_cast<const __nv_bfloat16*>(d_co_ip.p),
+                                     static_cast<const float*>(d_g.p),
+                                     static_cast<const float*>(d_b.p), pool_ip, 0, B, Tps,
+                                     static_cast<const std::int32_t*>(d_slots.p), recs,
+                                     static_cast<__nv_bfloat16*>(d_core_ip.p), stream, true);
+        gdp_fold_batched(pool_ip, recs, B, Tps, static_cast<const std::int32_t*>(d_slots.p),
+                         static_cast<const std::int32_t*>(d_commits.p), stream, nullptr, true);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<__nv_bfloat16> core_r(T * OD), core_i(T * OD);
+        CUDA_CHECK(cudaMemcpy(core_r.data(), d_core_ref.p, d_core_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(core_i.data(), d_core_ip.p, d_core_ip.bytes, cudaMemcpyDeviceToHost));
+        for (int b = 0; b < B; ++b) {
+            if (h_slots[b] < 0) continue;
+            CHECK(std::memcmp(&core_r[b * Tps * OD], &core_i[b * Tps * OD], Tps * OD * 2) == 0,
+                  "anchor0_in_place core_out mismatch vs non-mutating verify!");
+            std::vector<float> sr(gdp_dims::recurrent_layer_elems(tp)),
+                si(gdp_dims::recurrent_layer_elems(tp));
+            std::vector<__nv_bfloat16> cr(gdp_dims::conv_layer_elems(tp)),
+                ci(gdp_dims::conv_layer_elems(tp));
+            CUDA_CHECK(cudaMemcpy(sr.data(), gdp_recurrent_state(pool_ref, h_slots[b], 0),
+                                  sr.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(si.data(), gdp_recurrent_state(pool_ip, h_slots[b], 0),
+                                  si.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cr.data(), gdp_conv_state(pool_ref, h_slots[b], 0),
+                                  cr.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ci.data(), gdp_conv_state(pool_ip, h_slots[b], 0),
+                                  ci.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK(sr == si, "anchor0_in_place FP32 recurrent state not bit-exact after fold!");
+            CHECK(std::memcmp(cr.data(), ci.data(), cr.size() * 2) == 0,
+                  "anchor0_in_place BF16 conv state not bit-exact after fold!");
+        }
+
+        // Also verify tree anchor0_in_place (M=4 tree, commit count=1 & count=3)
+        SpecTreeDesc h_tree{};
+        spec_tree_init_root(h_tree, 0);
+        h_tree.num_nodes       = 4;
+        h_tree.active_slot     = 0;
+        h_tree.parent[1]       = 0;
+        h_tree.parent[2]       = 0;
+        h_tree.parent[3]       = 1;
+        h_tree.num_children[0] = 2;
+        h_tree.children[0][0]  = 1;
+        h_tree.children[0][1]  = 2;
+        h_tree.num_children[1] = 1;
+        h_tree.children[1][0]  = 3;
+        spec_tree_finalize(h_tree);
+        CHECK(h_tree.max_depth == 2 && h_tree.dfs_order[0] == 0 && h_tree.dfs_order[3] == 3,
+              "anchor0_in_place test tree DFS order invalid!");
+        DeviceBuffer d_tree(sizeof(SpecTreeDesc)), d_cm(sizeof(SpecTreeCommit));
+        CUDA_CHECK(cudaMemcpy(d_tree.p, &h_tree, sizeof(SpecTreeDesc), cudaMemcpyHostToDevice));
+        for (int commit_cnt : {1, 3}) {
+            // Re-seed slot 0 identically in pool_ref and pool_ip
+            for (auto& v : init_rec) v = dist(rng);
+            for (auto& v : init_conv) v = f2bf(dist(rng));
+            CUDA_CHECK(cudaMemcpy(gdp_recurrent_state(pool_ref, 0, 0), init_rec.data(),
+                                  init_rec.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(gdp_recurrent_state(pool_ip, 0, 0), init_rec.data(),
+                                  init_rec.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(gdp_conv_state(pool_ref, 0, 0), init_conv.data(),
+                                  init_conv.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(gdp_conv_state(pool_ip, 0, 0), init_conv.data(),
+                                  init_conv.size() * 2, cudaMemcpyHostToDevice));
+
+            SpecTreeCommit h_cm{};
+            h_cm.active_slot = 0;
+            h_cm.count       = commit_cnt;
+            h_cm.path[0]     = 0;
+            h_cm.path[1]     = 1;
+            h_cm.path[2]     = 3;
+            CUDA_CHECK(cudaMemcpy(d_cm.p, &h_cm, sizeof(SpecTreeCommit), cudaMemcpyHostToDevice));
+
+            gdp_conv_tree_verify(static_cast<const __nv_bfloat16*>(d_qg.p),
+                                 static_cast<const float*>(d_cw.p), pool_ref, 0,
+                                 static_cast<const SpecTreeDesc*>(d_tree.p), recs,
+                                 static_cast<__nv_bfloat16*>(d_co_ref.p), stream, nullptr, false);
+            gdp_tree_verify(static_cast<const __nv_bfloat16*>(d_co_ref.p),
+                            static_cast<const float*>(d_g.p), static_cast<const float*>(d_b.p),
+                            pool_ref, 0, static_cast<const SpecTreeDesc*>(d_tree.p), recs,
+                            static_cast<__nv_bfloat16*>(d_core_ref.p), stream, nullptr, false);
+            gdp_tree_fold(pool_ref, recs, static_cast<const SpecTreeCommit*>(d_cm.p), stream,
+                          nullptr, false);
+
+            gdp_conv_tree_verify(static_cast<const __nv_bfloat16*>(d_qg.p),
+                                 static_cast<const float*>(d_cw.p), pool_ip, 0,
+                                 static_cast<const SpecTreeDesc*>(d_tree.p), recs,
+                                 static_cast<__nv_bfloat16*>(d_co_ip.p), stream, nullptr, true);
+            gdp_tree_verify(static_cast<const __nv_bfloat16*>(d_co_ip.p),
+                            static_cast<const float*>(d_g.p), static_cast<const float*>(d_b.p),
+                            pool_ip, 0, static_cast<const SpecTreeDesc*>(d_tree.p), recs,
+                            static_cast<__nv_bfloat16*>(d_core_ip.p), stream, nullptr, true);
+            gdp_tree_fold(pool_ip, recs, static_cast<const SpecTreeCommit*>(d_cm.p), stream,
+                          nullptr, true);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<__nv_bfloat16> tcr(4 * OD), tci(4 * OD),
+                cvr(gdp_dims::conv_layer_elems(tp)), cvi(gdp_dims::conv_layer_elems(tp));
+            std::vector<float> sr(gdp_dims::recurrent_layer_elems(tp)),
+                si(gdp_dims::recurrent_layer_elems(tp));
+            CUDA_CHECK(cudaMemcpy(tcr.data(), d_core_ref.p, 4 * OD * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(tci.data(), d_core_ip.p, 4 * OD * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(sr.data(), gdp_recurrent_state(pool_ref, 0, 0), sr.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(si.data(), gdp_recurrent_state(pool_ip, 0, 0), si.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cvr.data(), gdp_conv_state(pool_ref, 0, 0), cvr.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cvi.data(), gdp_conv_state(pool_ip, 0, 0), cvi.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK(std::memcmp(tcr.data(), tci.data(), 4 * OD * 2) == 0,
+                  "tree anchor0_in_place core_out mismatch!");
+            CHECK(sr == si, "tree anchor0_in_place FP32 recurrent state not bit-exact after fold!");
+            CHECK(std::memcmp(cvr.data(), cvi.data(), cvr.size() * 2) == 0,
+                  "tree anchor0_in_place BF16 conv state not bit-exact after fold!");
+        }
+    }
+
+    // 3. P2.3 gdp_prefill_fused (2-panel cold 300 + warm in-place 270) vs unfused conv+recurrent (0-diff!)
+    {
+        constexpr int T1 = 300, T2 = 270, TT = T1 + T2;
+        std::vector<__nv_bfloat16> h_qg(TT * LD);
+        std::vector<float> h_db(TT * 4 * H);
+        for (auto& v : h_qg) v = f2bf(dist(rng));
+        for (auto& v : h_db) v = dist(rng);
+
+        DeviceBuffer d_qg(h_qg.size() * 2), d_db(h_db.size() * 4), d_g(TT * H * 4),
+            d_b(TT * 3 * H * 4), d_co(TT * C * 2), d_core_ref(TT * OD * 2),
+            d_core_fus(TT * OD * 2), d_ws(32u << 20);
+        DeviceBuffer d_pool_ref(gdp_state_pool_bytes(1, tp)), d_pool_fus(gdp_state_pool_bytes(1, tp));
+        auto pool_ref = gdp_state_pool_bind(d_pool_ref.p, d_pool_ref.bytes, 1, tp);
+        auto pool_fus = gdp_state_pool_bind(d_pool_fus.p, d_pool_fus.bytes, 1, tp);
+        CUDA_CHECK(cudaMemcpy(d_qg.p, h_qg.data(), d_qg.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_db.p, h_db.data(), d_db.bytes, cudaMemcpyHostToDevice));
+
+        gdp_gating(static_cast<const float*>(d_db.p), static_cast<const float*>(d_al.p),
+                   static_cast<const float*>(d_dt.p), static_cast<float*>(d_g.p),
+                   static_cast<float*>(d_b.p), TT, stream, tp);
+
+        // Unfused: cold T1, warm in-place T2
+        gdp_conv_prefill(static_cast<const __nv_bfloat16*>(d_qg.p), static_cast<const float*>(d_cw.p),
+                         nullptr, gdp_conv_state(pool_ref, 0, 0),
+                         static_cast<__nv_bfloat16*>(d_co.p), T1, stream, tp);
+        gdp_recurrent_prefill(static_cast<const __nv_bfloat16*>(d_co.p),
+                              static_cast<const float*>(d_g.p), static_cast<const float*>(d_b.p),
+                              nullptr, gdp_recurrent_state(pool_ref, 0, 0),
+                              static_cast<__nv_bfloat16*>(d_core_ref.p), T1, stream, tp, d_ws.p,
+                              d_ws.bytes);
+        gdp_conv_prefill(static_cast<const __nv_bfloat16*>(d_qg.p) + T1 * LD,
+                         static_cast<const float*>(d_cw.p), gdp_conv_state(pool_ref, 0, 0),
+                         gdp_conv_state(pool_ref, 0, 0),
+                         static_cast<__nv_bfloat16*>(d_co.p) + T1 * C, T2, stream, tp);
+        gdp_recurrent_prefill(static_cast<const __nv_bfloat16*>(d_co.p) + T1 * C,
+                              static_cast<const float*>(d_g.p) + T1 * H,
+                              static_cast<const float*>(d_b.p) + T1 * 3 * H,
+                              gdp_recurrent_state(pool_ref, 0, 0),
+                              gdp_recurrent_state(pool_ref, 0, 0),
+                              static_cast<__nv_bfloat16*>(d_core_ref.p) + T1 * OD, T2, stream, tp,
+                              d_ws.p, d_ws.bytes);
+
+        // Fused: cold T1, warm in-place T2 (zero gdp_conv_out touched!)
+        gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p),
+                          static_cast<const float*>(d_cw.p), static_cast<const float*>(d_g.p),
+                          static_cast<const float*>(d_b.p), nullptr, gdp_conv_state(pool_fus, 0, 0),
+                          nullptr, gdp_recurrent_state(pool_fus, 0, 0),
+                          static_cast<__nv_bfloat16*>(d_core_fus.p), T1, stream, tp, d_ws.p,
+                          d_ws.bytes);
+        gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p) + T1 * LD,
+                          static_cast<const float*>(d_cw.p),
+                          static_cast<const float*>(d_g.p) + T1 * H,
+                          static_cast<const float*>(d_b.p) + T1 * 3 * H,
+                          gdp_conv_state(pool_fus, 0, 0), gdp_conv_state(pool_fus, 0, 0),
+                          gdp_recurrent_state(pool_fus, 0, 0), gdp_recurrent_state(pool_fus, 0, 0),
+                          static_cast<__nv_bfloat16*>(d_core_fus.p) + T1 * OD, T2, stream, tp,
+                          d_ws.p, d_ws.bytes);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<__nv_bfloat16> cr(TT * OD), cf(TT * OD), cvr(gdp_dims::conv_layer_elems(tp)),
+            cvf(gdp_dims::conv_layer_elems(tp));
+        std::vector<float> sr(gdp_dims::recurrent_layer_elems(tp)),
+            sf(gdp_dims::recurrent_layer_elems(tp));
+        CUDA_CHECK(cudaMemcpy(cr.data(), d_core_ref.p, d_core_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(cf.data(), d_core_fus.p, d_core_fus.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(cvr.data(), gdp_conv_state(pool_ref, 0, 0), cvr.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(cvf.data(), gdp_conv_state(pool_fus, 0, 0), cvf.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(sr.data(), gdp_recurrent_state(pool_ref, 0, 0), sr.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(sf.data(), gdp_recurrent_state(pool_fus, 0, 0), sf.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(cr.data(), cf.data(), cr.size() * 2) == 0,
+              "gdp_prefill_fused core_out not bit-exact vs unfused WY!");
+        CHECK(std::memcmp(cvr.data(), cvf.data(), cvr.size() * 2) == 0,
+              "gdp_prefill_fused conv_state not bit-exact!");
+        CHECK(sr == sf, "gdp_prefill_fused rec_state not bit-exact vs unfused WY!");
+    }
+
+    // 4. P2.4 Batched Packed WY prefill (mixed lengths [280, 17, 64, 5], cold+warm)
+    {
+        GdpPackedSeqTable ptab{};
+        ptab.num_seqs = 4;
+        ptab.seqs[0]  = {0, 280, 0, 1};
+        ptab.seqs[1]  = {280, 17, 1, 0};
+        ptab.seqs[2]  = {297, 64, 2, 1};
+        ptab.seqs[3]  = {361, 5, 3, 0};
+        constexpr int TT = 366;
+
+        std::vector<__nv_bfloat16> h_qg(TT * LD);
+        std::vector<float> h_db(TT * 4 * H);
+        for (auto& v : h_qg) v = f2bf(dist(rng));
+        for (auto& v : h_db) v = dist(rng);
+
+        DeviceBuffer d_pool_ref(gdp_state_pool_bytes(4, tp)), d_pool_pk(gdp_state_pool_bytes(4, tp));
+        auto pool_ref = gdp_state_pool_bind(d_pool_ref.p, d_pool_ref.bytes, 4, tp);
+        auto pool_pk  = gdp_state_pool_bind(d_pool_pk.p, d_pool_pk.bytes, 4, tp);
+        // Seed warm slots 1 and 3 identically
+        std::vector<float> init_rec(gdp_dims::recurrent_layer_elems(tp));
+        std::vector<__nv_bfloat16> init_conv(gdp_dims::conv_layer_elems(tp));
+        for (int s : {1, 3}) {
+            for (auto& v : init_rec) v = dist(rng);
+            for (auto& v : init_conv) v = f2bf(dist(rng));
+            CUDA_CHECK(cudaMemcpy(gdp_recurrent_state(pool_ref, s, 0), init_rec.data(), init_rec.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(gdp_recurrent_state(pool_pk, s, 0), init_rec.data(), init_rec.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(gdp_conv_state(pool_ref, s, 0), init_conv.data(), init_conv.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(gdp_conv_state(pool_pk, s, 0), init_conv.data(), init_conv.size() * 2, cudaMemcpyHostToDevice));
+        }
+
+        DeviceBuffer d_qg(h_qg.size() * 2), d_db(h_db.size() * 4), d_g(TT * H * 4),
+            d_b(TT * 3 * H * 4), d_co(TT * C * 2), d_core_ref(TT * OD * 2),
+            d_core_pk(TT * OD * 2), d_ws(32u << 20);
+        CUDA_CHECK(cudaMemcpy(d_qg.p, h_qg.data(), d_qg.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_db.p, h_db.data(), d_db.bytes, cudaMemcpyHostToDevice));
+
+        gdp_gating(static_cast<const float*>(d_db.p), static_cast<const float*>(d_al.p),
+                   static_cast<const float*>(d_dt.p), static_cast<float*>(d_g.p),
+                   static_cast<float*>(d_b.p), TT, stream, tp);
+
+        for (int i = 0; i < ptab.num_seqs; ++i) {
+            const auto& d = ptab.seqs[i];
+            gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p) + d.offset * LD,
+                              static_cast<const float*>(d_cw.p),
+                              static_cast<const float*>(d_g.p) + d.offset * H,
+                              static_cast<const float*>(d_b.p) + d.offset * 3 * H,
+                              d.cold_start ? nullptr : gdp_conv_state(pool_ref, d.active_slot, 0),
+                              gdp_conv_state(pool_ref, d.active_slot, 0),
+                              d.cold_start ? nullptr : gdp_recurrent_state(pool_ref, d.active_slot, 0),
+                              gdp_recurrent_state(pool_ref, d.active_slot, 0),
+                              static_cast<__nv_bfloat16*>(d_core_ref.p) + d.offset * OD, d.length,
+                              stream, tp, d_ws.p, d_ws.bytes);
+        }
+        gdp_prefill_fused_packed(static_cast<const __nv_bfloat16*>(d_qg.p),
+                                 static_cast<const float*>(d_cw.p),
+                                 static_cast<const float*>(d_g.p),
+                                 static_cast<const float*>(d_b.p), pool_pk, 0, ptab,
+                                 static_cast<__nv_bfloat16*>(d_core_pk.p), stream, d_ws.p,
+                                 d_ws.bytes);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<__nv_bfloat16> cr(TT * OD), cp(TT * OD);
+        CUDA_CHECK(cudaMemcpy(cr.data(), d_core_ref.p, d_core_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(cp.data(), d_core_pk.p, d_core_pk.bytes, cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(cr.data(), cp.data(), cr.size() * 2) == 0,
+              "gdp_prefill_fused_packed core_out not bit-exact vs per-seq WY!");
+        for (int s = 0; s < 4; ++s) {
+            std::vector<float> sr(gdp_dims::recurrent_layer_elems(tp)),
+                sp(gdp_dims::recurrent_layer_elems(tp));
+            std::vector<__nv_bfloat16> cvr(gdp_dims::conv_layer_elems(tp)),
+                cvp(gdp_dims::conv_layer_elems(tp));
+            CUDA_CHECK(cudaMemcpy(sr.data(), gdp_recurrent_state(pool_ref, s, 0), sr.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(sp.data(), gdp_recurrent_state(pool_pk, s, 0), sp.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cvr.data(), gdp_conv_state(pool_ref, s, 0), cvr.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cvp.data(), gdp_conv_state(pool_pk, s, 0), cvp.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK(sr == sp, "gdp_prefill_fused_packed rec_state not bit-exact vs per-seq WY!");
+            CHECK(std::memcmp(cvr.data(), cvp.data(), cvr.size() * 2) == 0,
+                  "gdp_prefill_fused_packed conv_state not bit-exact!");
+        }
+    }
+    std::cout << "[PASS] GDP out_norm_mxfp8, anchor0_in_place verify+fold, fused conv+WY prefill (kPanelT=256), & batched packed WY prefill (0-diff!)\n";
+}
+
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
@@ -2907,10 +4166,16 @@ int main(int argc, char** argv) {
     test_moe_w2_col_s2(stream);
         test_gdp_parity(stream);
         test_tree_gdp_dsa(stream);
+        test_gdp_anchor0_inplace_and_fused_prefill(stream);
         test_eagle3_fusion(stream);
     }
     test_dsa_oracles(stream, mode != "--dsa-quick");
-    if (mode != "--dsa-quick") test_dsa_sparse_and_dense(stream);
+    test_dsa_layernorm_mxfp8_and_fused_prep(stream);
+    if (mode != "--dsa-quick") {
+        test_dsa_sparse_and_dense(stream);
+        test_indexer_headpacked_mma_and_argmin_reuse(stream);
+        test_attention_tc_split_and_packed(stream);
+    }
 
     CUDA_CHECK(cudaStreamDestroy(stream));
     std::cout << (mode.empty() ? "ALL SUPERKERNEL GPU TESTS PASSED!\n" : "DSA TESTS PASSED!\n");

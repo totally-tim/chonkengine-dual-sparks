@@ -25,6 +25,8 @@ inline constexpr std::int32_t kMtpCache  = dims::kDsaLayers;      // 8
 struct StateOptions {
     std::int32_t max_context            = 1048576;
     kernels::DsaKvFormat kv_format      = kernels::DsaKvFormat::Fp8;
+    // Checkpoint params.json configures MTP DSA KV in BF16 (`mtp.dsa.fp8_kv_cache = false`).
+    kernels::DsaKvFormat mtp_kv_format  = kernels::DsaKvFormat::BF16;
     bool has_mtp                        = true;
     std::int32_t tp_size                = 1;
     std::int32_t max_running            = 1;
@@ -61,6 +63,7 @@ public:
     [[nodiscard]] std::int32_t gdp_ckpt_slots() const noexcept { return options_.gdp_ckpt_slots; }
     [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
     [[nodiscard]] kernels::DsaKvFormat kv_format() const noexcept { return options_.kv_format; }
+    [[nodiscard]] kernels::DsaKvFormat mtp_kv_format() const noexcept { return options_.mtp_kv_format; }
 
     [[nodiscard]] const kernels::GdpStatePool& gdp_pool() const noexcept { return gdp_pool_; }
     [[nodiscard]] const kernels::GdpRecords& gdp_records() const noexcept { return gdp_records_; }

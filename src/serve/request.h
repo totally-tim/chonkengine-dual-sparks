@@ -71,6 +71,8 @@ enum class ToolChoiceMode {
 struct ToolChoice {
     ToolChoiceMode mode = ToolChoiceMode::Auto;
     std::string forced_function_name;
+    // Non-empty restricts callable tools without removing tools from [AVAILABLE_TOOLS].
+    std::vector<std::string> allowed_tool_names;
 };
 
 struct ChatTurn {
@@ -108,6 +110,7 @@ struct GenerationRequest {
     std::optional<std::uint32_t> thinking_budget;
     std::optional<ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
+    bool continue_final_message = false;
     std::string chat_template_kwargs_json;
     chonkengine::ResponseFormat response_format;
     SamplingParams sampling;

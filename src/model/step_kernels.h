@@ -32,7 +32,7 @@ struct alignas(16) BatchStepInDev {
     int32_t tokens[kMaxBatchTokens];        // [B * T], 0 for padded seqs
     int32_t positions[kMaxBatchTokens];     // [B * T], -1 for padded seqs
     int32_t drafts[kMaxBatchTokens];        // [B * T], drafts[b*T + 0..draft_counts[b]-1]
-    kernels::HeadTiles head_tiles;          // compact 32-token tile skip mask for TP=2 lm_head
+    kernels::HeadTiles head_tiles;          // compact 32-token tile skip mask + exact_row_mask
     int32_t mask_row_idx[kMaxBatchTokens];  // [B * T], -1 unconstrained, >= 0 mask slot
     int32_t active_slots[kMaxBatchSeqs];    // [B], -1 for padded seqs
     int32_t pos0[kMaxBatchSeqs];            // [B], -1 for padded seqs
@@ -42,6 +42,10 @@ struct alignas(16) BatchStepInDev {
     int32_t draft_kind[kMaxBatchSeqs];      // [B], 0 = one-hot (lookup/greedy), 1 = MTP DraftDistribution
     int32_t enable_mtp[kMaxBatchSeqs];      // [B], 1 if slot drafts next 1..kMtpDrafts MTP tokens
     uint32_t seq_steps[kMaxBatchSeqs];      // [B], RNG counter
+    int32_t remaining_tokens[kMaxBatchSeqs];  // [B], 0 = unbounded (used by conditional bridge)
+    int32_t seq_eos_tokens[kMaxBatchSeqs];    // [B], per-seq EOS when has_seq_eos != 0
+    int32_t has_seq_eos;                      // 0 => use eos_token kernel arg; non-zero => seq_eos_tokens[b]
+    int32_t pad_eos[3];
     kernels::SamplingConfig cfgs[kMaxBatchSeqs];  // [B]
 };
 
@@ -79,19 +83,22 @@ void step_batch_prep(const BatchStepInDev* in, int32_t B, int32_t T_per_seq,
                      kernels::SamplingConfig* row_cfgs_out, int32_t* batch_block_tables_out,
                      cudaStream_t s);
 
-// Batched exact Top-K merge + greedy / lossless Leviathan speculative verify-accept across B seqs.
-// Works for both TP=1 (peer_topk == nullptr) and TP=2 (peer_topk != nullptr).
+// Batched exact Top-K merge + greedy / lossless Leviathan / Sun et al. block_verify across B seqs.
+// Works for both TP=1 (peer_topk == nullptr) and TP=2 (peer_topk != nullptr), with decoupled
+// target K <= kSamplerCandidateCap (128) + optional full-vocab stats and draft support <= 32.
 // Updates per-slot token_counts and writes out->{licensed, licensed_count, accepted, anchor}.
 void step_batched_verify_accept(const kernels::LocalTopKEntry* local_topk,
                                 const kernels::LocalTopKEntry* peer_topk, int32_t B,
                                 int32_t T_per_seq, int32_t K, const BatchStepInDev* in,
                                 const kernels::SamplingConfig* seq_cfgs, BatchStepOutDev* out,
                                 const kernels::DraftDistribution* slot_draft_dists,
-                                int32_t eos_token, cudaStream_t s);
+                                int32_t eos_token, cudaStream_t s,
+                                const kernels::LocalTopKStats* local_stats = nullptr,
+                                const kernels::LocalTopKStats* peer_stats = nullptr);
 
 // Samples one MTP draft per row (B rows) from local (+ optional TP=2 peer) Top-K entries,
-// writing `out_tokens[b]` and `out_dists[b]` (n=0 for greedy, truncated q for sampled),
-// using per-sequence SamplingConfig + draft slot index `draft_idx` (0..kMtpDrafts-1) + step counter.
+// writing `out_tokens[b]` and `out_dists[b]` (n=0 for greedy, truncated q capped to 32 for
+// sampled), using per-sequence SamplingConfig + draft slot index `draft_idx` + step counter.
 void step_mtp_sample_from_topk(const kernels::LocalTopKEntry* local_topk,
                                const kernels::LocalTopKEntry* peer_topk, int32_t B, int32_t K,
                                const kernels::SamplingConfig* seq_cfgs,
@@ -129,11 +136,14 @@ struct alignas(16) MtpStepInDev {
 
 struct alignas(16) MtpStepOutDev {
     int32_t drafts[kMtpDrafts];
-    int32_t pad[3];
+    int32_t actual_depth;  // drafted depth written by conditional early-exit (0 if unused)
+    int32_t choose_tree4;  // 1 if Tree-4(2+1) selected at Pass 0 (0 otherwise)
+    int32_t b1;            // Pass-0 without-replacement second token (-1 if unavailable)
 };
 
 static_assert(sizeof(MtpStepInDev) % 16 == 0, "MtpStepInDev must be 16B-aligned");
 static_assert(sizeof(MtpStepOutDev) % 16 == 0, "MtpStepOutDev must be 16B-aligned");
+static_assert(sizeof(MtpStepOutDev) == 32, "MtpStepOutDev stays 32 bytes");
 
 void step_mtp_prep(const MtpStepInDev* in_mapped, MtpStepInDev* in_dev,
                    int32_t* slot_token_counts, const int32_t* state_block_tables,
@@ -145,7 +155,11 @@ void step_mtp_prep(const MtpStepInDev* in_mapped, MtpStepInDev* in_dev,
 void step_mtp_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
                      const MtpStepInDev* in_dev, kernels::DraftDistribution* slot_dists_pool,
                      MtpStepOutDev* out_mapped, cudaStream_t s,
-                     FusedStepTimingDev* timing_mapped = nullptr);
+                     FusedStepTimingDev* timing_mapped = nullptr,
+                     const int32_t* actual_depth_dev = nullptr,
+                     const int32_t* choose_tree4_dev = nullptr,
+                     const int32_t* b1_dev = nullptr,
+                     kernels::DraftDistribution* slot_tree_dists_pool = nullptr);
 
 // Single-CTA GPU bridge from B=1 trunk verify-accept output directly into MTP draft inputs
 // inside a unified CUDA graph (eliminating the inter-graph host sync and CPU round-trip).
@@ -162,7 +176,7 @@ void step_verify_to_mtp_bridge(
     FusedStepTimingDev* timing_mapped, cudaStream_t s);
 
 // -----------------------------------------------------------------------------
-// CUDA-graphed batched MTP drafting device I/O (captures B in {2,4,8,16,32}!).
+// CUDA-graphed batched MTP drafting device I/O (captures B in {2,3,4,6,8,12,16,24,32}!).
 // -----------------------------------------------------------------------------
 struct alignas(16) MtpBatchInDev {
     int32_t B_active;
@@ -173,8 +187,8 @@ struct alignas(16) MtpBatchInDev {
     int32_t commit_count[kMaxBatchSeqs];
     int32_t depth[kMaxBatchSeqs];
     int32_t copy_pages[kMaxBatchSeqs];
-    int32_t nt_toks[kMaxBatchSeqs * (kStepMaxTokens - 1)];
-    int32_t nt_pos[kMaxBatchSeqs * (kStepMaxTokens - 1)];
+    int32_t nt_toks[kMaxBatchTokens];
+    int32_t nt_pos[kMaxBatchTokens];
     int32_t term_toks[kMaxBatchSeqs];
     int32_t dpos[kMtpDrafts][kMaxBatchSeqs];
     uint32_t draw_ctr[kMaxBatchSeqs];
@@ -188,12 +202,19 @@ struct alignas(16) MtpBatchOutDev {
 static_assert(sizeof(MtpBatchInDev) % 16 == 0, "MtpBatchInDev must be 16B-aligned");
 static_assert(sizeof(MtpBatchOutDev) % 16 == 0, "MtpBatchOutDev must be 16B-aligned");
 
+// When `fused_stage0 == false`: copies `nt_w` non-terminal tokens/hiddens into `mtp_commit_h_out`
+// and terminal hidden into `mtp_prev_h_out` (2-stage batched Depth-0).
+// When `fused_stage0 == true`: `nt_w = W_c` (1..kStepMaxTokens); `nt_toks/nt_pos` hold right-aligned
+// committed tokens (`pos = -1` on left pad, terminal at `b*W_c + W_c - 1`), and `mtp_commit_h_out`
+// receives right-aligned `slot_hidden_pool[slot][0..cnt)` with zeroed left padding (drives BOTH
+// batched `d=0` `cache_only` AND fused batched Depth-0 Stage A+B via `last_row_only=true`).
 void step_mtp_batch_prep(const MtpBatchInDev* in_mapped, MtpBatchInDev* in_dev, int32_t B_bucket,
                          int32_t nt_w, int32_t* slot_token_counts,
                          const int32_t* state_block_tables, int32_t max_pages_per_seq,
                          const __nv_bfloat16* slot_hidden_pool, int32_t* mtp_btable_out,
                          __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* mtp_prev_h_out,
-                         kernels::SamplingConfig* mtp_cfg_out, cudaStream_t s);
+                         kernels::SamplingConfig* mtp_cfg_out, cudaStream_t s,
+                         bool fused_stage0 = false);
 
 void step_mtp_batch_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
                            const MtpBatchInDev* in_dev, int32_t B_bucket, int32_t max_depth,
@@ -226,7 +247,7 @@ static_assert(sizeof(MtpPass0OutDev) % 16 == 0, "MtpPass0OutDev must be 16B-alig
 
 struct alignas(16) MtpTreeTailInDev {
     int32_t slot;
-    int32_t tree_nodes;  // M in {5, 6, 7}
+    int32_t tree_nodes;  // M in {4, 5, 6, 7}
     int32_t a1;
     int32_t b1;
     int32_t pos_pass1[2];
@@ -255,13 +276,16 @@ void step_tree_prep(const TreeStepInDev* in, int32_t* slot_token_counts,
 
 // 100% lossless B=1 tree verify-accept (greedy, replay_seed, and exact SpecInfer/Sequoia
 // without-replacement residual verification). Emits BatchStepOutDev (slot 0) and SpecTreeCommit.
-// Works for both TP=1 (peer_topk == nullptr) and TP=2 (peer_topk != nullptr).
+// Works for both TP=1 (peer_topk == nullptr) and TP=2 (peer_topk != nullptr), with decoupled
+// target K <= kSamplerCandidateCap (128) + optional full-vocab stats and draft support <= 32.
 void step_tree_verify_accept(const kernels::LocalTopKEntry* local_topk,
                              const kernels::LocalTopKEntry* peer_topk, int32_t M, int32_t K,
                              const TreeStepInDev* in, const kernels::SamplingConfig* seq_cfg,
                              const kernels::DraftDistribution* slot_tree_dists,
                              BatchStepOutDev* out, kernels::SpecTreeCommit* commit_out,
-                             cudaStream_t s);
+                             cudaStream_t s,
+                             const kernels::LocalTopKStats* local_stats = nullptr,
+                             const kernels::LocalTopKStats* peer_stats = nullptr);
 
 // Gather winning-path trunk hidden states `trunk_hidden[commit->path[k]]` into
 // `slot_hidden_pool[commit->active_slot * kStepMaxTokens + k]` for k = 0..commit->count - 1.
@@ -292,5 +316,63 @@ void step_mtp_tree_tail_finish(const MtpTreeTailInDev* in_dev, const int32_t* pa
                                kernels::DraftDistribution* slot_linear_dists_pool,
                                kernels::DraftDistribution* slot_tree_dists_pool,
                                MtpTreeTailOutDev* out_mapped, cudaStream_t s);
+
+// -----------------------------------------------------------------------------
+// CUDA 12.4+ / 13.0 Conditional Graph helpers (device-side cudaGraphSetConditional).
+// 0-KL invariant: early-exit & Tree-4(2+1) selection depend strictly on proposal
+// distribution `q_d` stats (`top1_prob`, `top2_prob`), NEVER on realized `q_d(X_d)`.
+// -----------------------------------------------------------------------------
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+struct CondMtpEarlyExitParams {
+    cudaGraphConditionalHandle cont_handle  = 0;        // IF handle gating depth d+1 (0 = unused)
+    cudaGraphConditionalHandle tree4_handle = 0;        // optional IF handle for Tree-4(2+1) flag
+    float* cum_reach_dev                    = nullptr;  // device [1] running R_d (init 1.0f at bridge)
+    int32_t* actual_depth_dev               = nullptr;  // device [1] drafted depth (0..max_depth)
+    int32_t* choose_tree4_dev               = nullptr;  // device [1] 1 if Tree-4(2+1) selected at d=0
+    int32_t* out_b1_dev                     = nullptr;  // device [1] without-replacement b1 from d=0
+    float min_reach_prob                    = 0.21f;    // continue d->d+1 iff R_d * top1_prob >= thresh
+    float tree4_min_top2_prob               = 0.20f;    // Tree-4(2+1) iff top2 >= min && top1 < max
+    float tree4_max_top1_prob               = 0.72f;
+    int32_t allow_tree4                     = 0;        // 1 if Tree-4(2+1) is legal this step
+    int32_t max_depth                       = 1;        // configured max depth (1..kMtpDrafts)
+};
+
+// Left-aligns committed `[0..cnt)` tokens, positions, and hidden states into `mtp_in_dev` and
+// `mtp_commit_h_out` for a CUDA 13.0 SWITCH(0..W) Pass-0 node, setting `switch_commit_handle`
+// to `0` on EOS / budget exhaustion / context limit (else `cnt` in `1..W`) and `run_mtp_handle`
+// to `1` iff `switch_val > 0`. Also resets `cum_reach_dev = 1.0f`, `actual_depth_dev = 0`,
+// `choose_tree4_dev = 0`, `out_b1_dev = -1` when non-null.
+void step_verify_to_mtp_bridge_cond(
+    const BatchStepInDev* batch_in_dev, const BatchStepOutDev* batch_out_dev,
+    const kernels::SamplingConfig* seq_cfgs, const __nv_bfloat16* trunk_hidden,
+    const int32_t* state_block_tables, int32_t max_pages_per_seq, int32_t W, int32_t depth,
+    int32_t eos_token, int32_t max_context, const uint32_t* draw_ctr_mapped,
+    MtpStepInDev* mtp_in_dev, int32_t* mtp_btable_out, __nv_bfloat16* mtp_commit_h_out,
+    kernels::SamplingConfig* mtp_cfg_out,
+    cudaGraphConditionalHandle switch_commit_handle,
+    cudaGraphConditionalHandle run_mtp_handle,
+    float* cum_reach_dev, int32_t* actual_depth_dev, int32_t* choose_tree4_dev,
+    int32_t* out_b1_dev, FusedStepTimingDev* timing_mapped, cudaStream_t s);
+
+// Conditional Pass-0 top-2 MTP sampler: writes a1/b1 + q_0 distribution and sets `cond.cont_handle`
+// (and optional `cond.tree4_handle`) strictly from q_0 stats (`top1_prob`, `top2_prob`, 0.0000 KL).
+void step_mtp_sample_top2_from_topk_cond(
+    const kernels::LocalTopKEntry* local_topk, const kernels::LocalTopKEntry* peer_topk, int32_t K,
+    const kernels::SamplingConfig* seq_cfg, const int32_t* pos_dev, const uint32_t* draw_ctr_dev,
+    const MtpStepInDev* in_dev, int32_t* out_a1_dev,
+    kernels::DraftDistribution* out_dist_tmp_dev,
+    kernels::DraftDistribution* slot_linear_dists_pool,
+    kernels::DraftDistribution* slot_tree_dists_pool, MtpPass0OutDev* out_mapped,
+    const CondMtpEarlyExitParams& cond, cudaStream_t s);
+
+// Conditional depth `draft_idx >= 1` MTP sampler: updates `R_{d+1} = R_d * top1_prob(q_d)`,
+// sets `cond.cont_handle = 0` when `Tree-4(2+1)` finishes Pass 1 (`draft_idx == 1`) or when
+// `R_{d+1} < cond.min_reach_prob` or `draft_idx + 1 >= cond.max_depth` (0.0000 KL).
+void step_mtp_sample_from_topk_cond(
+    const kernels::LocalTopKEntry* local_topk, const kernels::LocalTopKEntry* peer_topk, int32_t B,
+    int32_t K, const kernels::SamplingConfig* seq_cfgs, const int32_t* positions,
+    int32_t draft_idx, const uint32_t* draw_counters, int32_t* out_tokens,
+    kernels::DraftDistribution* out_dists, const CondMtpEarlyExitParams& cond, cudaStream_t s);
+#endif
 
 }  // namespace chonkengine::model

@@ -7,6 +7,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/dsa/dsa.h"
+#include "kernels/dsa/dsa_plan.h"
 #include "kernels/gdp/gdp.h"
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
@@ -54,6 +55,61 @@ struct EventTimer {
         return static_cast<double>(ms) * 1000.0;
     }
 };
+
+void profile_dsa_score_topk(model::ModelRuntime& rt,
+                            int32_t dsa_idx,
+                            const kernels::DsaIndexerCache& idx_cache,
+                            int32_t T,
+                            int32_t max_k,
+                            cudaStream_t s) {
+    using namespace dims;
+    namespace k = chonkengine::kernels;
+    auto& ws        = rt.ws();
+    auto& st        = rt.state();
+    const int tp    = rt.tp_size();
+    const int rank  = rt.tp_rank();
+    auto* comm      = rt.comm();
+    const int32_t* bt = st.block_table_slot(0);
+
+    if (!k::dsa_use_tp2_shard(tp, max_k) || comm == nullptr) {
+        k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, idx_cache, ws.positions, T, max_k,
+                                  ws.score_ws, ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts, s,
+                                  bt);
+        return;
+    }
+
+    constexpr std::size_t kRowPairBytes =
+        static_cast<std::size_t>(kIndexerTopK) * sizeof(k::DsaScorePos);
+    constexpr int32_t kChunkRows = k::kSlabMaxQChunk;
+    const auto handle            = comm->device_handle();
+    const uint32_t small_slot =
+        comm::dsa_exchange_small_slot(static_cast<uint32_t>(dsa_idx));
+    const bool multi_chunk = (T > kChunkRows);
+
+    for (int32_t base = 0; base < T;) {
+        const int32_t chunk     = std::min<int32_t>(T - base, kChunkRows);
+        const std::size_t bytes = static_cast<std::size_t>(chunk) * kRowPairBytes;
+        const uint32_t slot =
+            (!multi_chunk && bytes <= comm::kSmallSlotBytes) ? small_slot
+                                                             : comm->alloc_large_ar_slot();
+        auto* tx_pairs = handle.tx_buf_as<k::DsaScorePos>(slot);
+        auto* rx_pairs = handle.rx_buf_as<k::DsaScorePos>(slot);
+
+        k::dsa_indexer_score_topk_sharded(
+            ws.idx_q_fp8 + static_cast<int64_t>(base) * kIndexerQRows,
+            ws.idx_w_eff + static_cast<int64_t>(base) * kIndexerHeads, idx_cache,
+            ws.positions + base, chunk, max_k, rank, ws.score_ws, ws.score_ws_bytes, tx_pairs, s,
+            bt);
+        comm::launch_tp2_exchange_bytes(s, handle, slot, tx_pairs, rx_pairs, bytes);
+
+        const k::DsaScorePos* even_pairs = (rank == 0) ? tx_pairs : rx_pairs;
+        const k::DsaScorePos* odd_pairs  = (rank == 0) ? rx_pairs : tx_pairs;
+        k::dsa_indexer_merge_topk_pairs(even_pairs, odd_pairs, ws.positions + base, chunk,
+                                        ws.dsa_selected + static_cast<int64_t>(base) * kIndexerTopK,
+                                        ws.dsa_counts + base, s);
+        base += chunk;
+    }
+}
 
 void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
     using namespace dims;
@@ -123,10 +179,16 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
     CUDA_CHECK(cudaStreamSynchronize(s));
 
     constexpr int kReps = 5;
+    if (tp > 1 && comm != nullptr) comm->reset_comm_wait_stats();
+    const uint64_t ar_seq_before = (tp > 1 && comm != nullptr) ? comm->device_ar_seq() : 0ull;
     double fused_trunk_us = 0.0;
     for (int rep = 0; rep < kReps; ++rep) {
         fused_trunk_us += tm.measure_us(s, [&] { rt.forward().run_trunk(warm, s); });
     }
+    const comm::CommWaitStats fused_wait =
+        (tp > 1 && comm != nullptr) ? comm->comm_wait_stats() : comm::CommWaitStats{};
+    const uint64_t fused_ar_ops =
+        (tp > 1 && comm != nullptr) ? (fused_wait.ar_ops - ar_seq_before) : 0ull;
     for (int rep = 0; rep < kReps; ++rep) {
         us["01_embed_wideres"] += tm.measure_us(s, [&] {
             k::wide_res_embed_gather(wts.embedding().device, ws.tokens, T, ws.X, nullptr, s);
@@ -190,10 +252,7 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                     k::dsa_indexer_prepare(ws.idx_q, ws.idx_kw, w.idx_k_norm_w.data,
                                            w.idx_k_norm_b.data, ws.positions, T, dst.indexer,
                                            ws.idx_q_fp8, ws.idx_w_eff, s, st.block_table_slot(0));
-                    k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, dst.indexer, ws.positions,
-                                              T, pos0 + T, ws.score_ws, ws.score_ws_bytes,
-                                              ws.dsa_selected, ws.dsa_counts, s,
-                                              st.block_table_slot(0));
+                    profile_dsa_score_topk(rt, L.spec.dsa_idx, dst.indexer, T, pos0 + T, s);
                     k::dsa_attention(dst.kv, ws.dsa_qkv, qh, ws.positions, ws.dsa_selected,
                                      ws.dsa_counts, T, ws.attn_ws, ws.attn_ws_bytes,
                                      ws.dsa_attn_out, s, st.block_table_slot(0));
@@ -331,6 +390,13 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                   << (total / 1000.0) << " ms\n";
         std::cout << "  " << std::left << std::setw(28) << "FUSED_RUN_TRUNK" << std::right << std::setw(7)
                   << ((fused_trunk_us / kReps) / 1000.0) << " ms\n";
+        if (tp > 1) {
+            const double wait_ms = (static_cast<double>(fused_wait.wait_ns) / kReps) / 1e6;
+            std::cout << "  " << std::left << std::setw(28) << "RDMA_TRAILER_WAIT" << std::right
+                      << std::setw(7) << wait_ms << " ms (misses="
+                      << (fused_wait.wait_misses / kReps) << "/" << (fused_ar_ops / kReps)
+                      << " ops/step)\n";
+        }
     }
 }
 
@@ -653,10 +719,16 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
 
     EventTimer tm;
     constexpr int kReps = 3;
+    if (tp > 1 && comm != nullptr) comm->reset_comm_wait_stats();
+    const uint64_t ar_seq_before = (tp > 1 && comm != nullptr) ? comm->device_ar_seq() : 0ull;
     double fused_us = 0.0;
     for (int rep = 0; rep < kReps; ++rep) {
         fused_us += tm.measure_us(s, [&] { rt.forward().run_trunk(warm, s); });
     }
+    const comm::CommWaitStats fused_wait =
+        (tp > 1 && comm != nullptr) ? comm->comm_wait_stats() : comm::CommWaitStats{};
+    const uint64_t fused_ar_ops =
+        (tp > 1 && comm != nullptr) ? (fused_wait.ar_ops - ar_seq_before) : 0ull;
 
     const bool need_sparse = (pos0 + T > kIndexerTopK);
     std::map<std::string, double> us;
@@ -674,11 +746,12 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
             const bool is_moe      = (L.spec.ffn_kind == FfnKind::Moe);
             const std::size_t mel  = static_cast<std::size_t>(T) * kHidden;
             const std::size_t ael  = is_moe ? (static_cast<std::size_t>(T) * (kHidden + kExpertLatent)) : mel;
-            const uint32_t pslot   = pick_slot(b * 3, ael);
-            __nv_bfloat16* tx =
-                (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(pslot) : ws.out_a;
+            uint32_t pslot         = 0u;
+            __nv_bfloat16* tx      = ws.out_a;
 
             if (!L.spec.is_dsa) {
+                pslot = pick_slot(b * 3, ael);
+                tx    = (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(pslot) : ws.out_a;
                 const auto& w = L.gdp;
                 const int gi  = L.spec.gdp_idx;
                 __nv_bfloat16* conv_dst = st.gdp_conv(gi, 0);
@@ -732,12 +805,11 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 });
                 if (need_sparse) {
                     us["03c_dsa_idx_score_topk_x8"] += tm.measure_us(s, [&] {
-                        k::dsa_indexer_score_topk(ws.idx_q_fp8, ws.idx_w_eff, dst.indexer,
-                                                  ws.positions, T, pos0 + T, ws.score_ws,
-                                                  ws.score_ws_bytes, ws.dsa_selected, ws.dsa_counts,
-                                                  s, st.block_table_slot(0));
+                        profile_dsa_score_topk(rt, L.spec.dsa_idx, dst.indexer, T, pos0 + T, s);
                     });
                 }
+                pslot = pick_slot(b * 3, ael);
+                tx    = (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(pslot) : ws.out_a;
                 us["03d_dsa_attn_x8"] += tm.measure_us(s, [&] {
                     k::dsa_attention(dst.kv, ws.dsa_qkv, qh, ws.positions, ws.dsa_selected,
                                      ws.dsa_counts, T, ws.attn_ws, ws.attn_ws_bytes,
@@ -859,6 +931,13 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                   << (total / 1000.0) << " ms (" << (T / (total / 1e6)) << " tok/s)\n";
         std::cout << "  " << std::left << std::setw(28) << "FUSED_RUN_TRUNK" << std::right << std::setw(7)
                   << fused_ms << " ms (" << (T / (fused_ms / 1000.0)) << " tok/s)\n";
+        if (tp > 1) {
+            const double wait_ms = (static_cast<double>(fused_wait.wait_ns) / kReps) / 1e6;
+            std::cout << "  " << std::left << std::setw(28) << "RDMA_TRAILER_WAIT" << std::right
+                      << std::setw(7) << wait_ms << " ms (misses="
+                      << (fused_wait.wait_misses / kReps) << "/" << (fused_ar_ops / kReps)
+                      << " ops/chunk)\n";
+        }
     }
 }
 

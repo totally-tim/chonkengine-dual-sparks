@@ -232,7 +232,13 @@ struct OutputOptions {
     bool parse_tool_calls              = true;
     // false: stop after the first complete tool call (parallel_tool_calls=false).
     bool allow_parallel_tool_calls     = true;
+    // true: suppress opening [THINK] token on step 0 (--no-thinking / enable_thinking=false / none|off).
+    bool disallow_thinking             = false;
+    // true: ban [TOOL_CALLS] token outside reasoning (tool_choice="none" with tools/history).
+    bool disallow_tool_calls           = false;
     std::string forced_tool_name;
+    // Non-empty restricts callable tools without mutating [AVAILABLE_TOOLS] (allowed_tools / forced tool).
+    std::vector<std::string> allowed_tool_names;
     std::uint32_t tool_name_max_length = 128;
 };
 
@@ -364,6 +370,12 @@ parse_reasoning_effort(std::string_view name) noexcept {
 
 struct PromptOptions {
     std::optional<ReasoningEffort> reasoning_effort;
+    // When true, reject OpenAI/agent reasoning_effort aliases (medium/minimal/xhigh/none/off) with 400.
+    bool strict_reasoning_effort = false;
+    // When false, omit historical assistant [THINK]...[/THINK] blocks before the final user turn.
+    bool preserve_thinking       = true;
+    // When true and the final message is an assistant message, omit trailing </s> for continuation.
+    bool continue_final_message  = false;
     // Optional response_format passed into [MODEL_SETTINGS] (json_schema / json_object).
     ResponseFormat response_format;
     // One JSON object per tool (OpenAI {"type":"function","function":{...}} form).
@@ -417,9 +429,18 @@ enum class FinishReason : std::uint8_t {
     Cancelled,
 };
 
+struct ToolCallDelta {
+    std::uint32_t index = 0;
+    std::string name;             // non-empty on opening delta for this call index
+    std::string arguments_delta;  // incremental raw JSON fragment
+};
+
 struct OutputDelta {
     OutputChannel channel = OutputChannel::Content;
     std::string text;
+    // Incremental tool-call deltas (carried on Content channel with empty text so existing
+    // content accumulators and CLI sinks remain untouched).
+    std::vector<ToolCallDelta> tool_call_deltas;
 };
 
 struct GenerationStart {

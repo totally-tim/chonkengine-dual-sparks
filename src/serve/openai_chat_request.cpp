@@ -535,7 +535,22 @@ void parse_messages(const Json& body, GenerationRequest& output) {
     }
     output.messages.reserve(messages.size());
     for (std::size_t index = 0; index < messages.size(); ++index) {
-        output.messages.push_back(parse_message(messages.at(index), index));
+        const Json& item = messages.at(index);
+        ChatTurn turn    = parse_message(item, index);
+        // Support Mistral/vLLM per-message `prefix: true` on the final assistant message.
+        if (item.is_object() && item.contains("prefix") && !item.at("prefix").is_null()) {
+            if (!item.at("prefix").is_boolean()) {
+                bad_request("message prefix must be a boolean", "messages");
+            }
+            if (item.at("prefix").get<bool>()) {
+                if (turn.role != ChatRole::Assistant || index + 1 != messages.size()) {
+                    bad_request("prefix=true is only valid on the final assistant message",
+                                "messages");
+                }
+                output.continue_final_message = true;
+            }
+        }
+        output.messages.push_back(std::move(turn));
     }
 }
 
@@ -629,11 +644,20 @@ void apply_allowed_tools(const Json& config, GenerationRequest& output) {
         }
     }
 
-    std::erase_if(output.tools, [&](const ToolDefinition& tool) {
-        return std::find(allowed_names.begin(), allowed_names.end(), tool.name) ==
-               allowed_names.end();
-    });
-    output.tool_choice.mode = mode == "required" ? ToolChoiceMode::Required : ToolChoiceMode::Auto;
+    // Preserve output.tools intact so [AVAILABLE_TOOLS] stays byte-identical across turns and
+    // never invalidates the KV/GDP prefix cache. OutputSession enforces allowed_tool_names.
+    if (mode == "required") {
+        if (allowed_names.empty()) {
+            bad_request("required tool choice needs at least one allowed function", "tool_choice");
+        }
+        output.tool_choice.mode               = ToolChoiceMode::Required;
+        output.tool_choice.allowed_tool_names = std::move(allowed_names);
+    } else if (allowed_names.empty()) {
+        output.tool_choice.mode = ToolChoiceMode::None;
+    } else {
+        output.tool_choice.mode               = ToolChoiceMode::Auto;
+        output.tool_choice.allowed_tool_names = std::move(allowed_names);
+    }
 }
 
 void parse_tool_choice(const Json& body, GenerationRequest& output) {
@@ -671,10 +695,11 @@ void parse_tool_choice(const Json& body, GenerationRequest& output) {
                 bad_request("tool_choice function '" + name + "' is not declared in tools",
                             "tool_choice");
             }
-            std::erase_if(output.tools,
-                          [&](const ToolDefinition& tool) { return tool.name != name; });
+            // Keep output.tools intact so [AVAILABLE_TOOLS] matches other turns in the prefix cache;
+            // OutputSession enforces forced_function_name + allowed_tool_names during decode.
             output.tool_choice.mode                 = ToolChoiceMode::Required;
             output.tool_choice.forced_function_name = name;
+            output.tool_choice.allowed_tool_names   = {name};
         } else if (type == "custom") {
             bad_request(
                 "custom tool_choice requires custom tool output, which chonkengine does not provide",
@@ -702,7 +727,8 @@ bool parse_parallel_tool_calls(const Json& body) {
 
 void parse_stop(const Json& body, GenerationRequest& output) {
     if (!body.contains("stop") || body.at("stop").is_null()) { return; }
-    output.stop_strings_apply_to_reasoning = true;
+    // OpenAI stop sequences match generated Content only, never aborting inside [THINK] reasoning.
+    output.stop_strings_apply_to_reasoning = false;
     const Json& stop                       = body.at("stop");
     auto append                            = [&](const Json& value) {
         if (!value.is_string()) { bad_request("stop entries must be strings", "stop"); }
@@ -927,6 +953,14 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_tool_choice(body, output.generation);
     const bool allow_parallel_tool_calls = parse_parallel_tool_calls(body);
     parse_messages(body, output.generation);
+    if (get_bool(body, "continue_final_message", false)) {
+        if (output.generation.messages.empty() ||
+            output.generation.messages.back().role != ChatRole::Assistant) {
+            bad_request("continue_final_message=true requires the final message to be an assistant",
+                        "continue_final_message");
+        }
+        output.generation.continue_final_message = true;
+    }
     parse_stop(body, output.generation);
     parse_sampling(body, output.generation);
     parse_stream_options(body, output);

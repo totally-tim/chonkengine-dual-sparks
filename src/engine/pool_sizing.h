@@ -51,16 +51,20 @@ inline PoolPlan plan_pools(const PoolOffer& local, const PoolOffer& peer) {
 
     auto pages = l.requested_pages;
     auto slots = l.requested_checkpoints;
+    const auto budget = std::min(local.budget(), peer.budget());
+    // Enforce the headroom budget on all explicit overrides, including when both pools are set.
+    if (pages > budget / l.page_bytes || slots > budget / l.checkpoint_bytes ||
+        (pages > 0 && slots > 0 && pages * l.page_bytes > budget - slots * l.checkpoint_bytes)) {
+        throw std::runtime_error("Explicit cache pool exceeds the auto-sizing memory budget");
+    }
     if (!pages || !slots) {
-        const auto budget = std::min(local.budget(), peer.budget());
         const bool large = std::min(local.total_bytes, peer.total_bytes) >= kLargeDevice;
         const auto page_cap = l.context_pages * (large ? 4 : 2);
-        const std::uint64_t slot_cap = 1024;
+        // 2048 GDP slots (~15.1 GiB/rank at TP=2) double reachable multi-agent turn history while
+        // coexisting with 65,536 FP8 trunk + BF16 MTP KV pages (~31.5 GiB free > 24 GiB floor).
+        const std::uint64_t slot_cap = large ? 2048 : 1024;
         // Reserve either explicit pool in full before sizing the other. The
         // all-auto split retains 60% for KV until the page cap is reached.
-        if (pages > budget / l.page_bytes || slots > budget / l.checkpoint_bytes) {
-            throw std::runtime_error("Explicit cache pool exceeds the auto-sizing memory budget");
-        }
         if (!pages) {
             const auto kv_budget = slots ? budget - slots * l.checkpoint_bytes : budget * 3 / 5;
             pages = std::min(page_cap, kv_budget / l.page_bytes);

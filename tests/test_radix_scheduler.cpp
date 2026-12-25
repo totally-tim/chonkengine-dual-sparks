@@ -2937,17 +2937,17 @@ void test_pool_sizing() {
     constexpr std::uint64_t slot = 32 * (12 * 64 * 128 + 8448 * 3) * 2;
     const engine::PoolOffer spark{{16384, kGiB, page, slot, 0, 0}, 84 * kGiB, 121 * kGiB};
     auto plan = plan_pools(spark, spark);
-    require(plan.pages == 65536 && plan.checkpoints == 1024, "large host cache caps (slot_cap=1024)");
+    require(plan.pages == 65536 && plan.checkpoints == 2048, "large host cache caps (slot_cap=2048)");
     require(engine::pool_headroom(96 * kGiB - 1) == 8 * kGiB &&
                 engine::pool_headroom(96 * kGiB) == 24 * kGiB,
             "headroom threshold uses total memory");
     auto peer = spark;
     peer.total_bytes = 95 * kGiB;
     plan = plan_pools(spark, peer);
-    require(plan.pages == 32768 && plan.checkpoints == 1024, "smaller rank limits page cap");
+    require(plan.pages == 32768 && plan.checkpoints == 1024, "smaller rank limits page and slot caps");
     peer.total_bytes = 96 * kGiB;
     plan = plan_pools(spark, peer);
-    require(plan.pages == 65536 && plan.checkpoints == 1024, "96 GiB is inclusive with slot_cap=1024");
+    require(plan.pages == 65536 && plan.checkpoints == 2048, "96 GiB is inclusive with slot_cap=2048");
 
     for (const int total : {48, 96, 121}) {
         for (int free = 1; free < total; ++free) {
@@ -2971,19 +2971,26 @@ void test_pool_sizing() {
 
     auto manual = spark;
     manual.layout.requested_pages = 70000;
-    manual.layout.requested_checkpoints = 4500;
+    manual.layout.requested_checkpoints = 3500;
     plan = plan_pools(manual, manual);
-    require(plan.pages == 70000 && plan.checkpoints == 4500, "explicit overrides bypass caps");
+    require(plan.pages == 70000 && plan.checkpoints == 3500,
+            "explicit overrides within headroom budget bypass caps");
+    auto over_budget = spark;
+    over_budget.layout.requested_pages = 70000;
+    over_budget.layout.requested_checkpoints = 4500;
+    require_throws([&] { plan_pools(over_budget, over_budget); },
+                   "explicit dual overrides exceeding headroom budget must throw");
     require_throws([&] { plan_pools(spark, manual); }, "TP override mismatch");
     manual.layout.requested_pages = 0;
+    manual.layout.requested_checkpoints = 4500;
     plan = plan_pools(manual, manual);
     require(plan.checkpoints == 4500 && plan.pages == (manual.budget() - 4500 * slot) / page,
             "reserve explicit GDP slots before allocating KV");
     manual.layout.requested_pages = 80000;
     manual.layout.requested_checkpoints = 0;
     plan = plan_pools(manual, manual);
-    require(plan.pages == 80000 && plan.checkpoints == 1024,
-            "auto GDP slots respect slot_cap=1024 after reserving explicit KV pages");
+    require(plan.pages == 80000 && plan.checkpoints == 2048,
+            "auto GDP slots respect slot_cap=2048 after reserving explicit KV pages");
     manual.layout.requested_pages = 135000;
     plan = plan_pools(manual, manual);
     require(plan.pages == 135000 && plan.checkpoints == (manual.budget() - 135000 * page) / slot,
@@ -3494,6 +3501,479 @@ void test_14_radix_memcmp_and_metrics() {
                  "evicted_tokens_total=" << post.evicted_tokens_total << "\n";
 }
 
+// ---- Test 15: <4K Shared Prefix Branch Checkpointing & Fork-Weighted GDN Eviction ----
+void test_15_branch_checkpoint_and_fork_eviction() {
+    // 15A: Sequential coding-agent sessions sharing a 3,800-token system+tools prefix (<4K)
+    // followed by completely different 10K-16K repo contexts. Session 2 must checkpoint 3,776
+    // (floor(3800/64)*64) even though aligned_prompt_end - 3776 >> 512, and Session 3 must hit
+    // exact 3,776 tokens! Also verify exact-chunk-boundary common_tokens == 2048.
+    {
+        KvBlockAllocator kv(4096);
+        ActiveSlotPool active(8);
+        GdnCheckpointPool gdn(256);
+        DFlashTipCache tips(8);
+        RadixTree tree(kv, gdn, &tips, 4096);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 8;
+        cfg.prefill_chunk_size = 2048;
+        cfg.checkpoint_interval = 4096;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        const auto sys_tools = make_tokens(15001, 3800);
+        auto make_session = [&](std::uint32_t repo_seed, std::size_t repo_len) {
+            RequestSpec r;
+            r.prompt_tokens = sys_tools;
+            const auto repo = make_tokens(repo_seed, repo_len);
+            r.prompt_tokens.insert(r.prompt_tokens.end(), repo.begin(), repo.end());
+            r.max_new_tokens = 1;
+            return r;
+        };
+
+        const auto c1 = run_single_request_to_completion(sched, make_session(15101, 16200), 15201);
+        require(c1.matched_prefix_tokens == 0u, "15A session 1 is cold");
+
+        const auto c2 = run_single_request_to_completion(sched, make_session(15102, 10000), 15202);
+        require(c2.matched_prefix_tokens == 0u,
+                "15A session 2 runs cold across uncheckpointed 4K edge but must save 3776");
+
+        const auto c3 = run_single_request_to_completion(sched, make_session(15103, 6000), 15203);
+        require(c3.matched_prefix_tokens == 3776u,
+                "15A session 3 must cache-hit exact 3776 shared system+tools tokens, got " +
+                    std::to_string(c3.matched_prefix_tokens));
+
+        // Exact chunk-boundary branch (common_tokens == 2048 under 4096 stride & 2048 chunks).
+        const auto sys_2k = make_tokens(15301, 2048);
+        auto make_2k_session = [&](std::uint32_t repo_seed) {
+            RequestSpec r;
+            r.prompt_tokens = sys_2k;
+            const auto repo = make_tokens(repo_seed, 6000);
+            r.prompt_tokens.insert(r.prompt_tokens.end(), repo.begin(), repo.end());
+            r.max_new_tokens = 1;
+            return r;
+        };
+        (void)run_single_request_to_completion(sched, make_2k_session(15302), 15310);
+        (void)run_single_request_to_completion(sched, make_2k_session(15303), 15311);
+        const auto c2k3 =
+            run_single_request_to_completion(sched, make_2k_session(15304), 15312);
+        require(c2k3.matched_prefix_tokens == 2048u,
+                "15A exact chunk-boundary common_tokens=2048 must be checkpointed, got " +
+                    std::to_string(c2k3.matched_prefix_tokens));
+
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "15A zero leaks");
+    }
+
+    // 15B: Fork-weighted GDN checkpoint eviction preserves a high-fanout shared fork node
+    // (6 children) while auto-thinning dense sub-4K linear interior checkpoints first.
+    {
+        KvBlockAllocator kv(1024);
+        GdnCheckpointPool gdn(32);
+        RadixTree tree(kv, gdn, nullptr, 4096);
+
+        // Shared 1024-tok fork root with 6 distinct 1024-tok child branches.
+        const auto fork_toks = make_tokens(15400, 1024);
+        std::vector<std::int32_t> fp;
+        require(kv.alloc_n(16, fp), "15B fork pages");
+        const RadixNodeId fork_id =
+            tree.insert_or_attach(tree.root_id(), fork_toks, fp, gdn.alloc());
+        kv.decref_many(fp);
+        for (int b = 0; b < 6; ++b) {
+            std::vector<std::int32_t> cp;
+            require(kv.alloc_n(16, cp), "15B child pages");
+            (void)tree.insert_or_attach(fork_id, make_tokens(15410 + b, 1024), cp, gdn.alloc());
+            kv.decref_many(cp);
+        }
+
+        // Linear multi-turn chain with 4 dense 1024-tok interior checkpoints (< 4096 stride).
+        RadixNodeId linear_parent = tree.root_id();
+        std::vector<RadixNodeId> linear_interiors;
+        for (int t = 0; t < 5; ++t) {
+            std::vector<std::int32_t> lp;
+            require(kv.alloc_n(16, lp), "15B linear pages");
+            linear_parent =
+                tree.insert_or_attach(linear_parent, make_tokens(15500 + t, 1024), lp, gdn.alloc());
+            kv.decref_many(lp);
+            if (t < 4) linear_interiors.push_back(linear_parent);
+        }
+
+        // Evict 4 checkpoints: all 4 dense linear interior checkpoints must be thinned before the
+        // 6-way fork node!
+        const std::size_t target_free = gdn.free_slots() + 4;
+        const std::size_t freed = tree.evict_gdn_checkpoints(target_free);
+        require(freed == 4u, "15B evicted 4 checkpoints");
+        const RadixNode* fork_node = tree.find_node(fork_id);
+        require(fork_node != nullptr && fork_node->has_checkpoint(),
+                "15B 6-way shared fork checkpoint must survive ahead of linear interior thinning");
+        int remaining_linear_interiors = 0;
+        for (RadixNodeId id : linear_interiors) {
+            const RadixNode* n = tree.find_node(id);
+            if (n != nullptr && n->has_checkpoint()) ++remaining_linear_interiors;
+        }
+        require(remaining_linear_interiors == 0,
+                "15B all 4 dense linear interior checkpoints should thin before the fork node");
+
+        tree.evict_all_unlocked();
+        tree.validate_invariants();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "15B zero leaks");
+    }
+
+    std::cout << "  [PASS] Test 15: <4K shared system+tools branch checkpointing (3776 & 2048 hits) "
+                 "& fork-weighted GDN checkpoint thinning\n";
+}
+
+// ---- Test 16: Non-Clamping Decode Spec Width, Non-HoL Priority Lanes, & Cold T=4096 ----
+void test_16_non_clamping_decode_and_priority_lanes() {
+    // 16A: B=4 staggered decoders near 64-tok page boundaries must NOT clamp spec_width at
+    // non-interval 64-tok pages, while still clamping cleanly at checkpoint_interval (4096).
+    {
+        KvBlockAllocator kv(4096);
+        ActiveSlotPool active(16);
+        GdnCheckpointPool gdn(128);
+        DFlashTipCache tips(8);
+        RadixTree tree(kv, gdn, &tips, 4096);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 16;
+        cfg.prefill_chunk_size = 2048;
+        cfg.checkpoint_interval = 4096;
+        cfg.default_spec_width = 8;
+        cfg.high_batch_spec_width = 4;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        // Submit 4 requests whose prompt lengths end at 61..63 mod 64 (1..3 toks before page edge).
+        for (int i = 0; i < 4; ++i) {
+            RequestSpec r;
+            r.prompt_tokens = make_tokens(16000 + static_cast<std::uint32_t>(i),
+                                          125u + static_cast<std::size_t>(i % 3));
+            r.max_new_tokens = 32;
+            (void)sched.submit_request(std::move(r));
+        }
+        while (sched.decoding_count() < 4u) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::PrefillBatch) {
+                std::vector<PrefillChunkResult> res;
+                for (const auto& pf : p.prefill_batch) res.push_back({pf.request_id, 701});
+                sched.finish_prefill_batch(res);
+            } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                sched.finish_prefill_chunk({p.prefill.request_id,
+                                            p.prefill.is_final_chunk ? std::optional<TokenId>(701)
+                                                                     : std::nullopt});
+            }
+        }
+
+        StepPlan dec = sched.next_step();
+        require(dec.kind == StepPlan::Kind::DecodeBatch && dec.decode_entries.size() == 4u,
+                "16A 4-way decode batch");
+        for (const auto& e : dec.decode_entries) {
+            require(e.spec_width == 4,
+                    "16A staggered 64-tok page edge must NOT clamp spec_width, got " +
+                        std::to_string(e.spec_width));
+        }
+        std::vector<DecodeStepResult> dr;
+        for (const auto& e : dec.decode_entries) dr.push_back({e.request_id, {702, 703}, false});
+        (void)sched.finish_decode_step(dr);
+
+        for (std::uint64_t id = 1; id <= 4; ++id) (void)sched.cancel_request(id);
+        require(sched.next_step().kind == StepPlan::Kind::Idle, "16A drain");
+        (void)sched.take_completed();
+
+        // Now verify a request right before 4096 (pos = 4094) STILL clamps to 2 at the 4K interval.
+        RequestSpec r4k;
+        r4k.prompt_tokens = make_tokens(16099, 4094);
+        r4k.max_new_tokens = 16;
+        const std::uint64_t id4k = sched.submit_request(std::move(r4k));
+        while (sched.decoding_count() == 0) {
+            StepPlan p = sched.next_step();
+            sched.finish_prefill_chunk({p.prefill.request_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(704)
+                                                                 : std::nullopt});
+        }
+        StepPlan d4k = sched.next_step();
+        require(d4k.kind == StepPlan::Kind::DecodeBatch && d4k.decode_entries.size() == 1u &&
+                    d4k.decode_entries[0].spec_width == 2,
+                "16A 4K interval boundary must still clamp spec_width to 2, got " +
+                    std::to_string(d4k.decode_entries[0].spec_width));
+        std::vector<DecodeStepResult> dr4k{{id4k, {705, 706}, false}};
+        (void)sched.finish_decode_step(dr4k);
+        (void)sched.cancel_request(id4k);
+        require(sched.next_step().kind == StepPlan::Kind::Idle, "16A drain 4k");
+        (void)sched.take_completed();
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "16A zero leaks");
+    }
+
+    // 16B: Non-HoL waiting_ admission + Interactive vs Batch priority + Cold T=4096 prefill.
+    {
+        // Tight 40-page KV pool (2,560 tokens): 1 running request uses 20 pages, leaving 20 free.
+        // A waiting Batch request needs 32 pages (2048-tok chunk) + 4 reserve = 36 > 20 free,
+        // while an Interactive request behind it needs 2 pages + 4 reserve = 6 <= 20 free.
+        KvBlockAllocator kv(40);
+        ActiveSlotPool active(8);
+        GdnCheckpointPool gdn(32);
+        DFlashTipCache tips(8);
+        RadixTree tree(kv, gdn, &tips, 4096);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 8;
+        cfg.prefill_chunk_size = 2048;
+        cfg.cold_prefill_chunk_size = 4096;
+        cfg.mixed_prefill_chunk_size = 512;
+        cfg.high_load_mixed_prefill_chunk_size = 256;
+        cfg.checkpoint_interval = 4096;
+        cfg.decode_priority_ratio = 2;
+        cfg.max_decode_priority_ratio = 6;
+        cfg.reserve_pages_per_running = 4;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        // First, verify cold_prefill_chunk_size=4096 kicks in when decoding_.empty() on a larger pool.
+        {
+            KvBlockAllocator kv_big(512);
+            ActiveSlotPool act_big(4);
+            GdnCheckpointPool gdn_big(32);
+            DFlashTipCache tip_big(4);
+            RadixTree tree_big(kv_big, gdn_big, &tip_big, 4096);
+            Scheduler sched_big(cfg, kv_big, act_big, gdn_big, tip_big, tree_big);
+            RequestSpec big;
+            big.prompt_tokens = make_tokens(16200, 8192);
+            big.max_new_tokens = 1;
+            const std::uint64_t bid = sched_big.submit_request(std::move(big));
+            StepPlan p0 = sched_big.next_step();
+            require(p0.kind == StepPlan::Kind::PrefillChunk && p0.prefill.tokens.size() == 4096u,
+                    "16B cold_prefill_chunk_size=4096 active when decoding_.empty(), got " +
+                        std::to_string(p0.prefill.tokens.size()));
+            sched_big.finish_prefill_chunk({bid, std::nullopt});
+            (void)sched_big.cancel_request(bid);
+            require(sched_big.next_step().kind == StepPlan::Kind::Idle, "16B big drain");
+            (void)sched_big.take_completed();
+            tree_big.evict_all_unlocked();
+        }
+
+        // Start 1 running decoder holding 20 pages (1,280 tokens).
+        RequestSpec holder;
+        holder.prompt_tokens = make_tokens(16300, 1270);
+        holder.max_new_tokens = 100;
+        holder.priority = RequestPriority::Interactive;
+        const std::uint64_t holder_id = sched.submit_request(std::move(holder));
+        while (sched.decoding_count() == 0) {
+            StepPlan p = sched.next_step();
+            sched.finish_prefill_chunk({p.prefill.request_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(801)
+                                                                 : std::nullopt});
+        }
+        require(kv.free_pages() == 20u, "16B 20 free pages remaining");
+
+        // Enqueue a big Normal request (needs 22 pages + 4 reserve = 26 > 20 -> cannot fit yet)
+        // followed by a small Interactive request (needs 2 pages + 4 reserve = 6 <= 20 -> must admit!).
+        RequestSpec blocked_bulk;
+        blocked_bulk.prompt_tokens = make_tokens(16301, 2048);
+        blocked_bulk.max_new_tokens = 4;
+        blocked_bulk.priority = RequestPriority::Batch;
+        // Disable mixed chunk shrink just for the admission size check? No: with holder decoding,
+        // mixed_prefill_chunk_size=512 -> 8 pages + 4 = 12 <= 20! So use a Normal request with
+        // 1600 tokens & smaller free pool OR set mixed_prefill_chunk_size=0 in a sub-scheduler.
+        (void)sched.cancel_request(holder_id);
+        require(sched.next_step().kind == StepPlan::Kind::Idle, "16B reset");
+        (void)sched.take_completed();
+        tree.evict_all_unlocked();
+
+        // Tight non-HoL admission test: 18-page pool, 1 running decoder takes 10 pages (8 free).
+        // Head waiting Batch job needs 8 pages (512-tok mixed chunk) + 4 reserve = 12 > 8 free.
+        // Trailing Interactive job needs 2 pages (100 toks) + 4 reserve = 6 <= 8 free -> admitted!
+        KvBlockAllocator kv_hol(18);
+        ActiveSlotPool act_hol(4);
+        GdnCheckpointPool gdn_hol(16);
+        DFlashTipCache tip_hol(4);
+        RadixTree tree_hol(kv_hol, gdn_hol, &tip_hol, 4096);
+        Scheduler sched_hol(cfg, kv_hol, act_hol, gdn_hol, tip_hol, tree_hol);
+
+        RequestSpec dec_req;
+        dec_req.prompt_tokens = make_tokens(16400, 620);  // 10 pages
+        dec_req.max_new_tokens = 20;
+        dec_req.priority = RequestPriority::Interactive;
+        const std::uint64_t dec_id = sched_hol.submit_request(std::move(dec_req));
+        while (sched_hol.decoding_count() == 0) {
+            StepPlan p = sched_hol.next_step();
+            sched_hol.finish_prefill_chunk({p.prefill.request_id,
+                                            p.prefill.is_final_chunk ? std::optional<TokenId>(810)
+                                                                     : std::nullopt});
+        }
+        require(kv_hol.free_pages() == 8u, "16B 8 free pages left");
+
+        // Enqueue Batch bulk first (512-tok first chunk = 8 pages + 4 reserve = 12 > 8),
+        // then Interactive short behind it (100 toks = 2 pages + 4 reserve = 6 <= 8).
+        RequestSpec bulk;
+        bulk.prompt_tokens = make_tokens(16401, 4096);
+        bulk.max_new_tokens = 1;
+        bulk.priority = RequestPriority::Batch;
+        const std::uint64_t bulk_id = sched_hol.submit_request(std::move(bulk));
+
+        RequestSpec fast;
+        fast.prompt_tokens = make_tokens(16402, 100);
+        fast.max_new_tokens = 1;
+        fast.priority = RequestPriority::Interactive;
+        const std::uint64_t fast_id = sched_hol.submit_request(std::move(fast));
+
+        StepPlan p = sched_hol.next_step();
+        require(p.kind == StepPlan::Kind::PrefillChunk && p.prefill.request_id == fast_id,
+                "16B Interactive short request must bypass KV-blocked Batch head");
+        sched_hol.finish_prefill_chunk({fast_id, dims::kEosToken});
+        require(sched_hol.waiting_count() == 1u, "16B bulk still waiting safely");
+
+        // Also test Interactive decoder vs Batch prefiller chunk cap (<= 256) & DPR=6!
+        (void)sched_hol.cancel_request(dec_id);
+        (void)sched_hol.cancel_request(bulk_id);
+        require(sched_hol.next_step().kind == StepPlan::Kind::Idle, "16B hol drain");
+        (void)sched_hol.take_completed();
+        sched_hol.validate_invariants();
+        tree_hol.evict_all_unlocked();
+        require(kv_hol.used_pages() == 0 && gdn_hol.used_slots() == 0, "16B hol zero leaks");
+    }
+
+    // 16B-starvation: continuous Interactive arrivals cannot starve an older waiting Batch request
+    // beyond kMaxWaitingHolSkips admissions, and failed bypass probes do not evict cached leaves.
+    {
+        KvBlockAllocator kv_st(256);
+        ActiveSlotPool act_st(1);
+        GdnCheckpointPool gdn_st(32);
+        DFlashTipCache tip_st(8);
+        RadixTree tree_st(kv_st, gdn_st, &tip_st, 64);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 1;
+        cfg.prefill_chunk_size = 512;
+        cfg.short_prefill_threshold = 256;
+        Scheduler sched_st(cfg, kv_st, act_st, gdn_st, tip_st, tree_st);
+
+        // Occupy the single running slot with a short request.
+        RequestSpec holder;
+        holder.prompt_tokens = make_tokens(16450, 32);
+        holder.max_new_tokens = 1;
+        holder.priority = RequestPriority::Interactive;
+        const std::uint64_t h_id = sched_st.submit_request(std::move(holder));
+        StepPlan p0 = sched_st.next_step();
+        require(p0.kind == StepPlan::Kind::PrefillChunk && p0.prefill.request_id == h_id,
+                "16B-starv holder admitted");
+
+        // Enqueue one Batch request while the slot is busy, then feed Interactive requests on every
+        // completion. The Batch request must be promoted and admitted after at most
+        // kMaxWaitingHolSkips (8) Interactive admissions.
+        RequestSpec batch;
+        batch.prompt_tokens = make_tokens(16451, 128);
+        batch.max_new_tokens = 1;
+        batch.priority = RequestPriority::Batch;
+        const std::uint64_t batch_id = sched_st.submit_request(std::move(batch));
+
+        sched_st.finish_prefill_chunk({h_id, dims::kEosToken});
+        (void)sched_st.take_completed();
+
+        bool batch_admitted = false;
+        int interactive_admitted = 0;
+        for (int round = 0; round < 12; ++round) {
+            RequestSpec inter;
+            inter.prompt_tokens = make_tokens(16500 + round, 32);
+            inter.max_new_tokens = 1;
+            inter.priority = RequestPriority::Interactive;
+            (void)sched_st.submit_request(std::move(inter));
+
+            StepPlan p = sched_st.next_step();
+            require(p.kind == StepPlan::Kind::PrefillChunk, "16B-starv prefill step");
+            const std::uint64_t rid = p.prefill.request_id;
+            sched_st.finish_prefill_chunk({rid, dims::kEosToken});
+            (void)sched_st.take_completed();
+            if (rid == batch_id) {
+                batch_admitted = true;
+                break;
+            }
+            ++interactive_admitted;
+        }
+        require(batch_admitted, "16B-starv Batch request must not starve under Interactive stream");
+        require(interactive_admitted <= 8,
+                "16B-starv Batch request admitted within kMaxWaitingHolSkips (8) skips");
+        // Drain remaining Interactive requests.
+        while (true) {
+            StepPlan p = sched_st.next_step();
+            if (p.kind == StepPlan::Kind::Idle) break;
+            sched_st.finish_prefill_chunk({p.prefill.request_id, dims::kEosToken});
+            (void)sched_st.take_completed();
+        }
+        sched_st.validate_invariants();
+        tree_st.evict_all_unlocked();
+        require(kv_st.used_pages() == 0 && gdn_st.used_slots() == 0, "16B-starv zero leaks");
+    }
+
+    // 16C: Interactive decoder + Batch prefiller forces tighter mixed chunk (<= 256) & max DPR=6.
+    {
+        KvBlockAllocator kv(1024);
+        ActiveSlotPool active(8);
+        GdnCheckpointPool gdn(64);
+        DFlashTipCache tips(8);
+        RadixTree tree(kv, gdn, &tips, 4096);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 8;
+        cfg.prefill_chunk_size = 2048;
+        cfg.mixed_prefill_chunk_size = 512;
+        cfg.high_load_mixed_prefill_chunk_size = 256;
+        cfg.high_load_decode_threshold = 8;
+        cfg.checkpoint_interval = 4096;
+        cfg.decode_priority_ratio = 2;
+        cfg.max_decode_priority_ratio = 6;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        RequestSpec id_req;
+        id_req.prompt_tokens = make_tokens(16500, 128);
+        id_req.max_new_tokens = 200;
+        id_req.priority = RequestPriority::Interactive;
+        (void)sched.submit_request(std::move(id_req));
+        while (sched.decoding_count() == 0) {
+            StepPlan p = sched.next_step();
+            sched.finish_prefill_chunk({p.prefill.request_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(820)
+                                                                 : std::nullopt});
+        }
+
+        RequestSpec batch_pf;
+        batch_pf.prompt_tokens = make_tokens(16501, 2048);
+        batch_pf.max_new_tokens = 1;
+        batch_pf.priority = RequestPriority::Batch;
+        (void)sched.submit_request(std::move(batch_pf));
+
+        int decodes_before_batch = 0;
+        std::size_t batch_chunk_len = 0;
+        for (int i = 0; i < 16; ++i) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::DecodeBatch) {
+                ++decodes_before_batch;
+                std::vector<DecodeStepResult> dr{{p.decode_entries[0].request_id, {821}, false}};
+                (void)sched.finish_decode_step(dr);
+            } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                batch_chunk_len = p.prefill.tokens.size();
+                sched.finish_prefill_chunk({p.prefill.request_id, std::nullopt});
+                break;
+            }
+        }
+        require(decodes_before_batch == 6,
+                "16C Interactive decoder vs Batch prefill must boost DPR to 6, got " +
+                    std::to_string(decodes_before_batch));
+        require(batch_chunk_len == 256u,
+                "16C Interactive decoder vs Batch prefill must cap chunk at 256, got " +
+                    std::to_string(batch_chunk_len));
+
+        for (std::uint64_t id = 1; id <= 4; ++id) (void)sched.cancel_request(id);
+        require(sched.next_step().kind == StepPlan::Kind::Idle, "16C drain");
+        (void)sched.take_completed();
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "16C zero leaks");
+    }
+
+    std::cout << "  [PASS] Test 16: Non-clamping rolling decode width (B=4), non-HoL waiting_ "
+                 "admission, Interactive/Batch priority lanes & cold T=4096\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3530,6 +4010,8 @@ int main() {
     test_12_4k_stride_and_no_phantom_splits();
     test_13_mixed_512_cap_and_dynamic_dpr();
     test_14_radix_memcmp_and_metrics();
+    test_15_branch_checkpoint_and_fork_eviction();
+    test_16_non_clamping_decode_and_priority_lanes();
     std::cout << "ALL RADIX & SCHEDULER TESTS PASSED!\n";
     return 0;
 }

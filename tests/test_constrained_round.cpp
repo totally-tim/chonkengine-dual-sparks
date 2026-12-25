@@ -177,10 +177,12 @@ public:
                 while (drafts.size() < fits) {
                     const auto at    = r.out.size() + drafts.size();
                     const bool right = std::uniform_real_distribution<>(0, 1)(rng) < quality;
+                    const auto vocab_span =
+                        static_cast<unsigned>(std::max<std::size_t>(1, frontend.tokenizer().vocab_size() - 1000));
                     drafts.push_back(right && at < want.out.size() ? want.out[at]
                                      : rng() % 4 == 0              ? dims::kTokEndThink
                                      : rng() % 4 == 0              ? dims::kTokEos
-                                                                   : static_cast<TokenId>(1000 + rng() % 100000));
+                                                                   : static_cast<TokenId>(1000 + rng() % vocab_span));
                 }
             }
             const auto t0 = std::chrono::steady_clock::now();
@@ -276,12 +278,27 @@ int main() {
     required.require_tool_call = true;
     OutputOptions named = required;
     named.forced_tool_name = "get_weather";
+    OutputOptions no_think;
+    no_think.disallow_thinking = true;
+    OutputOptions no_think_required = required;
+    no_think_required.disallow_thinking = true;
+    OutputOptions disallow_tools;
+    disallow_tools.disallow_tool_calls = true;
+    disallow_tools.parse_tool_calls    = false;
+    OutputOptions single_tool;
+    single_tool.allow_parallel_tool_calls = false;
+    OutputOptions single_required = required;
+    single_required.allow_parallel_tool_calls = false;
+    OutputOptions allowed_auto;
+    allowed_auto.allowed_tool_names = {"get_time"};
     StopPolicy stop_string;
     stop_string.strings.push_back(StopString{.text = "file first", .channel = OutputChannel::Reasoning});
 
     const auto json = R"({"file_path":"src/a.cpp","replacement_text":"int x = 1;\n","line_number":42,"mode":"insert_after","tags":["a","b"]})";
     const auto spaced = R"({"file_path": "src/a.cpp", "replacement_text": "é \u00e9", "line_number": 7, "mode": "insert_before", "tags": []})";
     const auto weather = join({call, text("get_weather"), args, text(R"({"city": "Paris"})"), eos});
+    const auto double_weather = join({call, text("get_weather"), args, text(R"({"city": "Paris"})"),
+                                      call, text("get_time"), args, text("{}"), eos});
     const std::vector<Case> cases = {
         {.name = "schema", .format = schema, .script = join({text(json), eos})},
         {.name = "schema spaced", .format = schema, .script = join({text(spaced), eos})},
@@ -302,6 +319,14 @@ int main() {
         {.name = "schema, budget", .format = schema, .thinking = {.budget = 9}, .script = join({think, thought, close, text(json), eos})},
         {.name = "required, budget", .output = required, .thinking = {.budget = 9}, .script = join({think, thought, close, weather})},
         {.name = "free, budget", .thinking = {.budget = 9}, .script = join({think, thought, close, text("Done."), eos})},
+        {.name = "free, tiny budget < width", .thinking = {.budget = 2}, .script = join({think, thought, close, text("Ok."), eos})},
+        {.name = "disallow thinking", .output = no_think, .script = join({think, thought, close, text("Direct."), eos})},
+        {.name = "disallow thinking + required", .output = no_think_required, .script = join({think, weather})},
+        {.name = "disallow thinking + schema", .format = schema, .output = no_think, .script = join({think, text(json), eos})},
+        {.name = "disallow tool calls (none)", .output = disallow_tools, .script = join({think, thought, close, weather})},
+        {.name = "single tool auto", .output = single_tool, .script = join({think, thought, close, double_weather})},
+        {.name = "single tool required", .output = single_required, .script = join({think, thought, close, double_weather})},
+        {.name = "allowed_tools auto", .output = allowed_auto, .script = join({think, thought, close, weather})},
     };
 
     Harness harness(frontend, prompt);

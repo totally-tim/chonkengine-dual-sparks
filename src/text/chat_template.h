@@ -24,6 +24,9 @@ inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "[/THI
 
 struct ChatEncodeOptions {
     std::optional<ReasoningEffort> reasoning_effort;
+    bool strict_reasoning_effort = false;
+    bool preserve_thinking       = true;
+    bool continue_final_message  = false;
     ResponseFormat response_format;
     std::vector<std::string> tool_jsons;
 };
@@ -49,8 +52,10 @@ void check_preparation_control(const PreparationControl& control, std::string_vi
 [[nodiscard]] std::string dump_python_json(std::string_view raw_json);
 
 // Resolves and validates reasoning_effort for Mistral 5 Nano ("low", "high", "max"; default "high").
+// When strict == false, maps OpenAI/agent aliases (none|off|minimal -> low, medium -> high, xhigh -> max).
 [[nodiscard]] std::string resolve_mistral5_reasoning_effort(
-    const std::optional<ReasoningEffort>& effort, const Tokenizer& tokenizer);
+    const std::optional<ReasoningEffort>& effort, const Tokenizer& tokenizer,
+    bool strict = false);
 
 // Encodes a full Mistral v15 chat completion prompt into Tekken v15 token IDs + processed images.
 [[nodiscard]] EncodedChat encode_mistral_v15_chat(const Tokenizer& tokenizer,
