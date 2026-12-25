@@ -198,6 +198,21 @@ void linear_q6(const __nv_bfloat16* x, std::int32_t tokens, const Q6Weight& weig
 
 void quantize_bf16_to_q6(const __nv_bfloat16* src, const Q6Weight& dst, cudaStream_t stream);
 
+// Block-32 symmetric INT5, 5.25 bits per weight: w = (code - 16) * scale * row_scale.
+struct Q5Weight {
+    const std::uint8_t* lo4    = nullptr;  // [n][k/2] low 4 bits of the code (low nibble = even col)
+    const std::uint8_t* hi1    = nullptr;  // [n][k/8] high 1 bit of the code (bit i = col i)
+    const std::uint8_t* scales = nullptr;  // [n][k/32] FP8 E4M3FN block-32 scales
+    const float* row_scales    = nullptr;  // [n] FP32 per-row global scale
+    std::int32_t n             = 0;
+    std::int32_t k             = 0;
+};
+
+void linear_q5(const __nv_bfloat16* x, std::int32_t tokens, const Q5Weight& weight,
+               const LinearEpilogueParams& epilogue, cudaStream_t stream);
+
+void quantize_bf16_to_q5(const __nv_bfloat16* src, const Q5Weight& dst, cudaStream_t stream);
+
 // Zero-extra-VRAM split-plane block-32 Q6 (6.25 bits/wt, signed E4M3 block-32 scales).
 // Uses additive separable 64-level encoding [-28..+35] (sign-flipped via E4M3 bit 7 when the
 // block's dominant extreme is negative):

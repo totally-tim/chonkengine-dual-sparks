@@ -607,6 +607,23 @@ void test_synthetic_tekken_v15_wave_d0() {
         REQUIRE(!rej_filters.back().allows(seq_a.back()));
         REQUIRE(rej_filters.back().allows(fn_b_ids.back()));
 
+        // F5b: Plain tool_choice="auto" (empty allowed_tool_names) + disallow_thinking still
+        // constrains the tokens immediately after [TOOL_CALLS] to declared tool headers (fn_a/fn_b)
+        // so the model cannot leak raw "[TOOL_CALLS]I should..." text into content.
+        {
+            OutputOptions auto_nt_opts;
+            auto_nt_opts.disallow_thinking = true;
+            auto s_auto_nt = frontend.make_output_session(prep, StopPolicy{}, auto_nt_opts);
+            const auto f0 = s_auto_nt.next_token_filter();
+            REQUIRE(f0.exclude && !f0.allows(dims::kTokBeginThink) && f0.allows(dims::kTokToolCalls));
+            const auto auto_filters = s_auto_nt.verify_filters(std::vector<TokenId>{dims::kTokToolCalls});
+            REQUIRE(auto_filters.size() == 2);
+            REQUIRE(!auto_filters[1].exclude);
+            REQUIRE(auto_filters[1].allows(f_tok));
+            const TokenId bad_tok = frontend.tokenize_text("I")[0];
+            REQUIRE(!auto_filters[1].allows(bad_tok));
+        }
+
         // Named tool_choice sets both require_tool_call (forced header) and allowed_tool_names.
         // When [TOOL_CALLS] commits in one round and the rest of the header is verified as
         // speculative drafts in the next, the column after [ARGS] must not re-force the header.

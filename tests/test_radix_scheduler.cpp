@@ -3970,6 +3970,139 @@ void test_16_non_clamping_decode_and_priority_lanes() {
         require(kv.used_pages() == 0 && gdn.used_slots() == 0, "16C zero leaks");
     }
 
+    // 16D: Deep-context mixed prefill chunk scaling across all tiers (<16384 -> 512,
+    // >=16384 -> 256, >=65536 -> 128), plus mixed shallow+deep packing cap guard.
+    {
+        auto check_tier = [](std::size_t seed_len, std::size_t want_chunk, std::uint32_t base_tok) {
+            KvBlockAllocator kv(2048);
+            ActiveSlotPool active(4);
+            GdnCheckpointPool gdn(64);
+            DFlashTipCache tips(8);
+            RadixTree tree(kv, gdn, &tips, 4096);
+
+            SchedulerConfig cfg;
+            cfg.max_running = 4;
+            cfg.prefill_chunk_size = 2048;
+            cfg.cold_prefill_chunk_size = 4096;
+            cfg.mixed_prefill_chunk_size = 512;
+            cfg.high_load_mixed_prefill_chunk_size = 256;
+            cfg.high_load_decode_threshold = 4;
+            cfg.checkpoint_interval = 4096;
+            cfg.decode_priority_ratio = 2;
+            cfg.max_decode_priority_ratio = 6;
+            Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+            const auto base_doc = make_tokens(base_tok, seed_len);
+            RequestSpec seed;
+            seed.prompt_tokens = base_doc;
+            seed.max_new_tokens = 1;
+            const std::uint64_t sid = sched.submit_request(std::move(seed));
+            while (true) {
+                StepPlan p = sched.next_step();
+                if (p.kind == StepPlan::Kind::PrefillChunk) {
+                    sched.finish_prefill_chunk({p.prefill.request_id,
+                                                p.prefill.is_final_chunk ? std::optional<TokenId>(901)
+                                                                         : std::nullopt});
+                    if (p.prefill.is_final_chunk) break;
+                }
+            }
+            (void)sched.take_completed();
+
+            RequestSpec dec;
+            dec.prompt_tokens = make_tokens(base_tok + 1, 128);
+            dec.max_new_tokens = 32;
+            const std::uint64_t did = sched.submit_request(std::move(dec));
+            while (sched.decoding_count() == 0) {
+                StepPlan p = sched.next_step();
+                if (p.kind == StepPlan::Kind::PrefillChunk) {
+                    sched.finish_prefill_chunk({p.prefill.request_id,
+                                                p.prefill.is_final_chunk ? std::optional<TokenId>(902)
+                                                                         : std::nullopt});
+                }
+            }
+
+            RequestSpec deep;
+            deep.prompt_tokens = base_doc;
+            auto tail = make_tokens(base_tok + 2, 1024);
+            deep.prompt_tokens.insert(deep.prompt_tokens.end(), tail.begin(), tail.end());
+            deep.max_new_tokens = 4;
+            const std::uint64_t pid = sched.submit_request(std::move(deep));
+
+            std::size_t got_chunk = 0;
+            for (int s = 0; s < 16 && got_chunk == 0; ++s) {
+                StepPlan p = sched.next_step();
+                if (p.kind == StepPlan::Kind::DecodeBatch) {
+                    std::vector<DecodeStepResult> dr{{p.decode_entries[0].request_id, {903}, false}};
+                    (void)sched.finish_decode_step(dr);
+                } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                    got_chunk = p.prefill.tokens.size();
+                    sched.finish_prefill_chunk({p.prefill.request_id, std::nullopt});
+                }
+            }
+            require(got_chunk == want_chunk,
+                    "16D mixed prefill cap at pos=" + std::to_string(seed_len) + " expected " +
+                        std::to_string(want_chunk) + ", got " + std::to_string(got_chunk));
+
+            // When at >=65536, verify a shallow prompt at head cannot pack a deep tail past 128 tokens.
+            if (seed_len == 65536u) {
+                (void)sched.cancel_request(pid);
+                RequestSpec shallow;
+                shallow.prompt_tokens = make_tokens(base_tok + 10, 200);
+                shallow.max_new_tokens = 4;
+                const std::uint64_t shid = sched.submit_request(std::move(shallow));
+
+                RequestSpec deep_short;
+                deep_short.prompt_tokens = base_doc;
+                auto tail2 = make_tokens(base_tok + 11, 100);
+                deep_short.prompt_tokens.insert(deep_short.prompt_tokens.end(), tail2.begin(), tail2.end());
+                deep_short.max_new_tokens = 4;
+                const std::uint64_t dsid = sched.submit_request(std::move(deep_short));
+
+                bool saw_prefill = false;
+                for (int s = 0; s < 16 && !saw_prefill; ++s) {
+                    StepPlan p = sched.next_step();
+                    if (p.kind == StepPlan::Kind::DecodeBatch) {
+                        std::vector<DecodeStepResult> dr{{p.decode_entries[0].request_id, {904}, false}};
+                        (void)sched.finish_decode_step(dr);
+                    } else if (p.kind == StepPlan::Kind::PrefillBatch) {
+                        std::size_t sum = 0;
+                        bool has_deep = false;
+                        for (const auto& cp : p.prefill_batch) {
+                            sum += cp.tokens.size();
+                            if (cp.request_id == dsid) has_deep = true;
+                        }
+                        require(!has_deep || sum <= 128u,
+                                "16D shallow+deep PrefillBatch bypassed 128-token deep cap: " +
+                                    std::to_string(sum));
+                        std::vector<PrefillChunkResult> res;
+                        for (const auto& cp : p.prefill_batch) res.push_back({cp.request_id, std::nullopt});
+                        sched.finish_prefill_batch(res);
+                        saw_prefill = true;
+                    } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                        sched.finish_prefill_chunk({p.prefill.request_id, std::nullopt});
+                        saw_prefill = true;
+                    }
+                }
+                require(saw_prefill, "16D shallow+deep scheduled prefill");
+                (void)sched.cancel_request(shid);
+                (void)sched.cancel_request(dsid);
+            } else {
+                (void)sched.cancel_request(pid);
+            }
+
+            (void)sched.cancel_request(did);
+            (void)sid;
+            require(sched.next_step().kind == StepPlan::Kind::Idle, "16D drain");
+            (void)sched.take_completed();
+            sched.validate_invariants();
+            tree.evict_all_unlocked();
+            require(kv.used_pages() == 0 && gdn.used_slots() == 0, "16D zero leaks");
+        };
+        check_tier(12288u, 512u, 16400u);
+        check_tier(16384u, 256u, 16420u);
+        check_tier(65536u, 128u, 16440u);
+    }
+
     std::cout << "  [PASS] Test 16: Non-clamping rolling decode width (B=4), non-HoL waiting_ "
                  "admission, Interactive/Batch priority lanes & cold T=4096\n";
 }

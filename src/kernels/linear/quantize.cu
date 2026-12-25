@@ -290,6 +290,82 @@ __global__ __launch_bounds__(256) void quantize_q6_kernel(const __nv_bfloat16* _
     }
 }
 
+// Block-32 symmetric INT5 (see Q5Weight, 5.25 bpw). 1 CTA per row, 4 adjacent threads per block.
+__global__ __launch_bounds__(256) void quantize_q5_kernel(const __nv_bfloat16* __restrict__ src,
+                                                          Q5Weight dst) {
+    const std::int32_t row = static_cast<std::int32_t>(blockIdx.x);
+    if (row >= dst.n) return;
+    const int tid                = static_cast<int>(threadIdx.x);
+    const int sub                = tid & 3;
+    const std::int32_t k_blocks  = dst.k >> 5;
+    const std::int64_t row64     = row;
+    const __nv_bfloat16* row_ptr = src + row64 * dst.k;
+
+    const float row_scale = row_scale_e4m3(row_ptr, dst.k, 15.0f);
+    if (tid == 0) const_cast<float*>(dst.row_scales)[row] = row_scale;
+
+    const unsigned sub_mask = 0xFu << (tid & 28);
+
+    for (std::int32_t blk = tid >> 2; blk < k_blocks; blk += 64) {
+        const uint4 raw             = *reinterpret_cast<const uint4*>(row_ptr + blk * 32 + sub * 8);
+        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        float vals[8];
+        float bmax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f  = __bfloat1622float2(pairs[i]);
+            vals[2 * i]     = f.x / row_scale;
+            vals[2 * i + 1] = f.y / row_scale;
+            bmax            = fmaxf(bmax, fmaxf(fabsf(vals[2 * i]), fabsf(vals[2 * i + 1])));
+        }
+        bmax = fmaxf(bmax, __shfl_xor_sync(sub_mask, bmax, 1));
+        bmax = fmaxf(bmax, __shfl_xor_sync(sub_mask, bmax, 2));
+
+        // Zero-block default: u = 16 -> code = 0 (lo4 = 0, hi1 = 1), scale = 0.
+        int best_s8      = 0;
+        std::uint32_t lo = 0u, hi = 0xFFu;
+        if (bmax > 0.0f) {
+            const int nearest = static_cast<int>(static_cast<std::uint8_t>(
+                __nv_cvt_float_to_fp8(bmax * (1.0f / 15.0f), __NV_SATFINITE, __NV_E4M3)));
+            float best_err = INFINITY;
+#pragma unroll
+            for (int d = -6; d <= 4; ++d) {
+                const int s8           = min(max(nearest + d, 1), 0x7E);
+                const std::uint32_t f2 = mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(s8));
+                const float scale      = __half22float2(*reinterpret_cast<const __half2*>(&f2)).x;
+                const float inv_scale  = 1.0f / scale;
+                float err              = 0.0f;
+                std::uint32_t lo_d = 0u, hi_d = 0u;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float code = fmaxf(-15.0f, fminf(15.0f, nearbyintf(vals[i] * inv_scale)));
+                    const float e    = fmaf(-code, scale, vals[i]);
+                    err              = fmaf(e, e, err);
+                    const auto u     = static_cast<std::uint32_t>(static_cast<int>(code) + 16);
+                    lo_d |= (u & 0xFu) << (i * 4);
+                    hi_d |= (u >> 4) << i;
+                }
+                err += __shfl_xor_sync(sub_mask, err, 1);
+                err += __shfl_xor_sync(sub_mask, err, 2);
+                if (err < best_err) {
+                    best_err = err;
+                    best_s8  = s8;
+                    lo       = lo_d;
+                    hi       = hi_d;
+                }
+            }
+        }
+        reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>(
+            dst.lo4 + row64 * (dst.k >> 1) + blk * 16))[sub] = lo;
+        const_cast<std::uint8_t*>(dst.hi1 + row64 * (dst.k >> 3) + blk * 4)[sub] =
+            static_cast<std::uint8_t>(hi);
+        if (sub == 0) {
+            const_cast<std::uint8_t*>(dst.scales)[row64 * k_blocks + blk] =
+                static_cast<std::uint8_t>(best_s8);
+        }
+    }
+}
+
 // Zero-extra-VRAM split-plane block-32 Q6 (see Q6SplitWeight). 1 CTA per row, 4 threads/block.
 // Uses additive separable 64-level encoding [-28, +35] with dominant-sign alignment encoded in
 // bit 7 of the signed E4M3FN block scale (`neg_dom` cancels the -0.5 midpoint bias in coarse hi3):
@@ -454,6 +530,13 @@ void quantize_bf16_to_q6(const __nv_bfloat16* src, const Q6Weight& dst, cudaStre
     if (dst.n <= 0 || dst.k <= 0) return;
     if ((dst.k & 31) != 0) throw std::invalid_argument("quantize_bf16_to_q6: k % 32 != 0");
     quantize_q6_kernel<<<static_cast<unsigned int>(dst.n), 256, 0, stream>>>(src, dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void quantize_bf16_to_q5(const __nv_bfloat16* src, const Q5Weight& dst, cudaStream_t stream) {
+    if (dst.n <= 0 || dst.k <= 0) return;
+    if ((dst.k & 31) != 0) throw std::invalid_argument("quantize_bf16_to_q5: k % 32 != 0");
+    quantize_q5_kernel<<<static_cast<unsigned int>(dst.n), 256, 0, stream>>>(src, dst);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="720" height="236" viewBox="0 0 720 236" role="img" aria-label="Total output speed: 129 tokens per second with 1 user, 168 with 2, 235 with 4, 336 with 8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="236" viewBox="0 0 720 236" role="img" aria-label="Total output speed: 139 tokens per second with 1 user, 178 with 2, 235 with 4, 336 with 8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
 <rect width="720" height="236" rx="8" fill="#ffffff"/>
 <text x="20" y="32" font-size="16" font-weight="600" fill="#191919">Total output speed on two DGX Sparks</text>
 <text x="20" y="52" font-size="13" fill="#666666">Tokens per second, all users together</text>
-<text x="70" y="87" font-size="13" text-anchor="end" fill="#666666">1 user</text><path d="M78 72h202.4a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-202.4z" fill="#257de0"/><text x="292.4" y="88" font-size="14" font-weight="600" fill="#191919">129</text>
-<text x="70" y="125" font-size="13" text-anchor="end" fill="#666666">2 users</text><path d="M78 110h264.8a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-264.8z" fill="#257de0"/><text x="354.8" y="126" font-size="14" font-weight="600" fill="#191919">168</text>
+<text x="70" y="87" font-size="13" text-anchor="end" fill="#666666">1 user</text><path d="M78 72h218.4a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-218.4z" fill="#257de0"/><text x="308.4" y="88" font-size="14" font-weight="600" fill="#191919">139</text>
+<text x="70" y="125" font-size="13" text-anchor="end" fill="#666666">2 users</text><path d="M78 110h280.8a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-280.8z" fill="#257de0"/><text x="370.8" y="126" font-size="14" font-weight="600" fill="#191919">178</text>
 <text x="70" y="163" font-size="13" text-anchor="end" fill="#666666">4 users</text><path d="M78 148h372.0a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-372.0z" fill="#257de0"/><text x="462.0" y="164" font-size="14" font-weight="600" fill="#191919">235</text>
 <text x="70" y="201" font-size="13" text-anchor="end" fill="#666666">8 users</text><path d="M78 186h533.6a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-533.6z" fill="#257de0"/><text x="623.6" y="202" font-size="14" font-weight="600" fill="#191919">336</text>
 <path d="M78 66V216" stroke="#d9d9d9"/>

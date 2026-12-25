@@ -372,10 +372,16 @@ public:
             }
             tool_headers = build_headers(*effective_contract);
         }
-        if (parse_tools && effective_contract && !output.allowed_tool_names.empty()) {
+        if (parse_tools && effective_contract && !disallow_tool_calls) {
             if (effective_contract->tools.empty()) {
-                disallow_tool_calls = true;
+                if (!output.allowed_tool_names.empty()) {
+                    disallow_tool_calls = true;
+                }
             } else {
+                // Constrain any [TOOL_CALLS] token in auto mode to a declared tool header
+                // (<name>[ARGS]), preventing hallucinated tool names and raw [TOOL_CALLS] prose
+                // leakage (e.g. under disallow_thinking / reasoning_effort="none"). Zero overhead
+                // during normal text generation because verify_filters only activates on kTokToolCalls.
                 allowed_auto_headers = build_headers(*effective_contract);
             }
         }

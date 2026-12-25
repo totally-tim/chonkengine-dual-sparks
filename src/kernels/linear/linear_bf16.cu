@@ -247,8 +247,9 @@ void linear_bf16_gate_down(const __nv_bfloat16* x, std::int32_t tokens, const Bf
         down_proj.n == dims::kExpertLatent && gate.k == dims::kHidden && down_proj.k == dims::kHidden) {
         const detail::Bf16GateDown output{down_proj.data, down_proj.lbf12_sm, down_proj.lbf12_ec,
                                           down_proj.lbf12_ebase, router, h_lat};
-        if (tokens <= 8) {
+        if (tokens <= 16) {
             // 256 gate CTAs followed by 384 latent CTAs, sharing x + LBF12 TwoPacks preload.
+            // GEMV beats small-M MMA through T = 16 on GB10 (matching launch_projection).
             return launch_gemv<2, 1, 6, true>(x, tokens, gate, output, stream);
         }
         return launch_mma_cfg<2, 2>(x, tokens, gate, output, stream);
@@ -271,7 +272,7 @@ void linear_bf16_gdp_decay_beta_gating(const __nv_bfloat16* x, std::int32_t toke
     const std::int32_t H = w_decay_beta.n >> 2;
     if (tokens <= kLinearBf16GemvMaxTokens) {
         const detail::GdpDecayBetaGatingOutput output{A_log, dt_bias, g_out, beta_out, H};
-        if (tokens <= 8) {
+        if (tokens <= 16) {
             if (w_decay_beta.k == dims::kHidden && w_decay_beta.n <= 64) {
                 return launch_gemv<1, 1, 6, true>(x, tokens, w_decay_beta, output, stream);
             }

@@ -169,11 +169,24 @@ struct Bump {
             if (lowbit == WeightFormat::Q6) {
                 if (split_q6) w.q6_split = alloc_q6_split(n, col);
                 else w.q6 = alloc_q6(n, col);
+            } else if (lowbit == WeightFormat::Q5) {
+                w.q5 = alloc_q5(n, col);
             } else {
                 w.nvfp4 = alloc_nvfp4(n, col);
             }
             w.lowbit_max_t = lowbit_max_t;
         }
+        return w;
+    }
+
+    k::Q5Weight alloc_q5(std::int32_t n, std::int32_t k) {
+        k::Q5Weight w{};
+        w.lo4        = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 1));
+        w.hi1        = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 3));
+        w.scales     = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 5));
+        w.row_scales = alloc<float>(static_cast<std::size_t>(n));
+        w.n          = n;
+        w.k          = k;
         return w;
     }
 
@@ -323,6 +336,9 @@ void upload_dense_mat(const std::uint16_t* host_bf16, const float* host_qscale,
                                        const_cast<std::uint8_t*>(dst.nvfp4.codes),
                                        const_cast<std::uint8_t*>(dst.nvfp4.scales),
                                        const_cast<float*>(dst.nvfp4.row_scales), stream, nvfp4_46);
+    }
+    if (dst.is_q5()) {
+        k::quantize_bf16_to_q5(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), dst.q5, stream);
     }
     if (dst.is_q6()) {
         k::quantize_bf16_to_q6(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), dst.q6, stream);
@@ -844,9 +860,10 @@ WeightSwitches WeightSwitches::from_env() {
         const char* v = std::getenv(name);
         const std::string s = (v && *v) ? v : fallback;
         if (s == "fp8") return WeightFormat::Fp8;
+        if (s == "q5") return WeightFormat::Q5;
         if (s == "q6") return WeightFormat::Q6;
         if (s == "nvfp4" && allow_nvfp4) return WeightFormat::Nvfp4;
-        throw std::invalid_argument(std::string(name) + "=" + s + ": expected fp8, q6" +
+        throw std::invalid_argument(std::string(name) + "=" + s + ": expected fp8, q5, q6" +
                                     (allow_nvfp4 ? " or nvfp4" : ""));
     };
     // Trunk Q6 MMA at T = 9..32 measured slower than MXFP8 on GB10 (GDP qkv T=16: 13.0 vs 9.4 ms
@@ -867,9 +884,10 @@ WeightSwitches WeightSwitches::from_env() {
             .sparse_w2          = on("CHONKENGINE_SPARSE_W2"),
             .w1_scale_s2        = on("CHONKENGINE_W1_SCALE_S2"),
             .w2_scale_s2        = on("CHONKENGINE_W2_SCALE_S2"),
-            // The checkpoint ships GDP and the head in BF16, where Q6 is closer than MXFP8. It ships
-            // the other groups in MXFP8, so a copy in any other format only adds error.
-            .trunk_gdp_qkv      = format("CHONKENGINE_TRUNK_GDP_QKV", "q6"),
+            // The checkpoint ships GDP and the head in BF16. Block-32 Q5 (5.25 bpw) on GDP QKV
+            // stays lower-KL than pure FP8 on both 9K and 40K while cutting decode DRAM reads by 16%
+            // vs Q6; GDP wo stays FP8 and the screened head uses Q6Split. Other groups ship in MXFP8.
+            .trunk_gdp_qkv      = format("CHONKENGINE_TRUNK_GDP_QKV", "q5"),
             .trunk_gdp_wo       = format("CHONKENGINE_TRUNK_GDP_WO", "fp8"),
             .trunk_shared       = format("CHONKENGINE_TRUNK_SHARED", "fp8"),
             .trunk_dense        = format("CHONKENGINE_TRUNK_DENSE", "fp8"),
@@ -888,7 +906,7 @@ std::string WeightSwitches::describe() const {
         return std::string(name) + "=" + std::to_string(v);
     };
     const auto format = [](const char* name, WeightFormat f) {
-        constexpr const char* kNames[] = {"fp8", "q6", "nvfp4"};
+        constexpr const char* kNames[] = {"fp8", "q6", "nvfp4", "q5"};
         return std::string(name) + "=" + kNames[static_cast<int>(f)];
     };
     std::string out =
@@ -1012,11 +1030,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     auto layout = [&](Bump& bd, Bump& be) {
         const auto trunk = [&](std::int32_t n, std::int32_t k, bool mxfp8, WeightFormat f,
                                bool split_q6 = false) {
-            // NVFP4 uses the SIMT lowbit GEMV (no T=9..32 MMA kernel), so cap it at
+            // NVFP4 and Q5 use the SIMT lowbit GEMV (no T=9..32 MMA kernel), so cap them at
             // kDraftLowbitMaxT (8) while allowing Q6/Q6Split to use the full T<=32 MMA path.
             const std::int32_t max_t =
-                (f == WeightFormat::Nvfp4) ? std::min(sw.trunk_lowbit_max_t, kDraftLowbitMaxT)
-                                           : sw.trunk_lowbit_max_t;
+                (f == WeightFormat::Nvfp4 || f == WeightFormat::Q5)
+                    ? std::min(sw.trunk_lowbit_max_t, kDraftLowbitMaxT)
+                    : sw.trunk_lowbit_max_t;
             return bd.alloc_dense(n, k, mxfp8, f, max_t, split_q6);
         };
 
