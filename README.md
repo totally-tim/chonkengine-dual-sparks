@@ -2,7 +2,7 @@
 
 A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`). It runs the model across two NVIDIA DGX Sparks with a 1M-token context and serves an OpenAI-compatible API. It also runs on one Blackwell GPU with enough memory.
 
-- **Fast on two Sparks:** about 129 tokens/s for one user (119 to 123 tokens/s even at 215K context), 336 tokens/s in total for eight.
+- **Fast on two Sparks:** about 139 tokens/s for one user (120 to 127 tokens/s even at 215K context), 336 tokens/s in total for eight (up to 341 peak).
 - **No conversion step:** it loads the official Hugging Face checkpoint directly.
 - **Complete API:** streaming, reasoning effort, tool calls, JSON schema, images and prefix caching.
 
@@ -12,46 +12,48 @@ A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/throughput-dark.svg">
-  <img alt="Total output speed on two DGX Sparks: 129 tokens/s with 1 user, 168 with 2, 235 with 4 and 336 with 8" src="docs/throughput-light.svg" width="720">
+  <img alt="Total output speed on two DGX Sparks: 139 tokens/s with 1 user, 178 with 2, 235 with 4 and 336 with 8" src="docs/throughput-light.svg" width="720">
 </picture>
 
 | Users at once | Total tokens/s | Per user |
 |---:|---:|---:|
-| 1 | 129 | 129 |
-| 2 | 168 | 84 |
+| 1 | 139 | 139 |
+| 2 | 178 | 89 |
 | 4 | 235 | 59 |
 | 8 | 336 | 42 |
 
-One user is the average of seven task types: prose (113), code generation (138), code editing (127), code review (104), incident reports (124), math (151) and tool calls (205). Text that is easy to predict runs faster, because more drafts are accepted.
+One user is the average of seven task types: prose (110), code generation (137), code editing (161), code review (126), incident reports (136), math (154) and tool calls (218). Text that is easy to predict runs faster, because more drafts are accepted.
 
 | Other workloads, one user | Result |
 |---|---:|
-| Forced tool call, with thinking | 137 to 146 tokens/s |
-| 215K-token cold prefill | 45.5 s (about 4,750 tokens/s) |
-| 215K-token decode (cold / warm) | 119 to 123 / 116 to 118 tokens/s (`p95 ITL 25.5 ms`) |
-| 512K-token cold prefill / decode | 124 s (4,150 tokens/s) / 101 cold, 119 warm tokens/s |
-| Warm 215K-token prefix-cache hit (first token) | 0.11 to 0.15 s |
+| Forced tool call, with thinking | 145 to 189 tokens/s |
+| 215K-token cold prefill | 37.0 s (5,838 tokens/s) |
+| 215K-token decode (cold / warm) | 127 / 120 tokens/s (`p95 ITL 24.5 ms`) |
+| 512K-token cold prefill / decode | 101 s (5,066 tokens/s) / 117 cold, 118 warm tokens/s |
+| Warm 215K-token prefix-cache hit (first token) | 0.11 to 0.12 s |
+| Concurrent 215K decode during 6K peer prefill | 58 tokens/s (`p95 ITL 130.5 ms`) |
 
-**How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`), no other traffic, measured on 2026-12-24 on the merged Wave A+B+C build (`51316ff`).
+**How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`) and the 32K FR-Spec draft shortlist (`CHONKENGINE_MTP_ID_MAP`), no other traffic, measured on 2026-12-25.
 
 ## Quality
 
-The default weights save time by reading some layers in 6 or 8 bits. These checks compare them with less compressed weights:
+The default weights save time by reading GDP QKV projections in 5 bits (block-32 Q5), the screened LM head in 6 bits, and other dense projections in 8 bits. These checks compare them with less compressed weights:
 
 | Check | Result |
 |---|---|
-| Difference from the BF16 weights (mean KL, 9,000 tokens) | 0.0044 to 0.0047; it was 0.0049 to 0.0053 with 8-bit weights |
-| The same at 40K tokens of context | 0.00495 (T=1), 0.00536 (T=4), 0.00509 (T=8); lower KL than pure 8-bit weights (0.00525 to 0.00543) |
-| Coding at high effort, 400 paired answers | 73.8% solved, against 73.2% with 8-bit weights (difference +0.5 points, 95% interval -2.9 to +3.9) |
+| Difference from the BF16 weights (mean KL, 9,000 tokens, 6 domains) | 0.00484 (T=4) and 0.00498 (T=1); pure 8-bit weights were 0.0049 to 0.0053 |
+| The same at 40K tokens of context | 0.00514 (T=1), 0.00539 (T=4), 0.00542 (T=8); top-1 agreement 0.975 to 0.978 |
+| Paired BFCL v4 tools and German evals (120 tasks, Q5+FR-Spec vs Q6) | -2.5 points (95% interval -7.0 to +2.1, McNemar p=0.45); LiveCodeBench 24/25 (96%) |
+| Coding at high effort, 400 paired answers (Q6 vs 8-bit) | 73.8% solved, against 73.2% with 8-bit weights (difference +0.5 points, 95% interval -2.9 to +3.9) |
 | Coding at low and high effort, 468 earlier paired answers | -1.1 points (95% interval -4.4 to +2.3) |
 
-The coding runs rule out a large loss, not one of 2 or 3 points. They used one rank on an RTX PRO 6000.
+The coding runs rule out a large loss, not one of 2 or 3 points. The 400- and 468-answer runs used one rank on an RTX PRO 6000; the 120-task tools and German comparison ran on the two-Spark server at concurrency 8.
 
-**4-bit trunk weights are available but off.** They make steps about 6% shorter, but their KL of 0.0080 is above the 0.007 limit set for this engine.
+**4-bit trunk weights are available but off.** Reading all 32 GDP QKV layers in 4 bits pushes KL to 0.0080 (above the 0.007 limit). Selective 4/6 NVFP4 (`CHONKENGINE_NVFP4_46=1` with `CHONKENGINE_GDP_QKV_LAYERS`) remains opt-in; uniform 5-bit Q5 delivers most of the gain with lower KL across all domains.
 
 ## Recommended setup
 
-- **Use the defaults.** They are the fastest settings that passed the quality checks: `--spec auto`, `--kv fp8`, `--fp8-gdp` and `--fp8-lm-head`, with 6-bit copies for short decode steps.
+- **Use the defaults.** They are the fastest settings that passed the quality checks: `--spec auto`, `--kv fp8`, `--fp8-gdp` and `--fp8-lm-head`, with 5-bit Q5 copies for GDP QKV and a screened 6-bit LM head on narrow decode steps. Add a frequency-ranked 32K draft map via `CHONKENGINE_MTP_ID_MAP` for another 3 to 4% gain at 0 KL.
 - **Install the same build on both Sparks.** The message format between the ranks changes between versions. Both also need the same `CHONKENGINE_*` settings; they compare weight formats at startup and stop on a mismatch.
 - **Leave the cache sizes on auto.** With `--checkpoint-interval 4096`, the engine keeps about 40 GiB free on each Spark (target floor 24 GiB).
 - **Choose the effort per request.** Set `reasoning_effort` to `low` for quick answers, and `high` or `max` for hard problems.

@@ -132,6 +132,8 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 k::linear_q6_split(x, rows, w.q6_split, ep, s);
             } else if (w.is_q6()) {
                 k::linear_q6(x, rows, w.q6, ep, s);
+            } else if (w.is_q5()) {
+                k::linear_q5(x, rows, w.q5, ep, s);
             } else {
                 k::linear_nvfp4(x, rows, w.nvfp4, ep, s);
             }
@@ -421,6 +423,8 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
                 k::linear_q6_split(x, rows, w.q6_split, ep, s);
             } else if (w.is_q6()) {
                 k::linear_q6(x, rows, w.q6, ep, s);
+            } else if (w.is_q5()) {
+                k::linear_q5(x, rows, w.q5, ep, s);
             } else {
                 k::linear_nvfp4(x, rows, w.nvfp4, ep, s);
             }

@@ -99,11 +99,11 @@ inline std::string json_str(const std::string& s) {
 using NamedCounts = std::vector<std::pair<std::string, std::uint64_t>>;
 
 inline NamedCounts named(const model::PathCounts& p) {
-    return {{"dense_nvfp4", p.dense_nvfp4}, {"dense_q6", p.dense_q6},
-            {"dense_mxfp8", p.dense_mxfp8}, {"dense_bf16", p.dense_bf16},
-            {"head_q2", p.head_q2},         {"moe_decode", p.moe_decode},
-            {"moe_prefill", p.moe_prefill}, {"dsa_sparse", p.dsa_sparse},
-            {"dsa_dense", p.dsa_dense}};
+    return {{"dense_nvfp4", p.dense_nvfp4}, {"dense_q5", p.dense_q5},
+            {"dense_q6", p.dense_q6},       {"dense_mxfp8", p.dense_mxfp8},
+            {"dense_bf16", p.dense_bf16},   {"head_q2", p.head_q2},
+            {"moe_decode", p.moe_decode},   {"moe_prefill", p.moe_prefill},
+            {"dsa_sparse", p.dsa_sparse},   {"dsa_dense", p.dsa_dense}};
 }
 
 template <class T>

@@ -882,6 +882,15 @@ void Scheduler::admit_waiting() {
     }
 }
 
+std::uint32_t deep_context_mixed_cap(std::uint32_t prefill_pos, std::uint32_t limit) noexcept {
+    // Deep-context prefill chunks scan tens/hundreds of thousands of DSA indexer keys per query
+    // row (512 tokens at 215K stalls active decoders by ~200 ms). Scale the mixed chunk cap down
+    // with context depth whenever mixed chunking is enabled and any decoder is active.
+    if (prefill_pos >= 65536u) return std::min<std::uint32_t>(limit, 128u);
+    if (prefill_pos >= 16384u) return std::min<std::uint32_t>(limit, 256u);
+    return limit;
+}
+
 std::uint32_t Scheduler::effective_long_prefill_chunk_size() const noexcept {
     std::uint32_t limit = static_cast<std::uint32_t>(config_.prefill_chunk_size);
     if (decoding_.empty()) {
@@ -892,14 +901,18 @@ std::uint32_t Scheduler::effective_long_prefill_chunk_size() const noexcept {
     }
 
     bool interactive_vs_batch = false;
+    std::uint32_t head_prefill_pos = 0u;
     if (!prefilling_.empty()) {
         const auto hit = running_.find(prefilling_.front());
-        if (hit != running_.end() && hit->second.priority == RequestPriority::Batch) {
-            for (std::uint64_t did : decoding_) {
-                const auto dit = running_.find(did);
-                if (dit != running_.end() && dit->second.priority == RequestPriority::Interactive) {
-                    interactive_vs_batch = true;
-                    break;
+        if (hit != running_.end()) {
+            head_prefill_pos = hit->second.prefill_pos;
+            if (hit->second.priority == RequestPriority::Batch) {
+                for (std::uint64_t did : decoding_) {
+                    const auto dit = running_.find(did);
+                    if (dit != running_.end() && dit->second.priority == RequestPriority::Interactive) {
+                        interactive_vs_batch = true;
+                        break;
+                    }
                 }
             }
         }
@@ -920,6 +933,9 @@ std::uint32_t Scheduler::effective_long_prefill_chunk_size() const noexcept {
     } else if (config_.mixed_prefill_chunk_size > 0) {
         limit = std::min<std::uint32_t>(
             limit, static_cast<std::uint32_t>(config_.mixed_prefill_chunk_size));
+    }
+    if (config_.mixed_prefill_chunk_size > 0) {
+        limit = deep_context_mixed_cap(head_prefill_pos, limit);
     }
     return limit;
 }
@@ -1437,17 +1453,23 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
                 };
                 std::vector<BatchCandidate> candidates;
                 candidates.reserve(kPackedShortPrefillMaxReqs);
+                std::uint32_t active_batch_cap = batch_token_cap;
                 std::uint32_t total_tokens = 0;
                 std::size_t total_needed_pages = 0;
                 for (std::uint64_t cid : prefilling_) {
                     auto cit = running_.find(cid);
                     if (cit == running_.end()) continue;
-                    const ChunkBounds cb = compute_bounds(cit->second, batch_token_cap);
+                    std::uint32_t cand_cap = active_batch_cap;
+                    if (!decoding_.empty() && config_.mixed_prefill_chunk_size > 0) {
+                        cand_cap = deep_context_mixed_cap(cit->second.prefill_pos, cand_cap);
+                    }
+                    const ChunkBounds cb = compute_bounds(cit->second, cand_cap);
                     if (!is_packable(cit->second, cb)) continue;
                     if (candidates.size() >= kPackedShortPrefillMaxReqs) break;
-                    if (total_tokens + cb.chunk_len > batch_token_cap) {
+                    if (total_tokens + cb.chunk_len > cand_cap) {
                         continue;
                     }
+                    active_batch_cap = cand_cap;
                     total_tokens += cb.chunk_len;
                     total_needed_pages += cb.needed_pages;
                     candidates.push_back(BatchCandidate{cid, cb});

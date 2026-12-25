@@ -622,9 +622,15 @@ __device__ __forceinline__ void moe_up_grouped_tile(
         return;
     }
 
-    // Collisions reuse each W1 load across up to 4 tokens per pass (halving W1 reads at T=16..64).
+    // Collisions reuse each W1 load across up to 4 tokens per pass with 2-stage software
+    // pipelining (only 4 extra regs -> zero spills, overlaps p=0..2 W1 DRAM reads behind
+    // SMEM staging and the 64 __hfma2 inner loop!).
     for (int t0 = 0; t0 < cnt; t0 += 4) {
         const int n = (cnt - t0 >= 4) ? 4 : (cnt - t0);
+        uint4 w_cur = make_uint4(0u, 0u, 0u, 0u);
+        if (row < inter_dim) {
+            w_cur = ld_stream_u4(w1 + block * 16, pol);
+        }
         int pairs[4];
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
@@ -637,13 +643,15 @@ __device__ __forceinline__ void moe_up_grouped_tile(
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (row < inter_dim) {
-#pragma unroll 1
+#pragma unroll
             for (int p = 0; p < 3; ++p) {
-                const int kb             = block + p * 8;
-                const uint4 w_raw        = ld_stream_u4(w1 + kb * 16, pol);
-                const float sc           = mx::ue8m0_to_f32(
+                uint4 w_next = make_uint4(0u, 0u, 0u, 0u);
+                if (p + 1 < 3) {
+                    w_next = ld_stream_u4(w1 + (block + (p + 1) * 8) * 16, pol);
+                }
+                const float sc = mx::ue8m0_to_f32(
                     static_cast<std::uint8_t>(decode_w1_s2_byte(s2w, s_row, p * 8 + sub)));
-                const std::uint32_t w[4] = {w_raw.x, w_raw.y, w_raw.z, w_raw.w};
+                const std::uint32_t w[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
                 __half2 bh[4];
 #pragma unroll
                 for (int t = 0; t < 4; ++t) bh[t] = __float2half2_rn(0.0f);
@@ -671,6 +679,7 @@ __device__ __forceinline__ void moe_up_grouped_tile(
                         acc[t]           = fmaf(sft.x + sft.y, sc, acc[t]);
                     }
                 }
+                w_cur = w_next;
             }
         }
 
@@ -941,21 +950,39 @@ __global__ __launch_bounds__(256) void moe_down_decode_grouped_kernel(
 //     (4A, singletons in 4B) or two (4B collisions), so the last bit can differ from those kernels.
 // -----------------------------------------------------------------------------
 template <int DimsPerThread>
-__device__ __forceinline__ void load_e2m1_col_h2(const std::uint8_t* ptr, __half2 (&w)[DimsPerThread / 2]) {
+__device__ __forceinline__ std::uint32_t load_e2m1_col_raw(const std::uint8_t* ptr) {
     if constexpr (DimsPerThread == 2) {
-        w[0] = f16x2_from_e2m1x2(ld_nc_u8(ptr));
+        return static_cast<std::uint32_t>(ld_nc_u8(ptr));
+    } else if constexpr (DimsPerThread == 4) {
+        return static_cast<std::uint32_t>(ld_nc_u16(ptr));
+    } else {
+        static_assert(DimsPerThread == 8);
+        return ld_nc_u32(ptr);
+    }
+}
+
+template <int DimsPerThread>
+__device__ __forceinline__ void decode_e2m1_col_h2(std::uint32_t raw,
+                                                   __half2 (&w)[DimsPerThread / 2]) {
+    if constexpr (DimsPerThread == 2) {
+        w[0] = f16x2_from_e2m1x2(static_cast<std::uint8_t>(raw));
     } else if constexpr (DimsPerThread == 4) {
         std::uint32_t f0, f1;
-        mx::f16x2_from_e2m1x4(ld_nc_u16(ptr), f0, f1);
+        mx::f16x2_from_e2m1x4(static_cast<std::uint16_t>(raw), f0, f1);
         w[0] = *reinterpret_cast<const __half2*>(&f0);
         w[1] = *reinterpret_cast<const __half2*>(&f1);
     } else {
         static_assert(DimsPerThread == 8);
         std::uint32_t f[4];
-        mx::f16x2_from_e2m1x8(ld_nc_u32(ptr), f);
+        mx::f16x2_from_e2m1x8(raw, f);
 #pragma unroll
         for (int i = 0; i < 4; ++i) w[i] = *reinterpret_cast<const __half2*>(&f[i]);
     }
+}
+
+template <int DimsPerThread>
+__device__ __forceinline__ void load_e2m1_col_h2(const std::uint8_t* ptr, __half2 (&w)[DimsPerThread / 2]) {
+    decode_e2m1_col_h2<DimsPerThread>(load_e2m1_col_raw<DimsPerThread>(ptr), w);
 }
 
 template <int DimsPerThread>
@@ -1113,14 +1140,28 @@ __device__ __forceinline__ void moe_down_sparse_single_pair_s2(
             for (int i = 0; i < kHalf2Count; ++i) bh[i] = __float2half2_rn(0.0f);
             const std::uint8_t* w_blk = w_exp + static_cast<std::int64_t>(kb * 32) * (kLatent / 2);
             const __half* a_blk       = ap + kb * 32;
-            while (m) {
-                const int j = __ffs(m) - 1;
-                m &= (m - 1u);
-                const __half2 xh = __half2half2(a_blk[j]);
+            int j_cur                 = __ffs(m) - 1;
+            m &= (m - 1u);
+            std::uint32_t raw_cur =
+                load_e2m1_col_raw<DimsPerThread>(w_blk + static_cast<std::int64_t>(j_cur) * (kLatent / 2));
+            while (true) {
+                const bool has_next = (m != 0u);
+                int j_next          = 0;
+                std::uint32_t raw_next = 0u;
+                if (has_next) {
+                    j_next = __ffs(m) - 1;
+                    m &= (m - 1u);
+                    raw_next = load_e2m1_col_raw<DimsPerThread>(
+                        w_blk + static_cast<std::int64_t>(j_next) * (kLatent / 2));
+                }
+                const __half2 xh = __half2half2(a_blk[j_cur]);
                 __half2 w[kHalf2Count];
-                load_e2m1_col_h2<DimsPerThread>(w_blk + static_cast<std::int64_t>(j) * (kLatent / 2), w);
+                decode_e2m1_col_h2<DimsPerThread>(raw_cur, w);
 #pragma unroll
                 for (int i = 0; i < kHalf2Count; ++i) bh[i] = __hfma2(xh, w[i], bh[i]);
+                if (!has_next) break;
+                j_cur   = j_next;
+                raw_cur = raw_next;
             }
 #pragma unroll
             for (int i = 0; i < kHalf2Count; ++i) {
@@ -1240,18 +1281,32 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_grouped_s2
                     const std::uint8_t* w_blk = w_exp + static_cast<std::int64_t>(kb * 32) * (kLatent / 2);
                     const __half* a0 = ap[0] + kb * 32;
                     const __half* a1 = ap[1] + kb * 32;
-                    while (m) {
-                        const int j = __ffs(m) - 1;
-                        m &= (m - 1u);
+                    int j_cur        = __ffs(m) - 1;
+                    m &= (m - 1u);
+                    std::uint32_t raw_cur = load_e2m1_col_raw<DimsPerThread>(
+                        w_blk + static_cast<std::int64_t>(j_cur) * (kLatent / 2));
+                    while (true) {
+                        const bool has_next    = (m != 0u);
+                        int j_next             = 0;
+                        std::uint32_t raw_next = 0u;
+                        if (has_next) {
+                            j_next = __ffs(m) - 1;
+                            m &= (m - 1u);
+                            raw_next = load_e2m1_col_raw<DimsPerThread>(
+                                w_blk + static_cast<std::int64_t>(j_next) * (kLatent / 2));
+                        }
                         __half2 w[kHalf2Count];
-                        load_e2m1_col_h2<DimsPerThread>(w_blk + static_cast<std::int64_t>(j) * (kLatent / 2), w);
-                        const __half2 x0 = __half2half2(a0[j]);
-                        const __half2 x1 = __half2half2(a1[j]);
+                        decode_e2m1_col_h2<DimsPerThread>(raw_cur, w);
+                        const __half2 x0 = __half2half2(a0[j_cur]);
+                        const __half2 x1 = __half2half2(a1[j_cur]);
 #pragma unroll
                         for (int i = 0; i < kHalf2Count; ++i) {
                             bh0[i] = __hfma2(x0, w[i], bh0[i]);
                             bh1[i] = __hfma2(x1, w[i], bh1[i]);
                         }
+                        if (!has_next) break;
+                        j_cur   = j_next;
+                        raw_cur = raw_next;
                     }
 #pragma unroll
                     for (int i = 0; i < kHalf2Count; ++i) {
@@ -1847,7 +1902,7 @@ void moe_down_combine_decode(const __half* act, std::int32_t M, const std::int32
                                   dim3(96), 0, stream, ws->down_tmp, wts, y_lat));
             return;
         }
-        launch_sparse_m1<8, 8>(act, ws->act_mask, idx, experts, ws->down_tmp, M, stream);
+        launch_sparse_m1<4, 8>(act, ws->act_mask, idx, experts, ws->down_tmp, M, stream);
         CUDA_CHECK(pdl_launch(moe_combine_decode_kernel, dim3(static_cast<unsigned int>(M)),
                               dim3(96), 0, stream, ws->down_tmp, wts, y_lat));
         return;

@@ -153,6 +153,9 @@ void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w
         } else if (w.is_q6()) {
             ++paths_.dense_q6;
             k::linear_q6(x, T, w.q6, ep, s);
+        } else if (w.is_q5()) {
+            ++paths_.dense_q5;
+            k::linear_q5(x, T, w.q5, ep, s);
         } else {
             ++paths_.dense_nvfp4;
             k::linear_nvfp4(x, T, w.nvfp4, ep, s);

@@ -55,9 +55,9 @@ float e4m3(std::uint8_t b) {
     return (b & 0x80) ? -v : v;
 }
 
-enum class Format { Fp8, Q6, Nvfp4, Q6Split };
-constexpr Format kFormats[]   = {Format::Fp8, Format::Q6, Format::Nvfp4};
-constexpr const char* kName[] = {"fp8", "q6", "nvfp4", "q6s"};
+enum class Format { Fp8, Q6, Nvfp4, Q6Split, Q5 };
+constexpr Format kFormats[]   = {Format::Fp8, Format::Q6, Format::Q5, Format::Nvfp4};
+constexpr const char* kName[] = {"fp8", "q6", "nvfp4", "q6s", "q5"};
 
 // `copies` consecutive matrices in one buffer, as the layers of the trunk are.
 struct Quantized {
@@ -70,6 +70,7 @@ struct Quantized {
         const std::size_t e = std::size_t(n) * k;
         bytes = align(f == Format::Fp8                              ? e + e / 32
                       : (f == Format::Q6 || f == Format::Q6Split)   ? codes_offset() + e / 2 + e / 4 + e / 32
+                      : (f == Format::Q5)                           ? codes_offset() + e / 2 + e / 8 + e / 32
                                                                     : codes_offset() + e / 2 + e / 16);
         buf   = DeviceBuffer(bytes * copies);
     }
@@ -77,6 +78,11 @@ struct Quantized {
     std::size_t codes_offset() const { return align(std::size_t(n) * 4); }  // after the row scales
     std::uint8_t* base(int c) const { return static_cast<std::uint8_t*>(buf.p) + bytes * c; }
     Mxfp8Weight fp8(int c = 0) const { return {base(c), base(c) + std::size_t(n) * k, n, k}; }
+    Q5Weight q5(int c = 0) const {
+        const std::size_t e = std::size_t(n) * k;
+        const auto* p       = base(c) + codes_offset();
+        return {p, p + e / 2, p + e / 2 + e / 8, reinterpret_cast<const float*>(base(c)), n, k};
+    }
     Q6Weight q6(int c = 0) const {
         const std::size_t e = std::size_t(n) * k;
         const auto* p       = base(c) + codes_offset();
@@ -104,6 +110,8 @@ struct Quantized {
             const auto q = fp8();
             if (qscale) quantize_bf16_with_qscale_to_mxfp8(w, qscale, n, k, mut(q.codes), mut(q.scales), s);
             else quantize_bf16_to_mxfp8_auto(w, n, k, mut(q.codes), mut(q.scales), s);
+        } else if (format == Format::Q5) {
+            quantize_bf16_to_q5(w, q5(), s);
         } else if (format == Format::Q6) {
             quantize_bf16_to_q6(w, q6(), s);
         } else if (format == Format::Q6Split) {
@@ -121,6 +129,7 @@ struct Quantized {
     void run(const Bf16* x, int T, const LinearEpilogueParams& ep, const DeviceBuffer& ws,
              cudaStream_t s, int c = 0) const {
         if (format == Format::Fp8) linear_mxfp8(x, T, fp8(c), ep, ws.p, ws.bytes, s);
+        else if (format == Format::Q5) linear_q5(x, T, q5(c), ep, s);
         else if (format == Format::Q6) linear_q6(x, T, q6(c), ep, s);
         else if (format == Format::Q6Split) linear_q6_split(x, T, q6_split(c), ep, s);
         else linear_nvfp4(x, T, nvfp4(c), ep, s);
@@ -137,6 +146,11 @@ struct Quantized {
             if (format == Format::Fp8) {
                 const int e = h[offset(fp8().scales) + blk];
                 w[i]        = e4m3(h[i]) * std::ldexp(1.0f, e - 127);
+            } else if (format == Format::Q5) {
+                const auto q = q5();
+                const int lo = (h[offset(q.lo4) + i / 2] >> (i % 2 * 4)) & 15;
+                const int hi = (h[offset(q.hi1) + i / 8] >> (i % 8)) & 1;
+                w[i] = float((hi << 4 | lo) - 16) * e4m3(h[offset(q.scales) + blk]) * rows[i / k];
             } else if (format == Format::Q6) {
                 const auto q = q6();
                 const int lo = (h[offset(q.lo4) + i / 2] >> (i % 2 * 4)) & 15;
@@ -262,7 +276,9 @@ void test_format(Format f, int n, int k, cudaStream_t s) {
     q.quantize(dw.p, nullptr, s);
     auto deq = q.dequantize();
 
-    const double limit = (f == Format::Q6 || f == Format::Q6Split) ? 0.025 : 0.11;
+    const double limit = (f == Format::Q6 || f == Format::Q6Split) ? 0.025
+                         : (f == Format::Q5)                       ? 0.05
+                                                                   : 0.11;
     const auto row     = [&](const std::vector<float>& m, int r) { return m.data() + std::size_t(r) * k; };
     const double gauss = rel_l2(row(deq, kEdgeRows), row(want, kEdgeRows), std::size_t(n - kEdgeRows) * k);
     check(gauss < limit, "round-trip error too high");
@@ -280,7 +296,7 @@ void test_format(Format f, int n, int k, cudaStream_t s) {
     const DeviceBuffer dx = upload(hx);
     const auto* x         = static_cast<const Bf16*>(dx.p);
     double worst          = 0;
-    for (int T : {1, 2, 3, 4, 5, 8, 9, 13, 32}) {
+    for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 32}) {
         for (auto kind : {LinearEpilogue::StoreF32, LinearEpilogue::StoreBf16,
                           LinearEpilogue::ClampedRelu2, LinearEpilogue::AddBf16}) {
             const double v = compare(q, deq, hx, x, T, kind, s);
@@ -337,10 +353,11 @@ void bench(cudaStream_t s) {
         }
         const DeviceBuffer dx = upload(hx), out(std::size_t(4) * sh.n * 4),
                            ws(linear_mxfp8_workspace_bytes(sh.k, 4));
+        constexpr std::size_t kNumFormats = std::size(kFormats);
         for (int T = 1; T <= 4; ++T) {
-            std::vector<float> us[3];
+            std::vector<float> us[kNumFormats];
             for (int rep = 0; rep < 41; ++rep) {
-                for (int f = 0; f < 3; ++f) {  // interleaved, so other GPU load hits all formats alike
+                for (std::size_t f = 0; f < kNumFormats; ++f) {  // interleaved, so other GPU load hits all formats alike
                     const int chain = std::max(copies, 4);
                     CUDA_CHECK(cudaEventRecord(e0, s));
                     for (int i = 0; i < chain; ++i) {
@@ -353,11 +370,11 @@ void bench(cudaStream_t s) {
                     if (rep > 0) us[f].push_back(ms * 1000 / chain);
                 }
             }
-            for (int f = 0; f < 3; ++f) {
+            for (std::size_t f = 0; f < kNumFormats; ++f) {
                 std::sort(us[f].begin(), us[f].end());
                 const float med = us[f][us[f].size() / 2];
                 std::printf("%s,%d,%d,%d,%s,%.1f,%d,%.1f,%.1f,%.0f\n", sh.name, sh.n, sh.k, sh.layers,
-                            kName[f], q[f].bytes / 1048576.0, T, us[f][0], med, med * sh.layers);
+                            kName[int(kFormats[f])], q[f].bytes / 1048576.0, T, us[f][0], med, med * sh.layers);
             }
             std::fflush(stdout);
         }
@@ -399,7 +416,7 @@ void checkpoint_error(const char* dir, cudaStream_t s) {
     pick("dsa_idx_q", ".attention.indexer.wq_b.weight", true);
 
     // rel_l2 against the BF16 checkpoint, and against its own FP8 form where the checkpoint has scales.
-    std::printf("group,tensor,rows,cols,fp8,q6,nvfp4,q6_vs_fp8,nvfp4_vs_fp8\n");
+    std::printf("group,tensor,rows,cols,fp8,q6,q5,nvfp4,q6_vs_fp8,q5_vs_fp8,nvfp4_vs_fp8\n");
     for (const auto& t : tensors) {
         const auto ref = model.at(t.name);
         check(ref->dtype == "BF16" && ref->shape.size() == 2, "expected 2D BF16 " + t.name);
@@ -419,15 +436,19 @@ void checkpoint_error(const char* dir, cudaStream_t s) {
             dq = upload(hq);
         }
         const DeviceBuffer dw = upload(hw);
-        std::vector<float> deq[3];
-        for (int f = 0; f < 3; ++f) {
+        constexpr std::size_t kNumFormats = std::size(kFormats);
+        std::vector<float> deq[kNumFormats];
+        for (std::size_t f = 0; f < kNumFormats; ++f) {
             Quantized q(kFormats[f], n, k);
             q.quantize(dw.p, scaled ? static_cast<const float*>(dq.p) : nullptr, s);
             deq[f] = q.dequantize();
         }
-        const auto err = [&](int f, const std::vector<float>& to) { return rel_l2(deq[f].data(), to.data(), to.size()); };
-        std::printf("%s,%s,%d,%d,%.5f,%.5f,%.5f,%.5f,%.5f\n", t.group.c_str(), t.name.c_str(), n, k, err(0, want),
-                    err(1, want), err(2, want), err(1, deq[0]), err(2, deq[0]));
+        const auto err = [&](std::size_t f, const std::vector<float>& to) {
+            return rel_l2(deq[f].data(), to.data(), to.size());
+        };
+        std::printf("%s,%s,%d,%d,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n", t.group.c_str(),
+                    t.name.c_str(), n, k, err(0, want), err(1, want), err(2, want), err(3, want),
+                    err(1, deq[0]), err(2, deq[0]), err(3, deq[0]));
         std::fflush(stdout);
     }
 }
@@ -548,7 +569,7 @@ void test_screened_head(cudaStream_t s, bool run_100k_stress) {
         return hx;
     };
 
-    // 1. Exact Top-128 parity across T = 1..8 (SIMT) and T = 9..32 (BF16-MMA) and all 4 regimes.
+    // 1. Exact Top-128 parity across T = 1..5 (SIMT) and T = 6..32 (BF16-MMA) and all 4 regimes.
     for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 24, 32}) {
         const int num_modes = (T <= 8 || T == 16 || T == 32) ? 4 : 2;
         for (int mode = 0; mode < num_modes; ++mode) {
@@ -634,9 +655,10 @@ void test_screened_head(cudaStream_t s, bool run_100k_stress) {
         }
     }
 
-    // 2. All-ones HeadTiles (TP=2 unconstrained BatchStepRunner path) + Sparse HeadTiles (grammar).
-    {
-        const auto hx         = make_activations(4, 1, 777);
+    // 2. All-ones HeadTiles (TP=2 unconstrained BatchStepRunner path) + Sparse HeadTiles (grammar),
+    //    covering both SIMT (T=4) and BF16-MMA HasTiles=true (T=6, 8) instantiations.
+    for (int T : {4, 6, 8}) {
+        const auto hx         = make_activations(T, 1, 777 + T);
         const DeviceBuffer dx = upload(hx);
         const auto* xp        = static_cast<const Bf16*>(dx.p);
 
@@ -644,14 +666,14 @@ void test_screened_head(cudaStream_t s, bool run_100k_stress) {
         all_ones.select(nullptr, 0);
         DeviceBuffer d_all(sizeof(HeadTiles));
         CUDA_CHECK(cudaMemcpy(d_all.p, &all_ones, sizeof(HeadTiles), cudaMemcpyHostToDevice));
-        linear_q6_split(xp, 4, q6s.q6_split(), linear_store_f32(static_cast<float*>(out_ref.p)), s);
-        linear_q6_split_screened(xp, 4, q6s.q6_split(), static_cast<float*>(out_scr.p),
+        linear_q6_split(xp, T, q6s.q6_split(), linear_store_f32(static_cast<float*>(out_ref.p)), s);
+        linear_q6_split_screened(xp, T, q6s.q6_split(), static_cast<float*>(out_scr.p),
                                  static_cast<const HeadTiles*>(d_all.p), ws.p, ws.bytes, s);
         CUDA_CHECK(cudaStreamSynchronize(s));
-        const auto ref = download<float>(out_ref.p, std::size_t(4) * N);
-        const auto got = download<float>(out_scr.p, std::size_t(4) * N);
-        check(check_topk_exact(ref.data(), got.data(), N, 4, 128) == 0,
-              "all-ones HeadTiles mismatch");
+        const auto ref = download<float>(out_ref.p, std::size_t(T) * N);
+        const auto got = download<float>(out_scr.p, std::size_t(T) * N);
+        check(check_topk_exact(ref.data(), got.data(), N, T, 128) == 0,
+              "all-ones HeadTiles mismatch at T=" + std::to_string(T));
 
         // Sparse grammar mask: only 9 scattered tiles active (including low-logit rows!).
         HeadTiles sparse{};
@@ -663,14 +685,14 @@ void test_screened_head(cudaStream_t s, bool run_100k_stress) {
         DeviceBuffer d_sparse(sizeof(HeadTiles));
         CUDA_CHECK(cudaMemcpy(d_sparse.p, &sparse, sizeof(HeadTiles), cudaMemcpyHostToDevice));
 
-        std::vector<float> sentinel(std::size_t(4) * N, 1234.5f);
+        std::vector<float> sentinel(std::size_t(T) * N, 1234.5f);
         CUDA_CHECK(cudaMemcpy(out_scr.p, sentinel.data(), sentinel.size() * sizeof(float),
                               cudaMemcpyHostToDevice));
-        linear_q6_split_screened(xp, 4, q6s.q6_split(), static_cast<float*>(out_scr.p),
+        linear_q6_split_screened(xp, T, q6s.q6_split(), static_cast<float*>(out_scr.p),
                                  static_cast<const HeadTiles*>(d_sparse.p), ws.p, ws.bytes, s);
         CUDA_CHECK(cudaStreamSynchronize(s));
-        const auto got_sp = download<float>(out_scr.p, std::size_t(4) * N);
-        for (int t = 0; t < 4; ++t) {
+        const auto got_sp = download<float>(out_scr.p, std::size_t(T) * N);
+        for (int t = 0; t < T; ++t) {
             for (int tl : active_tiles) {
                 for (int r = tl * HeadTiles::kRows; r < (tl + 1) * HeadTiles::kRows; ++r) {
                     const std::size_t idx = std::size_t(t) * N + r;
@@ -685,10 +707,10 @@ void test_screened_head(cudaStream_t s, bool run_100k_stress) {
         }
     }
 
-    // 3. CUDA Graph capture & replay with two distinct activations (zero re-capture).
-    {
-        const auto hx1        = make_activations(4, 0, 1111);
-        const auto hx2        = make_activations(4, 2, 2222);
+    // 3. CUDA Graph capture & replay with two distinct activations (SIMT T=4 and BF16-MMA T=8).
+    for (int T : {4, 8}) {
+        const auto hx1        = make_activations(T, 0, 1111 + T);
+        const auto hx2        = make_activations(T, 2, 2222 + T);
         DeviceBuffer dx       = upload(hx1);
         HeadTiles all_ones{};
         all_ones.select(nullptr, 0);
@@ -698,7 +720,7 @@ void test_screened_head(cudaStream_t s, bool run_100k_stress) {
         cudaGraph_t graph    = nullptr;
         cudaGraphExec_t exec = nullptr;
         CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
-        linear_q6_split_screened(static_cast<const Bf16*>(dx.p), 4, q6s.q6_split(),
+        linear_q6_split_screened(static_cast<const Bf16*>(dx.p), T, q6s.q6_split(),
                                  static_cast<float*>(out_scr.p),
                                  static_cast<const HeadTiles*>(d_tiles.p), ws.p, ws.bytes, s);
         CUDA_CHECK(cudaStreamEndCapture(s, &graph));
@@ -706,23 +728,23 @@ void test_screened_head(cudaStream_t s, bool run_100k_stress) {
 
         // Replay 1 (hx1)
         CUDA_CHECK(cudaGraphLaunch(exec, s));
-        linear_q6_split(static_cast<const Bf16*>(dx.p), 4, q6s.q6_split(),
+        linear_q6_split(static_cast<const Bf16*>(dx.p), T, q6s.q6_split(),
                         linear_store_f32(static_cast<float*>(out_ref.p)), s);
         CUDA_CHECK(cudaStreamSynchronize(s));
-        check(check_topk_exact(download<float>(out_ref.p, std::size_t(4) * N).data(),
-                               download<float>(out_scr.p, std::size_t(4) * N).data(), N, 4, 128) == 0,
-              "CUDA graph replay 1 mismatch");
+        check(check_topk_exact(download<float>(out_ref.p, std::size_t(T) * N).data(),
+                               download<float>(out_scr.p, std::size_t(T) * N).data(), N, T, 128) == 0,
+              "CUDA graph replay 1 mismatch at T=" + std::to_string(T));
 
         // Replay 2 (overwrite dx with hx2, no re-capture)
         CUDA_CHECK(cudaMemcpyAsync(dx.p, hx2.data(), hx2.size() * sizeof(Bf16),
                                    cudaMemcpyHostToDevice, s));
         CUDA_CHECK(cudaGraphLaunch(exec, s));
-        linear_q6_split(static_cast<const Bf16*>(dx.p), 4, q6s.q6_split(),
+        linear_q6_split(static_cast<const Bf16*>(dx.p), T, q6s.q6_split(),
                         linear_store_f32(static_cast<float*>(out_ref.p)), s);
         CUDA_CHECK(cudaStreamSynchronize(s));
-        check(check_topk_exact(download<float>(out_ref.p, std::size_t(4) * N).data(),
-                               download<float>(out_scr.p, std::size_t(4) * N).data(), N, 4, 128) == 0,
-              "CUDA graph replay 2 mismatch");
+        check(check_topk_exact(download<float>(out_ref.p, std::size_t(T) * N).data(),
+                               download<float>(out_scr.p, std::size_t(T) * N).data(), N, T, 128) == 0,
+              "CUDA graph replay 2 mismatch at T=" + std::to_string(T));
 
         CUDA_CHECK(cudaGraphExecDestroy(exec));
         CUDA_CHECK(cudaGraphDestroy(graph));
@@ -1098,7 +1120,7 @@ int main(int argc, char** argv) try {
     } else if (mode == "--screen-stress" && argc == 2) {
         test_screened_head(s, /*run_100k_stress=*/true);
     } else if (argc == 1) {
-        for (auto f : {Format::Q6, Format::Q6Split, Format::Nvfp4}) {
+        for (auto f : {Format::Q5, Format::Q6, Format::Q6Split, Format::Nvfp4}) {
             test_format(f, 1031, 3072, s);  // a row count no launch shape divides
             test_format(f, 515, 768, s);    // fewer blocks per row than lanes in a warp
         }

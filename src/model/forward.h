@@ -81,6 +81,7 @@ struct ForwardContext {
 // Kernel families the trunk dispatched to, counted at the dispatch site (host side, once per launch).
 struct PathCounts {
     std::uint64_t dense_nvfp4 = 0;
+    std::uint64_t dense_q5    = 0;
     std::uint64_t dense_q6    = 0;
     std::uint64_t dense_mxfp8 = 0;
     std::uint64_t dense_bf16    = 0;

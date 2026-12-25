@@ -54,7 +54,7 @@ bool mxfp8_use_ref_mma() noexcept {
 bool mxfp8_small_m_all() noexcept {
     static const bool enable_all = [] {
         const char* env = std::getenv("CHONKENGINE_MXFP8_SMALL_M_ALL");
-        return env != nullptr && env[0] == '1';
+        return env == nullptr || env[0] != '0';
     }();
     return enable_all;
 }
@@ -1832,6 +1832,42 @@ __device__ __forceinline__ std::uint32_t ld_evict_first_u1(const void* p, std::u
     return v;
 }
 
+// Block-32 symmetric INT5 (5.25 bpw): 16B lo4 + 4B hi1 + 1B E4M3 scale.
+struct Q5Format {
+    using Weight = Q5Weight;
+    struct Block {
+        uint4 lo;
+        std::uint32_t hi;
+    };
+
+    __device__ __forceinline__ static Block load(const Weight& w, std::int32_t row, std::int32_t kb,
+                                                 std::uint64_t pol) {
+        const std::int64_t row64 = row;
+        Block b;
+        b.lo = ld_mxfp8_u4(w.lo4 + row64 * (w.k >> 1) + static_cast<std::int64_t>(kb) * 16, pol);
+        b.hi = ld_evict_first_u1(w.hi1 + row64 * (w.k >> 3) + static_cast<std::int64_t>(kb) * 4, pol);
+        return b;
+    }
+    __device__ __forceinline__ static float2 scales(const Weight& w, std::int32_t row,
+                                                    std::int32_t kb) {
+        const std::uint32_t f = mx::f16x2_from_e4m3x2(
+            __ldg(w.scales + static_cast<std::int64_t>(row) * (w.k >> 5) + kb));
+        const float s = __half22float2(*reinterpret_cast<const __half2*>(&f)).x;
+        return make_float2(s, s);
+    }
+    __device__ __forceinline__ static void decode8(const Block& b, int g, float2 (&out)[4]) {
+        const std::uint32_t words[4] = {b.lo.x, b.lo.y, b.lo.z, b.lo.w};
+        const std::uint32_t lo       = words[g];
+        const std::uint32_t hi       = b.hi >> (g * 8);
+        const auto value = [&](int i) {
+            const std::uint32_t u = ((lo >> (i * 4)) & 0xFu) | (((hi >> i) & 1u) << 4);
+            return __uint_as_float(0x4B000000u | u) - 8388624.0f;  // 2^23 + 16
+        };
+#pragma unroll
+        for (int j = 0; j < 4; ++j) out[j] = make_float2(value(2 * j), value(2 * j + 1));
+    }
+};
+
 // Additive separable 64-level split-plane Q6 ([-28..+35] with signed E4M3 block-32 scales):
 //   u = (h3 << 3) | l3 in [0..63]
 //   exact(h3, l3) = u - 28  =  (8*h3 - 24.5) + (l3 - 3.5)  =  coarse(h3) + res(l3).
@@ -3531,6 +3567,11 @@ void linear_q6(const __nv_bfloat16* x, std::int32_t tokens, const Q6Weight& weig
     linear_lowbit<Q6Format>(x, tokens, weight, epilogue, stream);
 }
 
+void linear_q5(const __nv_bfloat16* x, std::int32_t tokens, const Q5Weight& weight,
+               const LinearEpilogueParams& epilogue, cudaStream_t stream) {
+    linear_lowbit<Q5Format>(x, tokens, weight, epilogue, stream);
+}
+
 void linear_q6_split(const __nv_bfloat16* x, std::int32_t tokens, const Q6SplitWeight& weight,
                      const LinearEpilogueParams& epilogue, cudaStream_t stream) {
     linear_lowbit<Q6SplitFormat>(x, tokens, weight, epilogue, stream);
@@ -3571,9 +3612,6 @@ void linear_q6_split_screened(const __nv_bfloat16* x, std::int32_t tokens,
     else if (tokens == 3) launch_q6_split_screened_simt<3>(x, weight, logits, tiles, force_exact_dev, exact_row_mask_dev, sw, k_cand, stream);
     else if (tokens == 4) launch_q6_split_screened_simt<4>(x, weight, logits, tiles, force_exact_dev, exact_row_mask_dev, sw, k_cand, stream);
     else if (tokens == 5) launch_q6_split_screened_simt<5>(x, weight, logits, tiles, force_exact_dev, exact_row_mask_dev, sw, k_cand, stream);
-    else if (tokens == 6) launch_q6_split_screened_simt<6>(x, weight, logits, tiles, force_exact_dev, exact_row_mask_dev, sw, k_cand, stream);
-    else if (tokens == 7) launch_q6_split_screened_simt<7>(x, weight, logits, tiles, force_exact_dev, exact_row_mask_dev, sw, k_cand, stream);
-    else if (tokens == 8) launch_q6_split_screened_simt<8>(x, weight, logits, tiles, force_exact_dev, exact_row_mask_dev, sw, k_cand, stream);
     else if (tokens <= 16) launch_q6_split_screened_mma<1>(x, tokens, weight, logits, tiles, force_exact_dev, exact_row_mask_dev, sw, k_cand, stream);
     else                  launch_q6_split_screened_mma<2>(x, tokens, weight, logits, tiles, force_exact_dev, exact_row_mask_dev, sw, k_cand, stream);
 }
