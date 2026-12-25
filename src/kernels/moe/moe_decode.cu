@@ -6,7 +6,6 @@
 #include "core/device.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
-#include "kernels/common/mma.cuh"
 #include "kernels/common/mx_mma.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
@@ -14,9 +13,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
-#include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -28,47 +25,7 @@ constexpr int kTopK    = dims::kTopK;          // 10
 constexpr int kLatent  = dims::kExpertLatent;  // 768
 constexpr float kScale = dims::kRoutedScale;   // 3.16f
 
-static_assert(dims::kClampedRelu2Max <= 18.4f,
-              "FP16 sparse W2 accumulation requires clamp <= 18.4f to prevent HALF_MAX overflow");
-
 constexpr std::size_t align256(std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255u}; }
-
-// Expert multiplicity threshold above which sparse col-major W2 OR'd masks collapse to >70% dense
-// and single-pass W4A16 Tensor Core MMA on row-major w2 is strictly faster (0 extra VRAM, 0 KL).
-inline std::int32_t moe_w2_dense_cnt_thresh() noexcept {
-    static const std::int32_t thresh = [] {
-        const char* env = std::getenv("CHONKENGINE_MOE_W2_DENSE_CNT");
-        if (env != nullptr && *env != '\0') {
-            const int v = std::atoi(env);
-            return (v > 0) ? v : 1000000;
-        }
-        return 4;
-    }();
-    return thresh;
-}
-
-__device__ __forceinline__ int moe_dec_swiz16(int row, int byte_col) {
-    return byte_col ^ (((row >> 1) & 3) << 4);
-}
-
-__device__ __forceinline__ void moe_transpose_4x4_u32(std::uint32_t u0, std::uint32_t u1,
-                                                      std::uint32_t u2, std::uint32_t u3,
-                                                      int thr_in_g,
-                                                      std::uint32_t& o0, std::uint32_t& o1,
-                                                      std::uint32_t& o2, std::uint32_t& o3) {
-    const std::uint32_t x0 = __shfl_xor_sync(0xffffffffu, (thr_in_g & 2) ? u0 : u2, 2);
-    const std::uint32_t x1 = __shfl_xor_sync(0xffffffffu, (thr_in_g & 2) ? u1 : u3, 2);
-    const std::uint32_t v0 = (thr_in_g & 2) ? x0 : u0;
-    const std::uint32_t v1 = (thr_in_g & 2) ? x1 : u1;
-    const std::uint32_t v2 = (thr_in_g & 2) ? u2 : x0;
-    const std::uint32_t v3 = (thr_in_g & 2) ? u3 : x1;
-    const std::uint32_t y0 = __shfl_xor_sync(0xffffffffu, (thr_in_g & 1) ? v0 : v1, 1);
-    const std::uint32_t y1 = __shfl_xor_sync(0xffffffffu, (thr_in_g & 1) ? v2 : v3, 1);
-    o0                     = (thr_in_g & 1) ? y0 : v0;
-    o1                     = (thr_in_g & 1) ? v1 : y0;
-    o2                     = (thr_in_g & 1) ? y1 : v2;
-    o3                     = (thr_in_g & 1) ? v3 : y1;
-}
 
 __device__ __forceinline__ uint4 ld_stream_u4(const void* p, std::uint64_t pol) {
     uint4 v;
@@ -157,11 +114,26 @@ __device__ __forceinline__ std::uint64_t load_w1_s2_warp(
 }
 
 __device__ __forceinline__ std::uint32_t decode_w1_s2_byte(
-    std::uint64_t s2w, bool s2_ok, const std::uint8_t* __restrict__ s_row, int kb) {
-    if (s2_ok) {
+    std::uint64_t s2w, const std::uint8_t* __restrict__ s_row, int kb) {
+    if ((s2w & (1ULL << 56)) == 0ULL) {
         return static_cast<std::uint32_t>((s2w & 0xFFu) + ((s2w >> (8 + (kb << 1))) & 3u));
     }
-    return ld_nc_u8(s_row + kb);
+    std::uint32_t v;
+    asm volatile("ld.global.u8 %0, [%1];" : "=r"(v) : "l"(s_row + kb));
+    return v;
+}
+
+__device__ __forceinline__ __half2 f16x2_from_e2m1x2(std::uint8_t packed1b) {
+    std::uint32_t out;
+    const std::uint16_t b16 = packed1b;
+    asm("{\n"
+        ".reg .b8 b0, b1;\n"
+        "mov.b16 {b0, b1}, %1;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "}"
+        : "=r"(out)
+        : "h"(b16));
+    return *reinterpret_cast<const __half2*>(&out);
 }
 
 // -----------------------------------------------------------------------------
@@ -287,26 +259,16 @@ __global__ __launch_bounds__(128, 8) void moe_route_kernel(
 
 // -----------------------------------------------------------------------------
 // 2. Single-CTA GPU expert deduplication for M >= 2 (<= 640 pairs across E=512).
-//    - 3-bucket descending `cnt` ordering (cnt >= dense_thresh, cnt = 2..dense_thresh-1, cnt = 1)
-//      so heavy experts schedule first across 48 SMs and hybrid dense/sparse W2 splits cleanly.
-//    - When `h_lat != nullptr`, pre-stages h_lat[M][768] -> h_lat_fp16 + h_lat_scale in the
-//      same launch, eliminating per-CTA BF16->FP16 conversion and staging barriers in W1.
+//    Runs in ~2 us; CUDA-graph capturable (fixed grid for downstream grouped kernels).
 // -----------------------------------------------------------------------------
 __global__ __launch_bounds__(256) void moe_group_decode_kernel(
-    const std::int32_t* __restrict__ idx, std::int32_t M, std::int32_t dense_thresh,
-    const __nv_bfloat16* __restrict__ h_lat,
-    std::int32_t* __restrict__ unique_e, std::int32_t* __restrict__ group_off,
-    std::int32_t* __restrict__ group_cnt, std::int32_t* __restrict__ group_pairs,
-    std::int32_t* __restrict__ num_unique,
-    __half* __restrict__ h_lat_fp16, float* __restrict__ h_lat_scale,
-    std::int32_t* __restrict__ sparse_u, std::int32_t* __restrict__ dense_u,
-    std::int32_t* __restrict__ num_sparse, std::int32_t* __restrict__ num_dense) {
+    const std::int32_t* __restrict__ idx, std::int32_t M, std::int32_t* __restrict__ unique_e,
+    std::int32_t* __restrict__ group_off, std::int32_t* __restrict__ group_cnt,
+    std::int32_t* __restrict__ group_pairs, std::int32_t* __restrict__ num_unique) {
     pdl_wait();
     pdl_trigger();
 
     const int tid         = static_cast<int>(threadIdx.x);
-    const int warp        = tid >> 5;
-    const int lane        = tid & 31;
     const int total_pairs = M * kTopK;
 
     __shared__ std::uint32_t s_cnt[kE];
@@ -323,18 +285,16 @@ __global__ __launch_bounds__(256) void moe_group_decode_kernel(
     }
     __syncthreads();
 
-    const std::uint32_t dt = static_cast<std::uint32_t>(max(dense_thresh, 1));
+    // Parallel 256-thread block scan over 512 experts (2 experts/thread -> zero serial loop!).
+    const int warp        = tid >> 5;
+    const int lane        = tid & 31;
     const std::uint32_t c0 = s_cnt[tid];
     const std::uint32_t c1 = s_cnt[tid + 256];
-    auto bucket_pack       = [&](std::uint32_t c) -> std::uint32_t {
-        if (c == 0u) return 0u;
-        if (c >= dt) return 1u;             // bucket 0: dense MMA W2 (bits 0..9)
-        if (c >= 2u) return (1u << 10);     // bucket 1: multi-token sparse W2 (bits 10..19)
-        return (1u << 20);                  // bucket 2: singleton sparse W2 (bits 20..29)
-    };
-    const std::uint32_t u0 = bucket_pack(c0);
-    const std::uint32_t u1 = bucket_pack(c1);
+    const std::uint32_t u0 = (c0 > 0u) ? 1u : 0u;
+    const std::uint32_t u1 = (c1 > 0u) ? 1u : 0u;
 
+    // Warp-level inclusive scan on (c0+c1, u0+u1) for lo-half (0..255) and hi-half (256..511) separately
+    // so expert order remains strictly ascending 0..511!
     auto warp_scan_excl = [](std::uint32_t v, int ln, std::uint32_t& warp_tot) {
         std::uint32_t x = v;
 #pragma unroll
@@ -354,8 +314,6 @@ __global__ __launch_bounds__(256) void moe_group_decode_kernel(
 
     __shared__ std::uint32_t s_wc[16];
     __shared__ std::uint32_t s_wu[16];
-    __shared__ std::uint32_t s_tot_b0;
-    __shared__ std::uint32_t s_tot_b1;
     if (lane == 0) {
         s_wc[warp]     = wc0;
         s_wc[warp + 8] = wc1;
@@ -365,8 +323,8 @@ __global__ __launch_bounds__(256) void moe_group_decode_kernel(
     __syncthreads();
 
     if (warp == 0) {
-        const std::uint32_t vc = (lane < 16) ? s_wc[lane] : 0u;
-        const std::uint32_t vu = (lane < 16) ? s_wu[lane] : 0u;
+        std::uint32_t vc = (lane < 16) ? s_wc[lane] : 0u;
+        std::uint32_t vu = (lane < 16) ? s_wu[lane] : 0u;
         std::uint32_t tc, tu;
         const std::uint32_t sc = warp_scan_excl(vc, lane, tc);
         const std::uint32_t su = warp_scan_excl(vu, lane, tu);
@@ -374,44 +332,26 @@ __global__ __launch_bounds__(256) void moe_group_decode_kernel(
             s_wc[lane] = sc;
             s_wu[lane] = su;
         }
-        if (lane == 0) {
-            const std::uint32_t b0 = tu & 1023u;
-            const std::uint32_t b1 = (tu >> 10) & 1023u;
-            const std::uint32_t b2 = (tu >> 20) & 1023u;
-            s_tot_b0               = b0;
-            s_tot_b1               = b1;
-            *num_unique            = static_cast<std::int32_t>(b0 + b1 + b2);
-            if (num_dense != nullptr) *num_dense = static_cast<std::int32_t>(b0);
-            if (num_sparse != nullptr) *num_sparse = static_cast<std::int32_t>(b1 + b2);
-        }
+        if (lane == 0) *num_unique = static_cast<std::int32_t>(tu);
     }
     __syncthreads();
 
-    const std::uint32_t tot_b0 = s_tot_b0;
-    const std::uint32_t tot_b1 = s_tot_b1;
-    auto emit_expert = [&](int e, std::uint32_t c, std::uint32_t off, std::uint32_t upack) {
-        if (c == 0u) return;
-        std::uint32_t u = 0u;
-        if (c >= dt) {
-            u = upack & 1023u;
-            if (dense_u != nullptr) dense_u[u] = static_cast<std::int32_t>(u);
-        } else if (c >= 2u) {
-            const std::uint32_t sp_i = (upack >> 10) & 1023u;
-            u                        = tot_b0 + sp_i;
-            if (sparse_u != nullptr) sparse_u[sp_i] = static_cast<std::int32_t>(u);
-        } else {
-            const std::uint32_t sp_i = tot_b1 + ((upack >> 20) & 1023u);
-            u                        = tot_b0 + sp_i;
-            if (sparse_u != nullptr) sparse_u[sp_i] = static_cast<std::int32_t>(u);
-        }
-        s_cur[e]     = off;
-        unique_e[u]  = e;
-        group_off[u] = static_cast<std::int32_t>(off);
-        group_cnt[u] = static_cast<std::int32_t>(c);
-    };
-
-    emit_expert(tid, c0, s_wc[warp] + ec0, s_wu[warp] + eu0);
-    emit_expert(tid + 256, c1, s_wc[warp + 8] + ec1, s_wu[warp + 8] + eu1);
+    if (c0 > 0u) {
+        const std::uint32_t off = s_wc[warp] + ec0;
+        const std::uint32_t u   = s_wu[warp] + eu0;
+        s_cur[tid]    = off;
+        unique_e[u]   = tid;
+        group_off[u]  = static_cast<std::int32_t>(off);
+        group_cnt[u]  = static_cast<std::int32_t>(c0);
+    }
+    if (c1 > 0u) {
+        const std::uint32_t off = s_wc[warp + 8] + ec1;
+        const std::uint32_t u   = s_wu[warp + 8] + eu1;
+        s_cur[tid + 256] = off;
+        unique_e[u]      = tid + 256;
+        group_off[u]     = static_cast<std::int32_t>(off);
+        group_cnt[u]     = static_cast<std::int32_t>(c1);
+    }
     __syncthreads();
 
     for (int i = tid; i < total_pairs; i += 256) {
@@ -420,47 +360,6 @@ __global__ __launch_bounds__(256) void moe_group_decode_kernel(
             const std::uint32_t dst = atomicAdd(&s_cur[e], 1u);
             group_pairs[dst]        = i;
         }
-    }
-
-    // Pre-stage h_lat[M][768] BF16 -> h_lat_fp16 + h_lat_scale when provided (zero extra launch!).
-    if (h_lat != nullptr && h_lat_fp16 != nullptr && h_lat_scale != nullptr) {
-        const __nv_bfloat16* h_coh = pdl_coherent(h_lat);
-        for (int m = warp; m < M; m += 8) {
-            const __nv_bfloat16* hp = h_coh + static_cast<std::int64_t>(m) * kLatent;
-            __half* dp              = h_lat_fp16 + static_cast<std::int64_t>(m) * kLatent;
-            float v[24];
-            float amax = 0.0f;
-#pragma unroll
-            for (int p = 0; p < 3; ++p) {
-                const uint4 raw          = *reinterpret_cast<const uint4*>(hp + p * 256 + lane * 8);
-                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float2 f       = __bfloat1622float2(x2[i]);
-                    v[p * 8 + 2 * i]     = f.x;
-                    v[p * 8 + 2 * i + 1] = f.y;
-                    amax                 = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
-                }
-            }
-            amax = warp_max(amax);
-            const bool rescale = (amax > 256.0f) || (amax > 0.0f && amax < 1e-2f);
-            const float scale  = rescale ? (amax * (1.0f / 256.0f)) : 1.0f;
-            const float inv_s  = rescale ? (256.0f / amax) : 1.0f;
-            if (lane == 0) h_lat_scale[m] = scale;
-#pragma unroll
-            for (int p = 0; p < 3; ++p) {
-                __half2 h2[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    h2[i] = __floats2half2_rn(v[p * 8 + 2 * i] * inv_s,
-                                              v[p * 8 + 2 * i + 1] * inv_s);
-                }
-                *reinterpret_cast<uint4*>(dp + p * 256 + lane * 8) =
-                    *reinterpret_cast<const uint4*>(h2);
-            }
-        }
-    } else if (h_lat_scale != nullptr && tid == 0) {
-        h_lat_scale[0] = -1.0f;
     }
 }
 
@@ -582,7 +481,6 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_m1_kernel(
     const int e             = pdl_coherent(idx)[pair];
     const std::uint64_t pol = l2::policy<l2::Evict::first>();
     const std::uint64_t s2w = load_w1_s2_warp(w1_scale_s2, e, tile, inter_dim, tid);
-    const bool s2_ok        = (s2w & (1ULL << 56)) == 0ULL;
     // Keep both streams in flight across the latent conversion and its two barriers.
     uint4 w_raw[3];
     std::uint32_t scale_bits[3];
@@ -594,7 +492,7 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_m1_kernel(
         for (int p = 0; p < 3; ++p) {
             const int kb  = p * 8 + sub;
             w_raw[p]      = ld_stream_u4(w_base + kb * 16, pol);
-            scale_bits[p] = decode_w1_s2_byte(s2w, s2_ok, s_base, kb);
+            scale_bits[p] = decode_w1_s2_byte(s2w, s_base, kb);
         }
     }
 
@@ -646,12 +544,10 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_m1_kernel(
 
 // -----------------------------------------------------------------------------
 // 3B. SMEM-FP16, Expert-Deduplicated MXFP4 Up (M >= 2).
-//     Loop-inverted: W1 weights + scales load ONCE per expert regardless of `cnt` (1..64)!
-//     Uses pre-staged h_lat_fp16 (1 barrier for up to 4 tokens) when staged by moe_group_decode.
+//     Each job covers 32 rows, reusing W1 over up to four tokens at a time.
 // -----------------------------------------------------------------------------
 __device__ __forceinline__ void moe_up_grouped_tile(
     int tile, int e, int off, int cnt, const std::int32_t* gp, const __nv_bfloat16* h_p,
-    const __half* h_fp16, const float* h_sc,
     const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w1_scale,
     const std::uint64_t* __restrict__ w1_scale_s2,
     std::int32_t inter_dim, __half* __restrict__ act_out,
@@ -661,57 +557,42 @@ __device__ __forceinline__ void moe_up_grouped_tile(
     const int sub    = tid & 7;   // 0..7
     const int row    = tile * 32 + row_in;
 
+    // Both arrays use the same 32-element block index. Even TP=1 W1 fits in 32 bits.
     static_assert(std::int64_t{kE} * dims::kExpertInter * (kLatent / 2) <= std::numeric_limits<int>::max());
-    const int block           = (e * inter_dim + row) * 24 + sub;
-    const std::uint8_t* s_row = w1_scale + static_cast<std::int64_t>(e * inter_dim + row) * 24;
-    const std::uint64_t pol   = l2::policy<l2::Evict::first>();
-    const std::uint64_t s2w   = load_w1_s2_warp(w1_scale_s2, e, tile, inter_dim, tid);
-    const bool s2_ok          = (s2w & (1ULL << 56)) == 0ULL;
-
-    // Hoist ALL 3 W1 DRAM bursts + scales BEFORE staging barriers & BEFORE the `t0` token loop:
-    // guarantees W1 is read from DRAM EXACTLY ONCE for any `cnt` (1..64)!
-    uint4 w_raw[3];
-    float sc[3];
-    if (row < inter_dim) {
-#pragma unroll
-        for (int p = 0; p < 3; ++p) {
-            const int kb = block + p * 8;
-            w_raw[p]     = ld_stream_u4(w1 + kb * 16, pol);
-            sc[p]        = mx::ue8m0_to_f32(
-                static_cast<std::uint8_t>(decode_w1_s2_byte(s2w, s2_ok, s_row, p * 8 + sub)));
-        }
-    }
+    const int block             = (e * inter_dim + row) * 24 + sub;
+    const std::uint8_t* s_row   = w1_scale + static_cast<std::int64_t>(e * inter_dim + row) * 24;
+    const std::uint64_t pol     = l2::policy<l2::Evict::first>();
+    const std::uint64_t s2w     = load_w1_s2_warp(w1_scale_s2, e, tile, inter_dim, tid);
 
     __shared__ uint4 s_x[4][3][4][8];
     __shared__ float s_wmax[3];
     __shared__ float s_scale[4];
     __shared__ std::uint32_t s_nib[4][8];
-    const int k_blocks    = inter_dim >> 5;
-    const bool pre_staged = (h_fp16 != nullptr && h_sc != nullptr && h_sc[0] > 0.0f);
+    const int k_blocks = inter_dim >> 5;
 
+    // Singletons retain the two independent half2 accumulators in the dot helper, and
+    // pre-issue all 3 w1 DRAM bursts + scales BEFORE staging barriers (exact M1 overlap!).
     if (cnt == 1) {
-        const int pair = gp[off];
-        const int tok  = pair / kTopK;
-        if (pre_staged) {
-            if (tid < 96) {
-                const int p    = tid >> 5;
-                const int sub_ = (tid >> 2) & 7;
-                const int g_   = tid & 3;
-                s_x[0][p][g_][x_smem_sub(sub_, g_)] =
-                    *reinterpret_cast<const uint4*>(h_fp16 + static_cast<std::int64_t>(tok) * kLatent + tid * 8);
+        uint4 w_raw[3];
+        std::uint32_t scale_bits[3];
+        if (row < inter_dim) {
+#pragma unroll
+            for (int p = 0; p < 3; ++p) {
+                const int kb  = block + p * 8;
+                w_raw[p]      = ld_stream_u4(w1 + kb * 16, pol);
+                scale_bits[p] = decode_w1_s2_byte(s2w, s_row, p * 8 + sub);
             }
-            if (tid == 0) s_scale[0] = h_sc[tok];
-            __syncthreads();
-        } else {
-            stage_h_lat_to_fp16_smem(h_p + static_cast<std::int64_t>(tok) * kLatent, s_x[0], s_wmax,
-                                     &s_scale[0], tid);
         }
+        const int pair          = gp[off];
+        const __nv_bfloat16* hp = h_p + (pair / kTopK) * kLatent;
+        stage_h_lat_to_fp16_smem(hp, s_x[0], s_wmax, &s_scale[0], tid);
         if (row >= inter_dim) return;
 
         float dot = 0.0f;
 #pragma unroll
         for (int p = 0; p < 3; ++p) {
-            dot = fmaf(dot32_e2m1_h2_smem(w_raw[p], s_x[0][p], sub), sc[p], dot);
+            const float sc = mx::ue8m0_to_f32(static_cast<std::uint8_t>(scale_bits[p]));
+            dot            = fmaf(dot32_e2m1_h2_smem(w_raw[p], s_x[0][p], sub), sc, dot);
         }
         dot *= s_scale[0];
         dot += __shfl_xor_sync(0xffffffffu, dot, 4);
@@ -741,101 +622,53 @@ __device__ __forceinline__ void moe_up_grouped_tile(
         return;
     }
 
-    // Collisions reuse the already-loaded `w_raw[0..2]` + `sc[0..2]` across ALL tokens of this expert!
+    // Collisions reuse each W1 load across up to 4 tokens per pass (halving W1 reads at T=16..64).
     for (int t0 = 0; t0 < cnt; t0 += 4) {
         const int n = (cnt - t0 >= 4) ? 4 : (cnt - t0);
         int pairs[4];
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
             pairs[t] = (t < n) ? gp[off + t0 + t] : 0;
-        }
-        if (pre_staged) {
-            for (int i = tid; i < n * 96; i += 256) {
-                const int t    = i / 96;
-                const int elem = i - t * 96;
-                const int tok  = pairs[t] / kTopK;
-                const int p    = elem >> 5;
-                const int sub_ = (elem >> 2) & 7;
-                const int g_   = elem & 3;
-                s_x[t][p][g_][x_smem_sub(sub_, g_)] =
-                    *reinterpret_cast<const uint4*>(h_fp16 + static_cast<std::int64_t>(tok) * kLatent + elem * 8);
-            }
-            if (tid < n) s_scale[tid] = h_sc[pairs[tid] / kTopK];
-            __syncthreads();
-        } else {
-#pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                if (t < n) {
-                    stage_h_lat_to_fp16_smem(h_p + static_cast<std::int64_t>(pairs[t] / kTopK) * kLatent,
-                                             s_x[t], s_wmax, &s_scale[t], tid);
-                }
+            if (t < n) {
+                stage_h_lat_to_fp16_smem(h_p + (pairs[t] / kTopK) * kLatent,
+                                         s_x[t], s_wmax, &s_scale[t], tid);
             }
         }
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (row < inter_dim) {
-            if (n == 2) {
-                // Dual __half2 accumulators for n == 2 double HFMA2 ILP (matching cnt == 1!).
-#pragma unroll
-                for (int p = 0; p < 3; ++p) {
-                    const std::uint32_t w[4] = {w_raw[p].x, w_raw[p].y, w_raw[p].z, w_raw[p].w};
-                    __half2 bh0a = __float2half2_rn(0.0f), bh0b = __float2half2_rn(0.0f);
-                    __half2 bh1a = __float2half2_rn(0.0f), bh1b = __float2half2_rn(0.0f);
-#pragma unroll
-                    for (int g = 0; g < 4; ++g) {
-                        std::uint32_t f16x2[4];
-                        mx::f16x2_from_e2m1x8(w[g], f16x2);
-                        const __half2* w2 = reinterpret_cast<const __half2*>(f16x2);
-                        const int ssub    = x_smem_sub(sub, g);
-                        const uint4 xv0   = s_x[0][p][g][ssub];
-                        const uint4 xv1   = s_x[1][p][g][ssub];
-                        const __half2* x0 = reinterpret_cast<const __half2*>(&xv0);
-                        const __half2* x1 = reinterpret_cast<const __half2*>(&xv1);
-                        bh0a              = __hfma2(x0[0], w2[0], bh0a);
-                        bh0b              = __hfma2(x0[1], w2[1], bh0b);
-                        bh0a              = __hfma2(x0[2], w2[2], bh0a);
-                        bh0b              = __hfma2(x0[3], w2[3], bh0b);
-                        bh1a              = __hfma2(x1[0], w2[0], bh1a);
-                        bh1b              = __hfma2(x1[1], w2[1], bh1b);
-                        bh1a              = __hfma2(x1[2], w2[2], bh1a);
-                        bh1b              = __hfma2(x1[3], w2[3], bh1b);
-                    }
-                    const float2 sf0 = __half22float2(__hadd2(bh0a, bh0b));
-                    const float2 sf1 = __half22float2(__hadd2(bh1a, bh1b));
-                    acc[0]           = fmaf(sf0.x + sf0.y, sc[p], acc[0]);
-                    acc[1]           = fmaf(sf1.x + sf1.y, sc[p], acc[1]);
-                }
-            } else {
 #pragma unroll 1
-                for (int p = 0; p < 3; ++p) {
-                    const std::uint32_t w[4] = {w_raw[p].x, w_raw[p].y, w_raw[p].z, w_raw[p].w};
-                    __half2 bh[4];
+            for (int p = 0; p < 3; ++p) {
+                const int kb             = block + p * 8;
+                const uint4 w_raw        = ld_stream_u4(w1 + kb * 16, pol);
+                const float sc           = mx::ue8m0_to_f32(
+                    static_cast<std::uint8_t>(decode_w1_s2_byte(s2w, s_row, p * 8 + sub)));
+                const std::uint32_t w[4] = {w_raw.x, w_raw.y, w_raw.z, w_raw.w};
+                __half2 bh[4];
 #pragma unroll
-                    for (int t = 0; t < 4; ++t) bh[t] = __float2half2_rn(0.0f);
+                for (int t = 0; t < 4; ++t) bh[t] = __float2half2_rn(0.0f);
 #pragma unroll
-                    for (int g = 0; g < 4; ++g) {
-                        std::uint32_t f16x2[4];
-                        mx::f16x2_from_e2m1x8(w[g], f16x2);
-                        const __half2* w2 = reinterpret_cast<const __half2*>(f16x2);
-                        const int ssub    = x_smem_sub(sub, g);
-#pragma unroll
-                        for (int t = 0; t < 4; ++t) {
-                            if (t < n) {
-                                const uint4 xvt   = s_x[t][p][g][ssub];
-                                const __half2* xt = reinterpret_cast<const __half2*>(&xvt);
-                                bh[t]             = __hfma2(xt[0], w2[0], bh[t]);
-                                bh[t]             = __hfma2(xt[1], w2[1], bh[t]);
-                                bh[t]             = __hfma2(xt[2], w2[2], bh[t]);
-                                bh[t]             = __hfma2(xt[3], w2[3], bh[t]);
-                            }
-                        }
-                    }
+                for (int g = 0; g < 4; ++g) {
+                    std::uint32_t f16x2[4];
+                    mx::f16x2_from_e2m1x8(w[g], f16x2);
+                    const __half2* w2 = reinterpret_cast<const __half2*>(f16x2);
 #pragma unroll
                     for (int t = 0; t < 4; ++t) {
                         if (t < n) {
-                            const float2 sft = __half22float2(bh[t]);
-                            acc[t]           = fmaf(sft.x + sft.y, sc[p], acc[t]);
+                            const uint4 xvt   = s_x[t][p][g][x_smem_sub(sub, g)];
+                            const __half2* xt = reinterpret_cast<const __half2*>(&xvt);
+                            bh[t]             = __hfma2(xt[0], w2[0], bh[t]);
+                            bh[t]             = __hfma2(xt[1], w2[1], bh[t]);
+                            bh[t]             = __hfma2(xt[2], w2[2], bh[t]);
+                            bh[t]             = __hfma2(xt[3], w2[3], bh[t]);
                         }
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < n) {
+                        const float2 sft = __half22float2(bh[t]);
+                        acc[t]           = fmaf(sft.x + sft.y, sc, acc[t]);
                     }
                 }
             }
@@ -889,8 +722,7 @@ __device__ __forceinline__ void moe_up_grouped_tile(
 }
 
 __global__ __launch_bounds__(256, 4) void moe_up_decode_grouped_kernel(
-    const __nv_bfloat16* __restrict__ h_lat, const __half* __restrict__ h_lat_fp16,
-    const float* __restrict__ h_lat_scale, const std::int32_t* __restrict__ unique_e,
+    const __nv_bfloat16* __restrict__ h_lat, const std::int32_t* __restrict__ unique_e,
     const std::int32_t* __restrict__ group_off, const std::int32_t* __restrict__ group_cnt,
     const std::int32_t* __restrict__ group_pairs, const std::int32_t* __restrict__ num_unique,
     const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w1_scale,
@@ -904,10 +736,8 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_grouped_kernel(
     if (u >= *pdl_coherent(num_unique)) return;
     moe_up_grouped_tile(static_cast<int>(blockIdx.x), pdl_coherent(unique_e)[u],
                         pdl_coherent(group_off)[u], pdl_coherent(group_cnt)[u],
-                        pdl_coherent(group_pairs), pdl_coherent(h_lat),
-                        h_lat_fp16 != nullptr ? pdl_coherent(h_lat_fp16) : nullptr,
-                        h_lat_scale != nullptr ? pdl_coherent(h_lat_scale) : nullptr,
-                        w1, w1_scale, w1_scale_s2, inter_dim, act_out, w2_live_mask, act_mask);
+                        pdl_coherent(group_pairs), pdl_coherent(h_lat), w1, w1_scale, w1_scale_s2,
+                        inter_dim, act_out, w2_live_mask, act_mask);
 }
 
 // -----------------------------------------------------------------------------
@@ -1111,32 +941,18 @@ __global__ __launch_bounds__(256) void moe_down_decode_grouped_kernel(
 //     (4A, singletons in 4B) or two (4B collisions), so the last bit can differ from those kernels.
 // -----------------------------------------------------------------------------
 template <int DimsPerThread>
-struct E2M1ColRaw;
-template <> struct E2M1ColRaw<4> { using Type = std::uint16_t; };
-template <> struct E2M1ColRaw<8> { using Type = std::uint32_t; };
-
-template <int DimsPerThread>
-__device__ __forceinline__ typename E2M1ColRaw<DimsPerThread>::Type load_e2m1_col_raw(
-    const std::uint8_t* ptr) {
-    if constexpr (DimsPerThread == 4) return ld_nc_u16(ptr);
-    else {
-        static_assert(DimsPerThread == 8);
-        return ld_nc_u32(ptr);
-    }
-}
-
-template <int DimsPerThread>
-__device__ __forceinline__ void decode_e2m1_col_h2(typename E2M1ColRaw<DimsPerThread>::Type raw,
-                                                   __half2 (&w)[DimsPerThread / 2]) {
-    if constexpr (DimsPerThread == 4) {
+__device__ __forceinline__ void load_e2m1_col_h2(const std::uint8_t* ptr, __half2 (&w)[DimsPerThread / 2]) {
+    if constexpr (DimsPerThread == 2) {
+        w[0] = f16x2_from_e2m1x2(ld_nc_u8(ptr));
+    } else if constexpr (DimsPerThread == 4) {
         std::uint32_t f0, f1;
-        mx::f16x2_from_e2m1x4(raw, f0, f1);
+        mx::f16x2_from_e2m1x4(ld_nc_u16(ptr), f0, f1);
         w[0] = *reinterpret_cast<const __half2*>(&f0);
         w[1] = *reinterpret_cast<const __half2*>(&f1);
     } else {
         static_assert(DimsPerThread == 8);
         std::uint32_t f[4];
-        mx::f16x2_from_e2m1x8(raw, f);
+        mx::f16x2_from_e2m1x8(ld_nc_u32(ptr), f);
 #pragma unroll
         for (int i = 0; i < 4; ++i) w[i] = *reinterpret_cast<const __half2*>(&f[i]);
     }
@@ -1297,29 +1113,14 @@ __device__ __forceinline__ void moe_down_sparse_single_pair_s2(
             for (int i = 0; i < kHalf2Count; ++i) bh[i] = __float2half2_rn(0.0f);
             const std::uint8_t* w_blk = w_exp + static_cast<std::int64_t>(kb * 32) * (kLatent / 2);
             const __half* a_blk       = ap + kb * 32;
-            // 2-deep software-pipelined column prefetch overlaps next LDG behind decode+HFMA2!
-            int j_cur = __ffs(m) - 1;
-            m &= (m - 1u);
-            auto raw_cur = load_e2m1_col_raw<DimsPerThread>(
-                w_blk + static_cast<std::int64_t>(j_cur) * (kLatent / 2));
-            while (true) {
-                const bool has_nx = (m != 0u);
-                int j_nx          = 0;
-                typename E2M1ColRaw<DimsPerThread>::Type raw_nx{};
-                if (has_nx) {
-                    j_nx = __ffs(m) - 1;
-                    m &= (m - 1u);
-                    raw_nx = load_e2m1_col_raw<DimsPerThread>(
-                        w_blk + static_cast<std::int64_t>(j_nx) * (kLatent / 2));
-                }
-                const __half2 xh = __half2half2(a_blk[j_cur]);
+            while (m) {
+                const int j = __ffs(m) - 1;
+                m &= (m - 1u);
+                const __half2 xh = __half2half2(a_blk[j]);
                 __half2 w[kHalf2Count];
-                decode_e2m1_col_h2<DimsPerThread>(raw_cur, w);
+                load_e2m1_col_h2<DimsPerThread>(w_blk + static_cast<std::int64_t>(j) * (kLatent / 2), w);
 #pragma unroll
                 for (int i = 0; i < kHalf2Count; ++i) bh[i] = __hfma2(xh, w[i], bh[i]);
-                if (!has_nx) break;
-                j_cur   = j_nx;
-                raw_cur = raw_nx;
             }
 #pragma unroll
             for (int i = 0; i < kHalf2Count; ++i) {
@@ -1355,17 +1156,15 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_grouped_s2
     const __half* __restrict__ act, const std::uint32_t* __restrict__ act_mask,
     const std::int32_t* __restrict__ unique_e, const std::int32_t* __restrict__ group_off,
     const std::int32_t* __restrict__ group_cnt, const std::int32_t* __restrict__ group_pairs,
-    const std::int32_t* __restrict__ sparse_u, const std::int32_t* __restrict__ num_sparse,
-    const std::uint8_t* __restrict__ w2_col,
+    const std::int32_t* __restrict__ num_unique, const std::uint8_t* __restrict__ w2_col,
     const std::uint8_t* __restrict__ w2_scale, const std::uint8_t* __restrict__ s2_base,
     const std::uint8_t* __restrict__ s2_deltas, std::int32_t inter_dim,
     float* __restrict__ down_tmp) {
     pdl_wait();
     pdl_trigger();
 
-    const int idx_s = static_cast<int>(blockIdx.y);
-    if (idx_s >= *pdl_coherent(num_sparse)) return;
-    const int u   = (sparse_u != nullptr) ? pdl_coherent(sparse_u)[idx_s] : idx_s;
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= *pdl_coherent(num_unique)) return;
     const int cnt = pdl_coherent(group_cnt)[u];
 
     const int e      = pdl_coherent(unique_e)[u];
@@ -1441,32 +1240,18 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_grouped_s2
                     const std::uint8_t* w_blk = w_exp + static_cast<std::int64_t>(kb * 32) * (kLatent / 2);
                     const __half* a0 = ap[0] + kb * 32;
                     const __half* a1 = ap[1] + kb * 32;
-                    int j_cur = __ffs(m) - 1;
-                    m &= (m - 1u);
-                    auto raw_cur = load_e2m1_col_raw<DimsPerThread>(
-                        w_blk + static_cast<std::int64_t>(j_cur) * (kLatent / 2));
-                    while (true) {
-                        const bool has_nx = (m != 0u);
-                        int j_nx          = 0;
-                        typename E2M1ColRaw<DimsPerThread>::Type raw_nx{};
-                        if (has_nx) {
-                            j_nx = __ffs(m) - 1;
-                            m &= (m - 1u);
-                            raw_nx = load_e2m1_col_raw<DimsPerThread>(
-                                w_blk + static_cast<std::int64_t>(j_nx) * (kLatent / 2));
-                        }
+                    while (m) {
+                        const int j = __ffs(m) - 1;
+                        m &= (m - 1u);
                         __half2 w[kHalf2Count];
-                        decode_e2m1_col_h2<DimsPerThread>(raw_cur, w);
-                        const __half2 x0 = __half2half2(a0[j_cur]);
-                        const __half2 x1 = __half2half2(a1[j_cur]);
+                        load_e2m1_col_h2<DimsPerThread>(w_blk + static_cast<std::int64_t>(j) * (kLatent / 2), w);
+                        const __half2 x0 = __half2half2(a0[j]);
+                        const __half2 x1 = __half2half2(a1[j]);
 #pragma unroll
                         for (int i = 0; i < kHalf2Count; ++i) {
                             bh0[i] = __hfma2(x0, w[i], bh0[i]);
                             bh1[i] = __hfma2(x1, w[i], bh1[i]);
                         }
-                        if (!has_nx) break;
-                        j_cur   = j_nx;
-                        raw_cur = raw_nx;
                     }
 #pragma unroll
                     for (int i = 0; i < kHalf2Count; ++i) {
@@ -1517,33 +1302,19 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_grouped_s2
 #pragma unroll
                         for (int i = 0; i < kHalf2Count; ++i) bh[t][i] = __float2half2_rn(0.0f);
                     const std::uint8_t* w_blk = w_exp + static_cast<std::int64_t>(kb * 32) * (kLatent / 2);
-                    int j_cur = __ffs(m) - 1;
-                    m &= (m - 1u);
-                    auto raw_cur = load_e2m1_col_raw<DimsPerThread>(
-                        w_blk + static_cast<std::int64_t>(j_cur) * (kLatent / 2));
-                    while (true) {
-                        const bool has_nx = (m != 0u);
-                        int j_nx          = 0;
-                        typename E2M1ColRaw<DimsPerThread>::Type raw_nx{};
-                        if (has_nx) {
-                            j_nx = __ffs(m) - 1;
-                            m &= (m - 1u);
-                            raw_nx = load_e2m1_col_raw<DimsPerThread>(
-                                w_blk + static_cast<std::int64_t>(j_nx) * (kLatent / 2));
-                        }
+                    while (m) {
+                        const int j = __ffs(m) - 1;
+                        m &= (m - 1u);
                         __half2 w[kHalf2Count];
-                        decode_e2m1_col_h2<DimsPerThread>(raw_cur, w);
+                        load_e2m1_col_h2<DimsPerThread>(w_blk + static_cast<std::int64_t>(j) * (kLatent / 2), w);
 #pragma unroll
                         for (int t = 0; t < 4; ++t) {
                             if (t < n) {
-                                const __half2 xt = __half2half2(ap[t][kb * 32 + j_cur]);
+                                const __half2 xt = __half2half2(ap[t][kb * 32 + j]);
 #pragma unroll
                                 for (int i = 0; i < kHalf2Count; ++i) bh[t][i] = __hfma2(xt, w[i], bh[t][i]);
                             }
                         }
-                        if (!has_nx) break;
-                        j_cur   = j_nx;
-                        raw_cur = raw_nx;
                     }
 #pragma unroll
                     for (int t = 0; t < 4; ++t) {
@@ -1600,28 +1371,14 @@ __device__ __forceinline__ void moe_down_sparse_single_pair(
         for (int i = 0; i < kHalf2Count; ++i) bh[i] = __float2half2_rn(0.0f);
         const std::uint8_t* w_blk = w_exp + static_cast<std::int64_t>(kb * 32) * (kLatent / 2);
         const __half* a_blk       = ap + kb * 32;
-        int j_cur = __ffs(m) - 1;
-        m &= (m - 1u);
-        auto raw_cur = load_e2m1_col_raw<DimsPerThread>(
-            w_blk + static_cast<std::int64_t>(j_cur) * (kLatent / 2));
-        while (true) {
-            const bool has_nx = (m != 0u);
-            int j_nx          = 0;
-            typename E2M1ColRaw<DimsPerThread>::Type raw_nx{};
-            if (has_nx) {
-                j_nx = __ffs(m) - 1;
-                m &= (m - 1u);
-                raw_nx = load_e2m1_col_raw<DimsPerThread>(
-                    w_blk + static_cast<std::int64_t>(j_nx) * (kLatent / 2));
-            }
-            const __half2 xh = __half2half2(a_blk[j_cur]);
+        while (m) {
+            const int j = __ffs(m) - 1;
+            m &= (m - 1u);
+            const __half2 xh = __half2half2(a_blk[j]);
             __half2 w[kHalf2Count];
-            decode_e2m1_col_h2<DimsPerThread>(raw_cur, w);
+            load_e2m1_col_h2<DimsPerThread>(w_blk + static_cast<std::int64_t>(j) * (kLatent / 2), w);
 #pragma unroll
             for (int i = 0; i < kHalf2Count; ++i) bh[i] = __hfma2(xh, w[i], bh[i]);
-            if (!has_nx) break;
-            j_cur   = j_nx;
-            raw_cur = raw_nx;
         }
 #pragma unroll
         for (int i = 0; i < kHalf2Count; ++i) {
@@ -1655,16 +1412,14 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_grouped_ke
     const __half* __restrict__ act, const std::uint32_t* __restrict__ act_mask,
     const std::int32_t* __restrict__ unique_e, const std::int32_t* __restrict__ group_off,
     const std::int32_t* __restrict__ group_cnt, const std::int32_t* __restrict__ group_pairs,
-    const std::int32_t* __restrict__ sparse_u, const std::int32_t* __restrict__ num_sparse,
-    const std::uint8_t* __restrict__ w2_col,
+    const std::int32_t* __restrict__ num_unique, const std::uint8_t* __restrict__ w2_col,
     const std::uint8_t* __restrict__ w2_col_scale, std::int32_t inter_dim,
     float* __restrict__ down_tmp) {
     pdl_wait();
     pdl_trigger();
 
-    const int idx_s = static_cast<int>(blockIdx.y);
-    if (idx_s >= *pdl_coherent(num_sparse)) return;
-    const int u   = (sparse_u != nullptr) ? pdl_coherent(sparse_u)[idx_s] : idx_s;
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= *pdl_coherent(num_unique)) return;
     const int cnt = pdl_coherent(group_cnt)[u];
 
     const int e      = pdl_coherent(unique_e)[u];
@@ -1724,32 +1479,18 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_grouped_ke
                 const std::uint8_t* w_blk = w_exp + static_cast<std::int64_t>(kb * 32) * (kLatent / 2);
                 const __half* a0          = ap[0] + kb * 32;
                 const __half* a1          = ap[1] + kb * 32;
-                int j_cur = __ffs(m) - 1;
-                m &= (m - 1u);
-                auto raw_cur = load_e2m1_col_raw<DimsPerThread>(
-                    w_blk + static_cast<std::int64_t>(j_cur) * (kLatent / 2));
-                while (true) {
-                    const bool has_nx = (m != 0u);
-                    int j_nx          = 0;
-                    typename E2M1ColRaw<DimsPerThread>::Type raw_nx{};
-                    if (has_nx) {
-                        j_nx = __ffs(m) - 1;
-                        m &= (m - 1u);
-                        raw_nx = load_e2m1_col_raw<DimsPerThread>(
-                            w_blk + static_cast<std::int64_t>(j_nx) * (kLatent / 2));
-                    }
+                while (m) {
+                    const int j = __ffs(m) - 1;
+                    m &= (m - 1u);
                     __half2 w[kHalf2Count];
-                    decode_e2m1_col_h2<DimsPerThread>(raw_cur, w);
-                    const __half2 x0 = __half2half2(a0[j_cur]);
-                    const __half2 x1 = __half2half2(a1[j_cur]);
+                    load_e2m1_col_h2<DimsPerThread>(w_blk + static_cast<std::int64_t>(j) * (kLatent / 2), w);
+                    const __half2 x0 = __half2half2(a0[j]);
+                    const __half2 x1 = __half2half2(a1[j]);
 #pragma unroll
                     for (int i = 0; i < kHalf2Count; ++i) {
                         bh0[i] = __hfma2(x0, w[i], bh0[i]);
                         bh1[i] = __hfma2(x1, w[i], bh1[i]);
                     }
-                    if (!has_nx) break;
-                    j_cur   = j_nx;
-                    raw_cur = raw_nx;
                 }
 #pragma unroll
                 for (int i = 0; i < kHalf2Count; ++i) {
@@ -1786,33 +1527,19 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_grouped_ke
                     for (int i = 0; i < kHalf2Count; ++i) bh[t][i] = __float2half2_rn(0.0f);
                 }
                 const std::uint8_t* w_blk = w_exp + static_cast<std::int64_t>(kb * 32) * (kLatent / 2);
-                int j_cur = __ffs(m) - 1;
-                m &= (m - 1u);
-                auto raw_cur = load_e2m1_col_raw<DimsPerThread>(
-                    w_blk + static_cast<std::int64_t>(j_cur) * (kLatent / 2));
-                while (true) {
-                    const bool has_nx = (m != 0u);
-                    int j_nx          = 0;
-                    typename E2M1ColRaw<DimsPerThread>::Type raw_nx{};
-                    if (has_nx) {
-                        j_nx = __ffs(m) - 1;
-                        m &= (m - 1u);
-                        raw_nx = load_e2m1_col_raw<DimsPerThread>(
-                            w_blk + static_cast<std::int64_t>(j_nx) * (kLatent / 2));
-                    }
+                while (m) {
+                    const int j = __ffs(m) - 1;
+                    m &= (m - 1u);
                     __half2 w[kHalf2Count];
-                    decode_e2m1_col_h2<DimsPerThread>(raw_cur, w);
+                    load_e2m1_col_h2<DimsPerThread>(w_blk + static_cast<std::int64_t>(j) * (kLatent / 2), w);
 #pragma unroll
                     for (int t = 0; t < 4; ++t) {
                         if (t < n) {
-                            const __half2 xt = __half2half2(ap[t][kb * 32 + j_cur]);
+                            const __half2 xt = __half2half2(ap[t][kb * 32 + j]);
 #pragma unroll
                             for (int i = 0; i < kHalf2Count; ++i) bh[t][i] = __hfma2(xt, w[i], bh[t][i]);
                         }
                     }
-                    if (!has_nx) break;
-                    j_cur   = j_nx;
-                    raw_cur = raw_nx;
                 }
 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
@@ -1832,172 +1559,6 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_grouped_ke
             }
         }
         if (t0 + 4 < cnt) { if constexpr (KWarps > 1) __syncthreads(); }
-    }
-}
-
-// -----------------------------------------------------------------------------
-// 4D. Hybrid Dense W4A16 Tensor Core MMA W2 for heavy experts (cnt >= dense_thresh).
-//     Reads ALREADY-RESIDENT row-major `w2` + `w2_scale` + FP16 `act` directly via
-//     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 (0 extra VRAM, 0 quant error, 0 KL!).
-//     RowWarps=2, KSplit=2 (128t, TN=16 -> 48 CTAs/expert), 4-shuffle register-B transpose!
-// -----------------------------------------------------------------------------
-__global__ __launch_bounds__(128) void moe_down_decode_dense_mma_kernel(
-    const __half* __restrict__ act,
-    const std::int32_t* __restrict__ unique_e, const std::int32_t* __restrict__ group_off,
-    const std::int32_t* __restrict__ group_cnt, const std::int32_t* __restrict__ group_pairs,
-    const std::int32_t* __restrict__ dense_u, const std::int32_t* __restrict__ num_dense,
-    const std::uint8_t* __restrict__ w2, const std::uint8_t* __restrict__ w2_scale,
-    std::int32_t inter_dim, float* __restrict__ down_tmp) {
-    pdl_wait();
-    pdl_trigger();
-
-    const int idx_d = static_cast<int>(blockIdx.y);
-    if (idx_d >= *pdl_coherent(num_dense)) return;
-
-    constexpr int kRowWarps = 2;
-    constexpr int kKSplit   = 2;
-    constexpr int kBM       = 16;
-
-    const int u      = pdl_coherent(dense_u)[idx_d];
-    const int e      = pdl_coherent(unique_e)[u];
-    const int off    = pdl_coherent(group_off)[u];
-    const int cnt    = pdl_coherent(group_cnt)[u];
-    const auto* gp   = pdl_coherent(group_pairs);
-    const auto* actp = pdl_coherent(act);
-
-    const int tid       = static_cast<int>(threadIdx.x);
-    const int warp      = tid >> 5;
-    const int lane      = tid & 31;
-    const int row_warp  = warp / kKSplit;
-    const int k_slice   = warp % kKSplit;
-    const int tid_in_ks = row_warp * 32 + lane;
-    const int group_id  = lane >> 2;
-    const int thr_in_g  = lane & 3;
-    const int n_base    = static_cast<int>(blockIdx.x) * (kRowWarps * 8) + row_warp * 8;
-    const int b_row     = n_base + group_id;  // always < 768 (768 % 16 == 0)
-
-    const std::int32_t k_blocks  = inter_dim >> 5;
-    const std::int32_t row_bytes = inter_dim >> 1;
-    const std::int32_t k_step    = kKSplit * 32;
-    const std::int32_t num_iter  = inter_dim / k_step;
-    const std::int64_t w_row     = static_cast<std::int64_t>(e) * kLatent + b_row;
-    const std::uint8_t* w2_row   = w2 + w_row * row_bytes;
-    const std::uint8_t* w2s_row  = w2_scale + w_row * k_blocks;
-
-    __shared__ std::int32_t s_pairs[kBM];
-    union SmemDenseW2 {
-        struct {
-            alignas(16) std::uint8_t sA[2][kKSplit][kBM][64];
-        } k;
-        float red[kRowWarps][kBM][8];
-    };
-    __shared__ SmemDenseW2 smem;
-
-    for (int t0 = 0; t0 < cnt; t0 += kBM) {
-        const int n_tok = min(kBM, cnt - t0);
-        if (tid < kBM) {
-            s_pairs[tid] = (tid < n_tok) ? gp[off + t0 + tid] : -1;
-        }
-        __syncthreads();
-
-        auto load_sa = [&](int buf, std::int32_t k0) {
-            // kRowWarps * 32 = 64 threads == kBM * 4 -> exact 1 uint4/thread!
-            const int r       = tid_in_ks >> 2;
-            const int c_elems = (tid_in_ks & 3) * 8;
-            const int c_bytes = (tid_in_ks & 3) * 16;
-            const int pair    = s_pairs[r];
-            const uint4 v     = (pair >= 0)
-                                    ? *reinterpret_cast<const uint4*>(
-                                          actp + static_cast<std::int64_t>(pair) * inter_dim + k0 + c_elems)
-                                    : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(&smem.k.sA[buf][k_slice][r][moe_dec_swiz16(r, c_bytes)]) = v;
-        };
-
-        auto load_b = [&](std::int32_t k0, std::uint32_t& w4_out, float& sc_out) {
-            const std::int32_t kb = k0 >> 5;
-            w4_out                = ld_nc_u32(w2_row + kb * 16 + thr_in_g * 4);
-            sc_out                = (thr_in_g == 0) ? mx::ue8m0_to_f32(ld_nc_u8(w2s_row + kb)) : 0.0f;
-        };
-
-        const std::int32_t k0_init = k_slice * 32;
-        std::uint32_t w4_cur       = 0u;
-        float sc_cur               = 0.0f;
-        load_b(k0_init, w4_cur, sc_cur);
-        load_sa(0, k0_init);
-        __syncthreads();
-
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-        int buf = 0;
-
-        for (std::int32_t it = 0; it < num_iter; ++it) {
-            const std::int32_t k0   = it * k_step + k0_init;
-            const std::int32_t k_nx = k0 + k_step;
-            const bool has_next     = (it + 1 < num_iter);
-
-            std::uint32_t w4_nx = 0u;
-            float sc_nx         = 0.0f;
-            if (has_next) {
-                load_b(k_nx, w4_nx, sc_nx);
-                load_sa(buf ^ 1, k_nx);
-            }
-
-            std::uint32_t f[4];
-            mx::f16x2_from_e2m1x8(w4_cur, f);
-            std::uint32_t b0_k0, b1_k0, b0_k1, b1_k1;
-            moe_transpose_4x4_u32(f[0], f[1], f[2], f[3], thr_in_g, b0_k0, b1_k0, b0_k1, b1_k1);
-
-            const float sc0 = __shfl_sync(0xffffffffu, sc_cur, (thr_in_g * 2) * 4);
-            const float sc1 = __shfl_sync(0xffffffffu, sc_cur, (thr_in_g * 2 + 1) * 4);
-
-            const int a_r  = lane & 15;
-            const int a_c0 = (lane >> 4) * 16;
-            const int a_c1 = 32 + a_c0;
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-            std::uint32_t a0, a1, a2, a3;
-            ldmatrix_x4(a0, a1, a2, a3,
-                        smem_addr(&smem.k.sA[buf][k_slice][a_r][moe_dec_swiz16(a_r, a_c0)]));
-            mma_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0_k0, b1_k0);
-            ldmatrix_x4(a0, a1, a2, a3,
-                        smem_addr(&smem.k.sA[buf][k_slice][a_r][moe_dec_swiz16(a_r, a_c1)]));
-            mma_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0_k1, b1_k1);
-
-            acc0 = fmaf(d0, sc0, acc0);
-            acc1 = fmaf(d1, sc1, acc1);
-            acc2 = fmaf(d2, sc0, acc2);
-            acc3 = fmaf(d3, sc1, acc3);
-
-            if (has_next) {
-                w4_cur = w4_nx;
-                sc_cur = sc_nx;
-                __syncthreads();
-                buf ^= 1;
-            }
-        }
-
-        __syncthreads();
-        if (k_slice == 1) {
-            smem.red[row_warp][group_id][thr_in_g * 2]         = acc0;
-            smem.red[row_warp][group_id][thr_in_g * 2 + 1]     = acc1;
-            smem.red[row_warp][group_id + 8][thr_in_g * 2]     = acc2;
-            smem.red[row_warp][group_id + 8][thr_in_g * 2 + 1] = acc3;
-        }
-        __syncthreads();
-        if (k_slice == 0) {
-            const int n0 = n_base + thr_in_g * 2;
-            const int p0 = s_pairs[group_id];
-            const int p1 = s_pairs[group_id + 8];
-            if (p0 >= 0) {
-                *reinterpret_cast<float2*>(down_tmp + static_cast<std::int64_t>(p0) * kLatent + n0) =
-                    make_float2(acc0 + smem.red[row_warp][group_id][thr_in_g * 2],
-                                acc1 + smem.red[row_warp][group_id][thr_in_g * 2 + 1]);
-            }
-            if (p1 >= 0) {
-                *reinterpret_cast<float2*>(down_tmp + static_cast<std::int64_t>(p1) * kLatent + n0) =
-                    make_float2(acc2 + smem.red[row_warp][group_id + 8][thr_in_g * 2],
-                                acc3 + smem.red[row_warp][group_id + 8][thr_in_g * 2 + 1]);
-            }
-        }
-        if (t0 + kBM < cnt) __syncthreads();
     }
 }
 
@@ -2167,11 +1728,7 @@ std::size_t moe_decode_workspace_bytes(std::int32_t max_m, std::int32_t tp_size)
            align256(pairs * kLatent * sizeof(float)) +
            align256(pairs * sizeof(std::int32_t)) * 4u +
            align256(sizeof(std::int32_t)) +
-           align256(pairs * static_cast<std::size_t>(inter >> 5) * sizeof(std::uint32_t)) +
-           align256(static_cast<std::size_t>(max_m) * kLatent * sizeof(__half)) +
-           align256(static_cast<std::size_t>(max_m) * sizeof(float)) +
-           align256(pairs * sizeof(std::int32_t)) * 2u +
-           align256(sizeof(std::int32_t)) * 2u;
+           align256(pairs * static_cast<std::size_t>(inter >> 5) * sizeof(std::uint32_t));
 }
 
 MoeDecodeWorkspace make_moe_decode_workspace(void* base, std::int32_t max_m,
@@ -2199,18 +1756,6 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base, std::int32_t max_m,
     ws.num_unique = reinterpret_cast<std::int32_t*>(p);
     p += align256(sizeof(std::int32_t));
     ws.act_mask = reinterpret_cast<std::uint32_t*>(p);
-    p += align256(pairs * static_cast<std::size_t>(inter >> 5) * sizeof(std::uint32_t));
-    ws.h_lat_fp16 = reinterpret_cast<__half*>(p);
-    p += align256(static_cast<std::size_t>(max_m) * kLatent * sizeof(__half));
-    ws.h_lat_scale = reinterpret_cast<float*>(p);
-    p += align256(static_cast<std::size_t>(max_m) * sizeof(float));
-    ws.sparse_u = reinterpret_cast<std::int32_t*>(p);
-    p += align256(pairs * sizeof(std::int32_t));
-    ws.dense_u = reinterpret_cast<std::int32_t*>(p);
-    p += align256(pairs * sizeof(std::int32_t));
-    ws.num_sparse = reinterpret_cast<std::int32_t*>(p);
-    p += align256(sizeof(std::int32_t));
-    ws.num_dense = reinterpret_cast<std::int32_t*>(p);
     return ws;
 }
 
@@ -2223,14 +1768,10 @@ void moe_route(const float* router_logits, const float* router_biases, std::int3
 }
 
 void moe_group_decode(const std::int32_t* idx, std::int32_t M, const MoeDecodeWorkspace& ws,
-                      cudaStream_t stream, const __nv_bfloat16* h_lat) {
+                      cudaStream_t stream) {
     if (M <= 1) return;
-    const std::int32_t d_thresh   = moe_w2_dense_cnt_thresh();
-    const std::int32_t eff_thresh = (d_thresh <= M) ? d_thresh : (M * kTopK + 1);
     CUDA_CHECK(pdl_launch(moe_group_decode_kernel, dim3(1), dim3(256), 0, stream, idx, M,
-                          eff_thresh, h_lat, ws.unique_e, ws.group_off, ws.group_cnt,
-                          ws.group_pairs, ws.num_unique, ws.h_lat_fp16, ws.h_lat_scale,
-                          ws.sparse_u, ws.dense_u, ws.num_sparse, ws.num_dense));
+                          ws.unique_e, ws.group_off, ws.group_cnt, ws.group_pairs, ws.num_unique));
 }
 
 void moe_up_decode(const __nv_bfloat16* h_lat, std::int32_t M, const std::int32_t* idx,
@@ -2243,10 +1784,9 @@ void moe_up_decode(const __nv_bfloat16* h_lat, std::int32_t M, const std::int32_
         const dim3 grid(static_cast<unsigned int>(div_up(experts.inter_dim, 32)),
                         static_cast<unsigned int>(M * kTopK < kE ? M * kTopK : kE));
         CUDA_CHECK(pdl_launch(moe_up_decode_grouped_kernel, grid, dim3(256), 0, stream, h_lat,
-                              ws->h_lat_fp16, ws->h_lat_scale, ws->unique_e, ws->group_off,
-                              ws->group_cnt, ws->group_pairs, ws->num_unique, experts.w1,
-                              experts.w1_scale, experts.w1_scale_s2, experts.inter_dim, act,
-                              live_mask, mask_out));
+                              ws->unique_e, ws->group_off, ws->group_cnt, ws->group_pairs,
+                              ws->num_unique, experts.w1, experts.w1_scale, experts.w1_scale_s2,
+                              experts.inter_dim, act, live_mask, mask_out));
         return;
     }
     const dim3 grid(static_cast<unsigned int>(div_up(experts.inter_dim, 32)),
@@ -2277,23 +1817,20 @@ void launch_sparse_m1(const __half* act, const std::uint32_t* act_mask, const st
 
 template <int DimsPerThread, int KWarps>
 void launch_sparse_grouped(const __half* act, const MoeDecodeWorkspace& ws,
-                           const Mxfp4Experts& experts, std::int32_t M, bool split_dense,
-                           cudaStream_t stream) {
+                           const Mxfp4Experts& experts, std::int32_t M, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned int>(kLatent / (32 * DimsPerThread)),
                     static_cast<unsigned int>(M * kTopK < kE ? M * kTopK : kE));
-    const std::int32_t* sp_u = split_dense ? ws.sparse_u : nullptr;
-    const std::int32_t* sp_n = split_dense ? ws.num_sparse : ws.num_unique;
     if (experts.w2_col_s2_base != nullptr) {
         CUDA_CHECK(pdl_launch(moe_down_decode_sparse_grouped_s2_kernel<DimsPerThread, KWarps>, grid,
                               dim3(KWarps * 32), 0, stream, act, ws.act_mask, ws.unique_e, ws.group_off,
-                              ws.group_cnt, ws.group_pairs, sp_u, sp_n, experts.w2_col,
+                              ws.group_cnt, ws.group_pairs, ws.num_unique, experts.w2_col,
                               experts.w2_scale, experts.w2_col_s2_base, experts.w2_col_s2_deltas,
                               experts.inter_dim, ws.down_tmp));
         return;
     }
     CUDA_CHECK(pdl_launch(moe_down_decode_sparse_grouped_kernel<DimsPerThread, KWarps>, grid,
                           dim3(KWarps * 32), 0, stream, act, ws.act_mask, ws.unique_e, ws.group_off,
-                          ws.group_cnt, ws.group_pairs, sp_u, sp_n, experts.w2_col,
+                          ws.group_cnt, ws.group_pairs, ws.num_unique, experts.w2_col,
                           experts.w2_col_scale, experts.inter_dim, ws.down_tmp));
 }
 }  // namespace
@@ -2305,31 +1842,12 @@ void moe_down_combine_decode(const __half* act, std::int32_t M, const std::int32
     if (experts.has_sparse_w2() && ws != nullptr && ws->down_tmp != nullptr &&
         ws->act_mask != nullptr) {
         if (M >= 2 && ws->unique_e != nullptr) {
-            const std::int32_t d_thresh = moe_w2_dense_cnt_thresh();
-            const bool can_dense_mma =
-                (ws->sparse_u != nullptr && ws->num_sparse != nullptr &&
-                 ws->dense_u != nullptr && ws->num_dense != nullptr &&
-                 experts.w2 != nullptr && experts.w2_scale != nullptr &&
-                 (experts.inter_dim & 63) == 0);
-            launch_sparse_grouped<8, 8>(act, *ws, experts, M, can_dense_mma, stream);
-            if (can_dense_mma && d_thresh <= M) {
-                const std::int32_t max_dense =
-                    std::min<std::int32_t>((M * kTopK) / d_thresh, kE);
-                if (max_dense > 0) {
-                    const dim3 grid_d(static_cast<unsigned int>(kLatent / 16),
-                                      static_cast<unsigned int>(max_dense));
-                    CUDA_CHECK(pdl_launch(moe_down_decode_dense_mma_kernel, grid_d, dim3(128), 0,
-                                          stream, act, ws->unique_e, ws->group_off, ws->group_cnt,
-                                          ws->group_pairs, ws->dense_u, ws->num_dense, experts.w2,
-                                          experts.w2_scale, experts.inter_dim, ws->down_tmp));
-                }
-            }
+            launch_sparse_grouped<8, 8>(act, *ws, experts, M, stream);
             CUDA_CHECK(pdl_launch(moe_combine_decode_kernel, dim3(static_cast<unsigned int>(M)),
                                   dim3(96), 0, stream, ws->down_tmp, wts, y_lat));
             return;
         }
-        // M == 1: 6 d-tiles x 10 pairs = 60 CTAs across 48 SMs (vs 30 CTAs with <8,8>).
-        launch_sparse_m1<4, 4>(act, ws->act_mask, idx, experts, ws->down_tmp, M, stream);
+        launch_sparse_m1<8, 8>(act, ws->act_mask, idx, experts, ws->down_tmp, M, stream);
         CUDA_CHECK(pdl_launch(moe_combine_decode_kernel, dim3(static_cast<unsigned int>(M)),
                               dim3(96), 0, stream, ws->down_tmp, wts, y_lat));
         return;

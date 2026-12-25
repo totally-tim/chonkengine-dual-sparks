@@ -52,12 +52,6 @@ struct MoeDecodeWorkspace {
     std::int32_t* group_pairs  = nullptr;  // [max_m * 10]
     std::int32_t* num_unique   = nullptr;  // [1]
     std::uint32_t* act_mask    = nullptr;  // [max_m * 10][inter_dim / 32] (bit j = act!=0 && w2 col live)
-    __half* h_lat_fp16         = nullptr;  // [max_m][768] pre-staged FP16 latent input
-    float* h_lat_scale         = nullptr;  // [max_m] per-token FP16 rescale factor
-    std::int32_t* sparse_u     = nullptr;  // [max_m * 10] unique expert indices with cnt < dense_thresh
-    std::int32_t* dense_u      = nullptr;  // [max_m * 10] unique expert indices with cnt >= dense_thresh
-    std::int32_t* num_sparse   = nullptr;  // [1]
-    std::int32_t* num_dense    = nullptr;  // [1]
 };
 
 // Bit-exact load-time packing of w1_scale [512][inter_dim][24] into 1 uint64_t/row (MXFP4-S2).
@@ -87,10 +81,8 @@ void moe_route(const float* router_logits, const float* router_biases, std::int3
                std::int32_t* idx, float* wts, cudaStream_t stream);
 
 // Groups [M * 10] routed pairs by unique expert ID on GPU (1 CTA, CUDA-graph capturable).
-// When optional `h_lat != nullptr`, pre-stages h_lat[M][768] -> ws.h_lat_fp16 + ws.h_lat_scale
-// in the same launch so moe_up_decode avoids per-CTA BF16->FP16 conversion & barriers.
 void moe_group_decode(const std::int32_t* idx, std::int32_t M, const MoeDecodeWorkspace& ws,
-                      cudaStream_t stream, const __nv_bfloat16* h_lat = nullptr);
+                      cudaStream_t stream);
 
 // Decode/verify Up + ClampedRelu2: h_lat BF16 [M][768] -> act FP16 [M][10][inter_dim].
 // When `ws != nullptr && M >= 2`, uses expert-deduplicated multi-token kernel (call moe_group_decode first).

@@ -849,7 +849,9 @@ WeightSwitches WeightSwitches::from_env() {
         throw std::invalid_argument(std::string(name) + "=" + s + ": expected fp8, q6" +
                                     (allow_nvfp4 ? " or nvfp4" : ""));
     };
-    const std::int32_t max_t = value("CHONKENGINE_TRUNK_LOWBIT_MAX_T", 32);
+    // Trunk Q6 MMA at T = 9..32 measured slower than MXFP8 on GB10 (GDP qkv T=16: 13.0 vs 9.4 ms
+    // at TP=1), so the trunk default stays at 8. The screened lm_head always takes T <= 32.
+    const std::int32_t max_t = value("CHONKENGINE_TRUNK_LOWBIT_MAX_T", 8);
     if (max_t < 1 || max_t > 32) {
         throw std::invalid_argument("CHONKENGINE_TRUNK_LOWBIT_MAX_T must be in [1, 32]");
     }
@@ -1094,7 +1096,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         }
 
         // ---- Phase 2: Streaming large dense weights & cold raw fallback slices ----
-        w.lm_head_ = trunk(kVocab / tp, kHidden, use_mxfp8_head, sw.trunk_head, use_screened_head);
+        w.lm_head_ = use_screened_head
+                         ? bd.alloc_dense(kVocab / tp, kHidden, use_mxfp8_head, sw.trunk_head,
+                                          k::kQ6ScreenMaxTokens, /*split_q6=*/true)
+                         : trunk(kVocab / tp, kHidden, use_mxfp8_head, sw.trunk_head);
         w.mtp_vocab_local_ = mtp_vocab_local;
         if (!local_mtp_id_map.empty()) {
             w.mtp_id_map_dev_ = bd.alloc<std::int32_t>(mtp_vocab_local);

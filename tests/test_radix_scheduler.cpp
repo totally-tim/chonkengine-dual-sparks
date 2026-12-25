@@ -3625,7 +3625,7 @@ void test_15_branch_checkpoint_and_fork_eviction() {
 
 // ---- Test 16: Non-Clamping Decode Spec Width, Non-HoL Priority Lanes, & Cold T=4096 ----
 void test_16_non_clamping_decode_and_priority_lanes() {
-    // 16A: B=8 staggered decoders near 64-tok page boundaries must NOT clamp spec_width at
+    // 16A: B=4 staggered decoders near 64-tok page boundaries must NOT clamp spec_width at
     // non-interval 64-tok pages, while still clamping cleanly at checkpoint_interval (4096).
     {
         KvBlockAllocator kv(4096);
@@ -3642,15 +3642,15 @@ void test_16_non_clamping_decode_and_priority_lanes() {
         cfg.high_batch_spec_width = 4;
         Scheduler sched(cfg, kv, active, gdn, tips, tree);
 
-        // Submit 8 requests whose prompt lengths end at 61..63 mod 64 (1..3 toks before page edge).
-        for (int i = 0; i < 8; ++i) {
+        // Submit 4 requests whose prompt lengths end at 61..63 mod 64 (1..3 toks before page edge).
+        for (int i = 0; i < 4; ++i) {
             RequestSpec r;
             r.prompt_tokens = make_tokens(16000 + static_cast<std::uint32_t>(i),
                                           125u + static_cast<std::size_t>(i % 3));
             r.max_new_tokens = 32;
             (void)sched.submit_request(std::move(r));
         }
-        while (sched.decoding_count() < 8u) {
+        while (sched.decoding_count() < 4u) {
             StepPlan p = sched.next_step();
             if (p.kind == StepPlan::Kind::PrefillBatch) {
                 std::vector<PrefillChunkResult> res;
@@ -3664,8 +3664,8 @@ void test_16_non_clamping_decode_and_priority_lanes() {
         }
 
         StepPlan dec = sched.next_step();
-        require(dec.kind == StepPlan::Kind::DecodeBatch && dec.decode_entries.size() == 8u,
-                "16A 8-way decode batch");
+        require(dec.kind == StepPlan::Kind::DecodeBatch && dec.decode_entries.size() == 4u,
+                "16A 4-way decode batch");
         for (const auto& e : dec.decode_entries) {
             require(e.spec_width == 4,
                     "16A staggered 64-tok page edge must NOT clamp spec_width, got " +
@@ -3675,7 +3675,7 @@ void test_16_non_clamping_decode_and_priority_lanes() {
         for (const auto& e : dec.decode_entries) dr.push_back({e.request_id, {702, 703}, false});
         (void)sched.finish_decode_step(dr);
 
-        for (std::uint64_t id = 1; id <= 8; ++id) (void)sched.cancel_request(id);
+        for (std::uint64_t id = 1; id <= 4; ++id) (void)sched.cancel_request(id);
         require(sched.next_step().kind == StepPlan::Kind::Idle, "16A drain");
         (void)sched.take_completed();
 
@@ -3970,7 +3970,7 @@ void test_16_non_clamping_decode_and_priority_lanes() {
         require(kv.used_pages() == 0 && gdn.used_slots() == 0, "16C zero leaks");
     }
 
-    std::cout << "  [PASS] Test 16: Non-clamping rolling decode width (B=8), non-HoL waiting_ "
+    std::cout << "  [PASS] Test 16: Non-clamping rolling decode width (B=4), non-HoL waiting_ "
                  "admission, Interactive/Batch priority lanes & cold T=4096\n";
 }
 

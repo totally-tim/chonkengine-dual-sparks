@@ -143,7 +143,9 @@ template <LinearEpilogue Kind>
 void launch_projection(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
                        const LinearEpilogueParams& ep, cudaStream_t stream) {
     const auto output = EpilogueTraits<Kind>::make(ep, w.n);
-    if (tokens > 8 && (w.k & 31) == 0) {
+    // GEMV stays faster through T = 16 on GB10 (LBF12 gate/down at T=16: 1.6 vs 2.8 ms with the
+    // MMA kernel), so the small-M MMA path only takes T = 17..32.
+    if (tokens > 16 && (w.k & 31) == 0) {
         return launch_mma_small_m(x, tokens, w, output, stream);
     }
     if (tokens > 16) {

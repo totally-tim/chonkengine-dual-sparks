@@ -91,9 +91,11 @@ int select_batch_spec_width(int active_dec, int default_spec_width) noexcept {
     int width = default_spec_width;
     switch (batch_spec_mode()) {
     case BatchSpecMode::V2Agg:
-        // B=1 allows up to T=8 (7 drafts); B>=2 caps at T=4 (3 drafts, kBlk=4 -> single SWA
+        // B=1 allows up to T=8 (7 drafts); B=2..4 caps at T=4 (3 drafts, kBlk=4 -> single SWA
         // q_half and tight MoE active-expert footprint) with causal BATCH_SPEC_CONF trimming below.
-        width = (active_dec <= 1) ? 8 : 4;
+        // B>=5 caps at T=2: on two Sparks at B=8, T=4 drafted 12 tokens/step at 36% acceptance
+        // for 37 ms steps, while T=2 kept tok/step within 5% at 34 ms.
+        width = (active_dec <= 1) ? 8 : (active_dec <= 4) ? 4 : 2;
         break;
     case BatchSpecMode::V2T8Mid:
         width = (active_dec <= 4) ? 8 : 4;

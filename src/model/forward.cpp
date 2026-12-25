@@ -614,7 +614,7 @@ void Forward::run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* s
     if (use_decode) {
         ++paths_.moe_decode;
         k::moe_route(ws.router, w.router_biases.data, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
-        if (T >= 2) k::moe_group_decode(ws.moe_decode.idx, T, ws.moe_decode, s, ws.h_lat);
+        if (T >= 2) k::moe_group_decode(ws.moe_decode.idx, T, ws.moe_decode, s);
         k::moe_up_decode(ws.h_lat, T, ws.moe_decode.idx, w.experts, ws.moe_decode.act, s,
                          &ws.moe_decode);
         k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
