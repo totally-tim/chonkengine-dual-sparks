@@ -127,6 +127,17 @@ inline const int32_t* get_mtp_id_map(const WeightsT& weights) noexcept {
     }
 }
 
+inline bool has_allowlist_filter(const k::SamplingConfig& cfg) noexcept {
+    return cfg.target_filter.size > 0 && !cfg.target_filter.exclude;
+}
+
+inline bool requires_exact_head(const k::SamplingConfig& cfg) noexcept {
+    // Matches runtime.cpp:40 (Leak 2): exclusion filters (F6 --no-thinking, F7 tool_choice=none,
+    // F8 parallel_tool_calls=false) drop 1-2 IDs and remain safe on screened Q6Split; only
+    // penalties or allowlist filters can promote rank >2048 tokens into top-128.
+    return cfg.uses_token_counts() || has_allowlist_filter(cfg);
+}
+
 template <typename IoT, typename TilesT>
 inline void bind_step_io_exact_row_mask(IoT& io, const TilesT& tiles_dev) noexcept {
     if constexpr (requires {
@@ -2300,7 +2311,7 @@ bool BatchStepRunner::try_run_single_cond_verify_and_mtp_draft(const BatchDecode
     if (!cond_graph_ || !use_graphs_ || !rt_.has_mtp()) return false;
     if (e.active_slot < 0 || e.active_slot >= max_running_) return false;
     if (!e.enable_mtp || e.forced_token >= 0) return false;
-    if (e.sampling.target_filter.size > 0) return false;
+    if (has_allowlist_filter(e.sampling)) return false;
     for (const uint32_t* m : e.local_logit_masks) {
         if (m != nullptr) return false;
     }
@@ -2372,6 +2383,7 @@ bool BatchStepRunner::try_run_single_cond_verify_and_mtp_draft(const BatchDecode
     const bool allow_tree4 =
         (spec_tree_mode_ != k::SpecTreeMode::Off) && (depth >= 2) && (remaining - W >= 4) &&
         (e.pos0 + W + 4 <= max_pos) && (e.forced_count == 0) && e.override_drafts.empty() &&
+        (e.sampling.target_filter.size == 0) &&
         k::spec_tree_should_dispatch(spec_tree_mode_, e.sampling.temperature, false, 0);
 
     CondGraphExecutable& g = get_or_build_cond_graph(W, depth, max_keys, allow_tree4);
@@ -2389,8 +2401,8 @@ bool BatchStepRunner::try_run_single_cond_verify_and_mtp_draft(const BatchDecode
     in_host_->cfgs[0]          = e.sampling;
     in_host_->cfgs[0].seed     = e.seed;
     set_batch_in_seq_meta(*in_host_, 0, remaining, e.eos_token);
-    // Leak 2 guard: force exact full-vocab lm_head whenever penalties or target_filter apply.
-    if (e.sampling.uses_token_counts() || e.sampling.target_filter.size > 0) {
+    // Leak 2 guard: force exact full-vocab lm_head for penalties or allowlist target_filter.
+    if (requires_exact_head(e.sampling)) {
         in_host_->head_tiles.set_all_exact();
     } else {
         in_host_->head_tiles.select(nullptr, 0);
@@ -2835,9 +2847,8 @@ bool BatchStepRunner::try_run_single_tree_verify_and_draft(const BatchDecodeEntr
     tree_in_host_->cfg.seed  = e.seed;
     tree_in_host_->seq_step  = rt_.next_seq();
     tree_in_host_->eos_token = e.eos_token;
-    // Leak 2 guard: force exact full-vocab lm_head whenever penalties or target_filter apply.
-    tree_in_host_->pad[0] =
-        (e.sampling.uses_token_counts() || e.sampling.target_filter.size > 0) ? 1 : 0;
+    // Leak 2 guard: force exact full-vocab lm_head for penalties or allowlist target_filter.
+    tree_in_host_->pad[0] = requires_exact_head(e.sampling) ? 1 : 0;
     tree_in_host_->pad[1] = 0;
     for (int32_t i = 0; i < k::kSpecTreeMaxNodes; ++i) {
         tree_in_host_->positions[i] = (i < M) ? (e.pos0 + i) : -1;
@@ -2910,7 +2921,7 @@ bool BatchStepRunner::try_run_single_verify_and_mtp_draft(const BatchDecodeEntry
     if (!fused_verify_draft_ || !rt_.has_mtp()) return false;
     if (e.active_slot < 0 || e.active_slot >= max_running_) return false;
     if (!e.enable_mtp || e.forced_token >= 0) return false;
-    if (e.sampling.target_filter.size > 0) return false;
+    if (has_allowlist_filter(e.sampling)) return false;
     for (const uint32_t* m : e.local_logit_masks) {
         if (m != nullptr) return false;
     }
@@ -2995,8 +3006,8 @@ bool BatchStepRunner::try_run_single_verify_and_mtp_draft(const BatchDecodeEntry
     in_host_->cfgs[0]          = e.sampling;
     in_host_->cfgs[0].seed     = e.seed;
     set_batch_in_seq_meta(*in_host_, 0, remaining, e.eos_token);
-    // Leak 2 guard: force exact full-vocab lm_head whenever penalties or target_filter apply.
-    if (e.sampling.uses_token_counts() || e.sampling.target_filter.size > 0) {
+    // Leak 2 guard: force exact full-vocab lm_head for penalties or allowlist target_filter.
+    if (requires_exact_head(e.sampling)) {
         in_host_->head_tiles.set_all_exact();
     } else {
         in_host_->head_tiles.select(nullptr, 0);
@@ -3238,8 +3249,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step_two_graph(
             in_host_->cfgs[b].seed     = e.seed;
             set_batch_in_seq_meta(*in_host_, b, p.remaining, e.eos_token);
 
-            const bool seq_needs_exact =
-                e.sampling.uses_token_counts() || (e.sampling.target_filter.size > 0);
+            const bool seq_needs_exact = requires_exact_head(e.sampling);
 
             in_host_->tokens[base]    = e.anchor;
             in_host_->positions[base] = e.pos0;
