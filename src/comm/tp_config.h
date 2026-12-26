@@ -1,9 +1,31 @@
 #pragma once
 
+#include <cerrno>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace chonkengine::comm {
+
+inline constexpr int kAutoGidIndex = -1;
+inline constexpr int kMaxGidIndex  = 255;
+
+inline int parse_gid_index(std::string_view text) {
+    if (text == "auto" || text == "AUTO") { return kAutoGidIndex; }
+    if (text.empty()) {
+        throw std::invalid_argument("invalid GID index (expected 'auto' or 0..255): empty");
+    }
+    const std::string copy(text);
+    char* end        = nullptr;
+    errno            = 0;
+    const long value = std::strtol(copy.c_str(), &end, 10);
+    if (errno == ERANGE || end == copy.c_str() || *end != '\0' || value < 0 ||
+        value > kMaxGidIndex) {
+        throw std::invalid_argument("invalid GID index (expected 'auto' or 0..255): " + copy);
+    }
+    return static_cast<int>(value);
+}
 
 struct TpConfig {
     int rank                        = 0;
@@ -12,7 +34,7 @@ struct TpConfig {
     int master_port                 = 29550;
     std::string rail_a_dev          = "rocep1s0f0";
     std::string rail_b_dev          = "roceP2p1s0f0";
-    int gid_index                   = 3;
+    int gid_index                   = kAutoGidIndex;
     int proxy_cpu                   = 5;
     int dual_rail_threshold_bytes   = 32768;
     bool allow_single_rail_fallback = true;
@@ -42,8 +64,8 @@ inline void validate_tp_config(const TpConfig& cfg) {
         if (cfg.rail_a_dev.empty()) {
             throw std::invalid_argument("TpConfig: rail_a_dev must not be empty for TP=2");
         }
-        if (cfg.gid_index < 0) {
-            throw std::invalid_argument("TpConfig: gid_index must be non-negative");
+        if (cfg.gid_index < kAutoGidIndex || cfg.gid_index > kMaxGidIndex) {
+            throw std::invalid_argument("TpConfig: gid_index must be -1 (auto) or in [0,255]");
         }
         if (cfg.dual_rail_threshold_bytes < 0) {
             throw std::invalid_argument("TpConfig: dual_rail_threshold_bytes must be non-negative");

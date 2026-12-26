@@ -56,7 +56,7 @@ void print_usage(const char* prog) {
         "  --graph 0|1|both      0=direct launch, 1=cudaGraphLaunch, both=run both (default: 0)\n"
         "  --rail-a <dev>        Rail A ibverbs device (default: rocep1s0f0)\n"
         "  --rail-b <dev>        Rail B ibverbs device (default: roceP2p1s0f0)\n"
-        "  --gid <idx>           RoCEv2 GID index (default: 3)\n"
+        "  --gid auto|<idx>      RoCEv2 GID index (default: auto)\n"
         "  --proxy-cpu <cpu>     Proxy thread CPU core (default: 5)\n"
         "  --threshold <bytes>   Dual-rail byte threshold (default: 8192)\n"
         "  --single-rail         Disable Rail B to benchmark single-rail\n"
@@ -109,7 +109,7 @@ BenchOptions parse_args(int argc, char** argv) {
         } else if (arg == "--rail-b") {
             opt.tp.rail_b_dev = next_val("--rail-b");
         } else if (arg == "--gid") {
-            opt.tp.gid_index = std::stoi(next_val("--gid"));
+            opt.tp.gid_index = parse_gid_index(next_val("--gid"));
         } else if (arg == "--proxy-cpu") {
             opt.tp.proxy_cpu = std::stoi(next_val("--proxy-cpu"));
         } else if (arg == "--threshold") {

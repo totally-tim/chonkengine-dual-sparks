@@ -4,6 +4,7 @@
 // RoCEv2 AllReduce, lm_head, and 3-token MTP!
 
 #include "comm/allreduce_kernels.cuh"
+#include "comm/tp_config.h"
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/dsa/dsa.h"
@@ -1115,7 +1116,7 @@ int main(int argc, char** argv) {
         else if (a == "--tp-port") opts.tp_master_port = std::stoi(next());
         else if (a == "--tp-rail-a") opts.tp_rail_a = next();
         else if (a == "--tp-rail-b") opts.tp_rail_b = next();
-        else if (a == "--tp-gid") opts.tp_gid_index = std::stoi(next());
+        else if (a == "--tp-gid") opts.tp_gid_index = comm::parse_gid_index(next());
         else if (a == "--fp8-gdp") opts.fp8_gdp = true;
         else if (a == "--fp8-lm-head" || a == "--fp8-head") opts.fp8_lm_head = true;
         else if (a == "--dense-bf16") opts.dense_bf16 = true;

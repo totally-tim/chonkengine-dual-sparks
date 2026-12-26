@@ -133,9 +133,9 @@ public:
     [[nodiscard]] const PathCounts& path_counts() const noexcept { return paths_; }
 
 private:
-    std::uint32_t pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept;
+    std::uint32_t pick_ar_slot(std::int32_t slot_id, std::size_t elems);
     std::uint32_t pick_exchange_slot(std::int32_t small_slot, std::size_t bytes,
-                                     bool force_large = false) noexcept;
+                                     bool force_large = false);
     void dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w,
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
     void dense_norm_a(std::int32_t T, const DenseWeight& w,

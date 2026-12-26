@@ -446,6 +446,22 @@ void test_wave_d0_text_api_fixes() {
             (void)parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5", "--top-k", "129"});
         } catch (const std::invalid_argument&) { bad_topk = true; }
         REQUIRE(bad_topk);
+
+        // --tp-gid defaults to auto (-1), accepts "auto" and 0..255, and rejects invalid inputs.
+        REQUIRE(srv.engine.tp_gid_index == -1);
+        const ServeOptions gid_auto =
+            parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5", "--tp-gid", "auto"});
+        REQUIRE(gid_auto.engine.tp_gid_index == -1);
+        const ServeOptions gid_explicit =
+            parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5", "--tp-gid", "5"});
+        REQUIRE(gid_explicit.engine.tp_gid_index == 5);
+        for (const char* bad : {"-1", "256", "abc"}) {
+            bool threw = false;
+            try {
+                (void)parse_vec({"chonkengine-serve", "--model-dir", "/tmp/m5", "--tp-gid", bad});
+            } catch (const std::invalid_argument&) { threw = true; }
+            REQUIRE(threw);
+        }
     }
 
     // F9: continue_final_message, assistant prefix: true, and preserve_thinking: false.

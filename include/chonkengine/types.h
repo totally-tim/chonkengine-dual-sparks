@@ -99,7 +99,7 @@ struct EngineOptions {
     int tp_master_port         = 29550;
     std::string tp_rail_a      = "rocep1s0f0";
     std::string tp_rail_b      = "roceP2p1s0f0";
-    int tp_gid_index           = 3;
+    int tp_gid_index           = -1;  // -1 = auto-detect IPv4 RoCEv2 GID
 
     // Continuous batching, paged KV cache, and GDP state checkpointing.
     std::uint32_t max_running_requests = 32;

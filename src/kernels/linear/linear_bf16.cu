@@ -30,6 +30,7 @@ void cublas_check(cublasStatus_t status, const char* what) {
 }
 
 constexpr std::size_t kCublasWorkspaceBytes = 32u << 20;
+constexpr std::int32_t kTwoPacksK           = 6 * 512;  // 3072: 6 warps x 2 packs of 256
 constexpr std::size_t align256(std::size_t v) { return (v + 255) & ~std::size_t{255}; }
 
 using detail::EpilogueTraits;
@@ -37,12 +38,21 @@ using detail::EpilogueTraits;
 template <int R, int RW, int KS, bool TwoPacks = false, class Output>
 void launch_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
                  Output output, cudaStream_t stream) {
+    static_assert(!TwoPacks || (KS == 6 && RW == 1));
+    if constexpr (TwoPacks) {
+        if (w.k != kTwoPacksK) {
+            throw std::invalid_argument("launch_gemv<TwoPacks>: k must be 3072");
+        }
+    }
+    if (w.k <= 0 || (w.k % (KS * 8)) != 0) {
+        throw std::invalid_argument("launch_gemv: k must be a positive multiple of KSplit * 8");
+    }
     using Rows  = detail::Bf16IdentityRows;
     const int n = std::is_same_v<Output, detail::Bf16GateDown>
                       ? dims::kExperts + dims::kExpertLatent
                       : w.n;
     const int blocks = div_up(n, RW * R);
-    bool packed      = w.has_lbf12() && (w.k & 31) == 0 && ((w.k / KS) & 31) == 0;
+    bool packed      = w.has_lbf12() && (w.k % (KS * 32)) == 0;
     if constexpr (std::is_same_v<Output, detail::Bf16GateDown>) {
         packed = packed && (output.down_sm != nullptr);
     }
@@ -139,6 +149,31 @@ void launch_mma_small_m(const __nv_bfloat16* x, std::int32_t tokens, const Bf16W
     return launch_mma_cfg<4, 2>(x, tokens, w, output, stream);
 }
 
+template <LinearEpilogue Kind, class Output>
+void launch_gemv_small_t(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
+                         Output output, cudaStream_t stream) {
+    // ClampedRelu2 has always used four slices when K % 32 == 0. Retain its reduction order.
+    if constexpr (Kind != LinearEpilogue::ClampedRelu2) {
+        if (w.k == kTwoPacksK && w.n <= 64) {
+            // GDP decay/beta at TP=2 has 48 rows. Give each row its own six-warp CTA.
+            return launch_gemv<1, 1, 6, true>(x, tokens, w, output, stream);
+        }
+        if (w.k == 384 && tokens <= 8) return launch_gemv_k384(x, tokens, w, output, stream);
+        if (w.k <= 512 && (w.k % 16) == 0) {
+            return launch_gemv<2, 4, 2>(x, tokens, w, output, stream);
+        }
+        if (w.n <= 768) {
+            if (w.k == kTwoPacksK) {
+                return launch_gemv<2, 1, 6, true>(x, tokens, w, output, stream);
+            }
+            if ((w.k % 48) == 0) return launch_gemv<2, 1, 6>(x, tokens, w, output, stream);
+        }
+    }
+    if ((w.k % 32) == 0) return launch_gemv<2, 2, 4>(x, tokens, w, output, stream);
+    if ((w.k % 16) == 0) return launch_gemv<2, 4, 2>(x, tokens, w, output, stream);
+    return launch_gemv<2, 4, 1>(x, tokens, w, output, stream);
+}
+
 template <LinearEpilogue Kind>
 void launch_projection(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
                        const LinearEpilogueParams& ep, cudaStream_t stream) {
@@ -159,25 +194,12 @@ void launch_projection(const __nv_bfloat16* x, std::int32_t tokens, const Bf16We
                 sub_ep.out =
                     static_cast<__nv_bfloat16*>(ep.out) + static_cast<std::int64_t>(off) * w.n;
             }
-            launch_gemv<2, 2, 4>(x + static_cast<std::int64_t>(off) * w.k, chunk, w,
-                                 EpilogueTraits<Kind>::make(sub_ep, w.n), stream);
+            launch_gemv_small_t<Kind>(x + static_cast<std::int64_t>(off) * w.k, chunk, w,
+                                      EpilogueTraits<Kind>::make(sub_ep, w.n), stream);
         }
         return;
     }
-    // ClampedRelu2 has always used four slices. Retain its reduction order.
-    if constexpr (Kind != LinearEpilogue::ClampedRelu2) {
-        if (w.k == dims::kHidden && w.n <= 64) {
-            // GDP decay/beta at TP=2 has 48 rows. Give each row its own six-warp CTA.
-            return launch_gemv<1, 1, 6, true>(x, tokens, w, output, stream);
-        }
-        if (w.k == 384 && tokens <= 8) return launch_gemv_k384(x, tokens, w, output, stream);
-        if (w.k <= 512) return launch_gemv<2, 4, 2>(x, tokens, w, output, stream);
-        if (w.n <= 768) {
-            if (w.k == dims::kHidden) return launch_gemv<2, 1, 6, true>(x, tokens, w, output, stream);
-            return launch_gemv<2, 1, 6>(x, tokens, w, output, stream);
-        }
-    }
-    return launch_gemv<2, 2, 4>(x, tokens, w, output, stream);
+    return launch_gemv_small_t<Kind>(x, tokens, w, output, stream);
 }
 
 __global__ __launch_bounds__(256) void apply_clamped_relu2_kernel(
@@ -228,9 +250,9 @@ CublasLtContext::~CublasLtContext() {
     delete impl_;
 }
 
-std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t /*k*/,
+std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k,
                                         LinearEpilogue epilogue, std::int32_t max_tokens) {
-    if (max_tokens <= kLinearBf16GemvMaxTokens) return 0;
+    if (max_tokens <= kLinearBf16GemvMaxTokens && (k & 7) == 0) return 0;
     std::size_t bytes = align256(kCublasWorkspaceBytes);
     if (epilogue == LinearEpilogue::ClampedRelu2) {
         bytes += align256(static_cast<std::size_t>(max_tokens) * n * sizeof(float));
@@ -244,7 +266,7 @@ void linear_bf16_gate_down(const __nv_bfloat16* x, std::int32_t tokens, const Bf
                            cudaStream_t stream) {
     if (tokens <= 0) return;
     if (tokens <= kLinearBf16GemvMaxTokens && gate.n == dims::kExperts &&
-        down_proj.n == dims::kExpertLatent && gate.k == dims::kHidden && down_proj.k == dims::kHidden) {
+        down_proj.n == dims::kExpertLatent && gate.k == kTwoPacksK && down_proj.k == kTwoPacksK) {
         const detail::Bf16GateDown output{down_proj.data, down_proj.lbf12_sm, down_proj.lbf12_ec,
                                           down_proj.lbf12_ebase, router, h_lat};
         if (tokens <= 16) {
@@ -266,21 +288,43 @@ void linear_bf16_gdp_decay_beta_gating(const __nv_bfloat16* x, std::int32_t toke
                                        CublasLtContext* cublas, void* workspace,
                                        std::size_t workspace_bytes, cudaStream_t stream) {
     if (tokens <= 0) return;
+    if (w_decay_beta.k <= 0) {
+        throw std::invalid_argument("linear_bf16_gdp_decay_beta_gating: k must be positive");
+    }
     if (w_decay_beta.n <= 0 || (w_decay_beta.n & 3) != 0) {
         throw std::invalid_argument("linear_bf16_gdp_decay_beta_gating: n must be multiple of 4");
     }
     const std::int32_t H = w_decay_beta.n >> 2;
-    if (tokens <= kLinearBf16GemvMaxTokens) {
-        const detail::GdpDecayBetaGatingOutput output{A_log, dt_bias, g_out, beta_out, H};
-        if (tokens <= 16) {
-            if (w_decay_beta.k == dims::kHidden && w_decay_beta.n <= 64) {
-                return launch_gemv<1, 1, 6, true>(x, tokens, w_decay_beta, output, stream);
+    if (tokens <= kLinearBf16GemvMaxTokens && (w_decay_beta.k & 7) == 0) {
+        auto launch_small = [&](const __nv_bfloat16* x_sub, std::int32_t chunk, float* g_sub,
+                                float* beta_sub) {
+            const detail::GdpDecayBetaGatingOutput output{A_log, dt_bias, g_sub, beta_sub, H};
+            if (w_decay_beta.k == kTwoPacksK && w_decay_beta.n <= 64) {
+                return launch_gemv<1, 1, 6, true>(x_sub, chunk, w_decay_beta, output, stream);
             }
-            return launch_gemv<2, 2, 4>(x, tokens, w_decay_beta, output, stream);
+            if ((w_decay_beta.k % 32) == 0) {
+                return launch_gemv<2, 2, 4>(x_sub, chunk, w_decay_beta, output, stream);
+            }
+            if ((w_decay_beta.k % 16) == 0) {
+                return launch_gemv<2, 4, 2>(x_sub, chunk, w_decay_beta, output, stream);
+            }
+            return launch_gemv<2, 4, 1>(x_sub, chunk, w_decay_beta, output, stream);
+        };
+        if (tokens <= 16) {
+            return launch_small(x, tokens, g_out, beta_out);
         }
         if ((w_decay_beta.k & 31) == 0) {
+            const detail::GdpDecayBetaGatingOutput output{A_log, dt_bias, g_out, beta_out, H};
             return launch_mma_small_m(x, tokens, w_decay_beta, output, stream);
         }
+        // Rare zero-workspace fallback when K % 32 != 0 and 17 <= T <= 32: chunk into <= 16 GEMVs.
+        for (std::int32_t off = 0; off < tokens; off += 16) {
+            const std::int32_t chunk = (tokens - off > 16) ? 16 : (tokens - off);
+            launch_small(x + static_cast<std::int64_t>(off) * w_decay_beta.k, chunk,
+                         g_out + static_cast<std::int64_t>(off) * H,
+                         beta_out + static_cast<std::int64_t>(off) * (3 * H));
+        }
+        return;
     }
 
     const std::size_t cublas_ws_sz = align256(kCublasWorkspaceBytes);
@@ -303,8 +347,11 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
                  const LinearEpilogueParams& epilogue, CublasLtContext* cublas, void* workspace,
                  std::size_t workspace_bytes, cudaStream_t stream) {
     if (tokens <= 0) return;
+    if (weight.k <= 0) {
+        throw std::invalid_argument("linear_bf16: k must be positive");
+    }
 
-    if (tokens <= kLinearBf16GemvMaxTokens) {
+    if (tokens <= kLinearBf16GemvMaxTokens && (weight.k & 7) == 0) {
         switch (epilogue.kind) {
         case LinearEpilogue::StoreBf16:
             return launch_projection<LinearEpilogue::StoreBf16>(x, tokens, weight, epilogue, stream);
@@ -319,7 +366,8 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
     }
 
     if (cublas == nullptr) {
-        throw std::invalid_argument("linear_bf16: cublas context required for tokens > 32");
+        throw std::invalid_argument(
+            "linear_bf16: cublas context required for tokens > 32 or k % 8 != 0");
     }
     const std::size_t need = linear_bf16_workspace_bytes(weight.n, weight.k, epilogue.kind, tokens);
     if (workspace == nullptr || workspace_bytes < need) {

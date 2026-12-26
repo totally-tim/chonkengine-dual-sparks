@@ -118,6 +118,8 @@ On the second Spark, with the same `--tp-master`:
   --tp-size 2 --tp-rank 1 --tp-master 192.168.100.10
 ```
 
+By default, the engine uses QSFP port 0 (`rocep1s0f0` and `roceP2p1s0f0`) and auto-detects each rail's IPv4 RoCEv2 GID index. If your machines are wired on QSFP port 1 (for example on Dell Pro Max GB10 systems or Sparks using the second port), pass `--tp-rail-a rocep1s0f1 --tp-rail-b roceP2p1s0f1`. You can check active device names with `ibv_devinfo`, and pass `--tp-gid N` if you need to override the auto-selected GID index.
+
 ### 4. Send a request
 
 ```bash
@@ -148,7 +150,7 @@ Without the `--tp-*` flags the engine uses one GPU. The weights take about 76 Gi
 | `--max-running N` | 32 | Requests that run at the same time |
 | `--spec auto\|mtp\|lookup\|none` | `auto` | Speculative decoding: the model's own drafts, prompt lookup, or both |
 | `--tp-size`, `--tp-rank`, `--tp-master` | 1, 0, 192.168.100.10 | Two-Spark setup |
-| `--tp-rail-a`, `--tp-rail-b`, `--tp-gid` | `rocep1s0f0`, `roceP2p1s0f0`, 3 | RDMA devices and GID index |
+| `--tp-rail-a`, `--tp-rail-b`, `--tp-gid` | `rocep1s0f0`, `roceP2p1s0f0`, `auto` | RDMA devices and RoCEv2 GID index (`auto` picks IPv4 RoCEv2 per rail) |
 | `--checkpoint-interval N` | 4096 | Token stride between GDP prefix-cache checkpoints |
 | `--mtp-overlay FILE` | off | Optional fine-tuned MTP safetensors overlay (pure MTP or EAGLE-3 L12/26/39 fusion; supports embedded `mtp_id_map`) |
 | `--no-vision` | off | Skip the image encoder |

@@ -3,6 +3,7 @@
 // alignment invariants, TopKPair merge oracle, and world_size == 1 RdmaTransport lifecycle.
 
 #include "comm/comm_protocol.h"
+#include "comm/gid_select.h"
 #include "comm/idle_heartbeat.h"
 #include "comm/rank_control.h"
 #include "comm/rdma_transport.h"
@@ -155,7 +156,7 @@ void test_tp_config_defaults_and_validation() {
     require(cfg.master_port == 29550, "default master_port");
     require(cfg.rail_a_dev == "rocep1s0f0", "default rail_a_dev");
     require(cfg.rail_b_dev == "roceP2p1s0f0", "default rail_b_dev");
-    require(cfg.gid_index == 3, "default gid_index");
+    require(cfg.gid_index == kAutoGidIndex, "default gid_index is auto (-1)");
     require(cfg.proxy_cpu == 5, "default proxy_cpu");
     require(cfg.dual_rail_threshold_bytes == 32768, "default dual_rail_threshold_bytes");
     require(cfg.allow_single_rail_fallback == true, "default allow_single_rail_fallback");
@@ -190,13 +191,155 @@ void test_tp_config_defaults_and_validation() {
                    "port > 65535 rejected");
     require_throws([&] { TpConfig bad = tp2; bad.rail_a_dev.clear(); validate_tp_config(bad); },
                    "empty rail_a_dev rejected");
-    require_throws([&] { TpConfig bad = tp2; bad.gid_index = -1; validate_tp_config(bad); },
-                   "negative gid_index rejected");
+    {
+        TpConfig ok = tp2;
+        ok.gid_index = kAutoGidIndex;
+        validate_tp_config(ok);
+        ok.gid_index = 0;
+        validate_tp_config(ok);
+        ok.gid_index = 5;
+        validate_tp_config(ok);
+        ok.gid_index = kMaxGidIndex;
+        validate_tp_config(ok);
+    }
+
+    require_throws([&] { TpConfig bad = tp2; bad.gid_index = -2; validate_tp_config(bad); },
+                   "gid_index < -1 rejected");
+    require_throws([&] { TpConfig bad = tp2; bad.gid_index = 256; validate_tp_config(bad); },
+                   "gid_index > 255 rejected");
+    require(parse_gid_index("auto") == kAutoGidIndex, "parse auto");
+    require(parse_gid_index("AUTO") == kAutoGidIndex, "parse AUTO");
+    require(parse_gid_index("0") == 0, "parse 0");
+    require(parse_gid_index("5") == 5, "parse 5");
+    require(parse_gid_index("255") == 255, "parse 255");
+    require_throws([] { (void)parse_gid_index(""); }, "empty gid rejected");
+    require_throws([] { (void)parse_gid_index("-1"); }, "negative -1 string gid rejected");
+    require_throws([] { (void)parse_gid_index("256"); }, "gid 256 string rejected");
+    require_throws([] { (void)parse_gid_index("3x"); }, "trailing junk gid rejected");
+    require_throws([] { (void)parse_gid_index("abc"); }, "non-numeric gid rejected");
     require_throws(
         [&] { TpConfig bad = tp2; bad.dual_rail_threshold_bytes = -1; validate_tp_config(bad); },
         "negative threshold rejected");
 
     std::cout << "  tp_config defaults & validation ok\n";
+}
+
+void test_rocev2_gid_selection() {
+    auto ipv6_ll = [](std::uint8_t tail) {
+        std::array<std::uint8_t, 16> raw{};
+        raw[0]  = 0xfe;
+        raw[1]  = 0x80;
+        raw[15] = tail;
+        return raw;
+    };
+    auto ipv4 = [](std::uint8_t a, std::uint8_t b, std::uint8_t c, std::uint8_t d) {
+        std::array<std::uint8_t, 16> raw{};
+        raw[10] = 0xff;
+        raw[11] = 0xff;
+        raw[12] = a;
+        raw[13] = b;
+        raw[14] = c;
+        raw[15] = d;
+        return raw;
+    };
+
+    require(format_gid(ipv4(192, 168, 100, 10)) == "::ffff:192.168.100.10", "format IPv4 GID");
+    require(format_gid(ipv6_ll(1)) == "fe80:0000:0000:0000:0000:0000:0000:0001", "format IPv6 GID");
+
+    // Standard DGX Spark port 0 layout: RoCEv2 IPv4 at idx 3.
+    {
+        const std::vector<GidEntry> tbl = {
+            {0, ipv6_ll(1), GidType::Other},
+            {1, ipv6_ll(1), GidType::RoceV2},
+            {2, ipv4(192, 168, 100, 10), GidType::Other},
+            {3, ipv4(192, 168, 100, 10), GidType::RoceV2},
+        };
+        require(select_rocev2_gid_index(tbl) == 3, "DGX Spark layout picks idx 3");
+    }
+
+    // Dell Pro Max GB10 port 1 layout: extra IPv6 entries push RoCEv2 IPv4 to idx 5.
+    {
+        const std::vector<GidEntry> tbl = {
+            {0, ipv6_ll(1), GidType::Other},
+            {1, ipv6_ll(1), GidType::RoceV2},
+            {2, ipv6_ll(2), GidType::Other},
+            {3, ipv6_ll(2), GidType::RoceV2},
+            {4, ipv4(192, 168, 200, 10), GidType::Other},
+            {5, ipv4(192, 168, 200, 10), GidType::RoceV2},
+        };
+        require(select_rocev2_gid_index(tbl) == 5, "port-1 layout skips IPv6 at idx 3 and picks idx 5");
+    }
+
+    // Skip loopback (127.x) and prefer non-link-local IPv4 over 169.254.x.x.
+    {
+        const std::vector<GidEntry> tbl = {
+            {1, ipv4(127, 0, 0, 1), GidType::RoceV2},
+            {2, ipv4(169, 254, 1, 2), GidType::RoceV2},
+            {4, ipv4(10, 0, 0, 2), GidType::RoceV2},
+        };
+        require(select_rocev2_gid_index(tbl) == 4, "prefers non-LL IPv4 over loopback and 169.254");
+    }
+
+    // Allow 169.254.x.x link-local IPv4 over pure IPv6 when no routed IPv4 exists.
+    {
+        const std::vector<GidEntry> tbl = {
+            {1, ipv6_ll(1), GidType::RoceV2},
+            {3, ipv4(169, 254, 1, 2), GidType::RoceV2},
+        };
+        require(select_rocev2_gid_index(tbl) == 3, "prefers 169.254 IPv4 over IPv6");
+    }
+
+    // Pure-IPv6 RoCEv2 fallback (and loopback IPv4 must NOT win the IPv6 fallback).
+    {
+        const std::vector<GidEntry> tbl = {
+            {0, ipv6_ll(1), GidType::Other},
+            {1, ipv4(127, 0, 0, 1), GidType::RoceV2},
+            {2, ipv6_ll(1), GidType::RoceV2},
+        };
+        require(select_rocev2_gid_index(tbl) == 2,
+                "skips loopback IPv4 and falls back to IPv6 RoCEv2");
+    }
+
+    // Only RoCEv1 / zero entries -> -1.
+    {
+        const std::vector<GidEntry> tbl = {
+            {0, std::array<std::uint8_t, 16>{}, GidType::RoceV2},
+            {2, ipv4(192, 168, 100, 10), GidType::Other},
+        };
+        require(select_rocev2_gid_index(tbl) == -1, "rejects table with no usable RoCEv2 GID");
+    }
+
+    // Unknown GID types (unreadable metadata) are rejected rather than guessing RoCEv1 vs RoCEv2.
+    {
+        const std::vector<GidEntry> tbl = {
+            {0, ipv6_ll(1), GidType::Unknown},
+            {1, ipv6_ll(1), GidType::Unknown},
+            {4, ipv4(192, 168, 200, 10), GidType::Unknown},
+            {5, ipv4(192, 168, 200, 10), GidType::Unknown},
+        };
+        require(select_rocev2_gid_index(tbl) == -1, "unknown gid_type never guesses");
+    }
+
+    // Address-family compatibility check for peer handshake validation.
+    require(gid_family_compatible(ipv4(192, 168, 100, 10), ipv4(192, 168, 100, 11)),
+            "IPv4 <-> IPv4 compatible");
+    require(gid_family_compatible(ipv6_ll(1), ipv6_ll(2)), "IPv6 <-> IPv6 compatible");
+    require(!gid_family_compatible(ipv4(192, 168, 100, 10), ipv6_ll(1)),
+            "IPv4 <-> IPv6 incompatible");
+
+    std::cout << "  rocev2 gid auto-selection ok\n";
+}
+
+void test_large_slot_bounds() {
+    check_large_slot_bytes(0);
+    check_large_slot_bytes(kSmallSlotBytes);
+    check_large_slot_bytes(kLargeSlotBytes);
+    require_throws([] { check_large_slot_bytes(kLargeSlotBytes + 1); },
+                   "1 byte past kLargeSlotBytes rejected");
+    require_throws(
+        [] { check_large_slot_bytes(collective_bytes(kLargeSlotBytes / 2 + 1, 2)); },
+        "BF16 element count past kLargeSlotBytes rejected");
+    std::cout << "  large RDMA slot bounds check ok\n";
 }
 
 void test_ring_slot_and_slab_math() {
@@ -691,6 +834,8 @@ int main() {
     test_shutdown_ack();
     test_stalled_peer();
     test_tp_config_defaults_and_validation();
+    test_rocev2_gid_selection();
+    test_large_slot_bounds();
     test_ring_slot_and_slab_math();
     test_dual_rail_split_alignment();
     require(collective_bytes(7, 2) == 14, "partial BF16 payload");

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #if defined(__CUDACC__)
@@ -245,6 +246,14 @@ inline std::size_t collective_bytes(std::size_t count, std::size_t element_size)
         throw std::length_error("collective payload size overflow");
     }
     return count * element_size;
+}
+
+inline void check_large_slot_bytes(std::size_t bytes) {
+    if (bytes > kLargeSlotBytes) {
+        throw std::invalid_argument(
+            "RDMA collective payload (" + std::to_string(bytes) +
+            " bytes) exceeds kLargeSlotBytes (" + std::to_string(kLargeSlotBytes) + " bytes)");
+    }
 }
 
 struct DualRailSplit {

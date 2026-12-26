@@ -1,4 +1,5 @@
 #include "comm/rdma_transport.h"
+#include "comm/gid_select.h"
 #include "comm/idle_heartbeat.h"
 #include "comm/rank_control.h"
 
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -28,6 +30,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #if defined(__linux__)
 #include <sched.h>
@@ -79,6 +82,7 @@ struct RailContext {
     ibv_cq* cq                 = nullptr;
     ibv_qp* qp                 = nullptr;
     ibv_gid local_gid{};
+    int gid_index              = kAutoGidIndex;
     ibv_mtu active_mtu         = IBV_MTU_4096;
     std::uint16_t local_lid    = 0;
     std::uint32_t local_psn    = 0;
@@ -95,11 +99,10 @@ struct RailContext {
     std::uint64_t completed_ops = 0;
 };
 
-bool is_zero_gid(const ibv_gid& gid) noexcept {
-    for (unsigned char b : gid.raw) {
-        if (b != 0) { return false; }
-    }
-    return true;
+bool is_zero_ibv_gid(const ibv_gid& gid) noexcept {
+    std::array<std::uint8_t, 16> raw{};
+    std::memcpy(raw.data(), gid.raw, raw.size());
+    return is_zero_gid(raw);
 }
 
 void destroy_rail(RailContext& rail) noexcept {
@@ -275,28 +278,103 @@ int open_oob(const TpConfig& config) {
     }
 }
 
-void check_rocev2_gid_type(const std::string& dev_name, int gid_index) noexcept {
+GidType read_gid_type(const std::string& dev_name, int gid_index,
+                      std::string* raw_type_out = nullptr) noexcept {
 #if defined(__linux__)
     char path[256];
     std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/1/gid_attrs/types/%d",
                   dev_name.c_str(), gid_index);
     std::FILE* f = std::fopen(path, "r");
-    if (f == nullptr) { return; }
+    if (f == nullptr) { return GidType::Unknown; }
     char buf[64]{};
     const bool ok = (std::fgets(buf, sizeof(buf), f) != nullptr);
     std::fclose(f);
-    if (!ok) { return; }
-    if (std::strstr(buf, "RoCE v2") == nullptr) {
-        std::size_t n = std::strlen(buf);
-        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) { buf[--n] = '\0'; }
-        std::fprintf(stderr,
-                     "[chonkengine::comm] warn: '%s' gid[%d] type is '%s' (expected 'RoCE v2')\n",
-                     dev_name.c_str(), gid_index, buf);
-    }
+    if (!ok) { return GidType::Unknown; }
+    std::size_t n = std::strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) { buf[--n] = '\0'; }
+    if (raw_type_out != nullptr) { *raw_type_out = buf; }
+    return (std::strstr(buf, "RoCE v2") != nullptr) ? GidType::RoceV2 : GidType::Other;
 #else
     static_cast<void>(dev_name);
     static_cast<void>(gid_index);
+    static_cast<void>(raw_type_out);
+    return GidType::Unknown;
 #endif
+}
+
+void check_rocev2_gid_type(const std::string& dev_name, int gid_index) noexcept {
+    std::string raw_type;
+    const GidType gt = read_gid_type(dev_name, gid_index, &raw_type);
+    if (gt == GidType::Other) {
+        std::fprintf(stderr,
+                     "[chonkengine::comm] warn: '%s' gid[%d] type is '%s' (expected 'RoCE v2')\n",
+                     dev_name.c_str(), gid_index, raw_type.c_str());
+    }
+}
+
+int resolve_rail_gid(const RailContext& rail, const ibv_port_attr& port_attr, int requested_gid,
+                     ibv_gid& gid_out) {
+    const int tbl_len = std::min<int>(port_attr.gid_tbl_len, kMaxGidIndex + 1);
+    if (requested_gid != kAutoGidIndex) {
+        if (requested_gid < 0 || requested_gid >= tbl_len) { return -1; }
+        if (ibv_query_gid(rail.ctx, 1, requested_gid, &gid_out) != 0 || is_zero_ibv_gid(gid_out)) {
+            return -1;
+        }
+        return requested_gid;
+    }
+
+    std::vector<GidEntry> entries;
+    entries.reserve(static_cast<std::size_t>(std::max(0, tbl_len)));
+    bool try_query_ex = true;
+    for (int i = 0; i < tbl_len; ++i) {
+        std::array<std::uint8_t, 16> raw{};
+        GidType gt = GidType::Unknown;
+        bool valid = false;
+
+        if (try_query_ex) {
+            ibv_gid_entry ex{};
+            errno        = 0;
+            const int rc = ibv_query_gid_ex(rail.ctx, 1u, static_cast<std::uint32_t>(i), &ex, 0u);
+            if (rc == 0) {
+                std::memcpy(raw.data(), ex.gid.raw, raw.size());
+                if (!is_zero_gid(raw)) {
+                    gt    = (ex.gid_type == IBV_GID_TYPE_ROCE_V2) ? GidType::RoceV2 : GidType::Other;
+                    valid = true;
+                }
+            } else {
+                const int err = (rc > 0) ? rc : errno;
+                if (err == ENODATA) {
+                    continue;
+                } else if (err == EOPNOTSUPP || err == ENOSYS) {
+                    try_query_ex = false;
+                } else {
+                    continue;
+                }
+            }
+        }
+
+        if (!try_query_ex) {
+            ibv_gid g{};
+            if (ibv_query_gid(rail.ctx, 1, i, &g) != 0) { continue; }
+            std::memcpy(raw.data(), g.raw, raw.size());
+            if (!is_zero_gid(raw)) {
+                gt    = read_gid_type(rail.dev_name, i);
+                valid = true;
+            }
+        }
+
+        if (valid) { entries.push_back(GidEntry{i, raw, gt}); }
+    }
+
+    const int chosen = select_rocev2_gid_index(entries);
+    if (chosen < 0) { return -1; }
+    for (const auto& e : entries) {
+        if (e.index == chosen) {
+            std::memcpy(gid_out.raw, e.raw.data(), e.raw.size());
+            return chosen;
+        }
+    }
+    return -1;
 }
 
 ibv_qp* create_rc_qp_with_inline(ibv_pd* pd,
@@ -463,20 +541,44 @@ bool init_rail_local(RailContext& rail,
         return false;
     }
 
-    if (ibv_query_gid(rail.ctx, 1, gid_index, &rail.local_gid) != 0 ||
-        is_zero_gid(rail.local_gid)) {
+    const int resolved_gid = resolve_rail_gid(rail, port_attr, gid_index, rail.local_gid);
+    if (resolved_gid < 0) {
         destroy_rail(rail);
         if (required) {
+            if (gid_index == kAutoGidIndex) {
+                throw std::runtime_error(
+                    "No verified RoCE v2 GID found on RDMA device '" + dev_name +
+                    "' (inspected " + std::to_string(port_attr.gid_tbl_len) +
+                    " entries; check /sys/class/infiniband/" + dev_name +
+                    "/ports/1/gid_attrs/types/* or pass --tp-gid N)");
+            }
             throw std::runtime_error("ibv_query_gid('" + dev_name + "', gid_index=" +
                                      std::to_string(gid_index) + ") returned invalid/zero GID");
         }
-        std::fprintf(stderr,
-                     "[chonkengine::comm] warn: optional rail '%s' gid[%d] invalid; falling back\n",
-                     dev_name.c_str(), gid_index);
+        if (gid_index == kAutoGidIndex) {
+            std::fprintf(stderr,
+                         "[chonkengine::comm] warn: optional rail '%s' has no verified RoCE v2 "
+                         "GID; falling back\n",
+                         dev_name.c_str());
+        } else {
+            std::fprintf(stderr,
+                         "[chonkengine::comm] warn: optional rail '%s' gid[%d] invalid; falling back\n",
+                         dev_name.c_str(), gid_index);
+        }
         return false;
     }
 
-    check_rocev2_gid_type(dev_name, gid_index);
+    rail.gid_index = resolved_gid;
+    if (gid_index == kAutoGidIndex) {
+        std::array<std::uint8_t, 16> raw{};
+        std::memcpy(raw.data(), rail.local_gid.raw, raw.size());
+        const std::string gid_str = format_gid(raw);
+        std::fprintf(stderr,
+                     "[chonkengine::comm] info: rail '%s' auto-selected gid[%d] (%s, RoCE v2)\n",
+                     dev_name.c_str(), resolved_gid, gid_str.c_str());
+    } else {
+        check_rocev2_gid_type(dev_name, resolved_gid);
+    }
 
     rail.active_mtu = port_attr.active_mtu;
     rail.local_lid  = port_attr.lid;
@@ -546,11 +648,15 @@ RailWireInfo pack_wire_info(const RailContext& rail, void* slab_host) noexcept {
     return info;
 }
 
-void connect_rail_rtr_rts(RailContext& rail, const RailWireInfo& remote, int gid_index) {
+void connect_rail_rtr_rts(RailContext& rail, const RailWireInfo& remote) {
+    if (rail.gid_index < 0 || rail.gid_index > kMaxGidIndex) {
+        throw std::logic_error("connect_rail_rtr_rts('" + rail.dev_name +
+                               "'): unresolved gid_index " + std::to_string(rail.gid_index));
+    }
     rail.remote_slab_addr = remote.slab_addr;
     rail.remote_rkey      = remote.rkey;
     connect_qp_rtr_rts(rail.qp, rail.dev_name, rail.active_mtu, rail.local_psn, remote,
-                       remote.qpn, remote.psn, gid_index);
+                       remote.qpn, remote.psn, rail.gid_index);
 }
 
 #if defined(__linux__)
@@ -1026,21 +1132,50 @@ struct RdmaTransport::Impl {
         if (remote_msg.rail_a.active == 0u) {
             throw std::runtime_error("Peer Rail A is not active");
         }
+        {
+            std::array<std::uint8_t, 16> local_a{}, remote_a{};
+            std::memcpy(local_a.data(), rail_a.local_gid.raw, local_a.size());
+            std::memcpy(remote_a.data(), remote_msg.rail_a.gid, remote_a.size());
+            if (!gid_family_compatible(local_a, remote_a)) {
+                throw std::runtime_error(
+                    "Rail A GID address-family mismatch (local=" + format_gid(local_a) +
+                    ", peer=" + format_gid(remote_a) +
+                    "); configure matching IPv4/IPv6 addresses on both ranks or pass --tp-gid N");
+            }
+        }
 
-        dual_rail_active = rail_b.initialized && (remote_msg.rail_b.active != 0u);
+        bool rail_b_family_ok = true;
+        if (rail_b.initialized && remote_msg.rail_b.active != 0u) {
+            std::array<std::uint8_t, 16> local_b{}, remote_b{};
+            std::memcpy(local_b.data(), rail_b.local_gid.raw, local_b.size());
+            std::memcpy(remote_b.data(), remote_msg.rail_b.gid, remote_b.size());
+            rail_b_family_ok = gid_family_compatible(local_b, remote_b);
+            if (!rail_b_family_ok) {
+                std::fprintf(
+                    stderr,
+                    "[chonkengine::comm] warn: Rail B GID address-family mismatch "
+                    "(local=%s, peer=%s); disabling Rail B\n",
+                    format_gid(local_b).c_str(), format_gid(remote_b).c_str());
+            }
+        }
+
+        dual_rail_active = rail_b.initialized && (remote_msg.rail_b.active != 0u) && rail_b_family_ok;
         if (!dual_rail_active && !config.allow_single_rail_fallback) {
             throw std::runtime_error("Dual-rail unavailable on peer and fallback is disabled");
         }
         if (rail_b.initialized && !dual_rail_active) {
-            std::fprintf(stderr,
-                         "[chonkengine::comm] warn: peer Rail B inactive; dropping local Rail B\n");
+            if (rail_b_family_ok) {
+                std::fprintf(
+                    stderr,
+                    "[chonkengine::comm] warn: peer Rail B inactive; dropping local Rail B\n");
+            }
             destroy_rail(rail_b);
         }
 
         // 5. Transition QPs INIT -> RTR -> RTS.
-        connect_rail_rtr_rts(rail_a, remote_msg.rail_a, config.gid_index);
+        connect_rail_rtr_rts(rail_a, remote_msg.rail_a);
         if (dual_rail_active) {
-            connect_rail_rtr_rts(rail_b, remote_msg.rail_b, config.gid_index);
+            connect_rail_rtr_rts(rail_b, remote_msg.rail_b);
         }
 
         // 6. Populate immutable DeviceCommHandle.
