@@ -52,6 +52,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
     if (options_.max_running < 1 || options_.max_running > kMaxBatchSeqs) {
         throw std::invalid_argument("ModelRuntime: max_running must be in [1, 32]");
     }
+    if (options_.tp_size > 1 && options_.prefill_chunk > 0) {
+        comm::check_large_slot_bytes(comm::collective_bytes(
+            static_cast<std::size_t>(options_.prefill_chunk) * (dims::kHidden + dims::kExpertLatent),
+            sizeof(__nv_bfloat16)));
+    }
 
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
     CUDA_CHECK(cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking));

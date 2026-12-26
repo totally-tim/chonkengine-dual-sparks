@@ -4,6 +4,7 @@
 
 #include "comm/allreduce_kernels.cuh"
 #include "comm/rdma_transport.h"
+#include "comm/tp_config.h"
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "core/safetensors.h"
@@ -37,7 +38,7 @@ using namespace chonkengine;
 
 int main(int argc, char** argv) {
     std::filesystem::path model_dir;
-    int tp_size = 1, tp_rank = 0, tp_port = 29550, tp_gid = 3;
+    int tp_size = 1, tp_rank = 0, tp_port = 29550, tp_gid = comm::kAutoGidIndex;
     std::string tp_master = "192.168.100.10";
     std::string rail_a = "rocep1s0f0", rail_b = "roceP2p1s0f0";
     std::string prompt_text = "What is 17 * 23? Answer briefly.";
@@ -67,7 +68,7 @@ int main(int argc, char** argv) {
         else if (a == "--tp-port") tp_port = std::stoi(next());
         else if (a == "--tp-rail-a") rail_a = next();
         else if (a == "--tp-rail-b") rail_b = next();
-        else if (a == "--tp-gid") tp_gid = std::stoi(next());
+        else if (a == "--tp-gid") tp_gid = comm::parse_gid_index(next());
         else if (a == "--prompt") prompt_text = next();
         else if (a == "--effort") effort_str = next();
         else if (a == "--max-tokens") max_tokens = std::stoi(next());

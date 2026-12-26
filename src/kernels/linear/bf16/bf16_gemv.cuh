@@ -132,8 +132,8 @@ __global__ __launch_bounds__(RowWarps * KSplit * 32) void bf16_gemv_kernel(
     const int row_begin = (static_cast<int>(blockIdx.x) * RowWarps + row_warp) * kStoredPerWarp;
     const int row_limit = PairRows ? n / 2 : n;
     if constexpr (TwoPacks) {
-        static_assert(KSplit == 6 && RowWarps == 1 && dims::kHidden == KSplit * 512);
-        k = dims::kHidden;
+        static_assert(KSplit == 6 && RowWarps == 1);
+        k = KSplit * 512;
     }
     const int slice_k = k / KSplit;
     const int k_begin = k_slice * slice_k;
@@ -311,8 +311,8 @@ __global__ __launch_bounds__(RowWarps * KSplit * 32) void lbf12_gemv_kernel(
     const int k_slice   = warp / RowWarps;
     const int row_begin = (static_cast<int>(blockIdx.x) * RowWarps + row_warp) * RowsPerWarp;
     if constexpr (TwoPacks) {
-        static_assert(KSplit == 6 && RowWarps == 1 && dims::kHidden == KSplit * 512);
-        k = dims::kHidden;
+        static_assert(KSplit == 6 && RowWarps == 1);
+        k = KSplit * 512;
     }
     const int slice_k = k / KSplit;
     const int k_begin = k_slice * slice_k;

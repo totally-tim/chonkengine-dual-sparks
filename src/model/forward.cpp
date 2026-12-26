@@ -74,12 +74,13 @@ constexpr std::int32_t dsa_exchange_small_slot(std::int32_t cache_idx) noexcept 
 // Small slots 0..127 hold up to kSmallSlotBytes (1 MiB). Large slots 128..129 hold up to
 // kLargeSlotBytes (32 MiB) and strictly alternate on EVERY large collective so consecutive large
 // ops never reuse a live slot. Slot 130 (16 MiB) is reserved for TP=2 prefill indexer sharding.
-std::uint32_t Forward::pick_ar_slot(std::int32_t slot_id, std::size_t elems) noexcept {
-    return pick_exchange_slot(slot_id, elems * sizeof(__nv_bfloat16));
+std::uint32_t Forward::pick_ar_slot(std::int32_t slot_id, std::size_t elems) {
+    return pick_exchange_slot(slot_id, comm::collective_bytes(elems, sizeof(__nv_bfloat16)));
 }
 
 std::uint32_t Forward::pick_exchange_slot(std::int32_t small_slot, std::size_t bytes,
-                                          bool force_large) noexcept {
+                                          bool force_large) {
+    comm::check_large_slot_bytes(bytes);
     if (!force_large && bytes <= comm::kSmallSlotBytes) {
         return static_cast<std::uint32_t>(small_slot & 127);
     }
@@ -271,8 +272,12 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
     std::uint32_t ar_slot   = 0u;
     __nv_bfloat16* proj_dst = defer_ar_dst;
     if (proj_dst == nullptr) {
-        ar_slot  = pick_ar_slot(block_idx * 3, static_cast<std::size_t>(T) * kHidden);
-        proj_dst = (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ar_slot) : ws.out_a;
+        if (tp > 1) {
+            ar_slot  = pick_ar_slot(block_idx * 3, static_cast<std::size_t>(T) * kHidden);
+            proj_dst = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ar_slot);
+        } else {
+            proj_dst = ws.out_a;
+        }
     }
 
     std::uint8_t* wo_codes  = nullptr;
@@ -598,7 +603,8 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
         dense(ws.dsa_attn_out, T, w.wo, k::linear_store_bf16(defer_ar_dst), s);
         return;
     }
-    const std::uint32_t ar_slot = pick_ar_slot(slot_id, static_cast<std::size_t>(T) * kHidden);
+    const std::uint32_t ar_slot =
+        (tp > 1) ? pick_ar_slot(slot_id, static_cast<std::size_t>(T) * kHidden) : 0u;
     __nv_bfloat16* proj_dst =
         (tp > 1) ? ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ar_slot) : out_buf;
     dense(ws.dsa_attn_out, T, w.wo, k::linear_store_bf16(proj_dst), s);
@@ -724,6 +730,14 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
     const std::int32_t T  = io.T;
     const std::int32_t tp = ctx_.tp_size;
     if (T <= 0) return;
+
+    if (tp > 1) {
+        // Validate the largest trunk collective (packed hidden + expert latent) up front so
+        // an oversized chunk fails before mutating KV or GDP state.
+        comm::check_large_slot_bytes(
+            comm::collective_bytes(static_cast<std::size_t>(T) * (kHidden + kExpertLatent),
+                                   sizeof(__nv_bfloat16)));
+    }
 
     // 1. Token embeddings -> 3-stream BF16 X[T][3][3072] (+ Pixtral vision scatter).
     k::wide_res_embed_gather(ctx_.weights->embedding().device, io.tokens, T, ws.X, nullptr, s);

@@ -1,6 +1,8 @@
 // Number parsing adapted from cinference:src/serve/serve_options.cpp @ 383e5db. See NOTICE.
 #include "serve/cli_common.h"
 
+#include "comm/tp_config.h"
+
 #include <cerrno>
 #include <cstdlib>
 #include <limits>
@@ -127,7 +129,7 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
     } else if (arg == "--tp-rail-b") {
         options.tp_rail_b = value("--tp-rail-b");
     } else if (arg == "--tp-gid") {
-        options.tp_gid_index = parse_nonnegative_int(value("--tp-gid"), "tp-gid");
+        options.tp_gid_index = comm::parse_gid_index(value("--tp-gid"));
     } else if (arg == "--max-running") {
         options.max_running_requests = parse_u32(value("--max-running"), "max-running");
     } else if (arg == "--checkpoint-interval") {
@@ -193,8 +195,8 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.tp_master_port <= 0 || options.tp_master_port > 65535) {
         throw std::invalid_argument("--tp-port must be in [1,65535]");
     }
-    if (options.tp_gid_index < 0) {
-        throw std::invalid_argument("--tp-gid must be non-negative");
+    if (options.tp_gid_index < comm::kAutoGidIndex || options.tp_gid_index > comm::kMaxGidIndex) {
+        throw std::invalid_argument("--tp-gid must be 'auto' or in [0,255]");
     }
     if (options.max_running_requests == 0 || options.max_running_requests > 32) {
         throw std::invalid_argument("--max-running must be in [1,32]");
@@ -223,7 +225,7 @@ std::string engine_flags_usage() {
            "  --tp-port PORT            TP rendezvous port (default 29550)\n"
            "  --tp-rail-a DEV           RDMA rail A device (default rocep1s0f0)\n"
            "  --tp-rail-b DEV           RDMA rail B device (default roceP2p1s0f0)\n"
-           "  --tp-gid N                RDMA RoCEv2 GID index (default 3)\n"
+           "  --tp-gid auto|N           RDMA RoCEv2 GID index (default auto)\n"
            "  --max-running N           max concurrent running requests [1,32] (default 32)\n"
            "  --checkpoint-interval N   GDP state checkpoint interval in tokens (default 4096)\n"
            "  --kv-pages N              paged KV cache pages (0 = auto-size)\n"

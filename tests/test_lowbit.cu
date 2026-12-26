@@ -1107,6 +1107,219 @@ void test_lbf12_and_fused_linears(cudaStream_t s) {
     std::printf("[PASS] lbf12_and_fused_linears (LBF12 T=1..32, gate_down, gdp_gating, mxfp8+bf16, relu2->mxfp8)\n");
 }
 
+void test_bf16_non3072_k_guards(cudaStream_t s) {
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+    CublasLtContext cublas;
+
+    auto make_lbf12 = [&](const std::vector<Bf16>& hw, int N, int K, DeviceBuffer& dw,
+                          DeviceBuffer& dsm, DeviceBuffer& dec, DeviceBuffer& deb,
+                          Bf16Weight& w_raw, Bf16Weight& w_lbf) {
+        dw  = upload(hw);
+        dsm = DeviceBuffer(std::size_t(N) * K);
+        dec = DeviceBuffer(std::size_t(N) * (K / 2));
+        deb = DeviceBuffer(std::size_t(N) * (K / 32));
+        pack_bf16_to_lbf12(static_cast<const Bf16*>(dw.p), N, K,
+                           static_cast<std::uint8_t*>(dsm.p), static_cast<std::uint8_t*>(dec.p),
+                           static_cast<std::uint8_t*>(deb.p), s);
+        w_raw = {static_cast<const Bf16*>(dw.p), N, K};
+        w_lbf = {static_cast<const Bf16*>(dw.p), N, K,
+                 static_cast<const std::uint8_t*>(dsm.p),
+                 static_cast<const std::uint8_t*>(dec.p),
+                 static_cast<const std::uint8_t*>(deb.p)};
+    };
+
+    auto verify_vs_host = [&](const std::vector<Bf16>& hx, const std::vector<Bf16>& hw,
+                              const std::vector<float>& got, int T, int N, int K,
+                              const std::string& tag) {
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < N; ++r) {
+                double acc = 0.0, mag = 0.0;
+                for (int c = 0; c < K; ++c) {
+                    const double p = double(bf(hx[std::size_t(t) * K + c])) *
+                                     double(bf(hw[std::size_t(r) * K + c]));
+                    acc += p;
+                    mag += std::abs(p);
+                }
+                const double err = std::abs(double(got[std::size_t(t) * N + r]) - acc);
+                check(err <= 1e-4 * mag + 1e-5,
+                      tag + " mismatch at t=" + std::to_string(t) + " r=" + std::to_string(r) +
+                          " got=" + std::to_string(got[std::size_t(t) * N + r]) +
+                          " ref=" + std::to_string(acc));
+            }
+        }
+    };
+
+    // 1. K = 5632 (5632 % 48 == 16 != 0, 5632 % 32 == 0) with narrow N <= 64 and N <= 768.
+    //    Must bypass TwoPacks (K=3072) and KS=6 (K % 48 == 0), falling back cleanly to KS=4.
+    for (int N : {48, 512, 768}) {
+        constexpr int K = 5632;
+        std::vector<Bf16> hw(std::size_t(N) * K);
+        for (auto& v : hw) v = bf(dist(rng));
+        DeviceBuffer dw, dsm, dec, deb;
+        Bf16Weight w_raw{}, w_lbf{};
+        make_lbf12(hw, N, K, dw, dsm, dec, deb, w_raw, w_lbf);
+        for (int T : {1, 4, 16, 24}) {
+            std::vector<Bf16> hx(std::size_t(T) * K);
+            for (auto& v : hx) v = bf(dist(rng));
+            DeviceBuffer dx = upload(hx);
+            DeviceBuffer d_raw(std::size_t(T) * N * 4), d_lbf(std::size_t(T) * N * 4);
+            linear_bf16(static_cast<const Bf16*>(dx.p), T, w_raw,
+                        linear_store_f32(static_cast<float*>(d_raw.p)), nullptr, nullptr, 0, s);
+            linear_bf16(static_cast<const Bf16*>(dx.p), T, w_lbf,
+                        linear_store_f32(static_cast<float*>(d_lbf.p)), nullptr, nullptr, 0, s);
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            const auto ref = download<float>(d_raw.p, std::size_t(T) * N);
+            const auto got = download<float>(d_lbf.p, std::size_t(T) * N);
+            check(std::memcmp(ref.data(), got.data(), ref.size() * 4) == 0,
+                  "K=5632 LBF12 vs raw BF16 not bit-exact for N=" + std::to_string(N) +
+                      " T=" + std::to_string(T));
+            // Verify first/last rows and tail tokens against host FP64 (catches any dropped K tail).
+            for (int t : {0, T - 1}) {
+                for (int r : {0, N / 2, N - 1}) {
+                    double acc = 0.0, mag = 0.0;
+                    for (int c = 0; c < K; ++c) {
+                        const double p = double(bf(hx[std::size_t(t) * K + c])) *
+                                         double(bf(hw[std::size_t(r) * K + c]));
+                        acc += p;
+                        mag += std::abs(p);
+                    }
+                    check(std::abs(double(got[std::size_t(t) * N + r]) - acc) <= 1e-4 * mag + 1e-5,
+                          "K=5632 value mismatch vs FP64 for N=" + std::to_string(N) +
+                              " T=" + std::to_string(T));
+                }
+            }
+        }
+    }
+
+    // 2. K % 32 != 0 shapes: K=560 (%16==0 -> KS=2), K=520 (%8==0 -> KS=1), across T=1, 4, 20
+    //    (T=20 exercises the 17..32 chunked GEMV fallback too!).
+    for (int K : {560, 520}) {
+        constexpr int N = 64;
+        std::vector<Bf16> hw(std::size_t(N) * K);
+        for (auto& v : hw) v = bf(dist(rng));
+        DeviceBuffer dw = upload(hw);
+        const Bf16Weight w{static_cast<const Bf16*>(dw.p), N, K};
+        for (int T : {1, 4, 20}) {
+            std::vector<Bf16> hx(std::size_t(T) * K);
+            for (auto& v : hx) v = bf(dist(rng));
+            DeviceBuffer dx = upload(hx);
+            DeviceBuffer d_out(std::size_t(T) * N * 4);
+            linear_bf16(static_cast<const Bf16*>(dx.p), T, w,
+                        linear_store_f32(static_cast<float*>(d_out.p)), nullptr, nullptr, 0, s);
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            verify_vs_host(hx, hw, download<float>(d_out.p, std::size_t(T) * N), T, N, K,
+                           "K=" + std::to_string(K) + " T=" + std::to_string(T));
+        }
+    }
+
+    // 3. K % 8 != 0 (K = 100): falls back to cuBLASLt when provided, throws clearly when nullptr.
+    {
+        constexpr int N = 32, K = 100, T = 4;
+        std::vector<Bf16> hw(std::size_t(N) * K), hx(std::size_t(T) * K);
+        for (auto& v : hw) v = bf(dist(rng));
+        for (auto& v : hx) v = bf(dist(rng));
+        DeviceBuffer dw = upload(hw), dx = upload(hx), d_out(std::size_t(T) * N * 4);
+        const Bf16Weight w{static_cast<const Bf16*>(dw.p), N, K};
+        bool threw = false;
+        try {
+            linear_bf16(static_cast<const Bf16*>(dx.p), T, w,
+                        linear_store_f32(static_cast<float*>(d_out.p)), nullptr, nullptr, 0, s);
+        } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "K % 8 != 0 without cublas must throw");
+        const std::size_t ws_bytes =
+            linear_bf16_workspace_bytes(N, K, LinearEpilogue::StoreF32, T);
+        check(ws_bytes > 0, "K % 8 != 0 workspace bytes must be non-zero");
+        DeviceBuffer ws(ws_bytes);
+        linear_bf16(static_cast<const Bf16*>(dx.p), T, w,
+                    linear_store_f32(static_cast<float*>(d_out.p)), &cublas, ws.p, ws.bytes, s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        verify_vs_host(hx, hw, download<float>(d_out.p, std::size_t(T) * N), T, N, K, "K=100");
+    }
+
+    // 4. Fused GDP decay/beta gating with non-3072 K = 5632 (MMA at T=20) and K = 520 (chunked
+    //    zero-workspace GEMV at T=20!).
+    for (int K : {5632, 520}) {
+        constexpr int H = 12, N = 4 * H;
+        std::vector<Bf16> hw(std::size_t(N) * K);
+        std::vector<float> h_alog(H), h_dt(H);
+        for (auto& v : hw) v = bf(dist(rng) * 0.1f);
+        for (int i = 0; i < H; ++i) {
+            h_alog[i] = -1.5f + 0.2f * i;
+            h_dt[i]   = -0.5f + 0.1f * i;
+        }
+        DeviceBuffer dw = upload(hw), d_alog = upload(h_alog), d_dt = upload(h_dt);
+        const Bf16Weight w{static_cast<const Bf16*>(dw.p), N, K};
+        for (int T : {1, 4, 20}) {
+            std::vector<Bf16> hx(std::size_t(T) * K);
+            for (auto& v : hx) v = bf(dist(rng));
+            DeviceBuffer dx = upload(hx);
+            DeviceBuffer d_g(std::size_t(T) * H * 4), d_b(std::size_t(T) * 3 * H * 4);
+            linear_bf16_gdp_decay_beta_gating(static_cast<const Bf16*>(dx.p), T, w,
+                                              static_cast<const float*>(d_alog.p),
+                                              static_cast<const float*>(d_dt.p),
+                                              static_cast<float*>(d_g.p),
+                                              static_cast<float*>(d_b.p), nullptr, nullptr, 0, s);
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            const auto gg = download<float>(d_g.p, std::size_t(T) * H);
+            const auto gb = download<float>(d_b.p, std::size_t(T) * 3 * H);
+            for (int t : {0, T - 1}) {
+                for (int r = 0; r < N; ++r) {
+                    double dot = 0.0;
+                    for (int c = 0; c < K; ++c) {
+                        dot += double(bf(hx[std::size_t(t) * K + c])) *
+                               double(bf(hw[std::size_t(r) * K + c]));
+                    }
+                    if (r < H) {
+                        const double x   = dot + h_dt[r];
+                        const double sp  = (x <= 20.0) ? std::log1p(std::exp(x)) : x;
+                        const double ref = -std::exp(double(h_alog[r])) * sp;
+                        check(std::abs(double(gg[t * H + r]) - ref) <=
+                                  2e-3 * std::max(1.0, std::abs(ref)),
+                              "K=" + std::to_string(K) + " gdp_decay_beta_gating g mismatch");
+                    } else {
+                        const double ref = 1.0 / (1.0 + std::exp(-dot));
+                        check(std::abs(double(gb[t * 3 * H + (r - H)]) - ref) <= 2e-3,
+                              "K=" + std::to_string(K) + " gdp_decay_beta_gating beta mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        constexpr int G = 512, D = 768, K = 5632, T = 4;
+        std::vector<Bf16> hg(std::size_t(G) * K), hd(std::size_t(D) * K), hx(std::size_t(T) * K);
+        for (auto& v : hg) v = bf(dist(rng));
+        for (auto& v : hd) v = bf(dist(rng));
+        for (auto& v : hx) v = bf(dist(rng));
+        DeviceBuffer dwg = upload(hg), dwd = upload(hd), dx = upload(hx);
+        const Bf16Weight wg{static_cast<const Bf16*>(dwg.p), G, K};
+        const Bf16Weight wd{static_cast<const Bf16*>(dwd.p), D, K};
+        DeviceBuffer r_out(std::size_t(T) * G * 4), h_out(std::size_t(T) * D * 2);
+        linear_bf16_gate_down(static_cast<const Bf16*>(dx.p), T, wg, wd,
+                              static_cast<float*>(r_out.p), static_cast<Bf16*>(h_out.p),
+                              nullptr, nullptr, 0, s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        const auto ro = download<float>(r_out.p, std::size_t(T) * G);
+        const auto ho = download<Bf16>(h_out.p, std::size_t(T) * D);
+        double dot_g = 0.0, mag_g = 0.0, dot_d = 0.0, mag_d = 0.0;
+        for (int c = 0; c < K; ++c) {
+            const double xv = double(bf(hx[c]));
+            const double pg = xv * double(bf(hg[c]));
+            const double pd = xv * double(bf(hd[c]));
+            dot_g += pg; mag_g += std::abs(pg);
+            dot_d += pd; mag_d += std::abs(pd);
+        }
+        check(std::abs(double(ro[0]) - dot_g) <= 1e-4 * mag_g + 1e-5,
+              "K=5632 gate_down router mismatch");
+        check(std::abs(double(bf(ho[0])) - dot_d) <= 2e-2 * std::max(1.0, std::abs(dot_d)),
+              "K=5632 gate_down h_lat mismatch");
+    }
+
+    std::printf("[PASS] bf16_non3072_k_guards (K=5632, K=560, K=520, K=100, gdp_gating, gate_down)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -1126,6 +1339,7 @@ int main(int argc, char** argv) try {
         }
         test_nvfp4_four_over_six(s);
         test_lbf12_and_fused_linears(s);
+        test_bf16_non3072_k_guards(s);
         test_screened_head(s, /*run_100k_stress=*/true);
     } else {
         std::fprintf(stderr, "usage: test_lowbit [--bench | --screen-stress | --error MODEL_DIR]\n");
