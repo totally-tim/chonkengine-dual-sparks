@@ -53,7 +53,7 @@ The coding runs rule out a large loss, not one of 2 or 3 points. The 400- and 46
 
 ## Recommended setup
 
-- **Use the defaults.** They are the fastest settings that passed the quality checks: `--spec auto`, `--kv fp8`, `--fp8-gdp` and `--fp8-lm-head`, with 5-bit Q5 copies for GDP QKV and a screened 6-bit LM head on narrow decode steps. Add a frequency-ranked 32K draft map via `CHONKENGINE_MTP_ID_MAP` for another 3 to 4% gain at 0 KL.
+- **Use the defaults.** They are the fastest settings that passed the quality checks: `--spec auto`, `--kv fp8`, `--fp8-gdp` and `--fp8-lm-head`, with 5-bit Q5 copies for GDP QKV and a screened 6-bit LM head on narrow decode steps. Add a frequency-ranked 32K draft map via `CHONKENGINE_MTP_ID_MAP` for another 3 to 4% gain at 0 KL, or pass a fine-tuned MTP safetensors overlay (`--mtp-overlay` / `CHONKENGINE_MTP_OVERLAY`) with an embedded `mtp_id_map` tensor from [`svpg-labs/mistral5-nano-mtp-overlay`](https://huggingface.co/svpg-labs/mistral5-nano-mtp-overlay) for a zero-overhead MTP acceptance lift.
 - **Install the same build on both Sparks.** The message format between the ranks changes between versions. Both also need the same `CHONKENGINE_*` settings; they compare weight formats at startup and stop on a mismatch.
 - **Leave the cache sizes on auto.** With `--checkpoint-interval 4096`, the engine keeps about 40 GiB free on each Spark (target floor 24 GiB).
 - **Choose the effort per request.** Set `reasoning_effort` to `low` for quick answers, and `high` or `max` for hard problems.
@@ -136,10 +136,10 @@ Without the `--tp-*` flags the engine uses one GPU. The weights take about 76 Gi
 | `--tp-size`, `--tp-rank`, `--tp-master` | 1, 0, 192.168.100.10 | Two-Spark setup |
 | `--tp-rail-a`, `--tp-rail-b`, `--tp-gid` | `rocep1s0f0`, `roceP2p1s0f0`, 3 | RDMA devices and GID index |
 | `--checkpoint-interval N` | 4096 | Token stride between GDP prefix-cache checkpoints |
-| `--mtp-overlay FILE` | off | Optional fine-tuned MTP safetensors overlay (supports EAGLE-3 L12/26/39 fusion) |
+| `--mtp-overlay FILE` | off | Optional fine-tuned MTP safetensors overlay (pure MTP or EAGLE-3 L12/26/39 fusion; supports embedded `mtp_id_map`) |
 | `--no-vision` | off | Skip the image encoder |
 
-For debugging against the original weights, use `--dense bf16 --bf16-gdp --bf16-lm-head --kv bf16`. That also turns the 6-bit copies off.
+For debugging against the original weights, use `--dense bf16 --bf16-gdp --bf16-lm-head --kv bf16`. That also turns the 5-bit and 6-bit copies off.
 
 | Endpoint | Purpose |
 |---|---|
@@ -160,7 +160,7 @@ CHONKENGINE_TEST_TEKKEN=~/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json \
   ctest --preset spark-dev --output-on-failure
 ```
 
-To check a change to the kernels or weight formats, score it with `chonkengine-smoke --score-text` and compare with `scripts/compare_decode_score.py`. `scripts/quality_eval.py` runs the task suite against a server.
+To check a change to the kernels or weight formats, score it with `chonkengine-smoke --score-text` and compare with `scripts/compare_decode_score.py`. `scripts/quality_eval.py` runs the task suite against a server. To train a custom MTP or EAGLE-3 overlay from feature dumps, see `scripts/train_eagle3_mtp.py`.
 
 ## License and credits
 
