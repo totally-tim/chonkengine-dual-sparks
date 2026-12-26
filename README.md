@@ -2,7 +2,7 @@
 
 A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`). It runs the model across two NVIDIA DGX Sparks with a 1M-token context and serves an OpenAI-compatible API. It also runs on one Blackwell GPU with enough memory.
 
-- **Fast on two Sparks:** about 139 tokens/s for one user (120 to 127 tokens/s even at 215K context), 336 tokens/s in total for eight (up to 341 peak).
+- **5 to 7x faster than official vLLM on DGX Spark:** about 139 tokens/s for one user on two Sparks (120 to 127 tokens/s even at 215K context) and 336 tokens/s in total for eight (up to 341 peak), versus 19 to 27 tokens/s for Mistral's official single-Spark vLLM recipe, with 4x the context window (1M vs 262K) and no quality, feature, or driver downsides.
 - **No conversion step:** it loads the official Hugging Face checkpoint directly.
 - **Complete API:** streaming, reasoning effort, tool calls, JSON schema, images and prefix caching.
 
@@ -34,6 +34,20 @@ One user is the average of seven task types: prose (110), code generation (137),
 | Concurrent 215K decode during 6K peer prefill | 58 tokens/s (`p95 ITL 130.5 ms`) |
 
 **How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`) and the 32K FR-Spec draft shortlist (`CHONKENGINE_MTP_ID_MAP`), no other traffic, measured on 2026-12-25.
+
+### Comparison with official vLLM on DGX Spark
+
+The [official vLLM DGX Spark recipe](https://recipes.vllm.ai/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`vllm#75682`) runs single-Spark TP=1 capped at 262K context (`--gpu-memory-utilization 0.65`) and requires upgrading DGX OS from driver R580 to R595+ for Marlin MoE PTX loading; official SGLang does not publish a DGX Spark (`sm_121`) recipe. Independent measurements of Mistral's official vLLM build on DGX Spark ([single-Spark A/B](https://github.com/prestonlogan/Mistral5-NemoChonk-Nano-Single-DGX-Spark), [benchmark matrix](https://github.com/lifeidle/mistral-5-nano-nemochonk-95b-benchmarks)) compared with our two-Spark server:
+
+| Metric | Official vLLM (1x DGX Spark, TP=1) | `chonkengine-dual-sparks` (2x DGX Spark, TP=2) | Speedup |
+|---|---:|---:|---:|
+| 1 user decode | 19.3 to 26.5 tokens/s | 137 to 139 tokens/s | **5.2x to 7.2x** (~2.6 to 3.6x per Spark) |
+| 4 users total | 60.6 to 65.6 tokens/s | 235 to 239 tokens/s | **3.6x to 3.9x** |
+| Long-prompt prefill | 2,457 tokens/s (27K) | 6,469 tokens/s (32K) / 5,838 (215K) | **2.4x to 2.6x** |
+| Context window | 262,144 tokens | 1,048,576 tokens | **4.0x** |
+| DGX OS driver | R595+ required (`620.73`) | Stock R580 (`580.196`) | No driver upgrade |
+
+Note: vLLM numbers are from published single-Spark runs using separate prompt suites, so cross-engine ratios are directional rather than identical-prompt A/B tests.
 
 ## Quality
 
