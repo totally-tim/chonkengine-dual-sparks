@@ -642,15 +642,24 @@ void test_hybrid_sam_mtp_tree_grafting() {
     CHECK(pl.proposal_match_length() == 4);
     CHECK(sam_prop[0] == 7004 && sam_prop[1] == 7005);
 
-    // 1. Disjoint SAM vs MTP at max_nodes = 4 (T <= 4 screened head) -> [root, a1, s0->s1]!
+    // 1a. Saturated stochastic tree at max_nodes = 4 MUST NOT evict stochastic children (0-KL!).
     const std::int32_t mtp_drafts[3] = {90001, 90002, 90003};
-    SpecTreeDesc tree = spec_tree_make_linear(ctx.back(), mtp_drafts, 3, /*point_mass=*/false);
+    SpecTreeDesc stoch_m4 = spec_tree_make_linear(ctx.back(), mtp_drafts, 3, /*point_mass=*/false);
+    spec_tree_graft_lookup(stoch_m4, sam_prop.data(), 2, /*max_nodes=*/4,
+                           /*protect_primary_child0=*/true);
+    CHECK(stoch_m4.num_nodes == 4);
+    CHECK(stoch_m4.num_children[0] == 1);
+    CHECK(stoch_m4.tokens[1] == 90001 && stoch_m4.tokens[2] == 90002 &&
+          stoch_m4.tokens[3] == 90003);
+
+    // 1b. Disjoint SAM vs greedy (point_mass=true) MTP at max_nodes = 4 -> [root, a1, s0->s1]!
+    SpecTreeDesc tree = spec_tree_make_linear(ctx.back(), mtp_drafts, 3, /*point_mass=*/true);
     spec_tree_graft_lookup(tree, sam_prop.data(), 2, /*max_nodes=*/4,
                            /*protect_primary_child0=*/true);
     CHECK(tree.num_nodes == 4);
     CHECK(tree.num_children[0] == 2);
     CHECK(tree.tokens[tree.children[0][0]] == 90001);
-    CHECK(tree.child_is_point_mass[0][0] == 0);
+    CHECK(tree.child_is_point_mass[0][0] == 1);
     CHECK(tree.tokens[tree.children[0][1]] == 7004);
     CHECK(tree.child_is_point_mass[0][1] == 1);
     const int s0_node = tree.children[0][1];

@@ -4109,11 +4109,14 @@ R2StripePlan build_tile_sub_plan(PrefillArWireMode wire_mode,
     } else {
         std::uint32_t off = row_off;
         for (std::uint32_t j = 0u; j < sub_stripes; ++j) {
-            const std::uint32_t rem = (row_off + tile_rows) - off;
-            const std::uint32_t r =
-                (j + 1u == sub_stripes)
-                    ? rem
-                    : std::max<std::uint32_t>(16u, (rem / (sub_stripes - j)) & ~15u);
+            const std::uint32_t rem        = (row_off + tile_rows) - off;
+            const std::uint32_t tail_left  = sub_stripes - 1u - j;
+            std::uint32_t r                = rem;
+            if (tail_left > 0u) {
+                const std::uint32_t aligned = (rem / (sub_stripes - j)) & ~15u;
+                const std::uint32_t want    = std::max<std::uint32_t>(16u, aligned);
+                r                           = std::min<std::uint32_t>(want, rem - tail_left);
+            }
             sub_plan.row_off[j] = off;
             sub_plan.rows[j]    = r;
             sub_plan.bytes[j]   = r * row_b;
@@ -4140,8 +4143,11 @@ void append_prefill_ar_tile(PrefillArTilePlan& plan,
                             std::uint32_t tile_rows,
                             std::uint32_t sub_stripes) {
     if (tile_rows == 0u) { return; }
-    if (sub_stripes < 1u || plan.num_stripes + sub_stripes > PrefillArTilePlan::kMaxStripes) {
+    if (sub_stripes < 1u || sub_stripes > PrefillArTilePlan::kMaxStripes - plan.num_stripes) {
         throw std::invalid_argument("append_prefill_ar_tile: stripe count exceeds kMaxStripes");
+    }
+    if (tile_rows < sub_stripes) {
+        throw std::invalid_argument("append_prefill_ar_tile: tile_rows < sub_stripes");
     }
     const R2StripePlan sub_plan = build_tile_sub_plan(plan.wire_mode, row_off, tile_rows, sub_stripes);
     for (std::uint32_t j = 0u; j < sub_stripes; ++j) {
@@ -4164,8 +4170,11 @@ void launch_tp2_publish_prefill_tile(cudaStream_t stream,
     if (plan.slot < kSmallSlots || plan.slot >= kSmallSlots + kLargeArSlots) {
         throw std::invalid_argument("launch_tp2_publish_prefill_tile: requires large AR slot 128/129");
     }
-    if (sub_stripes < 1u || plan.num_stripes + sub_stripes > PrefillArTilePlan::kMaxStripes) {
+    if (sub_stripes < 1u || sub_stripes > PrefillArTilePlan::kMaxStripes - plan.num_stripes) {
         throw std::invalid_argument("launch_tp2_publish_prefill_tile: stripe count exceeds kMaxStripes");
+    }
+    if (tile_rows < sub_stripes) {
+        throw std::invalid_argument("launch_tp2_publish_prefill_tile: tile_rows < sub_stripes");
     }
     const std::uint32_t row_b = wire_row_bytes(plan.wire_mode);
     const std::size_t end_bytes =

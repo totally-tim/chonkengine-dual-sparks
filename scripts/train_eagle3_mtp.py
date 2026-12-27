@@ -233,25 +233,26 @@ def sample_epoch_chunks(
         raw_total = len(all_chunks)
         weights = {cid: float(len(lst)) ** cls_balance_power for cid, lst in by_cls.items()}
         w_sum = sum(weights.values())
-        out: List[Tuple[int, int, int, int]] = []
+        resampled_by_cls: Dict[int, List[Tuple[int, int, int, int]]] = {}
         for cid, lst in sorted(by_cls.items()):
             target = int(round(raw_total * (weights[cid] / w_sum)))
             if max_cls_repeat > 0.0:
                 target = min(target, int(round(len(lst) * max_cls_repeat)))
             target = max(1, target)
+            cls_out: List[Tuple[int, int, int, int]] = []
             if target <= len(lst):
-                out.extend(rng.sample(lst, target))
+                cls_out.extend(rng.sample(lst, target))
             else:
                 reps, rem = divmod(target, len(lst))
                 for _ in range(reps):
-                    out.extend(lst)
+                    cls_out.extend(lst)
                 if rem > 0:
-                    out.extend(rng.sample(lst, rem))
-        rng.shuffle(out)
-        return out
+                    cls_out.extend(rng.sample(lst, rem))
+            resampled_by_cls[cid] = cls_out
+        by_cls = resampled_by_cls
 
     if max_cls_share <= 0.0 or max_cls_share >= 1.0:
-        out = list(all_chunks)
+        out = [ch for cid in sorted(by_cls) for ch in by_cls[cid]]
         rng.shuffle(out)
         return out
     # Iterative fixed-point cap
@@ -492,18 +493,33 @@ if nn is not None:
         return w + (q_flat - w).detach()
 
     class QatLinear(nn.Module):
-        def __init__(self, out_f: int, in_f: int, zero_init: bool = False):
+        def __init__(self, out_f: int, in_f: int, zero_init: bool = False, tp2_shard_k: bool = False):
             super().__init__()
             self.weight = nn.Parameter(torch.empty(out_f, in_f, dtype=torch.bfloat16))
+            self.tp2_shard_k = tp2_shard_k
             self._cached_q: Optional[torch.Tensor] = None
             if zero_init:
                 nn.init.zeros_(self.weight)
             else:
                 nn.init.normal_(self.weight, std=0.01)
 
-        def forward(self, x: torch.Tensor, qat: bool = False, use_46: bool = False) -> torch.Tensor:
+        def quantize_weight(self, use_46: bool = False, tp2_shard: bool = False) -> torch.Tensor:
+            if tp2_shard and self.tp2_shard_k:
+                k2 = self.weight.shape[1] // 2
+                q0 = nvfp4_ste_weight(self.weight[:, :k2], use_46=use_46)
+                q1 = nvfp4_ste_weight(self.weight[:, k2:], use_46=use_46)
+                return torch.cat([q0, q1], dim=1)
+            return nvfp4_ste_weight(self.weight, use_46=use_46)
+
+        def forward(
+            self, x: torch.Tensor, qat: bool = False, use_46: bool = False, tp2_qat: bool = False
+        ) -> torch.Tensor:
             if qat:
-                w = self._cached_q if self._cached_q is not None else nvfp4_ste_weight(self.weight, use_46=use_46)
+                w = (
+                    self._cached_q
+                    if self._cached_q is not None
+                    else self.quantize_weight(use_46=use_46, tp2_shard=tp2_qat)
+                )
             else:
                 w = self.weight
             return F.linear(x, w)
@@ -519,7 +535,7 @@ if nn is not None:
 
             self.mtp_norm_e = nn.Parameter(torch.ones(hidden, dtype=torch.float32))
             self.mtp_norm_h = nn.Parameter(torch.ones(hidden, dtype=torch.float32))
-            self.mtp_linear = QatLinear(hidden, 2 * hidden)
+            self.mtp_linear = QatLinear(hidden, 2 * hidden, tp2_shard_k=True)
             self.attn_norm = nn.Parameter(torch.ones(hidden, dtype=torch.float32))
             self.ffn_norm = nn.Parameter(torch.ones(hidden, dtype=torch.float32))
             self.mtp_norm = nn.Parameter(torch.ones(hidden, dtype=torch.float32))
@@ -527,11 +543,11 @@ if nn is not None:
             self.attn_wq = QatLinear(DSA_HEADS * DSA_HEAD_DIM, hidden)
             self.attn_wk = QatLinear(DSA_KV_HEADS * DSA_HEAD_DIM, hidden)
             self.attn_wv = QatLinear(DSA_KV_HEADS * DSA_HEAD_DIM, hidden)
-            self.attn_wo = QatLinear(hidden, DSA_HEADS * DSA_HEAD_DIM)
+            self.attn_wo = QatLinear(hidden, DSA_HEADS * DSA_HEAD_DIM, tp2_shard_k=True)
 
             self.shortcut_norm = nn.Parameter(torch.ones(hidden, dtype=torch.float32))
             self.shared_w1 = QatLinear(SHARED_INTER, hidden)
-            self.shared_w2 = QatLinear(hidden, SHARED_INTER)
+            self.shared_w2 = QatLinear(hidden, SHARED_INTER, tp2_shard_k=True)
             self.router_gate = nn.Parameter(torch.zeros(MOE_EXPERTS, hidden, dtype=torch.bfloat16))
             self.router_biases = nn.Parameter(torch.zeros(MOE_EXPERTS, dtype=torch.float32))
             self.latent_norm = nn.Parameter(torch.ones(MOE_LATENT, dtype=torch.float32))
@@ -543,15 +559,9 @@ if nn is not None:
             self._use_grouped_mm = False
 
         def cache_qat_weights(self, use_46: bool = False, tp2_shard: bool = False) -> None:
-            for name, m in self.named_modules():
+            for m in self.modules():
                 if isinstance(m, QatLinear):
-                    if tp2_shard and name in ("mtp_linear", "attn_wo", "shared_w2"):
-                        k2 = m.weight.shape[1] // 2
-                        q0 = nvfp4_ste_weight(m.weight[:, :k2], use_46=use_46)
-                        q1 = nvfp4_ste_weight(m.weight[:, k2:], use_46=use_46)
-                        m._cached_q = torch.cat([q0, q1], dim=1)
-                    else:
-                        m._cached_q = nvfp4_ste_weight(m.weight, use_46=use_46)
+                    m._cached_q = m.quantize_weight(use_46=use_46, tp2_shard=tp2_shard)
 
         def clear_qat_cache(self) -> None:
             for m in self.modules():
@@ -617,16 +627,17 @@ if nn is not None:
             q_offset: int = 0,
             qat: bool = False,
             use_46: bool = False,
+            tp2_qat: bool = False,
         ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
             Q = tok_embeds.shape[0]
             e_n = rms_norm(tok_embeds, self.mtp_norm_e)
             h_n = rms_norm(prev_hidden, self.mtp_norm_h)
-            res = self.mtp_linear(torch.cat([e_n, h_n], dim=-1), qat=qat, use_46=use_46)
+            res = self.mtp_linear(torch.cat([e_n, h_n], dim=-1), qat=qat, use_46=use_46, tp2_qat=tp2_qat)
 
             x_attn = rms_norm(res, self.attn_norm)
-            q = self.attn_wq(x_attn, qat=qat, use_46=use_46).view(Q, DSA_HEADS, DSA_HEAD_DIM).transpose(0, 1)
-            k = self.attn_wk(x_attn, qat=qat, use_46=use_46).view(Q, 1, DSA_HEAD_DIM).transpose(0, 1)
-            v = self.attn_wv(x_attn, qat=qat, use_46=use_46).view(Q, 1, DSA_HEAD_DIM).transpose(0, 1)
+            q = self.attn_wq(x_attn, qat=qat, use_46=use_46, tp2_qat=tp2_qat).view(Q, DSA_HEADS, DSA_HEAD_DIM).transpose(0, 1)
+            k = self.attn_wk(x_attn, qat=qat, use_46=use_46, tp2_qat=tp2_qat).view(Q, 1, DSA_HEAD_DIM).transpose(0, 1)
+            v = self.attn_wv(x_attn, qat=qat, use_46=use_46, tp2_qat=tp2_qat).view(Q, 1, DSA_HEAD_DIM).transpose(0, 1)
 
             inv_sqrt_d = 1.0 / math.sqrt(float(DSA_HEAD_DIM))
 
@@ -671,14 +682,14 @@ if nn is not None:
                 attn_out = out_f.to(q.dtype)
 
             attn_out = attn_out.transpose(0, 1).contiguous().view(Q, DSA_HEADS * DSA_HEAD_DIM)
-            wo = self.attn_wo(attn_out, qat=qat, use_46=use_46)
+            wo = self.attn_wo(attn_out, qat=qat, use_46=use_46, tp2_qat=tp2_qat)
 
             x_sh_in = rms_norm(res, self.shortcut_norm)
             res = (res.float() + wo.float()).to(torch.bfloat16)
             x_ffn = rms_norm(res, self.ffn_norm)
 
-            sh_h = clamped_relu2(self.shared_w1(x_ffn, qat=qat, use_46=use_46))
-            sh_out = self.shared_w2(sh_h, qat=qat, use_46=use_46)
+            sh_h = clamped_relu2(self.shared_w1(x_ffn, qat=qat, use_46=use_46, tp2_qat=tp2_qat))
+            sh_out = self.shared_w2(sh_h, qat=qat, use_46=use_46, tp2_qat=tp2_qat)
             routed_out = self._run_routed_moe(x_sh_in)
 
             res = (res.float() + sh_out.float() + routed_out.float()).to(torch.bfloat16)
@@ -805,11 +816,11 @@ if nn is not None:
             inp0 = F.embedding(next_tokens[:T0].clamp(min=0), embed_weight)
             if use_ckpt:
                 h_out0, (k0, v0) = checkpoint(
-                    lambda e_, h_: model.forward_step_hass(e_, h_, qat=qat, use_46=use_46),
+                    lambda e_, h_: model.forward_step_hass(e_, h_, qat=qat, use_46=use_46, tp2_qat=tp2_qat),
                     inp0, h_fused[:T0], use_reentrant=False,
                 )
             else:
-                h_out0, (k0, v0) = model.forward_step_hass(inp0, h_fused[:T0], qat=qat, use_46=use_46)
+                h_out0, (k0, v0) = model.forward_step_hass(inp0, h_fused[:T0], qat=qat, use_46=use_46, tp2_qat=tp2_qat)
 
             h_assist0 = h_out0[score_rel:T0]
             loss0 = _depth_loss(
@@ -832,13 +843,13 @@ if nn is not None:
                 if use_ckpt:
                     h_out_k, (kk, vk) = checkpoint(
                         lambda e_, h_, ckvs=_ckvs: model.forward_step_hass(
-                            e_, h_, prefix_kv=prefix_kv, chain_kvs=ckvs, q_offset=score_rel, qat=qat, use_46=use_46
+                            e_, h_, prefix_kv=prefix_kv, chain_kvs=ckvs, q_offset=score_rel, qat=qat, use_46=use_46, tp2_qat=tp2_qat
                         ),
                         inp_k, h_in_k, use_reentrant=False,
                     )
                 else:
                     h_out_k, (kk, vk) = model.forward_step_hass(
-                        inp_k, h_in_k, prefix_kv=prefix_kv, chain_kvs=_ckvs, q_offset=score_rel, qat=qat, use_46=use_46
+                        inp_k, h_in_k, prefix_kv=prefix_kv, chain_kvs=_ckvs, q_offset=score_rel, qat=qat, use_46=use_46, tp2_qat=tp2_qat
                     )
                 chain_kvs.append((kk.detach(), vk.detach()))
 
@@ -997,7 +1008,7 @@ if nn is not None:
 
                 T0 = L - 1
                 h_out0, kv0 = model.forward_step_hass(
-                    F.embedding(ntoks[:T0].clamp(min=0), embed_weight), h_fused[:T0], qat=qat, use_46=use_46
+                    F.embedding(ntoks[:T0].clamp(min=0), embed_weight), h_fused[:T0], qat=qat, use_46=use_46, tp2_qat=tp2_qat
                 )
 
                 alive_full = torch.ones(n_pos, dtype=torch.bool, device=device)
@@ -1017,7 +1028,7 @@ if nn is not None:
                         inp_g = F.embedding(t_top0[score_rel + k : score_rel + k + Q_k].clamp(min=0), embed_weight)
                         h_out_g, kv_g = model.forward_step_hass(
                             inp_g, cur_h_g[:Q_k], prefix_kv=kv0, chain_kvs=chain_kvs_g,
-                            q_offset=score_rel, qat=qat, use_46=use_46,
+                            q_offset=score_rel, qat=qat, use_46=use_46, tp2_qat=tp2_qat,
                         )
                         chain_kvs_g.append(kv_g)
                         cur_h_g = h_out_g
@@ -1026,7 +1037,7 @@ if nn is not None:
                         inp_t = F.embedding(ntoks[score_rel + k : score_rel + k + Q_k].clamp(min=0), embed_weight)
                         h_out_t, kv_t = model.forward_step_hass(
                             inp_t, cur_h_t[:Q_k], prefix_kv=kv0, chain_kvs=chain_kvs_t,
-                            q_offset=score_rel, qat=qat, use_46=use_46,
+                            q_offset=score_rel, qat=qat, use_46=use_46, tp2_qat=tp2_qat,
                         )
                         chain_kvs_t.append(kv_t)
                         cur_h_t = h_out_t
@@ -1328,6 +1339,13 @@ def run_self_test() -> None:
         max_gerr = (g_custom - h_ref.grad).abs().max().item()
         assert max_gerr < 1e-5, f"ShortlistNvfp4HybridLossFunction grad mismatch: {max_gerr}"
 
+        # Verify TP=2 QAT checkpoint replay produces identical gradients under asymmetric K-shards!
+        with torch.no_grad():
+            for sh_lin in (m.mtp_linear, m.attn_wo, m.shared_w2):
+                k2 = sh_lin.weight.shape[1] // 2
+                sh_lin.weight[:, :k2].mul_(8.0)
+
+        m.zero_grad(set_to_none=True)
         loss, metrics = train_chunk_prompt_aware(
             m, emb, w_lm, taps, h_fin, ntoks, t_ids, t_p,
             score_rel=score_rel, ttt_steps=4, depth_weights=(1.0, 0.55, 0.32, 0.18),
@@ -1336,6 +1354,21 @@ def run_self_test() -> None:
         )
         loss.backward()
         assert math.isfinite(float(loss.item())) and "kl_d0" in metrics and "lev_d3" in metrics
+        grads_nockpt = {n: p.grad.detach().clone() for n, p in m.named_parameters() if p.grad is not None}
+
+        m.zero_grad(set_to_none=True)
+        loss_ck, _ = train_chunk_prompt_aware(
+            m, emb, w_lm, taps, h_fin, ntoks, t_ids, t_p,
+            score_rel=score_rel, ttt_steps=4, depth_weights=(1.0, 0.55, 0.32, 0.18),
+            qat=True, use_46=False, tp2_qat=True, kl_sub_rows=8, use_ckpt=True, top1_alpha=0.0,
+            fr_head_weight=fr_w, fr_inv=fr_inv, full_kl_weight=0.5, fr_kl_weight=0.3, lev_weight=1.2,
+        )
+        loss_ck.backward()
+        for n, g_ref in grads_nockpt.items():
+            g_ck = dict(m.named_parameters())[n].grad
+            assert g_ck is not None, f"missing checkpoint grad for {n}"
+            err = (g_ck - g_ref).abs().max().item()
+            assert err < 1e-4, f"TP2 QAT checkpoint grad mismatch on {n}: {err}"
         smp = EagleSeqSample(
             seq_id=0, split=1, cls_id=8, prompt_len=11, dump_start=0, dump_len=L, assist_rel=10,
             tokens=ntoks, next_tokens=ntoks,
@@ -1416,14 +1449,28 @@ def main() -> None:
         apply_overlay_into_model(model, Path(args.init_overlay), device)
 
     def _load_id_map(path_str: str) -> Optional[torch.Tensor]:
-        if path_str and Path(path_str).exists():
-            raw_map = Path(path_str).read_bytes()
-            ids_all = list(struct.unpack(f"<{len(raw_map) // 4}i", raw_map))
-            return torch.tensor(ids_all, dtype=torch.long, device=device)
-        return None
+        if not path_str:
+            return None
+        p = Path(path_str)
+        if not p.exists():
+            raise FileNotFoundError(f"FR-Spec id map not found: {p}")
+        raw_map = p.read_bytes()
+        if len(raw_map) == 0 or (len(raw_map) % 4) != 0:
+            raise ValueError(f"Invalid FR-Spec id map size ({len(raw_map)} bytes): {p}")
+        ids_all = list(struct.unpack(f"<{len(raw_map) // 4}i", raw_map))
+        return torch.tensor(ids_all, dtype=torch.long, device=device)
 
     frspec_ids = _load_id_map(args.frspec_id_map)
     alt_frspec_ids = _load_id_map(args.alt_frspec_id_map)
+    if not args.eval_only:
+        if (args.fr_kl_weight > 0.0 or args.lev_weight > 0.0) and frspec_ids is None:
+            raise ValueError(
+                "--fr-kl-weight / --lev-weight > 0 requires an existing --frspec-id-map file"
+            )
+        if args.full_kl_weight <= 0.0 and args.fr_kl_weight <= 0.0 and args.lev_weight <= 0.0:
+            raise ValueError(
+                "At least one of --full-kl-weight, --fr-kl-weight, or --lev-weight must be > 0"
+            )
     fr_head_w = None
     fr_inv = None
     if frspec_ids is not None:

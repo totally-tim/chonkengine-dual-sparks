@@ -3182,7 +3182,8 @@ static void run_tree4_and_hybrid_graft_specinfer_mc_test(cudaStream_t s) {
     // Mode 0: Tree-4 (2+1) [0:root, 1:a1, 2:a2, 3:b1] stochastic without-replacement
     // Mode 1: Tree-3 (1+1) [0:root, 1:a1, 2:b1] stochastic without-replacement
     // Mode 2: Hybrid stochastic MTP [a1, a2] + point-mass SAM graft [s1=1, s2=0] (M=5 or M=4)
-    for (int mode = 0; mode < 3; ++mode) {
+    // Mode 3: Saturated 4-node budget Tree-4 (2+1) + SAM graft [s1=1, s2=0] (must NOT evict b1!)
+    for (int mode = 0; mode < 4; ++mode) {
         std::mt19937_64 rng(20260 + mode * 31);
         std::discrete_distribution<int> draw_p[3] = {
             std::discrete_distribution<int>(P[0], P[0] + V),
@@ -3223,11 +3224,19 @@ static void run_tree4_and_hybrid_graft_specinfer_mc_test(cudaStream_t s) {
                 const int32_t ba[1] = {a1};
                 const int32_t bb[1] = {b1};
                 tree = kernels::spec_tree_make_depth1_top2(0, ba, 1, bb, 1, /*point_mass=*/false);
-            } else {
+            } else if (mode == 2) {
                 const int32_t lin[2] = {a1, a2};
                 const int32_t sam[2] = {1, 0};  // deterministic SAM proposal grafted onto stochastic MTP!
                 tree = kernels::spec_tree_make_linear(0, lin, 2, /*point_mass=*/false);
                 kernels::spec_tree_graft_lookup(tree, sam, 2, /*max_nodes=*/6, true);
+            } else {
+                const int32_t ba[2]  = {a1, a2};
+                const int32_t bb[1]  = {b1};
+                const int32_t sam[2] = {1, 0};  // saturated 4-node tree: must protect stochastic b1!
+                tree = kernels::spec_tree_make_depth1_top2(0, ba, 2, bb, 1, /*point_mass=*/false);
+                kernels::spec_tree_graft_lookup(tree, sam, 2, /*max_nodes=*/4, true);
+                CHECK(tree.num_nodes == 4 && tree.tokens[3] == b1 && !tree.child_is_point_mass[0][1],
+                      "saturated stochastic Tree-4 must never evict stochastic sibling b1!");
             }
             const int32_t M = tree.num_nodes;
             std::vector<kernels::LocalTopKEntry> h_topk(static_cast<std::size_t>(M) * K);
@@ -3300,7 +3309,8 @@ static void run_tree4_and_hybrid_graft_specinfer_mc_test(cudaStream_t s) {
                     max_pair_err, std::abs(pair01_cnt[u][v] / kNumTrials - P[0][u] * P[1][v]));
             }
         }
-        const char* names[3] = {"Tree-4(2+1)", "Tree-3(1+1)", "Hybrid-StochMTP+SAM-Graft"};
+        const char* names[4] = {"Tree-4(2+1)", "Tree-3(1+1)", "Hybrid-StochMTP+SAM-Graft",
+                                "Saturated-Tree4+SAM-Graft"};
         std::cout << "[" << names[mode] << " N=" << kNumTrials << "] acc_b=" << (acc_b / kNumTrials)
                   << " max_TVD=" << max_tvd << " max_chi2(df=4)=" << max_chi2
                   << " max_pair_err=" << max_pair_err << "\n";
@@ -3309,7 +3319,7 @@ static void run_tree4_and_hybrid_graft_specinfer_mc_test(cudaStream_t s) {
         CHECK(max_pair_err < 0.015, "Tree-4/Tree-3/Hybrid-Graft joint pair biased!");
         CHECK(acc_b / kNumTrials > 0.05, "Secondary branch never accepted!");
     }
-    std::cout << "[PASS] Tree-4(2+1), Tree-3(1+1), and Hybrid Stochastic-MTP+SAM-Graft MC exactness (0.0000 KL!)\n";
+    std::cout << "[PASS] Tree-4(2+1), Tree-3(1+1), Hybrid & Saturated-Budget SAM-Graft MC exactness (0.0000 KL!)\n";
 }
 
 int main() {

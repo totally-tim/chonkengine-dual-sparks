@@ -343,19 +343,28 @@ int main() {
         CHECK(lin.dist_slot[0] == 0 && lin.dist_slot[1] == 1 && lin.dist_slot[2] == 2 &&
               lin.dist_slot[3] == -1);
 
-        // Hybrid SAM+MTP graft onto linear MTP chain at max_nodes=4:
-        // Evicts lowest-priority leaf (30), keeps primary a1 (10) protected, grafts SAM [99]!
+        // Hybrid SAM+MTP graft at saturated max_nodes=4:
+        // - Stochastic (point_mass=false) MUST NOT evict stochastic nodes (preserves exact 0-KL!).
         const std::int32_t sam_diff[2] = {99, 100};
-        SpecTreeDesc grafted_m4        = lin;
+        SpecTreeDesc grafted_stoch_m4  = lin;
+        spec_tree_graft_lookup(grafted_stoch_m4, sam_diff, 2, /*max_nodes=*/4,
+                               /*protect_primary_child0=*/true);
+        CHECK(grafted_stoch_m4.num_nodes == 4);
+        CHECK(grafted_stoch_m4.num_children[0] == 1);
+        CHECK(grafted_stoch_m4.tokens[1] == 10 && grafted_stoch_m4.tokens[2] == 20 &&
+              grafted_stoch_m4.tokens[3] == 30);
+
+        // - Greedy (point_mass=true) at max_nodes=4 evicts deterministic leaves and grafts SAM!
+        SpecTreeDesc lin_greedy = spec_tree_make_linear(5, lin_drafts, 3, /*point_mass=*/true);
+        SpecTreeDesc grafted_m4 = lin_greedy;
         spec_tree_graft_lookup(grafted_m4, sam_diff, 2, /*max_nodes=*/4,
                                /*protect_primary_child0=*/true);
         CHECK(grafted_m4.num_nodes == 4);
         CHECK(grafted_m4.num_children[0] == 2);
         CHECK(grafted_m4.tokens[grafted_m4.children[0][0]] == 10);   // primary MTP a1 preserved!
-        CHECK(grafted_m4.child_is_point_mass[0][0] == 0);
+        CHECK(grafted_m4.child_is_point_mass[0][0] == 1);
         CHECK(grafted_m4.tokens[grafted_m4.children[0][1]] == 99);   // SAM branch grafted!
         CHECK(grafted_m4.child_is_point_mass[0][1] == 1);
-        CHECK(grafted_m4.dist_slot[0] == 0);
         CHECK(grafted_m4.dist_slot[grafted_m4.children[0][1]] == -1);
 
         // Hybrid SAM+MTP graft when SAM agrees on prefix token 10 -> extends under node 1 (10)!

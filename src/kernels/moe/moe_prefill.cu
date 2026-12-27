@@ -3,9 +3,10 @@
 // FP16 Tensor Core Down (sm_120a / sm_121a):
 //   1. moe_route -> idx[T*10], wts[T*10]
 //   2. Count per expert -> 512-thread scan + bitonic sort + load-balanced batch emission:
-//      - T <= 512: Single-launch TM16 Up (128t, 4 CTAs/SM) + Sparse w2_col FP16 TC Down
+//      - T <= 16:  Single-launch TM16 Up (128t, 4 CTAs/SM) + Sparse w2_col FP16 TC Down
 //                  (256t, TileN=256, 128B/active-col coalesced loads; skips all zero cols!).
-//      - T > 512:  Bimodal 3-Tier Count-Aware (STACK:0 warp-parallel LPT bin-packing):
+//                  Every expert has count <= T <= 16 (single tile -> bit-exact deterministic).
+//      - T > 16:   Bimodal 3-Tier Count-Aware (STACK:0 warp-parallel LPT bin-packing):
 //                  * Tier A Cold (1..16 rows):  TM16 Up + Sparse w2_col FP16 TC Down
 //                  * Tier B Med  (17..64 rows): TM64 Up + Dense W4A8 Down
 //                  * Tier C Hot  (> 64 rows):   HOT_128x128_BK64 (256t, 2 CTAs/SM,
@@ -27,6 +28,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+
+#include <atomic>
 
 #include <algorithm>
 #include <cstdint>
@@ -2204,12 +2207,16 @@ TierKernelPair select_stream_pair(bool use_ref, bool b1, bool b2, bool tp2, bool
                                                          false, false, false>;
         }
     }
-    static bool configured[16] = {};
-    const int key              = (use_ref ? 8 : 0) | (b1 ? 4 : 0) | (b2 ? 2 : 0) | (tp2 ? 1 : 0);
-    if (!configured[key]) {
+    static std::atomic<std::uint64_t> configured_mask[16] = {};
+    int dev                                               = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    const int key             = (use_ref ? 8 : 0) | (b1 ? 4 : 0) | (b2 ? 2 : 0) | (tp2 ? 1 : 0);
+    const std::uint64_t bit   = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0u;
+    const bool already_config = (bit != 0u) && ((configured_mask[key].load(std::memory_order_acquire) & bit) != 0u);
+    if (!already_config) {
         moe_configure_smem_carveout(p.up_fn, p.up_smem);
         moe_configure_smem_carveout(p.dn_fn, p.dn_smem);
-        configured[key] = true;
+        if (bit != 0u) configured_mask[key].fetch_or(bit, std::memory_order_release);
     }
     return p;
 }
@@ -2225,12 +2232,16 @@ TierKernelPair select_hot_pair(bool b1, bool b2, bool tp2) {
                                 : &moe_prefill_hot_down_128x128_kernel<false, false>);
     const std::size_t dsz =
         tp2 ? sizeof(HotDownSmemLayout<true>) : sizeof(HotDownSmemLayout<false>);
-    static bool configured[8] = {};
+    static std::atomic<std::uint64_t> configured_mask[8] = {};
+    int dev                                              = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
     const int key             = (b1 ? 4 : 0) | (b2 ? 2 : 0) | (tp2 ? 1 : 0);
-    if (!configured[key]) {
+    const std::uint64_t bit   = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0u;
+    const bool already_config = (bit != 0u) && ((configured_mask[key].load(std::memory_order_acquire) & bit) != 0u);
+    if (!already_config) {
         moe_configure_smem_carveout(uf, sizeof(HotUpSmemLayout));
         moe_configure_smem_carveout(df, dsz);
-        configured[key] = true;
+        if (bit != 0u) configured_mask[key].fetch_or(bit, std::memory_order_release);
     }
     p.up_fn   = uf;
     p.up_smem = sizeof(HotUpSmemLayout);
@@ -2390,32 +2401,41 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
     const TierKernelPair cold_kp =
         select_stream_pair<16, 128, 1, 4, 3>(use_ref, b1, b2, tp2, use_sparse_cold);
 
-    if (T <= 512) {
+    if (T <= 16) {
+        // Guaranteed count <= T <= 16 for every expert -> every Cold tile holds the entire
+        // expert, so sparse_down's union bitmask is invariant to scatter atomic order.
         moe_scan_serpentine_kernel<16, 1><<<1, kE, 0, stream>>>(
             ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
         moe_scatter_pairs_kernel<<<div_up(num_pairs, 256), 256, 0, stream>>>(
             ws.idx, num_pairs, ws.cursors, ws.pair_token, ws.token_to_pair);
-        const std::int32_t max_y = std::min<std::int32_t>(num_pairs, num_pairs / 16 + kE + 1);
+        const std::int32_t max_y = std::min<std::int32_t>(num_pairs, kE);
         launch_slot(cold_kp, 0, max_y);
     } else {
-        // Bimodal 3-Tier Count-Aware (T > 512):
+        // Bimodal 3-Tier Count-Aware (T > 16):
         //   Tier A Cold (1..16 rows):  TM16 Up + 0.0000-KL Sparse w2_col FP16 TC Down
+        //                              (always 1 tile/expert -> bit-exact deterministic!)
         //   Tier B Med  (17..64 rows): TM64 Up + Dense W4A8 Down
         //   Tier C Hot  (> 64 rows):   HOT_128x128 W4A8 (L2-balanced LPT batches)
-        const int med_batches       = (T <= 2048) ? 2 : 1;
-        const int hot_batches       = (T <= 2048) ? 2 : 4;
+        const int med_batches       = (T <= 512) ? 1 : ((T <= 2048) ? 2 : 1);
+        const int hot_batches       = (T <= 512) ? 1 : ((T <= 2048) ? 2 : 4);
         const TierKernelPair med_kp =
             select_stream_pair<64, 128, 2, 4, 2>(use_ref, b1, b2, tp2, /*use_sparse_dn=*/false);
         const TierKernelPair hot_kp = use_ref ? med_kp : select_hot_pair(b1, b2, tp2);
 
         if (use_ref) {
-            if (T <= 2048) {
+            if (T <= 512) {
+                moe_scan_tiers_kernel<16, 64, 64, 1, 1><<<1, kE, 0, stream>>>(
+                    ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
+            } else if (T <= 2048) {
                 moe_scan_tiers_kernel<16, 64, 64, 2, 2><<<1, kE, 0, stream>>>(
                     ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
             } else {
                 moe_scan_tiers_kernel<16, 64, 64, 1, 4><<<1, kE, 0, stream>>>(
                     ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
             }
+        } else if (T <= 512) {
+            moe_scan_tiers_kernel<16, 64, 128, 1, 1><<<1, kE, 0, stream>>>(
+                ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
         } else if (T <= 2048) {
             moe_scan_tiers_kernel<16, 64, 128, 2, 2><<<1, kE, 0, stream>>>(
                 ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
@@ -2432,11 +2452,13 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
             launch_slot(med_kp, 1 + b, max_med_y);
         }
 
-        const std::int32_t max_hot_rows = T + num_pairs / hot_batches;
-        const std::int32_t div          = use_ref ? 32 : 64;
-        const std::int32_t max_hot_y    = std::min<std::int32_t>(num_pairs, max_hot_rows / div + 2);
-        for (int b = 0; b < hot_batches; ++b) {
-            launch_slot(hot_kp, 1 + med_batches + b, max_hot_y);
+        if (T > 64) {
+            const std::int32_t max_hot_rows = T + num_pairs / hot_batches;
+            const std::int32_t div          = use_ref ? 32 : 64;
+            const std::int32_t max_hot_y    = std::min<std::int32_t>(num_pairs, max_hot_rows / div + 2);
+            for (int b = 0; b < hot_batches; ++b) {
+                launch_slot(hot_kp, 1 + med_batches + b, max_hot_y);
+            }
         }
     }
 

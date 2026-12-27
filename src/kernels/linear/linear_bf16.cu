@@ -281,7 +281,7 @@ void linear_bf16_gate_down(const __nv_bfloat16* x, std::int32_t tokens, const Bf
             router, h_lat, tokens, gate.n, down_proj.n, gate.k, stream, /*pdl=*/true));
         return;
     }
-    if (tokens >= 9 && tokens <= kLinearBf16GemvMaxTokens && down_proj.has_q8() &&
+    if (tokens >= 1 && tokens <= kLinearBf16GemvMaxTokens && down_proj.has_q8() &&
         can_dispatch_coalesced_gate_down(tokens, gate, down_proj)) {
         linear_bf16_gate_down_coalesced_mma(x, tokens, gate, down_proj, router, h_lat, stream);
         return;

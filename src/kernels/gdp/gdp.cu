@@ -14,6 +14,7 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -2428,8 +2429,11 @@ __global__ __launch_bounds__(2 * WarpsN * 32) void gdp_decay_beta_gating_prefill
 }
 
 void gdp_configure_prefill_carveouts() {
-    static bool configured = false;
-    if (configured) return;
+    static std::atomic<std::uint64_t> configured_mask{0u};
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0u;
+    if (bit != 0u && (configured_mask.load(std::memory_order_acquire) & bit) != 0u) return;
     auto set_max = [](const void* fn) {
         CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
                                         cudaSharedmemCarveoutMaxShared));
@@ -2442,7 +2446,7 @@ void gdp_configure_prefill_carveouts() {
     set_max(reinterpret_cast<const void*>(&gdp_chunk_state_scan_packed_kernel));
     set_max(reinterpret_cast<const void*>(&gdp_decay_beta_gating_prefill_kernel<12, 2>));
     set_max(reinterpret_cast<const void*>(&gdp_decay_beta_gating_prefill_kernel<24, 4>));
-    configured = true;
+    if (bit != 0u) configured_mask.fetch_or(bit, std::memory_order_release);
 }
 
 template <bool RecordMode, bool Batched, bool InPlaceAnchor0 = false>

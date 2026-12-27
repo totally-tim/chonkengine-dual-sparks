@@ -508,7 +508,10 @@ inline void spec_tree_graft_lookup(SpecTreeDesc& tree, const std::int32_t* looku
     if (matched >= k) return;  // entire lookup chain already in tree.
     if (tree.num_children[cur] >= kSpecTreeMaxChildren) return;
 
-    // Protect cur and all its ancestors (plus node 0's primary child-0 if cur == 0 and requested).
+    // Protect cur and all its ancestors, node 0's primary child-0 if requested, AND every
+    // stochastic child (`point_mass == 0`). Evicting a stochastic child only when it does not
+    // match the deterministic lookup chain would make child survival depend on the realized
+    // draw and break exact 0-KL SpecInfer without-replacement verification.
     bool protected_node[kSpecTreeMaxNodes] = {};
     {
         int x = cur;
@@ -519,6 +522,14 @@ inline void spec_tree_graft_lookup(SpecTreeDesc& tree, const std::int32_t* looku
         if (protect_primary_child0 && cur == 0 && tree.num_children[0] > 0) {
             const int ch0 = tree.children[0][0];
             if (ch0 > 0 && ch0 < tree.num_nodes) protected_node[ch0] = true;
+        }
+        for (int p = 0; p < tree.num_nodes; ++p) {
+            for (int ci = 0; ci < tree.num_children[p]; ++ci) {
+                if (!tree.child_is_point_mass[p][ci]) {
+                    const int ch = tree.children[p][ci];
+                    if (ch > 0 && ch < tree.num_nodes) protected_node[ch] = true;
+                }
+            }
         }
     }
 

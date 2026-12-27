@@ -1862,7 +1862,9 @@ void linear_mxfp8_plus_bf16_coalesced_mma(const std::uint8_t* a_mx_codes,
 
 bool can_dispatch_coalesced_gate_down(std::int32_t tokens, const Bf16Weight& gate,
                                       const Bf16Weight& down_proj) noexcept {
-    if (tokens < 9 || tokens > 32) return false;
+    const std::int32_t min_tokens =
+        (down_proj.has_q8() && device_supports_sm120()) ? 1 : 9;
+    if (tokens < min_tokens || tokens > 32) return false;
     if (gate.data == nullptr || down_proj.data == nullptr) return false;
     if (gate.k != down_proj.k || gate.k <= 0 || (gate.k & 255) != 0) return false;
     if (gate.n <= 0 || down_proj.n <= 0 || (gate.n & 15) != 0 || (down_proj.n & 15) != 0) {
