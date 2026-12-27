@@ -19,6 +19,37 @@ __device__ __forceinline__ std::uint64_t read_globaltimer_ns() noexcept {
     return static_cast<std::uint64_t>(ns);
 }
 
+__device__ __forceinline__ int32_t ld_acq_gpu_i32(const int32_t* p) noexcept {
+    int32_t v;
+    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void st_rel_gpu_i32(int32_t* p, int32_t v) noexcept {
+    asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ float ld_acq_gpu_f32(const float* p) noexcept {
+    float v;
+    asm volatile("ld.acquire.gpu.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void st_rel_gpu_f32(float* p, float v) noexcept {
+    asm volatile("st.release.gpu.global.f32 [%0], %1;" :: "l"(p), "f"(v) : "memory");
+}
+
+__device__ __forceinline__ kernels::LocalTopKEntry ld_acq_gpu_topk(
+    const kernels::LocalTopKEntry* p) noexcept {
+    static_assert(sizeof(kernels::LocalTopKEntry) == sizeof(unsigned long long),
+                  "LocalTopKEntry must be 8 bytes");
+    unsigned long long bits;
+    asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(bits) : "l"(p) : "memory");
+    kernels::LocalTopKEntry out;
+    __builtin_memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
 __global__ void copy_batch_in_kernel(BatchStepInDev* __restrict__ dst,
                                      const BatchStepInDev* __restrict__ src, int32_t B,
                                      int32_t T_per_seq,
@@ -70,6 +101,8 @@ __global__ void copy_batch_out_kernel(BatchStepOutDev* __restrict__ dst,
         dst->accepted[b]       = src->accepted[b];
         dst->anchor[b]         = src->anchor[b];
     }
+    __syncthreads();
+    if (tid == 0) __threadfence_system();
 }
 
 __global__ void batch_prep_kernel(const BatchStepInDev* __restrict__ in, int32_t B,
@@ -118,17 +151,25 @@ __device__ __forceinline__ unsigned long long topk_entry_key(kernels::LocalTopKE
 // Merges `local_topk[row]` (K) + optional `peer_topk[row]` (K) into exact descending
 // `cand_val[0..n)` / `cand_idx[0..n)`. Supports fast 1-reg/lane K<=32 (MTP) and exact
 // 4-reg/lane WarpTop128 K<=128 (target verify). Bit-identical regardless of rank ordering.
+template <bool CoherentGpu = false>
 __device__ __forceinline__ int warp_merge_topk_row(
     const kernels::LocalTopKEntry* __restrict__ local_topk,
     const kernels::LocalTopKEntry* __restrict__ peer_topk, std::int64_t row, int K,
     const kernels::SamplingConfig& cfg, int lane, float* cand_val, int* cand_idx) {
     const std::size_t base = static_cast<std::size_t>(row) * static_cast<std::size_t>(K);
     if (K <= 32) {
-        const unsigned long long kl = (lane < K) ? topk_entry_key(local_topk[base + lane]) : 0ull;
+        const kernels::LocalTopKEntry el =
+            (lane < K) ? (CoherentGpu ? ld_acq_gpu_topk(local_topk + base + lane)
+                                      : local_topk[base + lane])
+                       : kernels::LocalTopKEntry{};
+        const unsigned long long kl = (lane < K) ? topk_entry_key(el) : 0ull;
         unsigned long long merged   = kernels::sampling_warp_sort32_desc(kl, lane);
         if (peer_topk != nullptr) {
-            const unsigned long long kp =
-                (lane < K) ? topk_entry_key(peer_topk[base + lane]) : 0ull;
+            const kernels::LocalTopKEntry ep =
+                (lane < K) ? (CoherentGpu ? ld_acq_gpu_topk(peer_topk + base + lane)
+                                          : peer_topk[base + lane])
+                           : kernels::LocalTopKEntry{};
+            const unsigned long long kp        = (lane < K) ? topk_entry_key(ep) : 0ull;
             const unsigned long long kp_sorted = kernels::sampling_warp_sort32_desc(kp, lane);
             merged = kernels::sampling_warp_merge_top32(merged, kp_sorted, lane);
         }
@@ -766,20 +807,20 @@ __global__ void mtp_prep_kernel(const MtpStepInDev* __restrict__ in_mapped,
     }
 }
 
-__global__ void mtp_finish_kernel(const int32_t* __restrict__ drafts_dev,
-                                  const kernels::DraftDistribution* __restrict__ tmp_dists,
-                                  const MtpStepInDev* __restrict__ in_dev,
+__global__ void mtp_finish_kernel(const int32_t* drafts_dev,
+                                  const kernels::DraftDistribution* tmp_dists,
+                                  const MtpStepInDev* in_dev,
                                   kernels::DraftDistribution* __restrict__ slot_dists_pool,
                                   MtpStepOutDev* __restrict__ out_mapped,
                                   FusedStepTimingDev* __restrict__ timing_mapped,
-                                  const int32_t* __restrict__ actual_depth_dev,
-                                  const int32_t* __restrict__ choose_tree4_dev,
-                                  const int32_t* __restrict__ b1_dev,
+                                  const int32_t* actual_depth_dev,
+                                  const int32_t* choose_tree4_dev,
+                                  const int32_t* b1_dev,
                                   kernels::DraftDistribution* __restrict__ slot_tree_dists_pool) {
     const int tid      = static_cast<int>(threadIdx.x);
-    const int32_t slot = in_dev->slot;
+    const int32_t slot = ld_acq_gpu_i32(&in_dev->slot);
     if (tid < kMtpDrafts) {
-        out_mapped->drafts[tid] = drafts_dev[tid];
+        out_mapped->drafts[tid] = ld_acq_gpu_i32(drafts_dev + tid);
         if (slot >= 0 && tmp_dists != nullptr) {
             if (slot_dists_pool != nullptr) {
                 slot_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + tid] = tmp_dists[tid];
@@ -791,13 +832,15 @@ __global__ void mtp_finish_kernel(const int32_t* __restrict__ drafts_dev,
         }
     }
     if (tid == 0) {
-        out_mapped->actual_depth = actual_depth_dev ? *actual_depth_dev : 0;
-        out_mapped->choose_tree4 = choose_tree4_dev ? *choose_tree4_dev : 0;
-        out_mapped->b1           = b1_dev ? *b1_dev : -1;
+        out_mapped->actual_depth = actual_depth_dev ? ld_acq_gpu_i32(actual_depth_dev) : 0;
+        out_mapped->choose_tree4 = choose_tree4_dev ? ld_acq_gpu_i32(choose_tree4_dev) : 0;
+        out_mapped->b1           = b1_dev ? ld_acq_gpu_i32(b1_dev) : -1;
         if (timing_mapped != nullptr) {
             timing_mapped->t_end_ns = read_globaltimer_ns();
         }
     }
+    __syncwarp();
+    if (tid == 0) __threadfence_system();
 }
 
 __global__ void verify_to_mtp_bridge_kernel(
@@ -1050,14 +1093,18 @@ __global__ void mtp_batch_finish_kernel(const int32_t* __restrict__ drafts_dev,
                                         MtpBatchOutDev* __restrict__ out_mapped) {
     const int b   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
-    if (b >= B_bucket || tid >= max_depth) return;
-    const int32_t slot         = in_dev->slots[b];
-    const int32_t dep          = in_dev->depth[b];
-    out_mapped->drafts[tid][b] = drafts_dev[static_cast<std::size_t>(tid) * B_bucket + b];
-    if (slot >= 0 && tid < dep && slot_dists_pool != nullptr && tmp_dists != nullptr) {
-        slot_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + tid] =
-            tmp_dists[static_cast<std::size_t>(tid) * B_bucket + b];
+    if (b >= B_bucket) return;
+    if (tid < max_depth) {
+        const int32_t slot         = in_dev->slots[b];
+        const int32_t dep          = in_dev->depth[b];
+        out_mapped->drafts[tid][b] = drafts_dev[static_cast<std::size_t>(tid) * B_bucket + b];
+        if (slot >= 0 && tid < dep && slot_dists_pool != nullptr && tmp_dists != nullptr) {
+            slot_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + tid] =
+                tmp_dists[static_cast<std::size_t>(tid) * B_bucket + b];
+        }
     }
+    __syncwarp();
+    if (tid == 0) __threadfence_system();
 }
 
 }  // namespace
@@ -1458,7 +1505,8 @@ __launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_kernel(
     __shared__ int cand_idx[kernels::kSamplerCandidateCap];
     __shared__ float prob[kernels::kSamplerCandidateCap];
 
-    const int n = warp_merge_topk_row(local_topk, peer_topk, 0, K, cfg, lane, cand_val, cand_idx);
+    const int n =
+        warp_merge_topk_row<true>(local_topk, peer_topk, 0, K, cfg, lane, cand_val, cand_idx);
     if (lane != 0) return;
 
     const int32_t slot = in_dev ? in_dev->slot : -1;
@@ -1594,6 +1642,7 @@ __global__ void mtp_tree_tail_finish_kernel(
     out_mapped->b2 = (M >= 5) ? pass1_toks[1] : 0;
     out_mapped->a3 = (M >= 6 && pass2_toks != nullptr) ? pass2_toks[0] : 0;
     out_mapped->b3 = (M >= 7 && pass2_toks != nullptr) ? pass2_toks[1] : 0;
+    __threadfence_system();
 
     if (slot < 0) return;
     if (slot_linear_dists_pool != nullptr && pass1_dists != nullptr) {
@@ -1637,10 +1686,10 @@ __global__ void verify_to_mtp_bridge_cond_kernel(
         if (timing_mapped != nullptr) {
             timing_mapped->t_mid_ns = read_globaltimer_ns();
         }
-        if (cum_reach_dev != nullptr) *cum_reach_dev = 1.0f;
-        if (actual_depth_dev != nullptr) *actual_depth_dev = 0;
-        if (choose_tree4_dev != nullptr) *choose_tree4_dev = 0;
-        if (out_b1_dev != nullptr) *out_b1_dev = -1;
+        if (cum_reach_dev != nullptr) st_rel_gpu_f32(cum_reach_dev, 1.0f);
+        if (actual_depth_dev != nullptr) st_rel_gpu_i32(actual_depth_dev, 0);
+        if (choose_tree4_dev != nullptr) st_rel_gpu_i32(choose_tree4_dev, 0);
+        if (out_b1_dev != nullptr) st_rel_gpu_i32(out_b1_dev, -1);
 
         const int32_t slot    = batch_in_dev->active_slots[0];
         const int32_t start   = batch_in_dev->pos0[0];
@@ -1749,7 +1798,8 @@ __launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_cond_kernel(
     __shared__ int cand_idx[kernels::kSamplerCandidateCap];
     __shared__ float prob[kernels::kSamplerCandidateCap];
 
-    const int n = warp_merge_topk_row(local_topk, peer_topk, 0, K, cfg, lane, cand_val, cand_idx);
+    const int n =
+        warp_merge_topk_row<true>(local_topk, peer_topk, 0, K, cfg, lane, cand_val, cand_idx);
     if (lane != 0) return;
 
     const int32_t slot = in_dev ? in_dev->slot : -1;
@@ -1832,7 +1882,7 @@ __launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_cond_kernel(
         }
     }
 
-    if (out_a1_dev != nullptr) *out_a1_dev = (a1 >= 0) ? a1 : 0;
+    if (out_a1_dev != nullptr) st_rel_gpu_i32(out_a1_dev, (a1 >= 0) ? a1 : 0);
     if (out_dist_tmp_dev != nullptr) *out_dist_tmp_dev = dd;
     if (slot >= 0) {
         if (slot_linear_dists_pool != nullptr) {
@@ -1858,10 +1908,10 @@ __launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_cond_kernel(
     const bool choose_t4 = (cond.allow_tree4 != 0 && b1 >= 0 && b1 != a1 &&
                             top2_prob >= cond.tree4_min_top2_prob &&
                             top1_prob < cond.tree4_max_top1_prob);
-    if (cond.cum_reach_dev != nullptr) *cond.cum_reach_dev = top1_prob;
-    if (cond.actual_depth_dev != nullptr) *cond.actual_depth_dev = 1;
-    if (cond.choose_tree4_dev != nullptr) *cond.choose_tree4_dev = choose_t4 ? 1 : 0;
-    if (cond.out_b1_dev != nullptr) *cond.out_b1_dev = b1;
+    if (cond.cum_reach_dev != nullptr) st_rel_gpu_f32(cond.cum_reach_dev, top1_prob);
+    if (cond.actual_depth_dev != nullptr) st_rel_gpu_i32(cond.actual_depth_dev, 1);
+    if (cond.choose_tree4_dev != nullptr) st_rel_gpu_i32(cond.choose_tree4_dev, choose_t4 ? 1 : 0);
+    if (cond.out_b1_dev != nullptr) st_rel_gpu_i32(cond.out_b1_dev, b1);
 
     const unsigned int cont_p1 =
         (cond.max_depth > 1 && (choose_t4 || top1_prob >= cond.min_reach_prob)) ? 1u : 0u;
@@ -1884,7 +1934,8 @@ __launch_bounds__(32) __global__ void mtp_sample_from_topk_cond_kernel(
     __shared__ int cand_idx[kernels::kSamplerCandidateCap];
     __shared__ float prob[kernels::kSamplerCandidateCap];
 
-    const int n = warp_merge_topk_row(local_topk, peer_topk, b, K, cfg, lane, cand_val, cand_idx);
+    const int n =
+        warp_merge_topk_row<true>(local_topk, peer_topk, b, K, cfg, lane, cand_val, cand_idx);
     if (lane != 0) return;
 
     const bool greedy = !(cfg.temperature > 0.0f) || n <= 1 || !::isfinite(cand_val[0]);
@@ -1900,7 +1951,7 @@ __launch_bounds__(32) __global__ void mtp_sample_from_topk_cond_kernel(
             }
             if (z > 0.0f) top1_prob = prob[0] / z;
         }
-        out_tokens[b] = cand_idx[0];
+        st_rel_gpu_i32(out_tokens + b, cand_idx[0]);
         if (out_dists) out_dists[b].n = 0;
     } else {
         kernels::SamplingConfig dcfg = cfg;
@@ -1931,7 +1982,8 @@ __launch_bounds__(32) __global__ void mtp_sample_from_topk_cond_kernel(
         const uint32_t draw = draw_counters ? draw_counters[b] : 0u;
         const float u =
             kernels::sampling_uniform(cfg.seed, pos, kernels::kSamplePurposeDraft, draw);
-        out_tokens[b] = kernels::sampling_pick_from_support(cand_idx, prob, kept, -1, u);
+        st_rel_gpu_i32(out_tokens + b,
+                       kernels::sampling_pick_from_support(cand_idx, prob, kept, -1, u));
 
         if (out_dists) {
             kernels::DraftDistribution& dd = out_dists[b];
@@ -1944,12 +1996,13 @@ __launch_bounds__(32) __global__ void mtp_sample_from_topk_cond_kernel(
     }
 
     if (b == 0) {
-        const float r_prev = cond.cum_reach_dev ? *cond.cum_reach_dev : 1.0f;
+        const float r_prev = cond.cum_reach_dev ? ld_acq_gpu_f32(cond.cum_reach_dev) : 1.0f;
         const float r_next = r_prev * top1_prob;
-        if (cond.cum_reach_dev != nullptr) *cond.cum_reach_dev = r_next;
-        if (cond.actual_depth_dev != nullptr) *cond.actual_depth_dev = draft_idx + 1;
+        if (cond.cum_reach_dev != nullptr) st_rel_gpu_f32(cond.cum_reach_dev, r_next);
+        if (cond.actual_depth_dev != nullptr) st_rel_gpu_i32(cond.actual_depth_dev, draft_idx + 1);
 
-        const bool is_tree4 = (cond.choose_tree4_dev != nullptr && *cond.choose_tree4_dev != 0);
+        const bool is_tree4 =
+            (cond.choose_tree4_dev != nullptr && ld_acq_gpu_i32(cond.choose_tree4_dev) != 0);
         const bool stop_for_tree4 = (is_tree4 && draft_idx >= 1);
         const unsigned int cont   = (!stop_for_tree4 && (draft_idx + 1) < cond.max_depth &&
                                      r_next >= cond.min_reach_prob)

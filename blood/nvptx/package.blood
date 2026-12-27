@@ -1,0 +1,4 @@
+Package {
+    name: "blood_nvptx"
+    entry: "blood_nvptx.main"
+}

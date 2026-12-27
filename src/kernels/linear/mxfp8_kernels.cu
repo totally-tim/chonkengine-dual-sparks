@@ -13,6 +13,7 @@
 #include "kernels/common/mx_mma.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
+#include "kernels/linear/blood_ptx_kernels.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/linear_output.cuh"
 
@@ -1672,6 +1673,19 @@ void launch_mxfp8_gemm(const std::uint8_t* a_codes, const std::uint8_t* a_scales
     }
 }
 
+namespace {
+
+bool blood_ptx_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* v = std::getenv("CHONKENGINE_BLOOD_PTX");
+        if (!v || !*v) return true;
+        return std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+}  // namespace
+
 template <LinearEpilogue Kind>
 void dispatch_mxfp8_kind(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp8Weight& w,
                          const LinearEpilogueParams& ep, void* workspace,
@@ -1694,6 +1708,22 @@ void dispatch_mxfp8_kind(const __nv_bfloat16* x, std::int32_t tokens, const Mxfp
     if (!use_a8) {
         if (ep.out == nullptr) {
             throw std::invalid_argument("linear_mxfp8: A16 path requires non-null epilogue.out");
+        }
+        if constexpr (Kind == LinearEpilogue::StoreBf16) {
+            if (blood_ptx_enabled() && ep.head_tiles == nullptr && !wants_fused_mx &&
+                blood_ptx::can_dispatch_mxfp8(tokens, w.n, w.k, /*relu2=*/false)) {
+                CUDA_CHECK(blood_ptx::launch_mxfp8(x, w.codes, w.scales, ep.out, tokens, w.n, w.k,
+                                                   /*relu2=*/false, stream, /*pdl=*/true));
+                return;
+            }
+        } else if constexpr (Kind == LinearEpilogue::ClampedRelu2) {
+            if (blood_ptx_enabled() && ep.head_tiles == nullptr && !wants_fused_mx &&
+                ep.clamp_scale == 16.0f &&
+                blood_ptx::can_dispatch_mxfp8(tokens, w.n, w.k, /*relu2=*/true)) {
+                CUDA_CHECK(blood_ptx::launch_mxfp8(x, w.codes, w.scales, ep.out, tokens, w.n, w.k,
+                                                   /*relu2=*/true, stream, /*pdl=*/true));
+                return;
+            }
         }
         // Handle arbitrary tokens in A16 mode by chunking in groups of 16 if T > 16.
         for (std::int32_t off = 0; off < tokens; off += 16) {
@@ -3542,6 +3572,14 @@ void linear_mxfp8_plus_bf16(const __nv_bfloat16* x_mxfp8, const Mxfp8Weight& w_m
         (w_mxfp8.n == w_bf16.n) && (w_mxfp8.k & 63) == 0 && (w_bf16.k & 63) == 0 &&
         w_bf16.k <= 1024;
     if (use_fused) {
+        if (blood_ptx_enabled() && w_bf16.has_lbf12() && w_bf16.data != nullptr &&
+            blood_ptx::can_dispatch_mxfp8_plus_lbf12(tokens, w_mxfp8.n, w_mxfp8.k, w_bf16.k)) {
+            CUDA_CHECK(blood_ptx::launch_mxfp8_plus_lbf12(
+                x_mxfp8, w_mxfp8.codes, w_mxfp8.scales, x_bf16, w_bf16.data, w_bf16.lbf12_sm,
+                w_bf16.lbf12_ec, w_bf16.lbf12_ebase, out, tokens, w_mxfp8.n, w_mxfp8.k, w_bf16.k,
+                stream, /*pdl=*/true));
+            return;
+        }
         if (tokens == 1) return launch_mxfp8_plus_bf16_t<1>(x_mxfp8, w_mxfp8, x_bf16, w_bf16, out, stream);
         if (tokens == 2) return launch_mxfp8_plus_bf16_t<2>(x_mxfp8, w_mxfp8, x_bf16, w_bf16, out, stream);
         if (tokens == 3) return launch_mxfp8_plus_bf16_t<3>(x_mxfp8, w_mxfp8, x_bf16, w_bf16, out, stream);

@@ -2,38 +2,39 @@
 
 A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`). It runs the model across two NVIDIA DGX Sparks with a 1M-token context and serves an OpenAI-compatible API. It also runs on one Blackwell GPU with enough memory.
 
-- **5 to 7x faster than official vLLM on DGX Spark:** about 139 tokens/s for one user on two Sparks (120 to 127 tokens/s even at 215K context) and 336 tokens/s in total for eight (up to 341 peak), versus 19 to 27 tokens/s for Mistral's official single-Spark vLLM recipe, with 4x the context window (1M vs 262K) and no quality, feature, or driver downsides.
+- **5.7 to 7.8x faster than official vLLM on DGX Spark:** about 150 tokens/s for one user on two Sparks (129 to 139 tokens/s even at 215K context) and 387 tokens/s in total for eight (up to 391 peak), versus 19 to 27 tokens/s for Mistral's official single-Spark vLLM recipe, with 4x the context window (1M vs 262K) and no quality, feature, or driver downsides.
 - **No conversion step:** it loads the official Hugging Face checkpoint directly.
 - **Complete API:** streaming, reasoning effort, tool calls, JSON schema, images and prefix caching.
 
-[Performance](#performance) · [Quality](#quality) · [Recommended setup](#recommended-setup) · [Quick start](#quick-start) · [Options](#options) · [Architecture](docs/architecture.md)
+[Performance](#performance) · [Quality](#quality) · [Recommended setup](#recommended-setup) · [Quick start](#quick-start) · [Options](#options) · [Architecture](docs/architecture.md) · [Blood components](blood/README.md)
 
 ## Performance
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/throughput-dark.svg">
-  <img alt="Total output speed on two DGX Sparks: 139 tokens/s with 1 user, 178 with 2, 235 with 4 and 336 with 8" src="docs/throughput-light.svg" width="720">
+  <img alt="Total output speed on two DGX Sparks: 150 tokens/s with 1 user, 186 with 2, 277 with 4 and 387 with 8" src="docs/throughput-light.svg" width="720">
 </picture>
 
 | Users at once | Total tokens/s | Per user |
 |---:|---:|---:|
-| 1 | 139 | 139 |
-| 2 | 178 | 89 |
-| 4 | 235 | 59 |
-| 8 | 336 | 42 |
+| 1 | 150 | 150 |
+| 2 | 186 | 93 |
+| 4 | 277 | 69 |
+| 8 | 387 | 48 |
 
-One user is the average of seven task types: prose (110), code generation (137), code editing (161), code review (126), incident reports (136), math (154) and tool calls (218). Text that is easy to predict runs faster, because more drafts are accepted.
+One user is the average of seven task types: prose (117), code generation (146), code editing (228), code review (133), incident reports (132), math (162) and tool calls (249). Text that is easy to predict runs faster, because more drafts are accepted.
 
 | Other workloads, one user | Result |
 |---|---:|
-| Forced tool call, with thinking | 145 to 189 tokens/s |
-| 215K-token cold prefill | 37.0 s (5,838 tokens/s) |
-| 215K-token decode (cold / warm) | 127 / 120 tokens/s (`p95 ITL 24.5 ms`) |
+| Forced tool call, with thinking | 152 to 202 tokens/s |
+| 32K-token cold prefill | 4.5 s (7,283 tokens/s) |
+| 215K-token cold prefill | 33.0 s (6,553 tokens/s) |
+| 215K-token decode (cold / warm) | 129 / 139 tokens/s (`p95 ITL 22.3 to 23.1 ms`) |
 | 512K-token cold prefill / decode | 101 s (5,066 tokens/s) / 117 cold, 118 warm tokens/s |
-| Warm 215K-token prefix-cache hit (first token) | 0.11 to 0.12 s |
-| Concurrent 215K decode during 6K peer prefill | 58 tokens/s (`p95 ITL 130.5 ms`) |
+| Warm 215K-token prefix-cache hit (first token) | 0.11 s |
+| Concurrent 215K decode during 6K peer prefill | 74 tokens/s (`p95 ITL 91.1 ms`) |
 
-**How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`) and the 32K FR-Spec draft shortlist (`CHONKENGINE_MTP_ID_MAP`), no other traffic, measured on 2026-12-25.
+**How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`), the 32K FR-Spec draft shortlist (`CHONKENGINE_MTP_ID_MAP`), and the fine-tuned MTP safetensors overlay (`CHONKENGINE_MTP_OVERLAY`), no other traffic, measured on 2026-12-27 (512K row measured on 2026-12-25).
 
 ### Comparison with official vLLM on DGX Spark
 
@@ -41,9 +42,9 @@ The [official vLLM DGX Spark recipe](https://recipes.vllm.ai/mistralai/NemoChonk
 
 | Metric | Official vLLM (1x DGX Spark, TP=1) | `chonkengine-dual-sparks` (2x DGX Spark, TP=2) | Speedup |
 |---|---:|---:|---:|
-| 1 user decode | 19.3 to 26.5 tokens/s | 137 to 139 tokens/s | **5.2x to 7.2x** (~2.6 to 3.6x per Spark) |
-| 4 users total | 60.6 to 65.6 tokens/s | 235 to 239 tokens/s | **3.6x to 3.9x** |
-| Long-prompt prefill | 2,457 tokens/s (27K) | 6,469 tokens/s (32K) / 5,838 (215K) | **2.4x to 2.6x** |
+| 1 user decode | 19.3 to 26.5 tokens/s | 150 tokens/s | **5.7x to 7.8x** (~2.8 to 3.9x per Spark) |
+| 4 users total | 60.6 to 65.6 tokens/s | 277 tokens/s | **4.2x to 4.6x** |
+| Long-prompt prefill | 2,457 tokens/s (27K) | 7,283 tokens/s (32K) / 6,553 (215K) | **2.7x to 3.0x** |
 | Context window | 262,144 tokens | 1,048,576 tokens | **4.0x** |
 | DGX OS driver | R595+ required (`620.73`) | Stock R580 (`580.196`) | No driver upgrade |
 
@@ -56,7 +57,7 @@ The default weights save time by reading GDP QKV projections in 5 bits (block-32
 | Check | Result |
 |---|---|
 | Difference from the BF16 weights (mean KL, 9,000 tokens, 6 domains) | 0.00484 (T=4) and 0.00498 (T=1); pure 8-bit weights were 0.0049 to 0.0053 |
-| The same at 40K tokens of context | 0.00514 (T=1), 0.00539 (T=4), 0.00542 (T=8); top-1 agreement 0.975 to 0.978 |
+| The same at 40K tokens of context | 0.00566 (T=1), 0.00550 (T=4), 0.00551 (T=8); top-1 agreement 0.973 to 0.976 |
 | Paired BFCL v4 tools and German evals (120 tasks, Q5+FR-Spec vs Q6) | -2.5 points (95% interval -7.0 to +2.1, McNemar p=0.45); LiveCodeBench 24/25 (96%) |
 | Coding at high effort, 400 paired answers (Q6 vs 8-bit) | 73.8% solved, against 73.2% with 8-bit weights (difference +0.5 points, 95% interval -2.9 to +3.9) |
 | Coding at low and high effort, 468 earlier paired answers | -1.1 points (95% interval -4.4 to +2.3) |
@@ -97,7 +98,7 @@ cmake --preset spark
 cmake --build --preset spark -j
 ```
 
-For an RTX PRO 6000, use the `blackwell` preset instead.
+For an RTX PRO 6000, use the `blackwell` preset instead. When [Blood](https://github.com/anomalyco/blood) (`blood`) is installed, CMake also builds the Blood RDMA proxy and host acceleration libraries automatically; pass `-DCHONKENGINE_USE_BLOOD=OFF` to build with the C++ fallback paths (see [blood/README.md](blood/README.md)).
 
 ### 3. Serve on two Sparks
 

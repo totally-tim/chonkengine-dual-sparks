@@ -30,6 +30,7 @@ namespace chonkengine::comm {
 // hazard-free without extra barriers.
 inline constexpr std::uint32_t kSmallSlots             = 128;
 inline constexpr std::size_t kSmallSlotBytes           = 1024ULL * 1024ULL;
+inline constexpr std::size_t kSmallRxSlotStride        = kSmallSlotBytes + 4096ULL;
 inline constexpr std::uint32_t kLargeArSlots           = 2;
 inline constexpr std::uint32_t kLargeSlots             = 3;
 inline constexpr std::size_t kLargeSlotBytes           = 32ULL * 1024ULL * 1024ULL;
@@ -114,6 +115,20 @@ inline constexpr std::size_t kFusedSingleCtaMaxBytes = 65536;
 // RingCmd::flags bits.
 inline constexpr std::uint32_t kRingFlagDualRail    = 1u << 0;
 inline constexpr std::uint32_t kRingFlagSubStripe   = 1u << 1;
+inline constexpr std::uint32_t kRingFlagOneWqe      = 1u << 2;
+
+// 64-slot RDMA control channel geometry (4 MiB TX + 4 MiB RX + 64 x 64 B trailers + 64 B credit).
+// Frames <= kCtrlMaxInlinePayload carry [uint32_t cmd][uint32_t bytes][payload] directly over RDMA;
+// larger payloads write a 16-byte kCtrlTcpOverflowCmd sentinel to the RDMA ring and stream the body
+// over the OOB TCP socket in strict FIFO order.
+inline constexpr std::uint32_t kCtrlRingSlots         = 64u;
+inline constexpr std::uint32_t kCtrlRingMask          = kCtrlRingSlots - 1u;
+inline constexpr std::size_t kCtrlSlotBytes           = 65536ULL;
+inline constexpr std::size_t kCtrlFrameHeaderBytes    = 8ULL;
+inline constexpr std::size_t kCtrlMaxInlinePayload    = kCtrlSlotBytes - kCtrlFrameHeaderBytes;
+inline constexpr std::uint32_t kCtrlTcpOverflowCmd    = 0xFFFFFFFFu;
+inline constexpr std::uint32_t kCtrlCreditInterval    = 8u;
+static_assert((kCtrlRingSlots & kCtrlRingMask) == 0, "kCtrlRingSlots must be a power of two");
 
 // 64-byte cache-line-aligned GPU -> proxy doorbell command.
 // GPU writes slot, bytes, flags, trailer_tag (and byte_offset/trailer_slot when kRingFlagSubStripe
@@ -278,6 +293,19 @@ CHONKENGINE_COMM_HD DualRailSplit compute_dual_rail_split(std::uint32_t bytes,
     return DualRailSplit{half, half, bytes - half, true};
 }
 
+// Guardrail B: 1-WQE 64B BlueFlame contiguous payload+trailer is strictly limited to single-rail,
+// non-sub-stripe, small-slot AllReduce collectives (> 512 B, 16-byte aligned so right-aligned
+// RX base rx_slot + (kSmallSlotBytes - bytes) stays 16B-aligned while the 8B trailer always lands
+// in the dedicated never-payload-touched guard page at rx_slot + kSmallSlotBytes).
+CHONKENGINE_COMM_HD bool can_use_one_wqe(std::uint32_t one_wqe_bf_active,
+                                         std::uint32_t slot,
+                                         std::uint32_t bytes,
+                                         bool use_dual_rail) noexcept {
+    return one_wqe_bf_active != 0u && !use_dual_rail && slot < kSmallSlots &&
+           bytes > 512u && (bytes & 15u) == 0u &&
+           static_cast<std::size_t>(bytes) <= kSmallSlotBytes;
+}
+
 // Single contiguous page-aligned slab layout registered once with CUDA and both RDMA MRs.
 struct SlabLayout {
     std::size_t tx_small_offset  = 0;
@@ -286,9 +314,13 @@ struct SlabLayout {
     std::size_t rx_large_offset  = 0;
     std::size_t ring_offset      = 0;
     std::size_t trailer_a_offset = 0;
-    std::size_t trailer_b_offset = 0;
-    std::size_t seq_state_offset = 0;
-    std::size_t total_bytes      = 0;
+    std::size_t trailer_b_offset   = 0;
+    std::size_t seq_state_offset   = 0;
+    std::size_t ctrl_tx_offset     = 0;
+    std::size_t ctrl_rx_offset     = 0;
+    std::size_t ctrl_tail_offset   = 0;
+    std::size_t ctrl_credit_offset = 0;
+    std::size_t total_bytes        = 0;
 
     CHONKENGINE_COMM_HD std::size_t large_slot_offset(std::uint32_t slot) const noexcept {
         return (slot == kDsaPrefillExchangeSlot)
@@ -304,7 +336,7 @@ struct SlabLayout {
 
     CHONKENGINE_COMM_HD std::size_t rx_offset(std::uint32_t slot) const noexcept {
         return slot < kSmallSlots
-                   ? rx_small_offset + static_cast<std::size_t>(slot) * kSmallSlotBytes
+                   ? rx_small_offset + static_cast<std::size_t>(slot) * kSmallRxSlotStride
                    : rx_large_offset + large_slot_offset(slot);
     }
 
@@ -314,6 +346,18 @@ struct SlabLayout {
 
     CHONKENGINE_COMM_HD std::size_t trailer_b_offset_for(std::uint32_t slot) const noexcept {
         return trailer_b_offset + static_cast<std::size_t>(slot) * sizeof(SlotTrailer);
+    }
+
+    CHONKENGINE_COMM_HD std::size_t ctrl_tx_offset_for(std::uint32_t slot) const noexcept {
+        return ctrl_tx_offset + static_cast<std::size_t>(slot & kCtrlRingMask) * kCtrlSlotBytes;
+    }
+
+    CHONKENGINE_COMM_HD std::size_t ctrl_rx_offset_for(std::uint32_t slot) const noexcept {
+        return ctrl_rx_offset + static_cast<std::size_t>(slot & kCtrlRingMask) * kCtrlSlotBytes;
+    }
+
+    CHONKENGINE_COMM_HD std::size_t ctrl_tail_offset_for(std::uint32_t slot) const noexcept {
+        return ctrl_tail_offset + static_cast<std::size_t>(slot & kCtrlRingMask) * sizeof(SlotTrailer);
     }
 };
 
@@ -325,7 +369,7 @@ CHONKENGINE_COMM_HD SlabLayout make_slab_layout() noexcept {
     off += static_cast<std::size_t>(kSmallSlots) * kSmallSlotBytes;
 
     l.rx_small_offset = off;
-    off += static_cast<std::size_t>(kSmallSlots) * kSmallSlotBytes;
+    off += static_cast<std::size_t>(kSmallSlots) * kSmallRxSlotStride;
 
     l.tx_large_offset = off;
     off += kLargeBankBytes;
@@ -344,6 +388,18 @@ CHONKENGINE_COMM_HD SlabLayout make_slab_layout() noexcept {
 
     l.seq_state_offset = align_up(off, kPageAlign);
     off                = l.seq_state_offset + sizeof(DeviceSeqState);
+
+    l.ctrl_tx_offset = align_up(off, kPageAlign);
+    off              = l.ctrl_tx_offset + static_cast<std::size_t>(kCtrlRingSlots) * kCtrlSlotBytes;
+
+    l.ctrl_rx_offset = align_up(off, kPageAlign);
+    off              = l.ctrl_rx_offset + static_cast<std::size_t>(kCtrlRingSlots) * kCtrlSlotBytes;
+
+    l.ctrl_tail_offset = align_up(off, kPageAlign);
+    off                = l.ctrl_tail_offset + static_cast<std::size_t>(kCtrlRingSlots) * sizeof(SlotTrailer);
+
+    l.ctrl_credit_offset = align_up(off, kPageAlign);
+    off                  = l.ctrl_credit_offset + sizeof(SlotTrailer);
 
     l.total_bytes = align_up(off, kPageAlign);
     return l;

@@ -1,0 +1,723 @@
+/// `chonk-blood-driver`: Pure-Blood native CUDA Driver API megakernel & CUDA Graph runner.
+/// ZERO C++ — links `libcuda.so` directly through `extern service CudaDriver`.
+///
+/// Modes:
+///   chonk-blood-driver bench <cubin_path> [ctx_sched: auto|spin|yield|block]
+///     Loads `<cubin_path>` (expecting `saxpy_step(float* dst, const float* src, float alpha, uint32_t n)`
+///     and `noop_kernel(uint64_t* sink, uint32_t val)`), verifies GPU results bit-exact on host,
+///     captures multi-kernel CUDA Graphs (1, 10, 40, 100 nodes), and benchmarks:
+///       - Eager `cuLaunchKernel` submit & sync latency
+///       - CUDA Graph `cuGraphLaunch` + `cuStreamSynchronize` latency (1, 10, 40, 100 kernels)
+///       - CUDA Event GPU-side elapsed time (`cuEventRecord` / `cuEventElapsedTime`)
+///       - Zero-copy `MappedBuf` (`CU_MEMHOSTALLOC_DEVICEMAP`) H->D->H roundtrip (like BatchStepRunner!)
+///   chonk-blood-driver load <cubin_path> <kernel_name> [grid_x] [block_x] [iters]
+///     Loads ANY external `.cubin` (e.g. from `@blood-gpu-compiler` `blood-nvptx` / `blood-ptxgen`)
+///     with `cuModuleLoadData` + `cuModuleGetFunction`, verifies metadata, and runs a 0-arg or
+///     buffer-probe graph replay if requested.
+namespace chonk.cuda
+
+priv fn parse_sched(s: str) -> u32 {
+    if s == "spin" { CU_CTX_SCHED_SPIN }
+    else if s == "yield" { CU_CTX_SCHED_YIELD }
+    else if s == "block" { CU_CTX_SCHED_BLOCKING_SYNC }
+    else { CU_CTX_SCHED_AUTO }
+}
+
+priv fn sort_f64(mut xs: Vec<f64>) {
+    // Simple insertion/selection sort for small benchmark sample arrays (<= 2000)
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+priv fn fmt_us(ns: f64) -> str {
+    let us = ns / 1000.0
+    let tenths = (us * 100.0 + 0.5).to_i64()
+    let whole = tenths / 100
+    let frac = tenths % 100
+    let pad = if frac < 10 { "0" } else { "" }
+    "$whole.$pad$frac"
+}
+
+priv fn report_samples(label: str, mut ns_samples: Vec<f64>, divisor: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    sort_f64(mut ns_samples)
+    let n = ns_samples.len()
+    let sum: f64 = 0.0
+    for i in 0..n {
+        sum += ns_samples[i]
+    }
+    let mean = sum / n.to_f64()
+    let p50 = ns_samples[n / 2]
+    let p95 = ns_samples[(n * 95) / 100]
+    let mn = ns_samples[0]
+    let per_node = if divisor > 1 { " (${fmt_us(p50 / divisor.to_f64())} us/node)" } else { "" }
+    std.sys.Stdio.write_out("  $label | p50=${fmt_us(p50)} us  mean=${fmt_us(mean)} us  p95=${fmt_us(p95)} us  min=${fmt_us(mn)} us$per_node\n")?
+}
+
+priv fn bench_graph_nodes(
+    func: CudaFunc,
+    args: KernelArgs,
+    stream: CudaStream,
+    ev0: CudaEvent,
+    ev1: CudaEvent,
+    nodes: u64,
+    grid_x: u32,
+    block_x: u32,
+    iters: u64,
+    label: str,
+) needs { CudaDriver, std.Unsafe, std.sys.Stdio } fails { CudaError, std.sys.IoError } {
+    stream_begin_capture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?
+    for _ in 0..nodes {
+        launch_1d(func, grid_x, block_x, 0, stream, args)?
+    }
+    let graph = stream_end_capture(stream)?
+    let exec = graph_instantiate(graph)?
+    graph_upload(exec, stream)?
+    stream_sync(stream)?
+
+    // Warmup
+    for _ in 0..50u64 {
+        graph_launch(exec, stream)?
+    }
+    stream_sync(stream)?
+
+    // 1) Pure host-side cuGraphLaunch submit latency (async)
+    let submit_ns: Vec<f64> = Vec.with_capacity<f64>(iters)
+    let batch: u64 = 16
+    for _ in 0..iters {
+        let t0 = std.perf.now_ns()
+        for _ in 0..batch {
+            graph_launch(exec, stream)?
+        }
+        let t1 = std.perf.now_ns()
+        stream_sync(stream)?
+        submit_ns.push((t1 - t0).to_f64() / batch.to_f64())
+    }
+
+    // 2) End-to-end cuGraphLaunch + cuStreamSynchronize latency (1 step round-trip)
+    let sync_ns: Vec<f64> = Vec.with_capacity<f64>(iters)
+    for _ in 0..iters {
+        let t0 = std.perf.now_ns()
+        graph_launch(exec, stream)?
+        stream_sync(stream)?
+        let t1 = std.perf.now_ns()
+        sync_ns.push((t1 - t0).to_f64())
+    }
+
+    // 3) GPU-side CUDA Event elapsed time across 100 replays
+    let gpu_reps: u64 = 100
+    event_record(ev0, stream)?
+    for _ in 0..gpu_reps {
+        graph_launch(exec, stream)?
+    }
+    event_record(ev1, stream)?
+    event_sync(ev1)?
+    let gpu_ms = event_elapsed_ms(ev0, ev1)?
+    let gpu_us = (gpu_ms.to_f64() * 1000.0) / gpu_reps.to_f64()
+    let gpu_per_node = gpu_us / nodes.to_f64()
+
+    report_samples("$label [launch async]", mut submit_ns, 1)?
+    report_samples("$label [launch+sync ]", mut sync_ns, nodes)?
+    std.sys.Stdio.write_out("  $label [GPU event   ] | avg=${fmt_us(gpu_us * 1000.0)} us (${fmt_us(gpu_per_node * 1000.0)} us/node)\n")?
+
+    graph_exec_destroy(exec)?
+    graph_destroy(graph)?
+}
+
+priv fn run_bench(cubin_path: str, sched_name: str) needs { CudaDriver, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { CudaError, std.sys.IoError, std.Malformed } {
+    let sched_flags = parse_sched(sched_name)
+    let ctx = init_device(0, sched_flags)?
+    let dname = device_name(ctx.dev)?
+    std.sys.Stdio.write_out("=== chonk-blood-driver (Pure Blood v0.0.24 -> libcuda.so, ZERO C++) ===\n")?
+    std.sys.Stdio.write_out("Device: $dname | ctx_sched=$sched_name ($sched_flags) | cubin=$cubin_path\n")?
+
+    let cubin = std.sys.Fs.read(cubin_path)?
+    let module = load_module(cubin)?
+    let fn_saxpy = get_function(module, "saxpy_step")?
+    let fn_noop = get_function(module, "noop_kernel")?
+    let stream = stream_create(CU_STREAM_NON_BLOCKING)?
+    let ev0 = event_create(CU_EVENT_DEFAULT)?
+    let ev1 = event_create(CU_EVENT_DEFAULT)?
+    let args = KernelArgs.alloc()?
+
+    // 1. Correctness verification: saxpy_step on 4096 f32 elements (16 KiB)
+    let n_elem: u64 = 4096
+    let n_bytes: u64 = n_elem * 4
+    let d_src = dev_alloc(n_bytes)?
+    let d_dst = dev_alloc(n_bytes)?
+    let d_sink = dev_alloc(64)?
+
+    // Build host buffers [src[i] = i * 0.5, dst[i] = 1.0], run dst = 2.5 * src + dst
+    let h_src: Vec<u8> = Vec.filled<u8>(n_bytes, 0)
+    let h_dst: Vec<u8> = Vec.filled<u8>(n_bytes, 0)
+    let h_src_ptr = std.ffi.MutPtr.from_raw<f32>(0)
+    // Fill via f32.to_bits little-endian without unsafe aliasing
+    let src_b = std.bytes.Bytes.with_capacity(n_bytes)
+    let dst_b = std.bytes.Bytes.with_capacity(n_bytes)
+    for i in 0..n_elem {
+        let sv: f32 = i.to_f32() * 0.5
+        let dv: f32 = 1.0
+        src_b.push_u32_le(std.f32.to_bits(sv))
+        dst_b.push_u32_le(std.f32.to_bits(dv))
+    }
+    let _ = h_src
+    let _ = h_src_ptr
+    copy_htod(d_src, src_b)?
+    copy_htod(d_dst, dst_b)?
+
+    args.reset()
+    args.push_ptr(d_dst)
+    args.push_ptr(d_src)
+    args.push_f32(2.5)
+    args.push_u32(n_elem.to_u32())
+    launch_1d(fn_saxpy, 16, 256, 0, stream, args)?
+    stream_sync(stream)?
+
+    copy_dtoh(mut h_dst, d_dst)?
+    let max_err: f32 = 0.0
+    for i in 0..n_elem {
+        let off = i * 4
+        let bits: u32 = h_dst[off].to_u32() | (h_dst[off + 1].to_u32() << 8) | (h_dst[off + 2].to_u32() << 16) | (h_dst[off + 3].to_u32() << 24)
+        let got = std.f32.from_bits(bits)
+        let exp: f32 = 1.0 + 2.5 * (i.to_f32() * 0.5)
+        let err = (got - exp).abs()
+        if err > max_err { max_err = err }
+    }
+    std.sys.Stdio.write_out("Correctness saxpy_step (4096 f32): max_abs_err=$max_err (PASS=${max_err == 0.0})\n")?
+
+    // 2. Benchmark eager cuLaunchKernel (1 node & 40 nodes)
+    args.reset()
+    args.push_ptr(d_sink)
+    args.push_u32(42)
+    for _ in 0..100u64 {
+        launch_1d(fn_noop, 1, 32, 0, stream, args)?
+    }
+    stream_sync(stream)?
+
+    let iters: u64 = 400
+    let eager1_async: Vec<f64> = Vec.with_capacity<f64>(iters)
+    let eager1_sync: Vec<f64> = Vec.with_capacity<f64>(iters)
+    for _ in 0..iters {
+        let t0 = std.perf.now_ns()
+        for _ in 0..16u64 {
+            launch_1d(fn_noop, 1, 32, 0, stream, args)?
+        }
+        let t1 = std.perf.now_ns()
+        stream_sync(stream)?
+        eager1_async.push((t1 - t0).to_f64() / 16.0)
+    }
+    for _ in 0..iters {
+        let t0 = std.perf.now_ns()
+        launch_1d(fn_noop, 1, 32, 0, stream, args)?
+        stream_sync(stream)?
+        let t1 = std.perf.now_ns()
+        eager1_sync.push((t1 - t0).to_f64())
+    }
+    report_samples("Eager 1x noop   [launch async]", mut eager1_async, 1)?
+    report_samples("Eager 1x noop   [launch+sync ]", mut eager1_sync, 1)?
+
+    let eager40_sync: Vec<f64> = Vec.with_capacity<f64>(200)
+    for _ in 0..200u64 {
+        let t0 = std.perf.now_ns()
+        for _ in 0..40u64 {
+            launch_1d(fn_noop, 1, 32, 0, stream, args)?
+        }
+        stream_sync(stream)?
+        let t1 = std.perf.now_ns()
+        eager40_sync.push((t1 - t0).to_f64())
+    }
+    report_samples("Eager 40x noop  [launch+sync ]", mut eager40_sync, 40)?
+
+    // 3. Benchmark CUDA Graph replay: 1, 10, 40, 100 nodes!
+    bench_graph_nodes(fn_noop, args, stream, ev0, ev1, 1, 1, 32, 400, "Graph   1x noop")?
+    bench_graph_nodes(fn_noop, args, stream, ev0, ev1, 10, 1, 32, 300, "Graph  10x noop")?
+    bench_graph_nodes(fn_noop, args, stream, ev0, ev1, 40, 1, 32, 300, "Graph  40x noop")?
+    bench_graph_nodes(fn_noop, args, stream, ev0, ev1, 100, 1, 32, 200, "Graph 100x noop")?
+
+    // 4. Zero-copy MappedBuf roundtrip (BatchStepRunner::in_host_ / out_host_ pattern!)
+    let mapped = mapped_alloc(4096)?
+    let mh = std.ffi.MutPtr.from_raw<u64>(mapped.host_addr)
+    let margs = KernelArgs.alloc()?
+    margs.reset()
+    margs.push_u64(mapped.dev_addr)
+    margs.push_u32(0x12345678)
+    stream_begin_capture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?
+    launch_1d(fn_noop, 1, 32, 0, stream, margs)?
+    let mg = stream_end_capture(stream)?
+    let mge = graph_instantiate(mg)?
+    graph_upload(mge, stream)?
+    stream_sync(stream)?
+
+    let mapped_ns: Vec<f64> = Vec.with_capacity<f64>(400)
+    for i in 0..400u64 {
+        let t0 = std.perf.now_ns()
+        mh.write_at(0, i)
+        graph_launch(mge, stream)?
+        stream_sync(stream)?
+        let v = mh.read_at(0)
+        let t1 = std.perf.now_ns()
+        let _ = v.black_box()
+        mapped_ns.push((t1 - t0).to_f64())
+    }
+    report_samples("MappedBuf H->G->H [1x graph  ]", mut mapped_ns, 1)?
+
+    // Cleanup
+    graph_exec_destroy(mge)?
+    graph_destroy(mg)?
+    KernelArgs.free(margs)?
+    mapped_free(mapped)?
+    KernelArgs.free(args)?
+    dev_free(d_sink)?
+    dev_free(d_dst)?
+    dev_free(d_src)?
+    event_destroy(ev1)?
+    event_destroy(ev0)?
+    stream_destroy(stream)?
+    unload_module(module)?
+    destroy_ctx(ctx)?
+}
+
+priv fn run_inspect_cubin(cubin_path: str, kernel_name: str) needs { CudaDriver, std.sys.Fs, std.sys.Stdio } fails { CudaError, std.sys.IoError, std.Malformed } {
+    let ctx = init_device(0, CU_CTX_SCHED_SPIN)?
+    let dname = device_name(ctx.dev)?
+    let cubin = std.sys.Fs.read(cubin_path)?
+    let module = load_module(cubin)?
+    let func = get_function(module, kernel_name)?
+    std.sys.Stdio.write_out("chonk-blood-driver: LOADED cubin=$cubin_path (${cubin.len()} bytes) kernel=$kernel_name handle=${func.handle} on $dname\n")?
+    unload_module(module)?
+    destroy_ctx(ctx)?
+}
+
+priv fn run_chonk_graph(cubin_path: str) needs { CudaDriver, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { CudaError, std.sys.IoError, std.Malformed } {
+    let ctx = init_device(0, CU_CTX_SCHED_SPIN)?
+    let dname = device_name(ctx.dev)?
+    let cubin = std.sys.Fs.read(cubin_path)?
+    let module = load_module(cubin)?
+
+    let fn_wide = get_function(module, "wide_res_fused_blood")?
+    let fn_gemv_t1 = get_function(module, "mxfp8_gemv_t1_blood")?
+    let fn_gemv_t4 = get_function(module, "mxfp8_gemv_t4_blood")?
+    let fn_gdp = get_function(module, "gdp_out_norm_blood")?
+    let fn_mtp = get_function(module, "mtp_rms_norm_blood")?
+
+    std.sys.Stdio.write_out("=== chonk-blood-driver: 100% Pure-Blood Host + Pure-Blood GPU CUDA Graph ===\n")?
+    std.sys.Stdio.write_out("Device: $dname | cubin=$cubin_path (${cubin.len()} bytes, 5 blood-nvptx kernels loaded)\n")?
+
+    let stream = stream_create(CU_STREAM_NON_BLOCKING)?
+    let ev0 = event_create(CU_EVENT_DEFAULT)?
+    let ev1 = event_create(CU_EVENT_DEFAULT)?
+    let args = KernelArgs.alloc()?
+
+    // Allocate Mistral 5 Nano T=4 tensors + 24-layer COLD-DRAM MXFP8 weight ring (155.7 MiB >> 24 MiB GB10 L2!)
+    // Each layer: codes [2048, 3072] u8 = 6,291,456 B + scales [2048, 96] u8 = 196,608 B -> 6,488,064 B/layer
+    // 24 layers = 155,713,536 B (148.5 MiB) -> guaranteed cold LPDDR5X on every graph replay!
+    let t_toks: u64 = 4
+    let hidden: u64 = 3072
+    let gemv_n: u64 = 2048
+    let gemv_k: u64 = 3072
+    let k_blocks: u64 = gemv_k / 32
+    let layers: u64 = 24
+    let layer_codes_bytes: u64 = gemv_n * gemv_k
+    let layer_scales_bytes: u64 = gemv_n * k_blocks
+    let ring_codes_bytes: u64 = layers * layer_codes_bytes
+    let ring_scales_bytes: u64 = layers * layer_scales_bytes
+
+    let d_x_stream = dev_alloc(t_toks * 3 * hidden * 2)?
+    let d_update = dev_alloc(t_toks * hidden * 2)?
+    let d_w_logits = dev_alloc(64)?
+    let d_r_logits = dev_alloc(64)?
+    let d_r1_logits = dev_alloc(64)?
+    let d_norm_w = dev_alloc(hidden * 2)?
+    let d_out_bf16 = dev_alloc(t_toks * hidden * 2)?
+    let d_out_q = dev_alloc(t_toks * hidden)?
+    let d_out_s = dev_alloc(t_toks * k_blocks)?
+    let d_codes = dev_alloc(ring_codes_bytes)?
+    let d_scales = dev_alloc(ring_scales_bytes)?
+    let d_gemv_out = dev_alloc(t_toks * gemv_n * 2)?
+    // GDP out_norm: 12 heads, head_dim=64 -> core [T, 12, 64] bf16, qkv_gate [T, 9216] bf16 (conv_c=8448, out=768)
+    let d_gdp_core = dev_alloc(t_toks * 768 * 2)?
+    let d_gdp_qkvg = dev_alloc(t_toks * 9216 * 2)?
+    let d_gdp_nw = dev_alloc(64 * 2)?
+    let d_gdp_out = dev_alloc(t_toks * 768 * 2)?
+    let d_mtp_out = dev_alloc(t_toks * hidden * 2)?
+
+    // Seed small activation/norm/weight slices with valid non-zero BF16 (0x3F80 = 1.0) & FP8 (0x38 = 1.0, scale 127)
+    let bf16_ones: Vec<u8> = Vec.with_capacity<u8>(t_toks * 3 * hidden * 2)
+    for _ in 0..(t_toks * 3 * hidden) {
+        bf16_ones.push(0x80)
+        bf16_ones.push(0x3F)
+    }
+    copy_htod(d_x_stream, bf16_ones)?
+    copy_htod(d_update, bf16_ones[0..(t_toks * hidden * 2)])?
+    copy_htod(d_norm_w, bf16_ones[0..(hidden * 2)])?
+    copy_htod(d_gdp_core, bf16_ones[0..(t_toks * 768 * 2)])?
+    copy_htod(d_gdp_nw, bf16_ones[0..(64 * 2)])?
+    let zeros64: [u8; 64] = [0; 64]
+    copy_htod(d_w_logits, zeros64)?
+    copy_htod(d_r_logits, zeros64)?
+    copy_htod(d_r1_logits, zeros64)?
+    // Seed 1 layer of codes/scales (0x38 / 0x7F) across all 24 layers
+    let one_layer_codes: Vec<u8> = Vec.filled<u8>(layer_codes_bytes, 0x38)
+    let one_layer_scales: Vec<u8> = Vec.filled<u8>(layer_scales_bytes, 0x7F)
+    for l in 0..layers {
+        let c_ptr = DevicePtr { raw: d_codes.raw + l * layer_codes_bytes }
+        let s_ptr = DevicePtr { raw: d_scales.raw + l * layer_scales_bytes }
+        copy_htod(c_ptr, one_layer_codes)?
+        copy_htod(s_ptr, one_layer_scales)?
+    }
+
+    // Capture a 96-kernel (24-layer x 4 kernels/layer) ChonkEngine Pure-Blood Megakernel Graph!
+    // Each layer: wide_res_fused_blood -> mxfp8_gemv_t4_blood(layer l) -> gdp_out_norm_blood -> mtp_rms_norm_blood
+    stream_begin_capture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?
+    for l in 0..layers {
+        args.reset()
+        args.push_ptr(d_x_stream)
+        args.push_ptr(d_update)
+        args.push_ptr(d_w_logits)
+        args.push_ptr(d_r_logits)
+        args.push_f32(0.1)
+        args.push_ptr(d_r1_logits)
+        args.push_ptr(d_norm_w)
+        args.push_ptr(d_out_bf16)
+        args.push_ptr(d_out_q)
+        args.push_ptr(d_out_s)
+        args.push_f32(0.00001)
+        launch_1d(fn_wide, t_toks.to_u32(), 384, 0, stream, args)?
+
+        args.reset()
+        args.push_ptr(d_out_bf16)
+        args.push_u64(d_codes.raw + l * layer_codes_bytes)
+        args.push_u64(d_scales.raw + l * layer_scales_bytes)
+        args.push_ptr(d_gemv_out)
+        args.push_u32(gemv_n.to_u32())
+        args.push_u32(gemv_k.to_u32())
+        launch_1d(fn_gemv_t4, (gemv_n / 4).to_u32(), 128, 0, stream, args)?
+
+        args.reset()
+        args.push_ptr(d_gdp_core)
+        args.push_ptr(d_gdp_qkvg)
+        args.push_ptr(d_gdp_nw)
+        args.push_ptr(d_gdp_out)
+        args.push_u32(t_toks.to_u32())
+        args.push_u32(12)
+        args.push_u32(8448)
+        args.push_u32(9216)
+        launch_1d(fn_gdp, (t_toks * 12).to_u32(), 256, 0, stream, args)?
+
+        args.reset()
+        args.push_ptr(d_out_bf16)
+        args.push_ptr(d_norm_w)
+        args.push_ptr(d_mtp_out)
+        args.push_u32(hidden.to_u32())
+        args.push_u32(0)
+        launch_1d(fn_mtp, t_toks.to_u32(), 384, 0, stream, args)?
+    }
+    let graph = stream_end_capture(stream)?
+    let exec = graph_instantiate(graph)?
+    graph_upload(exec, stream)?
+    stream_sync(stream)?
+
+    // Also capture a 24-layer COLD-DRAM pure mxfp8_gemv_t4_blood graph to verify GB/s directly from Pure Blood!
+    stream_begin_capture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?
+    for l in 0..layers {
+        args.reset()
+        args.push_ptr(d_out_bf16)
+        args.push_u64(d_codes.raw + l * layer_codes_bytes)
+        args.push_u64(d_scales.raw + l * layer_scales_bytes)
+        args.push_ptr(d_gemv_out)
+        args.push_u32(gemv_n.to_u32())
+        args.push_u32(gemv_k.to_u32())
+        launch_1d(fn_gemv_t4, (gemv_n / 4).to_u32(), 128, 0, stream, args)?
+    }
+    let gemv_graph = stream_end_capture(stream)?
+    let gemv_exec = graph_instantiate(gemv_graph)?
+    graph_upload(gemv_exec, stream)?
+    stream_sync(stream)?
+
+    // Warmup
+    for _ in 0..5u64 {
+        graph_launch(exec, stream)?
+        graph_launch(gemv_exec, stream)?
+    }
+    stream_sync(stream)?
+
+    // Benchmark 24-layer 96-kernel ChonkEngine Blood-on-Blood Graph (155.7 MiB cold DRAM!)
+    let reps: u64 = 30
+    let wall_ns: Vec<f64> = Vec.with_capacity<f64>(reps)
+    let launch_ns: Vec<f64> = Vec.with_capacity<f64>(reps)
+    event_record(ev0, stream)?
+    for _ in 0..reps {
+        let t0 = std.perf.now_ns()
+        graph_launch(exec, stream)?
+        let t_sub = std.perf.now_ns()
+        stream_sync(stream)?
+        let t1 = std.perf.now_ns()
+        launch_ns.push((t_sub - t0).to_f64())
+        wall_ns.push((t1 - t0).to_f64())
+    }
+    event_record(ev1, stream)?
+    event_sync(ev1)?
+    let gpu_ms_total = event_elapsed_ms(ev0, ev1)?
+    let gpu_us_step = (gpu_ms_total.to_f64() * 1000.0) / reps.to_f64()
+
+    report_samples("Chonk 96-kernel Blood Graph [launch]", mut launch_ns, 1)?
+    report_samples("Chonk 96-kernel Blood Graph [wall  ]", mut wall_ns, 1)?
+    std.sys.Stdio.write_out("  Chonk 96-kernel Blood Graph [GPU   ] | avg=${fmt_us(gpu_us_step * 1000.0)} us (24L x 4 real kernels, 148.5 MiB cold ring)\n")?
+
+    // Benchmark 24-layer cold-DRAM mxfp8_gemv_t4_blood graph
+    event_record(ev0, stream)?
+    for _ in 0..reps {
+        graph_launch(gemv_exec, stream)?
+    }
+    event_record(ev1, stream)?
+    event_sync(ev1)?
+    let gemv_ms = event_elapsed_ms(ev0, ev1)?
+    let gemv_us_per_layer = (gemv_ms.to_f64() * 1000.0) / (reps * layers).to_f64()
+    let layer_bytes_f: f64 = (layer_codes_bytes + layer_scales_bytes).to_f64()
+    let gbs_x100 = ((layer_bytes_f / (gemv_us_per_layer * 1000.0)) * 100.0 + 0.5).to_i64()
+    std.sys.Stdio.write_out("  Blood Host->Blood GPU mxfp8_gemv_t4  | ${fmt_us(gemv_us_per_layer * 1000.0)} us/layer | ${gbs_x100 / 100}.${gbs_x100 % 100} GB/s (148.5 MiB cold DRAM!)\n")?
+
+    // Sanity check output buffer from GPU (first BF16 output non-zero)
+    let out_chk: [u8; 8] = [0; 8]
+    copy_dtoh(mut out_chk, d_gemv_out)?
+    let b0: u16 = out_chk[0].to_u16() | (out_chk[1].to_u16() << 8)
+    let _ = fn_gemv_t1
+    std.sys.Stdio.write_out("  Output BF16[0] raw=${b0} (non-zero=${b0 != 0})\n")?
+
+    // Cleanup
+    graph_exec_destroy(gemv_exec)?
+    graph_destroy(gemv_graph)?
+    graph_exec_destroy(exec)?
+    graph_destroy(graph)?
+    KernelArgs.free(args)?
+    dev_free(d_mtp_out)?
+    dev_free(d_gdp_out)?
+    dev_free(d_gdp_nw)?
+    dev_free(d_gdp_qkvg)?
+    dev_free(d_gdp_core)?
+    dev_free(d_gemv_out)?
+    dev_free(d_scales)?
+    dev_free(d_codes)?
+    dev_free(d_out_s)?
+    dev_free(d_out_q)?
+    dev_free(d_out_bf16)?
+    dev_free(d_norm_w)?
+    dev_free(d_r1_logits)?
+    dev_free(d_r_logits)?
+    dev_free(d_w_logits)?
+    dev_free(d_update)?
+    dev_free(d_x_stream)?
+    event_destroy(ev1)?
+    event_destroy(ev0)?
+    stream_destroy(stream)?
+    unload_module(module)?
+    destroy_ctx(ctx)?
+}
+
+/// Runs a 24-layer cold-DRAM (`148.5 MiB` weight ring) CUDA Graph directly on a `blood-ptxgen`
+/// `.cubin` (`mxfp8_t4_k3072_*`, 5-arg signature `(x, codes, scales, out, n)`) from Pure Blood!
+priv fn run_ptxgen_graph(cubin_path: str, kernel_name: str)
+    needs { CudaDriver, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+    fails { CudaError, std.sys.IoError, std.Malformed }
+{
+    let ctx = init_device(0, CU_CTX_SCHED_SPIN)?
+    let dname = device_name(ctx.dev)?
+    let bytes = std.sys.Fs.read(cubin_path)?
+    let module = load_module(bytes)?
+    let func = get_function(module, kernel_name)?
+    let stream = stream_create(CU_STREAM_NON_BLOCKING)?
+    let ev0 = event_create(CU_EVENT_DEFAULT)?
+    let ev1 = event_create(CU_EVENT_DEFAULT)?
+    let _ = dname
+
+    let layers: u64 = 24
+    let t_toks: u64 = 4
+    let gemv_n: u64 = 2048
+    let gemv_k: u64 = 3072
+    let layer_codes_bytes: u64 = gemv_n * gemv_k
+    let layer_scales_bytes: u64 = gemv_n * (gemv_k / 32)
+    let total_codes_bytes: u64 = layers * layer_codes_bytes
+    let total_scales_bytes: u64 = layers * layer_scales_bytes
+
+    let d_x = dev_alloc(t_toks * gemv_k * 2)?
+    let d_codes = dev_alloc(total_codes_bytes)?
+    let d_scales = dev_alloc(total_scales_bytes)?
+    let d_out = dev_alloc(t_toks * gemv_n * 2)?
+
+    // Seed BF16=1.0 (0x3F80), E4M3=1.0 (0x38), E8M0=1.0 (0x7F) -> exact output BF16 3072.0 (0x4540=17728)
+    let x_seed: Vec<u8> = Vec.filled<u8>(t_toks * gemv_k * 2, 0)
+    for i in 0..(t_toks * gemv_k) {
+        x_seed[i * 2] = 0x80
+        x_seed[i * 2 + 1] = 0x3F
+    }
+    copy_htod(d_x, x_seed)?
+    let one_layer_codes: Vec<u8> = Vec.filled<u8>(layer_codes_bytes, 0x38)
+    let one_layer_scales: Vec<u8> = Vec.filled<u8>(layer_scales_bytes, 0x7F)
+    for l in 0..layers {
+        copy_htod(DevicePtr { raw: d_codes.raw + l * layer_codes_bytes }, one_layer_codes)?
+        copy_htod(DevicePtr { raw: d_scales.raw + l * layer_scales_bytes }, one_layer_scales)?
+    }
+
+    let args = KernelArgs.alloc()?
+    stream_begin_capture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?
+    for l in 0..layers {
+        args.reset()
+        args.push_ptr(d_x)
+        args.push_u64(d_codes.raw + l * layer_codes_bytes)
+        args.push_u64(d_scales.raw + l * layer_scales_bytes)
+        args.push_ptr(d_out)
+        args.push_u32(gemv_n.to_u32())
+        launch_1d(func, (gemv_n / 4).to_u32(), 128, 0, stream, args)?
+    }
+    let graph = stream_end_capture(stream)?
+    let exec = graph_instantiate(graph)?
+    graph_upload(exec, stream)?
+    stream_sync(stream)?
+
+    for _ in 0..5u64 {
+        graph_launch(exec, stream)?
+    }
+    stream_sync(stream)?
+
+    let reps: u64 = 30
+    let launch_ns: Vec<f64> = Vec.with_capacity<f64>(reps)
+    event_record(ev0, stream)?
+    for _ in 0..reps {
+        let t0 = std.perf.now_ns()
+        graph_launch(exec, stream)?
+        let t1 = std.perf.now_ns()
+        launch_ns.push((t1 - t0).to_f64())
+    }
+    event_record(ev1, stream)?
+    event_sync(ev1)?
+    let gpu_ms = event_elapsed_ms(ev0, ev1)?
+    let us_per_layer = (gpu_ms.to_f64() * 1000.0) / (reps * layers).to_f64()
+    let layer_bytes_f: f64 = (layer_codes_bytes + layer_scales_bytes).to_f64()
+    let gbs_x100 = ((layer_bytes_f / (us_per_layer * 1000.0)) * 100.0 + 0.5).to_i64()
+
+    let out_chk: [u8; 8] = [0; 8]
+    copy_dtoh(mut out_chk, d_out)?
+    let b0: u16 = out_chk[0].to_u16() | (out_chk[1].to_u16() << 8)
+    std.sys.Stdio.write_out("=== Pure-Blood Host -> blood-ptxgen GPU CUDA Graph (148.5 MiB Cold DRAM) ===\n")?
+    std.sys.Stdio.write_out("  cubin  : $cubin_path\n  kernel : $kernel_name\n")?
+    report_samples("blood-ptxgen 24L Graph [host launch]", mut launch_ns, 1)?
+    std.sys.Stdio.write_out("  blood-ptxgen 24L Graph [GPU  kernel] | ${fmt_us(us_per_layer * 1000.0)} us/layer | ${gbs_x100 / 100}.${gbs_x100 % 100} GB/s | BF16[0]=${b0} (expected 17728)\n")?
+
+    graph_exec_destroy(exec)?
+    graph_destroy(graph)?
+    KernelArgs.free(args)?
+    dev_free(d_out)?
+    dev_free(d_scales)?
+    dev_free(d_codes)?
+    dev_free(d_x)?
+    event_destroy(ev1)?
+    event_destroy(ev0)?
+    stream_destroy(stream)?
+    unload_module(module)?
+    destroy_ctx(ctx)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let argv = std.os.args()
+    if argv.len() < 2 {
+        std.sys.Stdio.eprintln("usage: chonk-blood-driver bench <cubin> [auto|spin|yield|block] | chonk-graph <blood_kernels.cubin> | ptxgen-graph <cubin> <kernel> | inspect <cubin> <kernel>")
+        return 2
+    }
+    let cmd = argv[0]
+    let path = argv[1]
+    provide { CudaDriver } {
+        provide { std.Unsafe } {
+            if cmd == "ptxgen-graph" && argv.len() >= 3 {
+                try {
+                    run_ptxgen_graph(path, argv[2])?
+                } catch {
+                    CudaError { op, code } => {
+                        std.sys.Stdio.eprintln("CUDA error in $op: code=$code")
+                        return 1
+                    }
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("I/O error reading $path")
+                        return 1
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("UTF-8/CStr error")
+                        return 1
+                    }
+                }
+                return 0
+            }
+            if cmd == "chonk-graph" {
+                try {
+                    run_chonk_graph(path)?
+                } catch {
+                    CudaError { op, code } => {
+                        std.sys.Stdio.eprintln("CUDA error in $op: code=$code")
+                        return 1
+                    }
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("I/O error reading $path")
+                        return 1
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("UTF-8/CStr error")
+                        return 1
+                    }
+                }
+                return 0
+            }
+            if cmd == "inspect" && argv.len() >= 3 {
+                try {
+                    run_inspect_cubin(path, argv[2])?
+                } catch {
+                    CudaError { op, code } => {
+                        std.sys.Stdio.eprintln("CUDA error in $op: code=$code")
+                        return 1
+                    }
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("I/O error reading $path")
+                        return 1
+                    }
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("UTF-8/CStr error")
+                        return 1
+                    }
+                }
+                return 0
+            }
+            let sched = if argv.len() >= 3 { argv[2] } else { "spin" }
+            try {
+                run_bench(path, sched)?
+            } catch {
+                CudaError { op, code } => {
+                    std.sys.Stdio.eprintln("CUDA error in $op: code=$code")
+                    return 1
+                }
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("I/O error reading $path")
+                    return 1
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("UTF-8/CStr error")
+                    return 1
+                }
+            }
+        }
+    }
+    0
+}
+
+test "parse_sched and fmt_us" {
+    assert parse_sched("spin") == CU_CTX_SCHED_SPIN
+    assert parse_sched("yield") == CU_CTX_SCHED_YIELD
+    assert parse_sched("block") == CU_CTX_SCHED_BLOCKING_SYNC
+    assert parse_sched("auto") == CU_CTX_SCHED_AUTO
+    assert fmt_us(1690.0) == "1.69"
+    assert fmt_us(5050.0) == "5.05"
+}

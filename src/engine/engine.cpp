@@ -51,6 +51,12 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#endif
+
 namespace chonkengine {
 
 namespace {
@@ -186,23 +192,77 @@ struct BinReader {
 
 void send_frame(comm::RdmaTransport* comm, TpCmd cmd, const BinWriter& w) {
     if (!comm) return;
-    struct Hdr {
-        std::uint32_t cmd;
-        std::uint32_t bytes;
-    } hdr{static_cast<std::uint32_t>(cmd), static_cast<std::uint32_t>(w.buf.size())};
-    comm->send_control(&hdr, sizeof(hdr));
-    if (!w.buf.empty()) comm->send_control(w.buf.data(), w.buf.size());
+    comm->send_control_frame(static_cast<std::uint32_t>(cmd), w.buf.data(), w.buf.size());
 }
 
 TpCmd recv_frame(comm::RdmaTransport* comm, std::vector<std::uint8_t>& out) {
-    struct Hdr {
-        std::uint32_t cmd;
-        std::uint32_t bytes;
-    } hdr{};
-    comm->recv_control(&hdr, sizeof(hdr));
-    out.resize(hdr.bytes);
-    if (hdr.bytes > 0) comm->recv_control(out.data(), hdr.bytes);
-    return static_cast<TpCmd>(hdr.cmd);
+    return static_cast<TpCmd>(comm->recv_control_frame(out));
+}
+
+// Pin Engine::worker_ to a Grace Cortex-X925 big core (avoiding the highest X925 core reserved
+// for RdmaTransport's proxy thread). Prevents ~2x CPU regressions when Linux schedules worker_
+// onto Cortex-A725 cores on DGX Spark GB10. Set CHONKENGINE_PIN_WORKER=0 to disable, or
+// CHONKENGINE_WORKER_CPU=<id> to pin explicitly.
+void pin_engine_worker_to_x925(int tp_rank) noexcept {
+#if defined(__linux__)
+    if (!env_on("CHONKENGINE_PIN_WORKER")) return;
+
+    int target_cpu = -1;
+    if (const char* env_cpu = std::getenv("CHONKENGINE_WORKER_CPU");
+        env_cpu != nullptr && *env_cpu != '\0') {
+        char* endp     = nullptr;
+        const long val = std::strtol(env_cpu, &endp, 10);
+        if (endp != env_cpu && *endp == '\0' && val >= 0 && val < CPU_SETSIZE) {
+            target_cpu = static_cast<int>(val);
+        }
+    }
+
+    if (target_cpu < 0) {
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        const bool have_affinity = (sched_getaffinity(0, sizeof(cpu_set_t), &allowed) == 0);
+        long nprocs              = ::sysconf(_SC_NPROCESSORS_CONF);
+        if (nprocs <= 0) nprocs  = 256;
+        const int max_cpus       = static_cast<int>(std::min<long>(nprocs, CPU_SETSIZE));
+
+        constexpr std::uint64_t kArmImpl       = 0x41ull;
+        constexpr std::uint64_t kCortexX925    = 0xD85ull;
+        std::vector<int> x925_cpus;
+        for (int cpu = 0; cpu < max_cpus; ++cpu) {
+            if (have_affinity && !CPU_ISSET(cpu, &allowed)) continue;
+            char path[128];
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu%d/regs/identification/midr_el1", cpu);
+            std::ifstream f(path);
+            std::uint64_t midr = 0;
+            if (f >> std::hex >> midr) {
+                const std::uint64_t impl = (midr >> 24) & 0xFFull;
+                const std::uint64_t part = (midr >> 4) & 0xFFFull;
+                if (impl == kArmImpl && part == kCortexX925) {
+                    x925_cpus.push_back(cpu);
+                }
+            }
+        }
+        if (x925_cpus.empty()) return;
+        // RdmaTransport's resolve_proxy_cpu() picks the highest X925 core (cpu19 on GB10).
+        // Pick cpu6 (index 1) on rank 0 / cpu7 (index 2) on rank 1 so worker_ never contends with proxy.
+        const std::size_t usable = x925_cpus.size() > 1 ? (x925_cpus.size() - 1) : 1;
+        const std::size_t idx    = static_cast<std::size_t>(1 + (tp_rank > 0 ? tp_rank : 0)) % usable;
+        target_cpu               = x925_cpus[idx];
+    }
+
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(target_cpu, &cpuset);
+    const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+    if (rc == 0) {
+        spdlog::info("Engine worker pinned to Cortex-X925 cpu {} (tp_rank={})", target_cpu, tp_rank);
+    } else {
+        spdlog::warn("Failed to pin Engine worker to cpu {}: {}", target_cpu, std::strerror(rc));
+    }
+#else
+    (void)tp_rank;
+#endif
 }
 
 // On unified-memory Linux GPUs (e.g. DGX Spark GB10), cudaMemGetInfo reports MemFree without
@@ -496,6 +556,17 @@ class Engine::Impl {
 public:
     explicit Impl(EngineOptions opts) : options_(std::move(opts)) {
         CUDA_CHECK(cudaSetDevice(options_.device));
+        // Eliminate GB10 SoC blocking-sync wake spikes (~66 us SPIN vs ~137 us AUTO mean / 1.26 ms BLOCK p95).
+        if (env_on("CHONKENGINE_CUDA_SPIN")) {
+            const cudaError_t spin_err = cudaSetDeviceFlags(cudaDeviceScheduleSpin);
+            if (spin_err == cudaErrorSetOnActiveProcess) {
+                (void)cudaGetLastError();
+            } else if (spin_err != cudaSuccess) {
+                spdlog::warn("cudaSetDeviceFlags(cudaDeviceScheduleSpin) failed: {}",
+                             cudaGetErrorString(spin_err));
+                (void)cudaGetLastError();
+            }
+        }
         CUDA_CHECK(cudaMemGetInfo(&device_free_at_start_, &device_total_bytes_));
 
         frontend_ = std::make_unique<text::Frontend>(
@@ -633,6 +704,7 @@ public:
         mask_words_ = static_cast<std::size_t>((v_local_ + 31) / 32);
 
         worker_ = std::thread([this] {
+            pin_engine_worker_to_x925(options_.tp_rank);
             try {
                 if (options_.tp_size > 1 && options_.tp_rank > 0) {
                     run_tp_worker_loop();
@@ -1835,8 +1907,11 @@ private:
             const auto constrain = [&](std::span<const TokenId> drafts, std::size_t forced) {
                 rounds[b] = engine::constrain_round(constraints, drafts, forced, req.sampling);
                 e.sampling = to_sampling_config(req.sampling, rounds[b].filter);
+                e.has_any_logit_mask = false;
                 for (const auto& mask : rounds[b].masks) {
-                    mask_ptrs[b].push_back(mask.empty() ? nullptr : mask.data());
+                    const bool masked = !mask.empty();
+                    mask_ptrs[b].push_back(masked ? mask.data() : nullptr);
+                    e.has_any_logit_mask = e.has_any_logit_mask || masked;
                 }
                 e.local_logit_masks = mask_ptrs[b];
                 return static_cast<int32_t>(rounds[b].drafts);
@@ -1989,8 +2064,11 @@ private:
                             req.constraints(), cached.first(static_cast<std::size_t>(target)), 0,
                             req.sampling);
                         entries[b].sampling = to_sampling_config(req.sampling, rounds[b].filter);
+                        entries[b].has_any_logit_mask = false;
                         for (const auto& mask : rounds[b].masks) {
-                            mask_ptrs[b].push_back(mask.empty() ? nullptr : mask.data());
+                            const bool masked = !mask.empty();
+                            mask_ptrs[b].push_back(masked ? mask.data() : nullptr);
+                            entries[b].has_any_logit_mask = entries[b].has_any_logit_mask || masked;
                         }
                         entries[b].local_logit_masks = mask_ptrs[b];
                         entries[b].max_valid_drafts  = static_cast<int32_t>(rounds[b].drafts);
@@ -2029,6 +2107,7 @@ private:
                 w.put(e.sampling);
                 w.put(e.seed);
                 w.put(static_cast<std::uint8_t>(e.enable_mtp ? 1 : 0));
+                w.put(static_cast<std::uint8_t>(e.has_any_logit_mask ? 1 : 0));
                 w.put(e.eos_token);
                 const std::uint32_t no = static_cast<std::uint32_t>(e.override_drafts.size());
                 w.put(no);
@@ -2333,8 +2412,9 @@ private:
                     e.remaining_output_tokens = rd.get<int32_t>();
                     e.sampling         = rd.get<kernels::SamplingConfig>();
                     e.seed             = rd.get<std::uint64_t>();
-                    e.enable_mtp       = rd.get<std::uint8_t>() != 0;
-                    e.eos_token        = rd.get<int32_t>();
+                    e.enable_mtp         = rd.get<std::uint8_t>() != 0;
+                    e.has_any_logit_mask = rd.get<std::uint8_t>() != 0;
+                    e.eos_token          = rd.get<int32_t>();
                     const auto no      = rd.get<std::uint32_t>();
                     overrides[b].resize(no);
                     rd.get_bytes(overrides[b].data(), overrides[b].size() * sizeof(int32_t));

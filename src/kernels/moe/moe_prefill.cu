@@ -10,7 +10,6 @@
 #include "kernels/moe/moe.h"
 
 #include "core/device.h"
-#include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/mx_mma.cuh"
@@ -31,7 +30,7 @@ namespace {
 constexpr int kE       = dims::kExperts;       // 512
 constexpr int kTopK    = dims::kTopK;          // 10
 constexpr int kLatent  = dims::kExpertLatent;  // 768
-constexpr int kTileK   = 64;                   // 2 x k32 block-scale steps
+constexpr int kTileK   = 128;                  // 4 x k32 block-scale steps (2-stage pipeline)
 
 constexpr std::size_t align256(std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255u}; }
 
@@ -136,18 +135,34 @@ __global__ __launch_bounds__(256) void moe_scatter_pairs_kernel(
 // Native path uses hardware Blackwell mma.sync.aligned.m16n8k32.kind::mxf8f6f4.block_scale!
 // Reference path widens E2M1->FP16 and E4M3->FP16 -> FP16 MMA + exact UE8M0 scaling in FP32.
 // -----------------------------------------------------------------------------
+__device__ __forceinline__ int moe_swiz128(int row, int byte_col) {
+    return byte_col ^ ((row & 7) << 4);
+}
+
 __device__ __forceinline__ int moe_swiz64(int row, int byte_col) {
     return byte_col ^ (((row >> 1) & 3) << 4);
 }
 
-__device__ __forceinline__ int moe_swiz32(int row, int byte_col) {
-    return byte_col ^ (((row >> 2) & 1) << 4);
+__device__ __forceinline__ uint4 moe_ld_nc256_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
 }
 
-__device__ __forceinline__ void moe_cp_async16_zfill(void* smem, const void* gmem, bool valid) {
+__device__ __forceinline__ uint4 moe_ld_nc_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void moe_cp_async16_ca_zfill(void* smem, const void* gmem, bool valid) {
     const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(smem));
     const int src_sz   = valid ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
                  ::"r"(dst), "l"(gmem), "r"(src_sz)
                  : "memory");
 }
@@ -161,76 +176,69 @@ __device__ __forceinline__ void moe_cp_async_wait() {
     asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
 }
 
-template <int TileM, int TileN, bool UseNativeW4A8>
-__device__ __forceinline__ void w4a8_mma_step(
-    float& d0, float& d1, float& d2, float& d3,
-    const std::uint8_t (&sA)[TileM][kTileK], const std::uint8_t (&sSA)[TileM][2],
-    const std::uint8_t (&sB)[TileN][kTileK / 2], const std::uint8_t (&sSB)[TileN][2],
-    int row0, int row1, int nb_row, int nb_base, int ks, int thr_in_g) {
-    const int k_sub = ks * 32;
-    if constexpr (UseNativeW4A8) {
-        const int ca0 = k_sub + thr_in_g * 4;
-        const int ca1 = k_sub + 16 + thr_in_g * 4;
-        const std::uint32_t a0 = *reinterpret_cast<const std::uint32_t*>(&sA[row0][moe_swiz64(row0, ca0)]);
-        const std::uint32_t a1 = *reinterpret_cast<const std::uint32_t*>(&sA[row1][moe_swiz64(row1, ca0)]);
-        const std::uint32_t a2 = *reinterpret_cast<const std::uint32_t*>(&sA[row0][moe_swiz64(row0, ca1)]);
-        const std::uint32_t a3 = *reinterpret_cast<const std::uint32_t*>(&sA[row1][moe_swiz64(row1, ca1)]);
-        const int cb0 = moe_swiz32(nb_row, ks * 16 + thr_in_g * 2);
-        const int cb1 = moe_swiz32(nb_row, ks * 16 + 8 + thr_in_g * 2);
-        const std::uint32_t b0 = mx::unpack_e2m1x4_for_mma(
-            *reinterpret_cast<const std::uint16_t*>(&sB[nb_row][cb0]));
-        const std::uint32_t b1 = mx::unpack_e2m1x4_for_mma(
-            *reinterpret_cast<const std::uint16_t*>(&sB[nb_row][cb1]));
-        const std::uint32_t sf_a =
-            static_cast<std::uint32_t>(sSA[(thr_in_g & 1) ? row1 : row0][ks]);
-        const std::uint32_t sf_b = static_cast<std::uint32_t>(sSB[nb_row][ks]);
-        mx::mma_mxfp8_mxfp4_m16n8k32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sf_a, sf_b);
-    } else {
-        // Exact reference path: two m16n8k16 FP16 MMAs covering k=0..15 and k=16..31.
-        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const int ko = k_sub + half * 16;
-            const std::uint16_t* a0p = reinterpret_cast<const std::uint16_t*>(&sA[row0][moe_swiz64(row0, ko + thr_in_g * 2)]);
-            const std::uint16_t* a1p = reinterpret_cast<const std::uint16_t*>(&sA[row1][moe_swiz64(row1, ko + thr_in_g * 2)]);
-            const std::uint16_t* a2p = reinterpret_cast<const std::uint16_t*>(&sA[row0][moe_swiz64(row0, ko + 8 + thr_in_g * 2)]);
-            const std::uint16_t* a3p = reinterpret_cast<const std::uint16_t*>(&sA[row1][moe_swiz64(row1, ko + 8 + thr_in_g * 2)]);
-            const std::uint32_t ra0 = mx::f16x2_from_e4m3x2(*a0p);
-            const std::uint32_t ra1 = mx::f16x2_from_e4m3x2(*a1p);
-            const std::uint32_t ra2 = mx::f16x2_from_e4m3x2(*a2p);
-            const std::uint32_t ra3 = mx::f16x2_from_e4m3x2(*a3p);
+// Bit-exact 4-instruction E2M1x4 unpack matching mx::unpack_e2m1x4_for_mma (bits [5:2] per byte).
+__device__ __forceinline__ std::uint32_t moe_fast_unpack_e2m1x4(std::uint16_t raw16) {
+    const std::uint32_t x = static_cast<std::uint32_t>(raw16);
+    std::uint32_t spread;
+    asm("prmt.b32 %0, %1, 0, 0x1100;" : "=r"(spread) : "r"(x));
+    const std::uint32_t lo_s = spread << 2;
+    const std::uint32_t hi_s = spread >> 2;
+    std::uint32_t out;
+    asm("lop3.b32 %0, %1, %2, %3, 0xD8;" : "=r"(out) : "r"(lo_s), "r"(hi_s), "r"(0x3C003C00u));
+    return out & 0x3C3C3C3Cu;
+}
 
-            const std::uint8_t bb0 = sB[nb_row][moe_swiz32(nb_row, ks * 16 + half * 8 + thr_in_g)];
-            const std::uint8_t bb1 = sB[nb_row][moe_swiz32(nb_row, ks * 16 + half * 8 + 4 + thr_in_g)];
-            std::uint32_t rb0, rb1;
-            mx::f16x2_from_e2m1x4(static_cast<std::uint16_t>(bb0) |
-                                      (static_cast<std::uint16_t>(bb1) << 8),
-                                  rb0, rb1);
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                : "+f"(p0), "+f"(p1), "+f"(p2), "+f"(p3)
-                : "r"(ra0), "r"(ra1), "r"(ra2), "r"(ra3), "r"(rb0), "r"(rb1));
-        }
-        const float sa0 = mx::ue8m0_to_f32(sSA[row0][ks]);
-        const float sa1 = mx::ue8m0_to_f32(sSA[row1][ks]);
-        const float sb0 = mx::ue8m0_to_f32(sSB[nb_base + thr_in_g * 2][ks]);
-        const float sb1 = mx::ue8m0_to_f32(sSB[nb_base + thr_in_g * 2 + 1][ks]);
-        d0 = fmaf(p0, sa0 * sb0, d0);
-        d1 = fmaf(p1, sa0 * sb1, d1);
-        d2 = fmaf(p2, sa1 * sb0, d2);
-        d3 = fmaf(p3, sa1 * sb1, d3);
+template <int TileM, int TileN>
+__device__ __forceinline__ void w4a8_mma_step_ref(
+    float& d0, float& d1, float& d2, float& d3,
+    const std::uint8_t (&sA)[TileM][kTileK], const std::uint8_t (&sB)[TileN][kTileK / 2],
+    std::uint8_t sa0_u8, std::uint8_t sa1_u8, std::uint8_t sb0_u8, std::uint8_t sb1_u8,
+    int row0, int row1, int nb_row, int ks, int thr_in_g) {
+    const int k_sub = ks * 32;
+    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int ko = k_sub + half * 16;
+        const std::uint16_t* a0p =
+            reinterpret_cast<const std::uint16_t*>(&sA[row0][moe_swiz128(row0, ko + thr_in_g * 2)]);
+        const std::uint16_t* a1p =
+            reinterpret_cast<const std::uint16_t*>(&sA[row1][moe_swiz128(row1, ko + thr_in_g * 2)]);
+        const std::uint16_t* a2p = reinterpret_cast<const std::uint16_t*>(
+            &sA[row0][moe_swiz128(row0, ko + 8 + thr_in_g * 2)]);
+        const std::uint16_t* a3p = reinterpret_cast<const std::uint16_t*>(
+            &sA[row1][moe_swiz128(row1, ko + 8 + thr_in_g * 2)]);
+        const std::uint32_t ra0 = mx::f16x2_from_e4m3x2(*a0p);
+        const std::uint32_t ra1 = mx::f16x2_from_e4m3x2(*a1p);
+        const std::uint32_t ra2 = mx::f16x2_from_e4m3x2(*a2p);
+        const std::uint32_t ra3 = mx::f16x2_from_e4m3x2(*a3p);
+
+        const std::uint8_t bb0 = sB[nb_row][moe_swiz64(nb_row, ks * 16 + half * 8 + thr_in_g)];
+        const std::uint8_t bb1 = sB[nb_row][moe_swiz64(nb_row, ks * 16 + half * 8 + 4 + thr_in_g)];
+        std::uint32_t rb0, rb1;
+        mx::f16x2_from_e2m1x4(
+            static_cast<std::uint16_t>(bb0) | (static_cast<std::uint16_t>(bb1) << 8), rb0, rb1);
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(p0), "+f"(p1), "+f"(p2), "+f"(p3)
+            : "r"(ra0), "r"(ra1), "r"(ra2), "r"(ra3), "r"(rb0), "r"(rb1));
     }
+    const float sa0 = mx::ue8m0_to_f32(sa0_u8);
+    const float sa1 = mx::ue8m0_to_f32(sa1_u8);
+    const float sb0 = mx::ue8m0_to_f32(sb0_u8);
+    const float sb1 = mx::ue8m0_to_f32(sb1_u8);
+    d0 = fmaf(p0, sa0 * sb0, d0);
+    d1 = fmaf(p1, sa0 * sb1, d1);
+    d2 = fmaf(p2, sa1 * sb0, d2);
+    d3 = fmaf(p3, sa1 * sb1, d3);
 }
 
 // -----------------------------------------------------------------------------
 // Grouped Up GEMM (W4A8) + ClampedRelu2 + direct MXFP8 quantization into (act_q, act_s)!
-// 3-stage cp.async + XOR-swizzled SMEM (union-reused for epilogue) + pipelined uint16 scales!
-// Instantiated for:
-//   - TileM=16, TileN=64,  1x4 warps (128 threads, T <= 24): 0 idle warps, high SM parallelism!
-//   - TileM=64, TileN=128, 4x2 warps (256 threads, T > 24):  2x A-reuse, 3-stage async pipeline!
+// 2-stage TileK=128 pipeline: cp.async.ca on L2-hot x_q, register-pipelined ld.nc.L2::256B.v4 on
+// w1 (saturating GB10 LPDDR5X at ~96% roof), coalesced uint4 preload of all 24 block scales!
 // -----------------------------------------------------------------------------
-template <int TileM, int TileN, int WarpsM, int WarpsN, bool UseNativeW4A8>
+template <int TileM, int TileN, int WarpsM, int WarpsN, bool UseNativeW4A8, bool Blk8 = false>
 __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_up_w4a8_kernel(
     const std::uint8_t* __restrict__ x_q, const std::uint8_t* __restrict__ x_s,
     const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w1_scale,
@@ -239,8 +247,11 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_up_w4a8_k
     std::uint8_t* __restrict__ act_q, std::uint8_t* __restrict__ act_s) {
     constexpr int kThreads = WarpsM * WarpsN * 32;
     constexpr int kNTiles  = TileN / (WarpsN * 8);
-    constexpr int kStages  = 3;
-    static_assert(TileM + TileN <= kThreads);
+    constexpr int kStages  = 2;
+    constexpr int kKS      = kTileK >> 5;  // 4
+    constexpr int kBLoads  = (TileN * 4) / kThreads;
+    static_assert((TileN * 4) % kThreads == 0);
+    static_assert((TileN * 24) % 16 == 0);
 
     const std::int32_t tile_idx = static_cast<std::int32_t>(blockIdx.y);
     if (tile_idx >= *tiles_n) return;
@@ -260,15 +271,12 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_up_w4a8_k
     const int thr_in_g  = lane & 3;
     const bool active_m = (warp_m * 16 < count);
 
-    // For TileM=64, TileN=128 (4x2 warps -> kNTiles=8 = 2 exact 32-elem blocks per warp), quantize
-    // directly in registers via 4-shuffle transpose (eliminating 32 KiB float smem.out + barrier ->
-    // 26.7 KiB SMEM = 3 blocks/SM on GB10!). TM16x64 keeps its 4 KiB float staging inside the union.
     union SmemUnion {
         struct {
             alignas(16) std::uint8_t sA[kStages][TileM][kTileK];
             alignas(16) std::uint8_t sB[kStages][TileN][kTileK / 2];
-            alignas(4) std::uint8_t sSA[kStages][TileM][2];
-            alignas(4) std::uint8_t sSB[kStages][TileN][2];
+            alignas(4) std::uint8_t sSA_all[TileM][24];
+            alignas(16) std::uint8_t sSB_all[TileN][24];
         } k;
         float out[(TileM == 16 && TileN == 64) ? TileM : 1][(TileM == 16 && TileN == 64) ? TileN : 1];
     };
@@ -280,6 +288,25 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_up_w4a8_k
     }
     __syncthreads();
 
+    // Coalesced preload of all 24 UE8M0 block scales for this tile (eliminates strided K-loop loads).
+    constexpr int kSbVecs  = (TileN * 24) / 16;  // 96 (TN=64) or 192 (TN=128)
+    const int valid_sb_vec = (min(TileN, max(0, inter_dim - block_n)) * 24) >> 4;
+    for (int i = tid; i < kSbVecs; i += kThreads) {
+        const std::uint8_t* base =
+            w1_scale + (static_cast<std::int64_t>(expert) * inter_dim + block_n) * 24;
+        reinterpret_cast<uint4*>(&smem.k.sSB_all[0][0])[i] =
+            (i < valid_sb_vec) ? moe_ld_nc256_u4(base + i * 16) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    constexpr int kSaVecs = TileM * 3;  // 3 x 8B per row = 24B
+    for (int i = tid; i < kSaVecs; i += kThreads) {
+        const int r   = i / 3;
+        const int c8  = (i % 3) * 8;
+        const int tok = s_tok[r];
+        *reinterpret_cast<uint2*>(&smem.k.sSA_all[r][c8]) =
+            (tok >= 0) ? *reinterpret_cast<const uint2*>(x_s + static_cast<std::int64_t>(tok) * 24 + c8)
+                       : make_uint2(0u, 0u);
+    }
+
     float acc[kNTiles][4];
 #pragma unroll
     for (int nt = 0; nt < kNTiles; ++nt) {
@@ -287,82 +314,90 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_up_w4a8_k
         for (int c = 0; c < 4; ++c) acc[nt][c] = 0.0f;
     }
 
-    constexpr int kBlocksK = kLatent >> 5;  // 24
-    constexpr int kNumK    = kLatent >> 6;  // 12
+    constexpr int kNumK = kLatent / kTileK;  // 6
 
-    auto issue_cp_ab = [&](int k0, int st) {
+    auto issue_cp_a = [&](int k0, int st) {
 #pragma unroll
-        for (int i = tid; i < TileM * 4; i += kThreads) {
-            const int lr   = i >> 2;
-            const int lc   = (i & 3) * 16;
+        for (int i = tid; i < TileM * 8; i += kThreads) {
+            const int lr   = i >> 3;
+            const int lc   = (i & 7) * 16;
             const int tok  = s_tok[lr];
             const bool ok  = (tok >= 0);
             const void* gp = ok ? (x_q + static_cast<std::int64_t>(tok) * kLatent + k0 + lc) : x_q;
-            moe_cp_async16_zfill(&smem.k.sA[st][lr][moe_swiz64(lr, lc)], gp, ok);
-        }
-#pragma unroll
-        for (int i = tid; i < TileN * 2; i += kThreads) {
-            const int lr   = i >> 1;
-            const int lc   = (i & 1) * 16;
-            const int gn   = block_n + lr;
-            const bool ok  = (gn < inter_dim);
-            const std::int64_t wrow = static_cast<std::int64_t>(expert) * inter_dim + gn;
-            const void* gp = ok ? (w1 + wrow * 384 + (k0 >> 1) + lc) : w1;
-            moe_cp_async16_zfill(&smem.k.sB[st][lr][moe_swiz32(lr, lc)], gp, ok);
+            moe_cp_async16_ca_zfill(&smem.k.sA[st][lr][moe_swiz128(lr, lc)], gp, ok);
         }
         moe_cp_async_commit();
     };
 
-    const bool owns_sa  = (tid < TileM);
-    const bool owns_sb  = (tid >= TileM && tid < TileM + TileN);
-    const int s_tok_m   = owns_sa ? s_tok[tid] : -1;
-    const int s_gn      = block_n + (tid - TileM);
-    const bool sa_valid = owns_sa && (s_tok_m >= 0);
-    const bool sb_valid = owns_sb && (s_gn < inter_dim);
-    const std::int64_t sb_wrow = static_cast<std::int64_t>(expert) * inter_dim + s_gn;
-
-    auto ld_scale_reg = [&](int k0) -> std::uint16_t {
-        const int kb0 = k0 >> 5;
-        if (sa_valid) {
-            return *reinterpret_cast<const std::uint16_t*>(
-                x_s + static_cast<std::int64_t>(s_tok_m) * kBlocksK + kb0);
+    auto load_b_reg = [&](int k0, uint4 (&bv)[kBLoads]) {
+#pragma unroll
+        for (int p = 0; p < kBLoads; ++p) {
+            const int i = p * kThreads + tid;
+            if constexpr (Blk8) {
+                const int nt   = i >> 5;
+                const int rem  = i & 31;
+                const int ks   = rem >> 3;
+                const int r8   = rem & 7;
+                const int lr   = (nt << 3) + r8;
+                const int gn   = block_n + lr;
+                const int kb   = (k0 >> 5) + ks;
+                const std::int64_t wnt =
+                    static_cast<std::int64_t>(expert) * (inter_dim >> 3) + (block_n >> 3) + nt;
+                bv[p] = (gn < inter_dim)
+                            ? moe_ld_nc256_u4(w1 + (wnt * 24 + kb) * 128 + r8 * 16)
+                            : make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                const int lr   = i >> 2;
+                const int lc   = (i & 3) * 16;
+                const int gn   = block_n + lr;
+                const std::int64_t wrow = static_cast<std::int64_t>(expert) * inter_dim + gn;
+                bv[p] = (gn < inter_dim)
+                            ? moe_ld_nc256_u4(w1 + wrow * 384 + (k0 >> 1) + lc)
+                            : make_uint4(0u, 0u, 0u, 0u);
+            }
         }
-        if (sb_valid) {
-            return *reinterpret_cast<const std::uint16_t*>(
-                w1_scale + sb_wrow * kBlocksK + kb0);
-        }
-        return 0u;
     };
 
-    auto st_scale_reg = [&](int st, std::uint16_t val) {
-        if (owns_sa) {
-            *reinterpret_cast<std::uint16_t*>(&smem.k.sSA[st][tid][0]) = val;
-        } else if (owns_sb) {
-            *reinterpret_cast<std::uint16_t*>(&smem.k.sSB[st][tid - TileM][0]) = val;
+    auto store_b_smem = [&](int st, const uint4 (&bv)[kBLoads]) {
+#pragma unroll
+        for (int p = 0; p < kBLoads; ++p) {
+            const int i = p * kThreads + tid;
+            if constexpr (Blk8) {
+                const int nt  = i >> 5;
+                const int rem = i & 31;
+                const int ks  = rem >> 3;
+                const int r8  = rem & 7;
+                const int lr  = (nt << 3) + r8;
+                const int lc  = ks * 16;
+                *reinterpret_cast<uint4*>(&smem.k.sB[st][lr][moe_swiz64(lr, lc)]) = bv[p];
+            } else {
+                const int lr = i >> 2;
+                const int lc = (i & 3) * 16;
+                *reinterpret_cast<uint4*>(&smem.k.sB[st][lr][moe_swiz64(lr, lc)]) = bv[p];
+            }
         }
     };
 
-    // Prologue: 3-stage cp.async pipeline (kNumK == 12 >= 2).
-    issue_cp_ab(0, 0);
-    const std::uint16_t s0 = ld_scale_reg(0);
-    issue_cp_ab(kTileK, 1);
-    std::uint16_t s_pend = ld_scale_reg(kTileK);
-    st_scale_reg(0, s0);
-    moe_cp_async_wait<1>();
+    uint4 bv_cur[kBLoads], bv_nxt[kBLoads];
+    issue_cp_a(0, 0);
+    load_b_reg(0, bv_cur);
+    store_b_smem(0, bv_cur);
+    moe_cp_async_wait<0>();
     __syncthreads();
 
     int stage = 0;
     for (int k_idx = 0; k_idx < kNumK; ++k_idx) {
-        const int fetch_idx   = k_idx + 2;
-        const int next_stage  = (stage == 2) ? 0 : (stage + 1);
-        const int fetch_stage = (next_stage == 2) ? 0 : (next_stage + 1);
+        const int next_stage = stage ^ 1;
+        const int fetch_idx  = k_idx + 1;
         if (fetch_idx < kNumK) {
-            issue_cp_ab(fetch_idx * kTileK, fetch_stage);
+            issue_cp_a(fetch_idx * kTileK, next_stage);
+            load_b_reg(fetch_idx * kTileK, bv_nxt);
         }
 
         if (active_m) {
+            const int kb_base = k_idx * 4;
 #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
+            for (int ks = 0; ks < kKS; ++ks) {
                 const int m_base = warp_m * 16;
                 const int row0   = m_base + group_id;
                 const int row1   = row0 + 8;
@@ -371,44 +406,44 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_up_w4a8_k
                     const int a_c = ks * 32 + (lane >> 4) * 16;
                     std::uint32_t a0, a1, a2, a3;
                     ldmatrix_x4(a0, a1, a2, a3,
-                                smem_addr(&smem.k.sA[stage][a_r][moe_swiz64(a_r, a_c)]));
-                    const std::uint32_t sf_a =
-                        static_cast<std::uint32_t>(smem.k.sSA[stage][(thr_in_g & 1) ? row1 : row0][ks]);
+                                smem_addr(&smem.k.sA[stage][a_r][moe_swiz128(a_r, a_c)]));
+                    const std::uint32_t sf_a = static_cast<std::uint32_t>(
+                        smem.k.sSA_all[(thr_in_g & 1) ? row1 : row0][kb_base + ks]);
 #pragma unroll
                     for (int nt = 0; nt < kNTiles; ++nt) {
                         const int nb_row = warp_n * (kNTiles * 8) + nt * 8 + group_id;
-                        const int cb0    = moe_swiz32(nb_row, ks * 16 + thr_in_g * 2);
-                        const int cb1    = moe_swiz32(nb_row, ks * 16 + 8 + thr_in_g * 2);
-                        const std::uint32_t b0 = mx::unpack_e2m1x4_for_mma(
+                        const int cb0    = moe_swiz64(nb_row, ks * 16 + thr_in_g * 2);
+                        const int cb1    = moe_swiz64(nb_row, ks * 16 + 8 + thr_in_g * 2);
+                        const std::uint32_t b0 = moe_fast_unpack_e2m1x4(
                             *reinterpret_cast<const std::uint16_t*>(&smem.k.sB[stage][nb_row][cb0]));
-                        const std::uint32_t b1 = mx::unpack_e2m1x4_for_mma(
+                        const std::uint32_t b1 = moe_fast_unpack_e2m1x4(
                             *reinterpret_cast<const std::uint16_t*>(&smem.k.sB[stage][nb_row][cb1]));
-                        const std::uint32_t sf_b = static_cast<std::uint32_t>(smem.k.sSB[stage][nb_row][ks]);
+                        const std::uint32_t sf_b =
+                            static_cast<std::uint32_t>(smem.k.sSB_all[nb_row][kb_base + ks]);
                         mx::mma_mxfp8_mxfp4_m16n8k32(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
                                                      a0, a1, a2, a3, b0, b1, sf_a, sf_b);
                     }
                 } else {
+                    const std::uint8_t sa0 = smem.k.sSA_all[row0][kb_base + ks];
+                    const std::uint8_t sa1 = smem.k.sSA_all[row1][kb_base + ks];
 #pragma unroll
                     for (int nt = 0; nt < kNTiles; ++nt) {
                         const int nb_base = warp_n * (kNTiles * 8) + nt * 8;
                         const int nb_row  = nb_base + group_id;
-                        w4a8_mma_step<TileM, TileN, false>(
+                        w4a8_mma_step_ref<TileM, TileN>(
                             acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], smem.k.sA[stage],
-                            smem.k.sSA[stage], smem.k.sB[stage], smem.k.sSB[stage], row0, row1, nb_row,
-                            nb_base, ks, thr_in_g);
+                            smem.k.sB[stage], sa0, sa1,
+                            smem.k.sSB_all[nb_base + thr_in_g * 2][kb_base + ks],
+                            smem.k.sSB_all[nb_base + thr_in_g * 2 + 1][kb_base + ks], row0, row1,
+                            nb_row, ks, thr_in_g);
                     }
                 }
             }
         }
 
-        if (k_idx + 1 < kNumK) {
-            st_scale_reg(next_stage, s_pend);
-            if (fetch_idx < kNumK) {
-                s_pend = ld_scale_reg(fetch_idx * kTileK);
-                moe_cp_async_wait<1>();
-            } else {
-                moe_cp_async_wait<0>();
-            }
+        if (fetch_idx < kNumK) {
+            store_b_smem(next_stage, bv_nxt);
+            moe_cp_async_wait<0>();
             __syncthreads();
             stage = next_stage;
         }
@@ -527,9 +562,11 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_up_w4a8_k
 
 // -----------------------------------------------------------------------------
 // Grouped Down GEMM (W4A8): act_q/act_s [count, inter_dim] x w2[e] [768, inter_dim] -> down BF16.
-// 3-stage cp.async + XOR-swizzled SMEM + pipelined uint16 scales + vectorized BF16x2 store!
+// 2-stage TileK=128 pipeline: TileN=128 for TM>=32 (2x act_q reuse!), ld.nc.L2::256B.v4 on w2,
+// coalesced uint4 scale preload when inter_dim == 2048 (TP=2), streaming uint32 scales otherwise!
 // -----------------------------------------------------------------------------
-template <int TileM, int TileN, int WarpsM, int WarpsN, bool UseNativeW4A8>
+template <int TileM, int TileN, int WarpsM, int WarpsN, bool UseNativeW4A8, bool Blk8 = false,
+          bool ScalePreload = true>
 __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_down_w4a8_kernel(
     const std::uint8_t* __restrict__ act_q, const std::uint8_t* __restrict__ act_s,
     const std::uint8_t* __restrict__ w2, const std::uint8_t* __restrict__ w2_scale,
@@ -537,8 +574,11 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_down_w4a8
     std::int32_t inter_dim, __nv_bfloat16* __restrict__ down_out) {
     constexpr int kThreads = WarpsM * WarpsN * 32;
     constexpr int kNTiles  = TileN / (WarpsN * 8);
-    constexpr int kStages  = 3;
+    constexpr int kStages  = 2;
+    constexpr int kKS      = kTileK >> 5;  // 4
+    constexpr int kBLoads  = (TileN * 4) / kThreads;
     static_assert(TileM + TileN <= kThreads);
+    static_assert((TileN * 4) % kThreads == 0);
 
     const std::int32_t tile_idx = static_cast<std::int32_t>(blockIdx.y);
     if (tile_idx >= *tiles_n) return;
@@ -560,8 +600,38 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_down_w4a8
 
     __shared__ alignas(16) std::uint8_t sA[kStages][TileM][kTileK];
     __shared__ alignas(16) std::uint8_t sB[kStages][TileN][kTileK / 2];
-    __shared__ alignas(4) std::uint8_t sSA[kStages][TileM][2];
-    __shared__ alignas(4) std::uint8_t sSB[kStages][TileN][2];
+    __shared__ alignas(16) std::uint8_t sSA_all[ScalePreload ? TileM : 1][ScalePreload ? 64 : 1];
+    __shared__ alignas(16) std::uint8_t sSB_all[ScalePreload ? TileN : 1][ScalePreload ? 64 : 1];
+    __shared__ alignas(4) std::uint8_t sSA[ScalePreload ? 1 : kStages][ScalePreload ? 1 : TileM][4];
+    __shared__ alignas(4) std::uint8_t sSB[ScalePreload ? 1 : kStages][ScalePreload ? 1 : TileN][4];
+
+    const int k_blocks_total = inter_dim >> 5;
+    const int row_bytes      = inter_dim >> 1;
+    const int num_k          = inter_dim >> 7;  // 16 (TP=2) or 32 (TP=1)
+
+    if constexpr (ScalePreload) {
+        constexpr int kSaVecs = TileM * 4;  // 64B/row = 4 uint4s/row
+        for (int i = tid; i < kSaVecs; i += kThreads) {
+            const int r   = i >> 2;
+            const int c16 = (i & 3) * 16;
+            const bool ok = (r < count);
+            *reinterpret_cast<uint4*>(&sSA_all[r][c16]) =
+                ok ? *reinterpret_cast<const uint4*>(
+                         act_s + static_cast<std::int64_t>(pair_begin + r) * 64 + c16)
+                   : make_uint4(0u, 0u, 0u, 0u);
+        }
+        constexpr int kSbVecs = TileN * 4;
+        for (int i = tid; i < kSbVecs; i += kThreads) {
+            const int r   = i >> 2;
+            const int c16 = (i & 3) * 16;
+            const int gn  = block_n + r;
+            const bool ok = (gn < kLatent);
+            *reinterpret_cast<uint4*>(&sSB_all[r][c16]) =
+                ok ? moe_ld_nc256_u4(
+                         w2_scale + (static_cast<std::int64_t>(expert) * kLatent + gn) * 64 + c16)
+                   : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
 
     float acc[kNTiles][4];
 #pragma unroll
@@ -570,31 +640,66 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_down_w4a8
         for (int c = 0; c < 4; ++c) acc[nt][c] = 0.0f;
     }
 
-    const int k_blocks_total = inter_dim >> 5;
-    const int row_bytes      = inter_dim >> 1;
-    const int num_k          = inter_dim >> 6;  // 32 (TP=2) or 64 (TP=1)
-
-    auto issue_cp_ab = [&](int k0, int st) {
+    auto issue_cp_a = [&](int k0, int st) {
 #pragma unroll
-        for (int i = tid; i < TileM * 4; i += kThreads) {
-            const int lr   = i >> 2;
-            const int lc   = (i & 3) * 16;
-            const bool ok  = (lr < count);
+        for (int i = tid; i < TileM * 8; i += kThreads) {
+            const int lr              = i >> 3;
+            const int lc              = (i & 7) * 16;
+            const bool ok             = (lr < count);
             const std::int64_t gp_row = pair_begin + lr;
-            const void* gp = ok ? (act_q + gp_row * inter_dim + k0 + lc) : act_q;
-            moe_cp_async16_zfill(&sA[st][lr][moe_swiz64(lr, lc)], gp, ok);
-        }
-#pragma unroll
-        for (int i = tid; i < TileN * 2; i += kThreads) {
-            const int lr   = i >> 1;
-            const int lc   = (i & 1) * 16;
-            const int gn   = block_n + lr;
-            const bool ok  = (gn < kLatent);
-            const std::int64_t wrow = static_cast<std::int64_t>(expert) * kLatent + gn;
-            const void* gp = ok ? (w2 + wrow * row_bytes + (k0 >> 1) + lc) : w2;
-            moe_cp_async16_zfill(&sB[st][lr][moe_swiz32(lr, lc)], gp, ok);
+            const void* gp            = ok ? (act_q + gp_row * inter_dim + k0 + lc) : act_q;
+            moe_cp_async16_ca_zfill(&sA[st][lr][moe_swiz128(lr, lc)], gp, ok);
         }
         moe_cp_async_commit();
+    };
+
+    auto load_b_reg = [&](int k0, uint4 (&bv)[kBLoads]) {
+#pragma unroll
+        for (int p = 0; p < kBLoads; ++p) {
+            const int i = p * kThreads + tid;
+            if constexpr (Blk8) {
+                const int nt   = i >> 5;
+                const int rem  = i & 31;
+                const int ks   = rem >> 3;
+                const int r8   = rem & 7;
+                const int lr   = (nt << 3) + r8;
+                const int gn   = block_n + lr;
+                const int kb   = (k0 >> 5) + ks;
+                const std::int64_t wnt =
+                    static_cast<std::int64_t>(expert) * (kLatent >> 3) + (block_n >> 3) + nt;
+                bv[p] = (gn < kLatent)
+                            ? moe_ld_nc256_u4(w2 + (wnt * k_blocks_total + kb) * 128 + r8 * 16)
+                            : make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                const int lr   = i >> 2;
+                const int lc   = (i & 3) * 16;
+                const int gn   = block_n + lr;
+                const std::int64_t wrow = static_cast<std::int64_t>(expert) * kLatent + gn;
+                bv[p] = (gn < kLatent)
+                            ? moe_ld_nc256_u4(w2 + wrow * row_bytes + (k0 >> 1) + lc)
+                            : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+
+    auto store_b_smem = [&](int st, const uint4 (&bv)[kBLoads]) {
+#pragma unroll
+        for (int p = 0; p < kBLoads; ++p) {
+            const int i = p * kThreads + tid;
+            if constexpr (Blk8) {
+                const int nt  = i >> 5;
+                const int rem = i & 31;
+                const int ks  = rem >> 3;
+                const int r8  = rem & 7;
+                const int lr  = (nt << 3) + r8;
+                const int lc  = ks * 16;
+                *reinterpret_cast<uint4*>(&sB[st][lr][moe_swiz64(lr, lc)]) = bv[p];
+            } else {
+                const int lr = i >> 2;
+                const int lc = (i & 3) * 16;
+                *reinterpret_cast<uint4*>(&sB[st][lr][moe_swiz64(lr, lc)]) = bv[p];
+            }
+        }
     };
 
     const bool owns_sa         = (tid < TileM);
@@ -605,51 +710,55 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_down_w4a8
     const std::int64_t sa_row  = pair_begin + tid;
     const std::int64_t sb_wrow = static_cast<std::int64_t>(expert) * kLatent + s_gn;
 
-    auto ld_scale_reg = [&](int k0) -> std::uint16_t {
-        const int kb0 = k0 >> 5;
-        if (sa_valid) {
-            return *reinterpret_cast<const std::uint16_t*>(
-                act_s + sa_row * k_blocks_total + kb0);
-        }
-        if (sb_valid) {
-            return *reinterpret_cast<const std::uint16_t*>(
-                w2_scale + sb_wrow * k_blocks_total + kb0);
+    auto ld_scale_reg = [&](int k0) -> std::uint32_t {
+        if constexpr (!ScalePreload) {
+            const int kb0 = k0 >> 5;
+            if (sa_valid) {
+                return __ldg(reinterpret_cast<const std::uint32_t*>(
+                    act_s + sa_row * k_blocks_total + kb0));
+            }
+            if (sb_valid) {
+                return __ldg(reinterpret_cast<const std::uint32_t*>(
+                    w2_scale + sb_wrow * k_blocks_total + kb0));
+            }
         }
         return 0u;
     };
 
-    auto st_scale_reg = [&](int st, std::uint16_t val) {
-        if (owns_sa) {
-            *reinterpret_cast<std::uint16_t*>(&sSA[st][tid][0]) = val;
-        } else if (owns_sb) {
-            *reinterpret_cast<std::uint16_t*>(&sSB[st][tid - TileM][0]) = val;
+    auto st_scale_reg = [&](int st, std::uint32_t val) {
+        if constexpr (!ScalePreload) {
+            if (owns_sa) {
+                *reinterpret_cast<std::uint32_t*>(&sSA[st][tid][0]) = val;
+            } else if (owns_sb) {
+                *reinterpret_cast<std::uint32_t*>(&sSB[st][tid - TileM][0]) = val;
+            }
         }
     };
 
-    issue_cp_ab(0, 0);
-    const std::uint16_t s0 = ld_scale_reg(0);
-    std::uint16_t s_pend   = 0u;
-    if (num_k > 1) {
-        issue_cp_ab(kTileK, 1);
-        s_pend = ld_scale_reg(kTileK);
-    }
+    uint4 bv_cur[kBLoads], bv_nxt[kBLoads];
+    issue_cp_a(0, 0);
+    load_b_reg(0, bv_cur);
+    const std::uint32_t s0 = ld_scale_reg(0);
+    std::uint32_t s_pend   = 0u;
+    store_b_smem(0, bv_cur);
     st_scale_reg(0, s0);
-    if (num_k > 1) moe_cp_async_wait<1>();
-    else           moe_cp_async_wait<0>();
+    moe_cp_async_wait<0>();
     __syncthreads();
 
     int stage = 0;
     for (int k_idx = 0; k_idx < num_k; ++k_idx) {
-        const int fetch_idx   = k_idx + 2;
-        const int next_stage  = (stage == 2) ? 0 : (stage + 1);
-        const int fetch_stage = (next_stage == 2) ? 0 : (next_stage + 1);
+        const int next_stage = stage ^ 1;
+        const int fetch_idx  = k_idx + 1;
         if (fetch_idx < num_k) {
-            issue_cp_ab(fetch_idx * kTileK, fetch_stage);
+            issue_cp_a(fetch_idx * kTileK, next_stage);
+            load_b_reg(fetch_idx * kTileK, bv_nxt);
+            if constexpr (!ScalePreload) s_pend = ld_scale_reg(fetch_idx * kTileK);
         }
 
         if (active_m) {
+            const int kb_base = k_idx * 4;
 #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
+            for (int ks = 0; ks < kKS; ++ks) {
                 const int m_base = warp_m * 16;
                 const int row0   = m_base + group_id;
                 const int row1   = row0 + 8;
@@ -657,43 +766,54 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_down_w4a8
                     const int a_r = m_base + (lane & 15);
                     const int a_c = ks * 32 + (lane >> 4) * 16;
                     std::uint32_t a0, a1, a2, a3;
-                    ldmatrix_x4(a0, a1, a2, a3, smem_addr(&sA[stage][a_r][moe_swiz64(a_r, a_c)]));
+                    ldmatrix_x4(a0, a1, a2, a3,
+                                smem_addr(&sA[stage][a_r][moe_swiz128(a_r, a_c)]));
+                    const int sa_r = (thr_in_g & 1) ? row1 : row0;
                     const std::uint32_t sf_a =
-                        static_cast<std::uint32_t>(sSA[stage][(thr_in_g & 1) ? row1 : row0][ks]);
+                        ScalePreload ? static_cast<std::uint32_t>(sSA_all[sa_r][kb_base + ks])
+                                     : static_cast<std::uint32_t>(sSA[stage][sa_r][ks]);
 #pragma unroll
                     for (int nt = 0; nt < kNTiles; ++nt) {
                         const int nb_row = warp_n * (kNTiles * 8) + nt * 8 + group_id;
-                        const int cb0    = moe_swiz32(nb_row, ks * 16 + thr_in_g * 2);
-                        const int cb1    = moe_swiz32(nb_row, ks * 16 + 8 + thr_in_g * 2);
-                        const std::uint32_t b0 = mx::unpack_e2m1x4_for_mma(
+                        const int cb0    = moe_swiz64(nb_row, ks * 16 + thr_in_g * 2);
+                        const int cb1    = moe_swiz64(nb_row, ks * 16 + 8 + thr_in_g * 2);
+                        const std::uint32_t b0 = moe_fast_unpack_e2m1x4(
                             *reinterpret_cast<const std::uint16_t*>(&sB[stage][nb_row][cb0]));
-                        const std::uint32_t b1 = mx::unpack_e2m1x4_for_mma(
+                        const std::uint32_t b1 = moe_fast_unpack_e2m1x4(
                             *reinterpret_cast<const std::uint16_t*>(&sB[stage][nb_row][cb1]));
-                        const std::uint32_t sf_b = static_cast<std::uint32_t>(sSB[stage][nb_row][ks]);
+                        const std::uint32_t sf_b =
+                            ScalePreload ? static_cast<std::uint32_t>(sSB_all[nb_row][kb_base + ks])
+                                         : static_cast<std::uint32_t>(sSB[stage][nb_row][ks]);
                         mx::mma_mxfp8_mxfp4_m16n8k32(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
                                                      a0, a1, a2, a3, b0, b1, sf_a, sf_b);
                     }
                 } else {
+                    const std::uint8_t sa0 =
+                        ScalePreload ? sSA_all[row0][kb_base + ks] : sSA[stage][row0][ks];
+                    const std::uint8_t sa1 =
+                        ScalePreload ? sSA_all[row1][kb_base + ks] : sSA[stage][row1][ks];
 #pragma unroll
                     for (int nt = 0; nt < kNTiles; ++nt) {
                         const int nb_base = warp_n * (kNTiles * 8) + nt * 8;
                         const int nb_row  = nb_base + group_id;
-                        w4a8_mma_step<TileM, TileN, false>(
-                            acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], sA[stage], sSA[stage],
-                            sB[stage], sSB[stage], row0, row1, nb_row, nb_base, ks, thr_in_g);
+                        const std::uint8_t sb0 =
+                            ScalePreload ? sSB_all[nb_base + thr_in_g * 2][kb_base + ks]
+                                         : sSB[stage][nb_base + thr_in_g * 2][ks];
+                        const std::uint8_t sb1 =
+                            ScalePreload ? sSB_all[nb_base + thr_in_g * 2 + 1][kb_base + ks]
+                                         : sSB[stage][nb_base + thr_in_g * 2 + 1][ks];
+                        w4a8_mma_step_ref<TileM, TileN>(acc[nt][0], acc[nt][1], acc[nt][2],
+                                                        acc[nt][3], sA[stage], sB[stage], sa0, sa1,
+                                                        sb0, sb1, row0, row1, nb_row, ks, thr_in_g);
                     }
                 }
             }
         }
 
-        if (k_idx + 1 < num_k) {
+        if (fetch_idx < num_k) {
+            store_b_smem(next_stage, bv_nxt);
             st_scale_reg(next_stage, s_pend);
-            if (fetch_idx < num_k) {
-                s_pend = ld_scale_reg(fetch_idx * kTileK);
-                moe_cp_async_wait<1>();
-            } else {
-                moe_cp_async_wait<0>();
-            }
+            moe_cp_async_wait<0>();
             __syncthreads();
             stage = next_stage;
         }
@@ -719,28 +839,70 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, 2) void moe_prefill_down_w4a8
     }
 }
 
+template <int TileM, int TileN, int WarpsM, int WarpsN, bool UseNative, bool Blk8>
+void launch_moe_down_w4a8(dim3 grid_dn, int threads, const Mxfp4Experts& experts,
+                          const std::uint8_t* w2_ptr, const MoePrefillWorkspace& ws,
+                          cudaStream_t stream) {
+    if (experts.inter_dim == 2048) {
+        moe_prefill_down_w4a8_kernel<TileM, TileN, WarpsM, WarpsN, UseNative, Blk8, true>
+            <<<grid_dn, threads, 0, stream>>>(ws.act_q, ws.act_s, w2_ptr, experts.w2_scale,
+                                              ws.tiles, ws.tiles_n, experts.inter_dim, ws.down);
+    } else {
+        moe_prefill_down_w4a8_kernel<TileM, TileN, WarpsM, WarpsN, UseNative, Blk8, false>
+            <<<grid_dn, threads, 0, stream>>>(ws.act_q, ws.act_s, w2_ptr, experts.w2_scale,
+                                              ws.tiles, ws.tiles_n, experts.inter_dim, ws.down);
+    }
+}
+
 template <int TileM, int TileN, int WarpsM, int WarpsN>
 void launch_moe_w4a8_tiled(std::int32_t max_tiles, const Mxfp4Experts& experts,
                            const MoePrefillWorkspace& ws, cudaStream_t stream) {
-    constexpr int kThreads = WarpsM * WarpsN * 32;
+    constexpr int kThreads   = WarpsM * WarpsN * 32;
+    constexpr int kDownTileN = (TileN >= 128) ? 128 : 64;
     const dim3 grid_up(div_up(experts.inter_dim, TileN), static_cast<unsigned int>(max_tiles));
-    // Down GEMM uses TileN=64 (12 N-tiles for kLatent=768) -> <=64 regs, 2x occupancy, -13% faster!
-    constexpr int kDownTileN = 64;
     const dim3 grid_dn(div_up(kLatent, kDownTileN), static_cast<unsigned int>(max_tiles));
+    const bool use_blk8_w1     = (experts.w1_blk8 != nullptr);
+    const bool use_blk8_w2     = (experts.w2_blk8 != nullptr);
+    const std::uint8_t* w1_ptr = use_blk8_w1 ? experts.w1_blk8 : experts.w1;
+    const std::uint8_t* w2_ptr = use_blk8_w2 ? experts.w2_blk8 : experts.w2;
     if (moe_w4a8_use_ref()) {
-        moe_prefill_up_w4a8_kernel<TileM, TileN, WarpsM, WarpsN, false><<<grid_up, kThreads, 0, stream>>>(
-            ws.x_q, ws.x_s, experts.w1, experts.w1_scale, ws.tiles, ws.tiles_n, ws.pair_token,
-            experts.inter_dim, ws.act_q, ws.act_s);
-        moe_prefill_down_w4a8_kernel<TileM, kDownTileN, WarpsM, WarpsN, false><<<grid_dn, kThreads, 0, stream>>>(
-            ws.act_q, ws.act_s, experts.w2, experts.w2_scale, ws.tiles, ws.tiles_n,
-            experts.inter_dim, ws.down);
+        if (use_blk8_w1) {
+            moe_prefill_up_w4a8_kernel<TileM, TileN, WarpsM, WarpsN, false, true>
+                <<<grid_up, kThreads, 0, stream>>>(ws.x_q, ws.x_s, w1_ptr, experts.w1_scale,
+                                                   ws.tiles, ws.tiles_n, ws.pair_token,
+                                                   experts.inter_dim, ws.act_q, ws.act_s);
+        } else {
+            moe_prefill_up_w4a8_kernel<TileM, TileN, WarpsM, WarpsN, false, false>
+                <<<grid_up, kThreads, 0, stream>>>(ws.x_q, ws.x_s, w1_ptr, experts.w1_scale,
+                                                   ws.tiles, ws.tiles_n, ws.pair_token,
+                                                   experts.inter_dim, ws.act_q, ws.act_s);
+        }
+        if (use_blk8_w2) {
+            launch_moe_down_w4a8<TileM, kDownTileN, WarpsM, WarpsN, false, true>(
+                grid_dn, kThreads, experts, w2_ptr, ws, stream);
+        } else {
+            launch_moe_down_w4a8<TileM, kDownTileN, WarpsM, WarpsN, false, false>(
+                grid_dn, kThreads, experts, w2_ptr, ws, stream);
+        }
     } else {
-        moe_prefill_up_w4a8_kernel<TileM, TileN, WarpsM, WarpsN, true><<<grid_up, kThreads, 0, stream>>>(
-            ws.x_q, ws.x_s, experts.w1, experts.w1_scale, ws.tiles, ws.tiles_n, ws.pair_token,
-            experts.inter_dim, ws.act_q, ws.act_s);
-        moe_prefill_down_w4a8_kernel<TileM, kDownTileN, WarpsM, WarpsN, true><<<grid_dn, kThreads, 0, stream>>>(
-            ws.act_q, ws.act_s, experts.w2, experts.w2_scale, ws.tiles, ws.tiles_n,
-            experts.inter_dim, ws.down);
+        if (use_blk8_w1) {
+            moe_prefill_up_w4a8_kernel<TileM, TileN, WarpsM, WarpsN, true, true>
+                <<<grid_up, kThreads, 0, stream>>>(ws.x_q, ws.x_s, w1_ptr, experts.w1_scale,
+                                                   ws.tiles, ws.tiles_n, ws.pair_token,
+                                                   experts.inter_dim, ws.act_q, ws.act_s);
+        } else {
+            moe_prefill_up_w4a8_kernel<TileM, TileN, WarpsM, WarpsN, true, false>
+                <<<grid_up, kThreads, 0, stream>>>(ws.x_q, ws.x_s, w1_ptr, experts.w1_scale,
+                                                   ws.tiles, ws.tiles_n, ws.pair_token,
+                                                   experts.inter_dim, ws.act_q, ws.act_s);
+        }
+        if (use_blk8_w2) {
+            launch_moe_down_w4a8<TileM, kDownTileN, WarpsM, WarpsN, true, true>(
+                grid_dn, kThreads, experts, w2_ptr, ws, stream);
+        } else {
+            launch_moe_down_w4a8<TileM, kDownTileN, WarpsM, WarpsN, true, false>(
+                grid_dn, kThreads, experts, w2_ptr, ws, stream);
+        }
     }
 }
 
@@ -755,7 +917,7 @@ __global__ __launch_bounds__(96) void moe_prefill_combine_kernel(
     for (int k = 0; k < kTopK; ++k) {
         const std::int64_t pair = token_to_pair[t * kTopK + k];
         const float wt          = wts[t * kTopK + k];
-        const uint4 raw         = *reinterpret_cast<const uint4*>(down + pair * kLatent + col);
+        const uint4 raw         = moe_ld_nc_u4(down + pair * kLatent + col);
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -826,6 +988,9 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
                  std::int32_t T, const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
                  const MoePrefillWorkspace& ws, cudaStream_t stream) {
     if (T <= 0) return;
+    if ((experts.inter_dim & 127) != 0) {
+        throw std::invalid_argument("moe_prefill: inter_dim must be a multiple of 128");
+    }
     const std::int32_t num_pairs = T * kTopK;
     // Match TileM to mean tokens/expert (10*T/512):
     //   T <= 512   (mean <= 10): TM=16, TN=64,  1x4 warps -> eliminates 67% empty padding!

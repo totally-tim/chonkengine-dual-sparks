@@ -11,7 +11,10 @@
 #include "kernels/dsa/dsa_plan.h"
 #include "kernels/gdp/gdp.h"
 #include "kernels/head/head.h"
+#include "kernels/linear/blood_ptx_kernels.h"
+#include "kernels/linear/coalesced_mma.h"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/q5_q6_v5.h"
 #include "kernels/moe/moe.h"
 #include "kernels/mtp/mtp.h"
 #include "kernels/wide_res/wide_res.h"
@@ -133,6 +136,19 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 k::linear_q6_split(x, rows, w.q6_split, ep, s);
             } else if (w.is_q6()) {
                 k::linear_q6(x, rows, w.q6, ep, s);
+            } else if (w.is_q5_aligned8x16()) {
+                static const bool use_blood_ptx = []() {
+                    const char* e = std::getenv("CHONKENGINE_BLOOD_PTX");
+                    return e == nullptr || std::strcmp(e, "0") != 0;
+                }();
+                if (use_blood_ptx && ep.kind == k::LinearEpilogue::StoreBf16 && rows <= 4 &&
+                    blood_ptx::can_dispatch_q5_aligned8x16(rows, w.q5_aligned8x16.n, w.q5_aligned8x16.k)) {
+                    CUDA_CHECK(blood_ptx::launch_q5_aligned8x16(
+                        x, w.q5_aligned8x16.data, w.q5_aligned8x16.row_scales, ep.out, rows,
+                        w.q5_aligned8x16.n, w.q5_aligned8x16.k, false, s, true));
+                } else {
+                    k::linear_q5_aligned8x16(x, rows, w.q5_aligned8x16, ep, s);
+                }
             } else if (w.is_q5()) {
                 k::linear_q5(x, rows, w.q5, ep, s);
             } else {
@@ -214,25 +230,23 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                     dense(ws.norm_a, T, w.wqkv_gate, k::linear_store_bf16(ws.gdp_qkv_gate));
                 });
                 us["02b_gdp_db_x32"] += tm.measure_us(s, [&] {
-                    dense_bf16(ws.norm_a, T, w.w_decay_beta, k::linear_store_f32(ws.gdp_decay_beta));
+                    k::linear_bf16_gdp_decay_beta_gating(ws.norm_a, T, w.w_decay_beta, w.A_log.data,
+                                                         w.dt_bias.data, ws.gdp_g, ws.gdp_beta,
+                                                         &cublas_ctx, ws.linear_ws,
+                                                         ws.linear_ws_bytes, s);
                 });
                 us["02c_gdp_conv_rec_norm_x32"] += tm.measure_us(s, [&] {
-                    k::gdp_gating(ws.gdp_decay_beta, w.A_log.data, w.dt_bias.data, ws.gdp_g,
-                                  ws.gdp_beta, T, s, tp);
                     if (T == 1) {
-                        k::gdp_conv_decode(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi,
-                                           st.gdp_control(), ws.gdp_conv_out, s);
-                        k::gdp_recurrent_decode(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta,
-                                                st.gdp_pool(), gi, st.gdp_control(), ws.gdp_core, s);
+                        k::gdp_decode_fused(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
+                                            w.o_norm.data, st.gdp_pool(), gi, st.gdp_control(),
+                                            ws.gdp_normed, nullptr, nullptr, s, ws.linear_ws,
+                                            ws.linear_ws_bytes);
                     } else {
-                        k::gdp_conv_record(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi,
-                                           st.gdp_control(), st.gdp_records(), T, ws.gdp_conv_out, s);
-                        k::gdp_recurrent_record(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta,
-                                                st.gdp_pool(), gi, st.gdp_control(),
-                                                st.gdp_records(), T, ws.gdp_core, s);
+                        k::gdp_record_fused(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
+                                            w.o_norm.data, st.gdp_pool(), gi, st.gdp_control(),
+                                            st.gdp_records(), T, ws.gdp_normed, nullptr, nullptr, s,
+                                            ws.linear_ws, ws.linear_ws_bytes);
                     }
-                    k::gdp_out_norm(ws.gdp_core, ws.gdp_qkv_gate, T, w.o_norm.data, ws.gdp_normed,
-                                    s, tp);
                 });
                 us["02d_gdp_wo_x32"] += tm.measure_us(s, [&] {
                     dense(ws.gdp_normed, T, w.wo, k::linear_store_bf16(tx));
@@ -269,21 +283,37 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 __nv_bfloat16* lat_dst =
                     pack_ar ? (tx + static_cast<std::size_t>(T) * kHidden) : ws.y_lat;
                 us["05a_moe_gate_down_x28"] += tm.measure_us(s, [&] {
-                    dense_bf16(ws.norm_b, T, L.moe.gate, k::linear_store_f32(ws.router));
-                    dense_bf16(ws.norm_b, T, L.moe.down_proj, k::linear_store_bf16(ws.h_lat));
+                    if (k::can_dispatch_coalesced_gate_down(T, L.moe.gate, L.moe.down_proj)) {
+                        k::linear_bf16_gate_down_coalesced_mma(ws.norm_b, T, L.moe.gate,
+                                                               L.moe.down_proj, ws.router, ws.h_lat,
+                                                               s);
+                    } else {
+                        k::linear_bf16_gate_down(ws.norm_b, T, L.moe.gate, L.moe.down_proj,
+                                                 ws.router, ws.h_lat, &cublas_ctx, ws.linear_ws,
+                                                 ws.linear_ws_bytes, s);
+                    }
                 });
-                us["05b_moe_route_up_x28"] += tm.measure_us(s, [&] {
-                    k::moe_route(ws.router, L.moe.router_biases.data, T, ws.moe_decode.idx,
-                                 ws.moe_decode.wts, s);
-                    if (T >= 2) k::moe_group_decode(ws.moe_decode.idx, T, ws.moe_decode, s);
-                    k::moe_up_decode(ws.h_lat, T, ws.moe_decode.idx, L.moe.experts,
-                                     ws.moe_decode.act, s, &ws.moe_decode);
-                });
-                us["05c_moe_down_comb_x28"] += tm.measure_us(s, [&] {
-                    k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx,
-                                               ws.moe_decode.wts, L.moe.experts, lat_dst, s,
-                                               &ws.moe_decode);
-                });
+                if (L.moe.experts.has_v5_decode()) {
+                    us["05b_moe_fused_v5_x28"] += tm.measure_us(s, [&] {
+                        k::moe_route(ws.router, L.moe.router_biases.data, T, ws.moe_decode.idx,
+                                     ws.moe_decode.wts, s);
+                        k::moe_decode_fused_v5(ws.h_lat, T, L.moe.experts, lat_dst, ws.moe_decode,
+                                               s);
+                    });
+                } else {
+                    us["05b_moe_route_up_x28"] += tm.measure_us(s, [&] {
+                        k::moe_route(ws.router, L.moe.router_biases.data, T, ws.moe_decode.idx,
+                                     ws.moe_decode.wts, s);
+                        if (T >= 2) k::moe_group_decode(ws.moe_decode.idx, T, ws.moe_decode, s);
+                        k::moe_up_decode(ws.h_lat, T, ws.moe_decode.idx, L.moe.experts,
+                                         ws.moe_decode.act, s, &ws.moe_decode);
+                    });
+                    us["05c_moe_down_comb_x28"] += tm.measure_us(s, [&] {
+                        k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                                   ws.moe_decode.wts, L.moe.experts, lat_dst, s,
+                                                   &ws.moe_decode);
+                    });
+                }
             }
 
             if (tp > 1) {
@@ -315,6 +345,10 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 k::WideResWriteParams aw{mixer_out, nullptr, L.attn_conn.write_logit.data,
                                          L.attn_conn.retention_logit.data, kWideResMaxForget};
                 k::WideResReadParams fr{L.ffn_conn.read_logit.data, L.ffn_norm.data, ws.norm_a};
+                if (T > 8) {
+                    fr.out_mx_codes  = ws.norm_a_q;
+                    fr.out_mx_scales = ws.norm_a_s;
+                }
                 k::wide_res_write_read_norm(ws.X, T, aw, fr, {}, s);
             });
 
@@ -338,10 +372,45 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                                            rt.tp_rank());
                 });
                 us["05e_moe_shared_x28"] += tm.measure_us(s, [&] {
-                    dense(ws.norm_a, T, L.moe.shared_w1,
-                          k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
-                    dense(ws.ffn_h, T, L.moe.shared_w2, k::linear_store_bf16(ftx));
-                    dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_add_bf16(ftx));
+                    auto align256 = [](std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255u}; };
+                    const std::size_t hc_bytes =
+                        align256(static_cast<std::size_t>(T) * static_cast<std::size_t>(L.moe.shared_w1.n));
+                    const std::size_t hs_bytes =
+                        align256(static_cast<std::size_t>(T) * static_cast<std::size_t>(L.moe.shared_w1.n >> 5));
+                    if (T > 8 && L.moe.shared_w1.is_mxfp8() && !L.moe.shared_w1.reads_lowbit(T) &&
+                        L.moe.shared_w2.is_mxfp8() && !L.moe.shared_w2.reads_lowbit(T) &&
+                        hc_bytes + hs_bytes <= ws.linear_ws_bytes) {
+                        auto* h_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
+                        auto* h_scales = h_codes + hc_bytes;
+                        const auto ep1 = k::linear_clamped_relu2_mxfp8(h_codes, h_scales, kClampedRelu2Max);
+                        if (k::can_dispatch_coalesced_mma_mxfp8(T, L.moe.shared_w1.mxfp8, ep1)) {
+                            k::linear_mxfp8_coalesced_mma(ws.norm_a_q, ws.norm_a_s, T,
+                                                          L.moe.shared_w1.mxfp8, ep1, s);
+                        } else {
+                            k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T,
+                                                         L.moe.shared_w1.mxfp8, ep1, s);
+                        }
+                        if (k::can_dispatch_coalesced_w2_plus_up(T, L.moe.shared_w2.mxfp8, L.moe.up_proj)) {
+                            k::linear_mxfp8_plus_bf16_coalesced_mma(
+                                h_codes, h_scales, L.moe.shared_w2.mxfp8, ws.y_lat_norm,
+                                L.moe.up_proj, T, ftx, s);
+                        } else {
+                            k::linear_mxfp8_prequantized(h_codes, h_scales, T, L.moe.shared_w2.mxfp8,
+                                                         k::linear_store_bf16(ftx), s);
+                            dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_add_bf16(ftx));
+                        }
+                    } else {
+                        dense(ws.norm_a, T, L.moe.shared_w1,
+                              k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
+                        if (T <= 8 && L.moe.shared_w2.is_mxfp8() && !L.moe.shared_w2.reads_lowbit(T)) {
+                            k::linear_mxfp8_plus_bf16(ws.ffn_h, L.moe.shared_w2.mxfp8, ws.y_lat_norm,
+                                                      L.moe.up_proj, T, ftx, &cublas_ctx, ws.linear_ws,
+                                                      ws.linear_ws_bytes, s);
+                        } else {
+                            dense(ws.ffn_h, T, L.moe.shared_w2, k::linear_store_bf16(ftx));
+                            dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_add_bf16(ftx));
+                        }
+                    }
                 });
                 if (tp > 1) {
                     us["06_allreduce_all"] += tm.measure_us(
@@ -424,8 +493,14 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
                 k::linear_q6_split(x, rows, w.q6_split, ep, s);
             } else if (w.is_q6()) {
                 k::linear_q6(x, rows, w.q6, ep, s);
+            } else if (w.is_q5_aligned8x16()) {
+                k::linear_q5_aligned8x16(x, rows, w.q5_aligned8x16, ep, s);
             } else if (w.is_q5()) {
                 k::linear_q5(x, rows, w.q5, ep, s);
+            } else if (rows <= 8 &&
+                       (ep.kind == k::LinearEpilogue::StoreBf16 ||
+                        ep.kind == k::LinearEpilogue::ClampedRelu2)) {
+                k::mtp_nvfp4_cached_gemv(x, rows, w.nvfp4, ep, s);
             } else {
                 k::linear_nvfp4(x, rows, w.nvfp4, ep, s);
             }
@@ -467,14 +542,23 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     std::map<std::string, double> us;
     constexpr int kReps = 10;
     double full_step_us = 0.0;
+    const bool use_fused_mtp_head =
+        wts.mtp_lm_head().is_nvfp4() && wts.mtp_lm_head().reads_lowbit(1) &&
+        ws.sample_ws_bytes >= k::mtp_lm_head_topk32_workspace_bytes();
     for (int rep = 0; rep < kReps; ++rep) {
         full_step_us += tm.measure_us(s, [&] {
             rt.forward().run_mtp_step(ws.tokens, ws.mtp_trunk_hidden(), ws.positions, 1,
                                       st.block_table_slot(0), pos0 + 1, false, 1, 1, nullptr, 0, s);
-            rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
-            k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
-                                static_cast<const k::SamplingConfig*>(d_cfg.p),
-                                ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
+            if (use_fused_mtp_head) {
+                k::mtp_lm_head_nvfp4_local_topk32(ws.mtp_hid, wts.mtp_lm_head().nvfp4, v_off,
+                                                  wts.mtp_id_map(), ws.local_topk, ws.sample_ws,
+                                                  ws.sample_ws_bytes, s);
+            } else {
+                rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
+                k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
+                                    static_cast<const k::SamplingConfig*>(d_cfg.p),
+                                    ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
+            }
             if (tp == 2) {
                 comm::launch_tp2_exchange_topk(
                     s, comm->device_handle(), 127u,
@@ -489,9 +573,9 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     const auto& dst     = st.dsa(model::kMtpCache);
     for (int rep = 0; rep < kReps; ++rep) {
         us["01_embed_prep_linear"] += tm.measure_us(s, [&] {
-            k::wide_res_embed_gather(wts.embedding().device, ws.tokens, 1, nullptr, ws.mtp_emb, s);
-            k::mtp_prepare_input(ws.mtp_emb, ws.mtp_trunk_hidden(), mw.norm_e.data, mw.norm_h.data,
-                                 1, tp, rt.tp_rank(), ws.mtp_in, s);
+            k::mtp_embed_gather_prepare_input(wts.embedding().device, ws.tokens,
+                                              ws.mtp_trunk_hidden(), mw.norm_e.data, mw.norm_h.data,
+                                              1, tp, rt.tp_rank(), ws.mtp_in, s);
             __nv_bfloat16* dst0 =
                 (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(121u) : ws.mtp_res;
             dense(ws.mtp_in, 1, mw.mtp_linear, k::linear_store_bf16(dst0));
@@ -517,12 +601,16 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
         });
         us["04_moe_routed"] += tm.measure_us(s, [&] {
             __nv_bfloat16* lat_dst = (tp > 1) ? (tx2 + kHidden) : ws.y_lat;
-            dense_bf16(ws.norm_b, 1, mw.moe.gate, k::linear_store_f32(ws.router));
-            dense_bf16(ws.norm_b, 1, mw.moe.down_proj, k::linear_store_bf16(ws.h_lat));
+            k::linear_bf16_gate_down(ws.norm_b, 1, mw.moe.gate, mw.moe.down_proj, ws.router,
+                                     ws.h_lat, &cublas_ctx, ws.linear_ws, ws.linear_ws_bytes, s);
             k::moe_route(ws.router, mw.moe.router_biases.data, 1, ws.moe_decode.idx, ws.moe_decode.wts, s);
-            k::moe_up_decode(ws.h_lat, 1, ws.moe_decode.idx, mw.moe.experts, ws.moe_decode.act, s, &ws.moe_decode);
-            k::moe_down_combine_decode(ws.moe_decode.act, 1, ws.moe_decode.idx, ws.moe_decode.wts,
-                                       mw.moe.experts, lat_dst, s, &ws.moe_decode);
+            if (mw.moe.experts.has_v5_decode()) {
+                k::moe_decode_fused_v5(ws.h_lat, 1, mw.moe.experts, lat_dst, ws.moe_decode, s);
+            } else {
+                k::moe_up_decode(ws.h_lat, 1, ws.moe_decode.idx, mw.moe.experts, ws.moe_decode.act, s, &ws.moe_decode);
+                k::moe_down_combine_decode(ws.moe_decode.act, 1, ws.moe_decode.idx, ws.moe_decode.wts,
+                                           mw.moe.experts, lat_dst, s, &ws.moe_decode);
+            }
         });
         us["05_ar2_plus_addnorm"] += tm.measure_us(s, [&] {
             if (tp > 1) ar(122u, tx2, ws.ar_pack, kHidden + kExpertLatent);
@@ -535,21 +623,34 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
             const __nv_bfloat16* y_lat = (tp > 1) ? (ws.ar_pack + kHidden) : ws.y_lat;
             k::moe_latent_rms_norm(y_lat, mw.moe.latent_norm.data, 1, ws.y_lat_norm, s, tp, rt.tp_rank());
             dense(ws.norm_a, 1, mw.moe.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
-            dense(ws.ffn_h, 1, mw.moe.shared_w2, k::linear_store_bf16(tx3));
-            dense_bf16(ws.y_lat_norm, 1, mw.moe.up_proj, k::linear_add_bf16(tx3));
+            if (mw.moe.shared_w2.is_nvfp4() && mw.moe.shared_w2.reads_lowbit(1)) {
+                k::mtp_nvfp4_plus_bf16_gemv(ws.ffn_h, mw.moe.shared_w2.nvfp4, ws.y_lat_norm,
+                                            mw.moe.up_proj, 1, tx3, s);
+            } else {
+                dense(ws.ffn_h, 1, mw.moe.shared_w2, k::linear_store_bf16(tx3));
+                dense_bf16(ws.y_lat_norm, 1, mw.moe.up_proj, k::linear_add_bf16(tx3));
+            }
         });
         us["07_ar3_plus_finalnorm"] += tm.measure_us(s, [&] {
             if (tp > 1) ar(123u, tx3, ws.out_a, kHidden);
             k::mtp_add_rms_norm(ws.mtp_res, ws.out_a, nullptr, mw.final_norm.data, 1, ws.mtp_hid, s);
         });
-        us["08_lm_head"] += tm.measure_us(s, [&] {
-            rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
-        });
-        us["09_local_topk"] += tm.measure_us(s, [&] {
-            k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
-                                static_cast<const k::SamplingConfig*>(d_cfg.p),
-                                ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
-        });
+        if (use_fused_mtp_head) {
+            us["08_lm_head_topk32_fused"] += tm.measure_us(s, [&] {
+                k::mtp_lm_head_nvfp4_local_topk32(ws.mtp_hid, wts.mtp_lm_head().nvfp4, v_off,
+                                                  wts.mtp_id_map(), ws.local_topk, ws.sample_ws,
+                                                  ws.sample_ws_bytes, s);
+            });
+        } else {
+            us["08_lm_head"] += tm.measure_us(s, [&] {
+                rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
+            });
+            us["09_local_topk"] += tm.measure_us(s, [&] {
+                k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
+                                    static_cast<const k::SamplingConfig*>(d_cfg.p),
+                                    ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
+            });
+        }
         if (tp == 2) {
             us["10_exchange_topk"] += tm.measure_us(s, [&] {
                 comm::launch_tp2_exchange_topk(
@@ -977,10 +1078,12 @@ bool run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runne
     };
 
     const bool saved_fused = runner.fused_verify_draft_enabled();
+    const bool saved_cond  = runner.cond_graph_enabled();
     const auto saved_tree  = runner.spec_tree_mode();
     runner.set_spec_tree_mode(kernels::SpecTreeMode::Off);
-    auto run_mode = [&](bool fused) -> BenchModeResult {
+    auto run_mode = [&](bool fused, bool cond) -> BenchModeResult {
         runner.set_fused_verify_draft(fused);
+        runner.set_cond_graph(cond);
         rt.state().clear_active_slot(0, rt.stream());
         runner.reset_slot(0);
         int32_t anchor = 1000;
@@ -1036,9 +1139,10 @@ bool run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runne
         return res;
     };
 
-    const BenchModeResult two_g = run_mode(false);
-    const BenchModeResult one_g = run_mode(true);
+    const BenchModeResult two_g = run_mode(false, false);
+    const BenchModeResult one_g = run_mode(true, false);
     runner.set_fused_verify_draft(saved_fused);
+    runner.set_cond_graph(saved_cond);
     runner.set_spec_tree_mode(saved_tree);
 
     if (rt.tp_rank() == 0) {

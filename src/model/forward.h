@@ -158,14 +158,16 @@ private:
                  const __nv_bfloat16* x_in, __nv_bfloat16* out_buf, const StepIo& io,
                  cudaStream_t s, __nv_bfloat16* defer_ar_dst = nullptr, bool prequant_a = false,
                  bool reuse_selected_from_prev = false,
-                 std::uint32_t* defer_ar_slot_out = nullptr, std::size_t defer_ar_elems = 0);
+                 std::uint32_t* defer_ar_slot_out = nullptr, std::size_t defer_ar_elems = 0,
+                 bool use_mtp_cached_nvfp4 = false);
     void run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* shortcut_in,
                                 __nv_bfloat16* lat_partial_dst, std::int32_t T, Pass pass,
                                 cudaStream_t s);
     void run_moe_finish(const MoeWeights& w, std::int32_t slot_id, const __nv_bfloat16* ffn_in,
                         const __nv_bfloat16* y_lat, __nv_bfloat16* combined_out, std::int32_t T,
                         bool overlap, cudaStream_t s, bool prequant_a = false,
-                        __nv_bfloat16* defer_ar_dst = nullptr, bool y_lat_already_normed = false);
+                        __nv_bfloat16* defer_ar_dst = nullptr, bool y_lat_already_normed = false,
+                        bool is_mtp = false);
 
     ForwardContext ctx_{};
     PathCounts paths_{};

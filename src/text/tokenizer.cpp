@@ -1,6 +1,10 @@
 // Tekken v15 (n4-v6) byte-level BPE tokenizer for Mistral 5 Nano.
 #include "text/tokenizer.h"
 
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+#include "chonk_blood_runtime.h"
+#endif
+
 #include "core/model_dims.h"
 #include "text/unicode.h"
 
@@ -235,6 +239,55 @@ std::vector<PieceSpan> split_tekken_v15(std::string_view text) {
     return pieces;
 }
 
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+
+}  // namespace
+
+struct BloodBpeTable {
+    std::vector<chonk_host_BpeRankSlot> slots;
+    std::vector<std::uint8_t> arena;
+};
+
+namespace {
+
+std::shared_ptr<const BloodBpeTable> build_blood_bpe_table(
+    const std::vector<std::string>& decoded, std::size_t num_special) {
+    if (decoded.size() <= num_special) return nullptr;
+    if (!chonkengine::blood_host::ensure_thread_registered()) return nullptr;
+
+    const std::size_t inner = decoded.size() - num_special;
+    std::size_t total_bytes = 0;
+    for (std::size_t r = 0; r < inner; ++r) {
+        total_bytes += decoded[num_special + r].size();
+    }
+    // Blood long-key arena offset packs into 22 bits (4 MiB max) and length into 9 bits (<= 511 B).
+    if (total_bytes >= (1u << 22)) return nullptr;
+
+    auto tbl = std::make_shared<BloodBpeTable>();
+    tbl->arena.reserve(total_bytes + 8);
+    std::vector<std::uint32_t> offsets(inner);
+    std::vector<std::uint16_t> lengths(inner);
+    for (std::size_t r = 0; r < inner; ++r) {
+        const std::string& s = decoded[num_special + r];
+        if (s.size() > 511u) return nullptr;
+        offsets[r] = static_cast<std::uint32_t>(tbl->arena.size());
+        lengths[r] = static_cast<std::uint16_t>(s.size());
+        tbl->arena.insert(tbl->arena.end(), reinterpret_cast<const std::uint8_t*>(s.data()),
+                          reinterpret_cast<const std::uint8_t*>(s.data() + s.size()));
+    }
+    std::size_t cap = 64;
+    while (cap < inner * 2u) cap <<= 1u;
+    tbl->slots.resize(cap);
+    chonk_blood_bpe_table_build(tbl->slots.data(), tbl->slots.size(),
+                                tbl->arena.data(), tbl->arena.size(),
+                                offsets.data(), offsets.size(),
+                                lengths.data(), lengths.size());
+    if (chonk_host_last_trap_code() != 0) return nullptr;
+    return tbl;
+}
+
+#endif  // CHONKENGINE_HAVE_BLOOD_HOST
+
 }  // namespace
 
 std::uint64_t TekkenRankTable::hash_bytes(std::string_view s) noexcept {
@@ -389,6 +442,9 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         decoded_token_bytes_[num_special_tokens_ + static_cast<std::size_t>(rank)] = std::move(raw_bytes);
     }
     rank_table_.build(by_rank);
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+    blood_bpe_table_ = build_blood_bpe_table(decoded_token_bytes_, num_special_tokens_);
+#endif
 
     // 3. Parse model_settings_builder if present.
     if (root.contains("model_settings_builder") && root.at("model_settings_builder").is_object()) {
@@ -519,6 +575,26 @@ void Tokenizer::encode_piece_bpe(std::string_view piece, std::vector<int>& out,
 void Tokenizer::encode_plain(std::string_view text, std::vector<int>& out,
                              std::size_t max_tokens) const {
     if (text.empty() || out.size() >= max_tokens) return;
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+    if (blood_bpe_table_ && chonkengine::blood_host::ensure_thread_registered()) {
+        const BloodBpeTable& tbl = *blood_bpe_table_;
+        const std::size_t rem    = max_tokens - out.size();
+        const std::size_t need   = std::min(text.size(), rem);
+        thread_local std::vector<std::int32_t> blood_out;
+        if (blood_out.size() < need) blood_out.resize(need);
+        const std::int64_t written = chonk_blood_bpe_encode_ascii(
+            tbl.slots.data(), tbl.slots.size(),
+            tbl.arena.data(), tbl.arena.size(),
+            static_cast<std::int32_t>(num_special_tokens_),
+            reinterpret_cast<const std::uint8_t*>(text.data()), text.size(),
+            blood_out.data(), need, static_cast<std::uint64_t>(rem));
+        if (written >= 0 && chonk_host_last_trap_code() == 0) {
+            out.insert(out.end(), blood_out.data(),
+                       blood_out.data() + static_cast<std::size_t>(written));
+            return;
+        }
+    }
+#endif
     const auto pieces = split_tekken_v15(text);
     for (const PieceSpan& sp : pieces) {
         if (out.size() >= max_tokens) break;

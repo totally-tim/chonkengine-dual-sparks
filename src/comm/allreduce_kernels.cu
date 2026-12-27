@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -74,24 +75,112 @@ __device__ __forceinline__ uint4 ld_ca_u4(const void* ptr) {
     uint4 v;
     asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr));
+                 : "l"(ptr)
+                 : "memory");
     return v;
 }
 
-__device__ __forceinline__ float4 ld_ca_f4(const float* ptr) {
+// Guardrail A: On GB10 (sm_121a-only builds), ld.acquire.sys.global.u64 on the RDMA trailer
+// emits CCTL.IVALL so subsequent ConnectX-7 DMA payload loads via ld.global.ca are coherent.
+// On sm_120a / fat binaries, retain ld.global.cv.
+__device__ __forceinline__ uint4 ld_rx_u4(const void* ptr) {
+#if defined(CHONKENGINE_GB10)
+    return ld_ca_u4(ptr);
+#else
+    return ld_cv_u4(ptr);
+#endif
+}
+
+__device__ __forceinline__ float4 ld_nc_f4(const float* ptr) {
     float4 v;
-    asm volatile("ld.global.ca.v4.f32 {%0, %1, %2, %3}, [%4];"
+    asm volatile("ld.global.nc.L2::256B.v4.f32 {%0, %1, %2, %3}, [%4];"
                  : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
                  : "l"(ptr));
     return v;
 }
 
-__device__ __forceinline__ float ld_ca_f32(const float* ptr) {
+__device__ __forceinline__ float ld_nc_f32(const float* ptr) {
     float v;
-    asm volatile("ld.global.ca.f32 %0, [%1];"
+    asm volatile("ld.global.nc.f32 %0, [%1];"
                  : "=f"(v)
                  : "l"(ptr));
     return v;
+}
+
+__device__ __forceinline__ std::uint32_t ld_acquire_gpu_u32(const std::uint32_t* ptr) {
+    std::uint32_t v = 0;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void st_release_gpu_u32(std::uint32_t* ptr, std::uint32_t val) {
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_u32(std::uint32_t* ptr, std::uint32_t val) {
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ std::uint64_t ld_acquire_gpu_u64(const std::uint64_t* ptr) {
+    unsigned long long v = 0;
+    asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    return static_cast<std::uint64_t>(v);
+}
+
+__device__ __forceinline__ void st_release_gpu_u64(std::uint64_t* ptr, std::uint64_t val) {
+    const unsigned long long v = static_cast<unsigned long long>(val);
+    asm volatile("st.release.gpu.global.u64 [%0], %1;" : : "l"(ptr), "l"(v) : "memory");
+}
+
+__device__ __forceinline__ std::uint64_t ld_relaxed_gpu_u64(const std::uint64_t* ptr) {
+    unsigned long long v = 0;
+    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    return static_cast<std::uint64_t>(v);
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_u64(std::uint64_t* ptr, std::uint64_t val) {
+    const unsigned long long v = static_cast<unsigned long long>(val);
+    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" : : "l"(ptr), "l"(v) : "memory");
+}
+
+// GPU-coherent accessors for DeviceSeqState::ar_seq so PDL-overlapped multi-CTA kernels across
+// SMs never read a stale ar_seq from SM L1 cache.
+__device__ __forceinline__ std::uint64_t ld_ar_seq(const DeviceSeqState* state) {
+    return ld_acquire_gpu_u64(&state->ar_seq);
+}
+
+__device__ __forceinline__ void st_ar_seq(DeviceSeqState* state, std::uint64_t seq) {
+    st_release_gpu_u64(&state->ar_seq, seq);
+}
+
+__device__ __forceinline__ std::uint32_t atom_add_acq_rel_gpu_u32(std::uint32_t* ptr,
+                                                                  std::uint32_t val) {
+    std::uint32_t old = 0;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+                 : "=r"(old)
+                 : "l"(ptr), "r"(val)
+                 : "memory");
+    return old;
+}
+
+// GPU-only multi-CTA publish/tag broadcast cache line placed immediately after DeviceSeqState
+// inside the dedicated 4 KiB seq_state slab page (zero host/NIC cache-line bouncing).
+struct alignas(64) GridSyncLine {
+    std::uint32_t leader_claimed;
+    std::uint32_t ready;
+    std::uint32_t done_cnt;
+    std::uint32_t pad0;
+    std::uint64_t tag;
+    std::uint32_t pad[10];
+};
+static_assert(sizeof(GridSyncLine) == 64);
+static_assert(sizeof(DeviceSeqState) % alignof(GridSyncLine) == 0,
+              "GridSyncLine after DeviceSeqState must be 64-byte aligned");
+static_assert(kPageAlign >= sizeof(DeviceSeqState) + sizeof(GridSyncLine),
+              "GridSyncLine must fit inside the 4 KiB seq_state slab page");
+
+__device__ __forceinline__ GridSyncLine* grid_sync_line(DeviceSeqState* d_seq) {
+    return reinterpret_cast<GridSyncLine*>(d_seq + 1);
 }
 
 __device__ __forceinline__ void st_cs_f4(float4* ptr, float4 v) {
@@ -139,6 +228,9 @@ __device__ __forceinline__ std::uint32_t add_scale_bf16x2_bits(std::uint32_t a,
     return *reinterpret_cast<const std::uint32_t*>(&vr);
 }
 
+constexpr unsigned kDefaultTrailerSleepNs = 8u;
+
+template <bool AllowMismatchTrap = true>
 __device__ __forceinline__ void wait_for_trailer_ns(DeviceSeqState* state,
                                                     const std::uint64_t* trailer,
                                                     std::uint64_t expected_tag,
@@ -147,10 +239,25 @@ __device__ __forceinline__ void wait_for_trailer_ns(DeviceSeqState* state,
     if (first == expected_tag) return;
     const std::uint64_t expected_seq = trailer_tag_seq(expected_tag);
     // Untouched trailers start at 0 while every valid tag has bytes >= 1 (tag != 0),
-    // so requiring first != 0 avoids false mismatch traps if the 38-bit seq wraps to 0.
-    if (first != 0ull && trailer_tag_seq(first) == expected_seq) asm volatile("trap;");
+    // so requiring first != 0 avoids false mismatch traps if the 37-bit seq wraps to 0.
+    if constexpr (AllowMismatchTrap) {
+        if (first != 0ull && trailer_tag_seq(first) == expected_seq) {
+            if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
+                std::printf(
+                    "[chonkengine::comm] FATAL RDMA trailer mismatch: exp=(seq=%llu bytes=%u dual=%d) "
+                    "got=(seq=%llu bytes=%u dual=%d) ar_seq=%llu\n",
+                    static_cast<unsigned long long>(expected_seq),
+                    trailer_tag_bytes(expected_tag), trailer_tag_dual_rail(expected_tag) ? 1 : 0,
+                    static_cast<unsigned long long>(trailer_tag_seq(first)),
+                    trailer_tag_bytes(first), trailer_tag_dual_rail(first) ? 1 : 0,
+                    static_cast<unsigned long long>(ld_ar_seq(state)));
+            }
+            asm volatile("trap;");
+        }
+    }
     unsigned long long start;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+    bool logged_stall = false;
     for (unsigned polls = 1;; ++polls) {
         const std::uint64_t obs = ld_acquire_sys_u64(trailer);
         if (obs == expected_tag) {
@@ -167,7 +274,21 @@ __device__ __forceinline__ void wait_for_trailer_ns(DeviceSeqState* state,
         // Same collective sequence arrived with different byte count or rail mode:
         // peer launched a different collective shape -> trap immediately rather than
         // silently mixing rows across sequences or waiting 60 s.
-        if (obs != 0ull && trailer_tag_seq(obs) == expected_seq) asm volatile("trap;");
+        if constexpr (AllowMismatchTrap) {
+            if (obs != 0ull && trailer_tag_seq(obs) == expected_seq) {
+                if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
+                    std::printf(
+                        "[chonkengine::comm] FATAL RDMA trailer mismatch: exp=(seq=%llu bytes=%u dual=%d) "
+                        "got=(seq=%llu bytes=%u dual=%d) ar_seq=%llu\n",
+                        static_cast<unsigned long long>(expected_seq),
+                        trailer_tag_bytes(expected_tag), trailer_tag_dual_rail(expected_tag) ? 1 : 0,
+                        static_cast<unsigned long long>(trailer_tag_seq(obs)),
+                        trailer_tag_bytes(obs), trailer_tag_dual_rail(obs) ? 1 : 0,
+                        static_cast<unsigned long long>(ld_ar_seq(state)));
+                }
+                asm volatile("trap;");
+            }
+        }
         if ((polls & 255u) == 0) {
             unsigned long long now;
             // An aborted wait must never return into an RX consumer, including
@@ -175,6 +296,20 @@ __device__ __forceinline__ void wait_for_trailer_ns(DeviceSeqState* state,
             // retaining the original hard deadline if the supervisor fails.
             do {
                 asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+                if (!logged_stall && (now - start) >= 5'000'000'000ULL &&
+                    blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
+                    logged_stall = true;
+                    std::printf(
+                        "[chonkengine::comm] WARN RDMA trailer stall >=5s: exp=(seq=%llu bytes=%u dual=%d) "
+                        "obs=(seq=%llu bytes=%u dual=%d raw=0x%llx) ar_seq=%llu abort=%llu\n",
+                        static_cast<unsigned long long>(expected_seq),
+                        trailer_tag_bytes(expected_tag), trailer_tag_dual_rail(expected_tag) ? 1 : 0,
+                        static_cast<unsigned long long>(trailer_tag_seq(obs)),
+                        trailer_tag_bytes(obs), trailer_tag_dual_rail(obs) ? 1 : 0,
+                        static_cast<unsigned long long>(obs),
+                        static_cast<unsigned long long>(ld_ar_seq(state)),
+                        static_cast<unsigned long long>(ld_acquire_sys_u64(&state->abort)));
+                }
                 if (now - start >= 60'000'000'000ULL) asm volatile("trap;");
                 if (!ld_acquire_sys_u64(&state->abort)) break;
                 __nanosleep(1'000'000u);
@@ -193,41 +328,64 @@ __device__ __forceinline__ void wait_for_trailer_ns(DeviceSeqState* state,
 __device__ __forceinline__ void wait_for_trailer(DeviceSeqState* state,
                                                  const std::uint64_t* trailer,
                                                  std::uint64_t expected_tag) {
-    wait_for_trailer_ns(state, trailer, expected_tag, 32u);
+    wait_for_trailer_ns<true>(state, trailer, expected_tag, kDefaultTrailerSleepNs);
 }
 
-template <bool SmallBf16 = false>
+__device__ __forceinline__ std::size_t one_wqe_rx_byte_offset(const DeviceCommHandle& handle,
+                                                              std::uint32_t slot,
+                                                              std::uint32_t bytes,
+                                                              bool dual) {
+    return can_use_one_wqe(handle.one_wqe_bf_active, slot, bytes, dual)
+               ? (kSmallSlotBytes - static_cast<std::size_t>(bytes))
+               : 0u;
+}
+
+template <bool SmallBf16 = false, bool AllowOneWqe = false>
 __device__ __forceinline__ std::uint64_t publish_collective(const DeviceCommHandle& handle,
                                                             std::uint32_t slot,
                                                             std::uint32_t bytes) {
-    const std::uint64_t seq = handle.d_seq->ar_seq + 1ull;
-    handle.d_seq->ar_seq     = seq;
+    const std::uint64_t seq = ld_ar_seq(handle.d_seq) + 1ull;
+    st_ar_seq(handle.d_seq, seq);
 
     const DualRailSplit split = compute_dual_rail_split(
         bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
     const std::uint64_t expected_tag = make_trailer_tag(seq, bytes, split.use_dual_rail);
+    const bool one_wqe =
+        AllowOneWqe && can_use_one_wqe(handle.one_wqe_bf_active, slot, bytes, split.use_dual_rail);
 
     RingCmd* cmd     = &handle.d_ring[ring_index(seq)];
     cmd->slot        = slot;
     cmd->bytes       = bytes;
-    cmd->flags       = split.use_dual_rail ? kRingFlagDualRail : 0u;
+    cmd->flags       = (split.use_dual_rail ? kRingFlagDualRail : 0u) |
+                       (one_wqe ? kRingFlagOneWqe : 0u);
     cmd->trailer_tag = expected_tag;
 
-    // The proxy acquires seq before reading these fields. Small BF16 copy-in
-    // kernels fence payload writers before the CTA barrier. Direct producers
-    // finish in the preceding stream node before this publication.
+    // On sm_121a (CHONKENGINE_GB10), st.release.sys.global.u64 lowers to
+    // MEMBAR.ALL.SYS ; STG.E.64.STRONG.SYS directly, so a preceding __threadfence_system()
+    // is redundant. Keep the explicit fence on non-GB10 builds.
+#if !defined(CHONKENGINE_GB10)
     if constexpr (!SmallBf16) __threadfence_system();
+#endif
     st_release_sys_u64(&cmd->seq, seq);
     return expected_tag;
 }
 
-template <bool SmallBf16 = false>
+template <bool SmallBf16 = false, bool AllowOneWqe = false>
 __device__ __forceinline__ void signal_and_wait_device(const DeviceCommHandle& handle,
                                                        std::uint32_t slot,
                                                        std::uint32_t bytes) {
-    const auto tag = publish_collective<SmallBf16>(handle, slot, bytes);
+    const auto tag  = publish_collective<SmallBf16, AllowOneWqe>(handle, slot, bytes);
+    const bool dual = trailer_tag_dual_rail(tag);
+    if constexpr (AllowOneWqe) {
+        if (can_use_one_wqe(handle.one_wqe_bf_active, slot, bytes, dual)) {
+            const auto* inline_tr = reinterpret_cast<const std::uint64_t*>(
+                handle.rx_buf_as<const std::uint8_t>(slot) + kSmallSlotBytes);
+            wait_for_trailer(handle.d_seq, inline_tr, tag);
+            return;
+        }
+    }
     wait_for_trailer(handle.d_seq, &handle.d_rx_trailer_a[slot].seq, tag);
-    if (trailer_tag_dual_rail(tag)) {
+    if (dual) {
         wait_for_trailer(handle.d_seq, &handle.d_rx_trailer_b[slot].seq, tag);
     }
 }
@@ -268,11 +426,17 @@ __global__ void tp2_allreduce_bf16_fused_cta_kernel(DeviceCommHandle handle,
         __syncthreads();
     }
 
+    const std::uint32_t bytes = static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16));
     if (tid == 0) {
-        signal_and_wait_device<true>(handle, slot,
-                               static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16)));
+        signal_and_wait_device<true, true>(handle, slot, bytes);
     }
     __syncthreads();
+    const bool dual = compute_dual_rail_split(bytes, handle.dual_rail_threshold_bytes,
+                                              handle.dual_rail_active != 0u)
+                          .use_dual_rail;
+    rx = reinterpret_cast<const __nv_bfloat16*>(
+        reinterpret_cast<const std::uint8_t*>(rx) +
+        one_wqe_rx_byte_offset(handle, slot, bytes, dual));
 
     if (is_16b_aligned(reduced_out)) {
         const std::size_t vec_n = num_elems >> 3;
@@ -281,7 +445,7 @@ __global__ void tp2_allreduce_bf16_fused_cta_kernel(DeviceCommHandle handle,
         auto* out4              = reinterpret_cast<uint4*>(reduced_out);
         for (std::size_t i = tid; i < vec_n; i += nthreads) {
             const uint4 a = tx4[i];
-            const uint4 b = ld_cv_u4(rx4 + i);
+            const uint4 b = ld_rx_u4(rx4 + i);
             uint4 r;
             r.x     = add_bf16x2_bits(a.x, b.x);
             r.y     = add_bf16x2_bits(a.y, b.y);
@@ -334,8 +498,8 @@ __global__ void tp2_signal_stripes_kernel(DeviceCommHandle handle,
                                           std::uint32_t trailer_slot_base) {
     if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
 
-    const std::uint64_t base_seq = handle.d_seq->ar_seq;
-    handle.d_seq->ar_seq         = base_seq + static_cast<std::uint64_t>(num_stripes);
+    const std::uint64_t base_seq = ld_ar_seq(handle.d_seq);
+    st_ar_seq(handle.d_seq, base_seq + static_cast<std::uint64_t>(num_stripes));
 
     const DualRailSplit split = compute_dual_rail_split(
         stripe_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
@@ -343,7 +507,10 @@ __global__ void tp2_signal_stripes_kernel(DeviceCommHandle handle,
         (split.use_dual_rail ? kRingFlagDualRail : 0u) | kRingFlagSubStripe;
 
     // Flush all prior GPU TX-buffer writes to system coherence domain once before ringing proxy.
+    // On sm_121a (CHONKENGINE_GB10), st.release.sys.global.u64 emits MEMBAR.ALL.SYS directly.
+#if !defined(CHONKENGINE_GB10)
     __threadfence_system();
+#endif
     for (std::uint32_t i = 0; i < num_stripes; ++i) {
         const std::uint64_t seq = base_seq + 1ull + static_cast<std::uint64_t>(i);
         RingCmd* cmd            = &handle.d_ring[ring_index(seq)];
@@ -368,10 +535,12 @@ __global__ void tp2_signal_stripes_range_kernel(DeviceCommHandle handle,
                                                 std::uint32_t trailer_stride = 1u) {
     if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
 
-    const std::uint64_t base_seq = handle.d_seq->ar_seq;
-    handle.d_seq->ar_seq         = base_seq + static_cast<std::uint64_t>(num_stripes);
+    const std::uint64_t base_seq = ld_ar_seq(handle.d_seq);
+    st_ar_seq(handle.d_seq, base_seq + static_cast<std::uint64_t>(num_stripes));
 
+#if !defined(CHONKENGINE_GB10)
     __threadfence_system();
+#endif
     for (std::uint32_t i = 0; i < num_stripes; ++i) {
         const std::uint32_t bytes = (i + 1u == num_stripes) ? last_stripe_bytes : stripe_bytes;
         const DualRailSplit split = compute_dual_rail_split(
@@ -399,7 +568,7 @@ __global__ void tp2_wait_stripe_kernel(DeviceCommHandle handle,
     if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
 
     const std::uint64_t expected_seq =
-        handle.d_seq->ar_seq - static_cast<std::uint64_t>(seq_back_offset);
+        ld_ar_seq(handle.d_seq) - static_cast<std::uint64_t>(seq_back_offset);
     const DualRailSplit split = compute_dual_rail_split(
         stripe_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
     const std::uint64_t expected_tag =
@@ -477,11 +646,17 @@ __global__ void tp2_allreduce_bf16_add_scale_fused_cta_kernel(
         __syncthreads();
     }
 
+    const std::uint32_t bytes = static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16));
     if (tid == 0) {
-        signal_and_wait_device<true>(handle, slot,
-                               static_cast<std::uint32_t>(num_elems * sizeof(__nv_bfloat16)));
+        signal_and_wait_device<true, true>(handle, slot, bytes);
     }
     __syncthreads();
+    const bool dual = compute_dual_rail_split(bytes, handle.dual_rail_threshold_bytes,
+                                              handle.dual_rail_active != 0u)
+                          .use_dual_rail;
+    rx = reinterpret_cast<const __nv_bfloat16*>(
+        reinterpret_cast<const std::uint8_t*>(rx) +
+        one_wqe_rx_byte_offset(handle, slot, bytes, dual));
 
     const bool has_res = (residual_in != nullptr);
     const bool aligned = is_16b_aligned(reduced_out) && (!has_res || is_16b_aligned(residual_in));
@@ -494,7 +669,7 @@ __global__ void tp2_allreduce_bf16_add_scale_fused_cta_kernel(
         auto* out4              = reinterpret_cast<uint4*>(reduced_out);
         for (std::size_t i = tid; i < vec_n; i += nthreads) {
             const uint4 a = tx4[i];
-            const uint4 b = ld_cv_u4(rx4 + i);
+            const uint4 b = ld_rx_u4(rx4 + i);
             const uint4 c = has_res ? res4[i] : make_uint4(0, 0, 0, 0);
             uint4 r;
             r.x     = add_scale_bf16x2_bits(a.x, b.x, c.x, has_res, scale);
@@ -635,7 +810,7 @@ __global__ void tp2_wait_slot_kernel(DeviceCommHandle handle,
                                      std::uint32_t bytes) {
     kernels::pdl_wait();
     handle.d_seq = kernels::pdl_coherent(handle.d_seq);
-    const std::uint64_t seq = handle.d_seq->ar_seq;
+    const std::uint64_t seq = ld_ar_seq(handle.d_seq);
     const DualRailSplit split = compute_dual_rail_split(
         bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
     const std::uint64_t expected_tag = make_trailer_tag(seq, bytes, split.use_dual_rail);
@@ -655,7 +830,15 @@ __global__ void tp2_copy_u64_to_tx_kernel(const std::uint64_t* __restrict__ src,
     kernels::pdl_trigger();
     const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-    for (std::size_t i = idx; i < count; i += stride) { dst[i] = src[i]; }
+    if (is_16b_aligned(src) && is_16b_aligned(dst)) {
+        const std::size_t vec_n = count >> 1;
+        const auto* src4        = reinterpret_cast<const uint4*>(src);
+        auto* dst4              = reinterpret_cast<uint4*>(dst);
+        for (std::size_t i = idx; i < vec_n; i += stride) { dst4[i] = src4[i]; }
+        if ((count & 1u) != 0u && idx == 0u) { dst[count - 1u] = src[count - 1u]; }
+    } else {
+        for (std::size_t i = idx; i < count; i += stride) { dst[i] = src[i]; }
+    }
 }
 
 __global__ void tp2_copy_rx_u64_cv_kernel(const std::uint64_t* __restrict__ rx,
@@ -667,7 +850,15 @@ __global__ void tp2_copy_rx_u64_cv_kernel(const std::uint64_t* __restrict__ rx,
     kernels::pdl_trigger();
     const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-    for (std::size_t i = idx; i < count; i += stride) { dst[i] = ld_cv_u64(rx + i); }
+    if (is_16b_aligned(rx) && is_16b_aligned(dst)) {
+        const std::size_t vec_n = count >> 1;
+        const auto* rx4         = reinterpret_cast<const uint4*>(rx);
+        auto* dst4              = reinterpret_cast<uint4*>(dst);
+        for (std::size_t i = idx; i < vec_n; i += stride) { dst4[i] = ld_cv_u4(rx4 + i); }
+        if ((count & 1u) != 0u && idx == 0u) { dst[count - 1u] = ld_cv_u64(rx + (count - 1u)); }
+    } else {
+        for (std::size_t i = idx; i < count; i += stride) { dst[i] = ld_cv_u64(rx + i); }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -726,11 +917,12 @@ struct GrResidual8 {
 
 // The producer has already written directly to this slot. A separate
 // publication node fixes ar_seq for every block in the consumer grid.
+template <bool AllowOneWqe = false>
 __global__ void tp2_publish_gr_kernel(DeviceCommHandle handle, std::uint32_t slot,
                                       std::uint32_t bytes) {
     kernels::pdl_wait();
     handle.d_seq = kernels::pdl_coherent(handle.d_seq);
-    (void)publish_collective<false>(handle, slot, bytes);
+    (void)publish_collective<false, AllowOneWqe>(handle, slot, bytes);
     kernels::pdl_trigger();
 }
 
@@ -742,12 +934,12 @@ __global__ void tp2_decode_gr_kernel(const uint4* __restrict__ tx, const uint4* 
     const uint4 local = ld_cs_u4(tx + i);
     const GrResidual8 residual(inj, X, i);
     if (threadIdx.x == 0) {
-        const auto tag = make_trailer_tag(state->ar_seq, bytes, trailer_b != nullptr);
+        const auto tag = make_trailer_tag(ld_ar_seq(state), bytes, trailer_b != nullptr);
         wait_for_trailer(state, trailer_a, tag);
         if (trailer_b != nullptr) wait_for_trailer(state, trailer_b, tag);
     }
     __syncthreads();
-    residual.update(local, ld_cv_u4(rx + i));
+    residual.update(local, ld_rx_u4(rx + i));
 }
 
 __global__ __launch_bounds__(kBulkThreads) void tp2_reduce_gr_write_kernel(
@@ -764,10 +956,10 @@ __global__ __launch_bounds__(kBulkThreads) void tp2_reduce_gr_write_kernel(
     if (wait_trailer_a != nullptr) {
         if (threadIdx.x == 0) {
             const std::uint64_t expected_seq =
-                wait_state->ar_seq - static_cast<std::uint64_t>(wait_seq_back);
+                ld_ar_seq(wait_state) - static_cast<std::uint64_t>(wait_seq_back);
             const std::uint64_t expected_tag =
                 make_trailer_tag(expected_seq, wait_stripe_bytes, wait_trailer_b != nullptr);
-            const unsigned sleep_ns = (blockIdx.x == 0) ? 32u : 256u;
+            const unsigned sleep_ns = (blockIdx.x == 0) ? kDefaultTrailerSleepNs : 256u;
             wait_for_trailer_ns(wait_state, wait_trailer_a, expected_tag, sleep_ns);
             if (wait_trailer_b != nullptr) {
                 wait_for_trailer_ns(wait_state, wait_trailer_b, expected_tag, sleep_ns);
@@ -850,7 +1042,7 @@ __global__ __launch_bounds__(kBulkThreads, 4) void tp2_sum_gr_write_norm_kernel(
         if constexpr (FuseWait) {
             if (tid == 0) {
                 const std::uint64_t expected_seq =
-                    wait_state->ar_seq - static_cast<std::uint64_t>(wait_seq_back);
+                    ld_ar_seq(wait_state) - static_cast<std::uint64_t>(wait_seq_back);
                 const std::uint64_t expected_tag =
                     make_trailer_tag(expected_seq, wait_stripe_bytes, wait_trailer_b != nullptr);
                 const unsigned sleep_ns = (blockIdx.x == 0) ? 32u : 256u;
@@ -1246,26 +1438,11 @@ __device__ __forceinline__ void wr_store_bf16x8(__nv_bfloat16* __restrict__ dst_
     }
 }
 
-__device__ __forceinline__ void wr_load_norm_w(const float* __restrict__ norm_w,
-                                               int col_base,
-                                               float (&w)[8]) {
-    const float4 w0 = *reinterpret_cast<const float4*>(norm_w + col_base);
-    const float4 w1 = *reinterpret_cast<const float4*>(norm_w + col_base + 4);
-    w[0] = w0.x;
-    w[1] = w0.y;
-    w[2] = w0.z;
-    w[3] = w0.w;
-    w[4] = w1.x;
-    w[5] = w1.y;
-    w[6] = w1.z;
-    w[7] = w1.w;
-}
-
-__device__ __forceinline__ void wr_load_norm_w_ca(const float* __restrict__ norm_w,
+__device__ __forceinline__ void wr_load_norm_w_nc(const float* __restrict__ norm_w,
                                                   int col_base,
                                                   float (&w)[8]) {
-    const float4 w0 = ld_ca_f4(norm_w + col_base);
-    const float4 w1 = ld_ca_f4(norm_w + col_base + 4);
+    const float4 w0 = ld_nc_f4(norm_w + col_base);
+    const float4 w1 = ld_nc_f4(norm_w + col_base + 4);
     w[0] = w0.x;
     w[1] = w0.y;
     w[2] = w0.z;
@@ -1300,14 +1477,25 @@ __device__ __forceinline__ void wr_quantize_block32_mxfp8(const float (&vals)[8]
     const std::uint32_t e8 = min(e + up, 254u);
     const float inv_scale  = (e8 == 0u) ? 0.0f : __uint_as_float((254u - e8) << 23);
 
-    alignas(8) std::uint8_t q8[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float scaled = fminf(fmaxf(vals[i] * inv_scale, -448.0f), 448.0f);
-        q8[i]              = static_cast<std::uint8_t>(
-            __nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, __NV_E4M3));
-    }
-    *reinterpret_cast<uint2*>(q_row + col_base) = *reinterpret_cast<const uint2*>(q8);
+    const std::uint16_t p0 = __nv_cvt_float2_to_fp8x2(
+        make_float2(fminf(fmaxf(vals[0] * inv_scale, -448.0f), 448.0f),
+                    fminf(fmaxf(vals[1] * inv_scale, -448.0f), 448.0f)),
+        __NV_SATFINITE, __NV_E4M3);
+    const std::uint16_t p1 = __nv_cvt_float2_to_fp8x2(
+        make_float2(fminf(fmaxf(vals[2] * inv_scale, -448.0f), 448.0f),
+                    fminf(fmaxf(vals[3] * inv_scale, -448.0f), 448.0f)),
+        __NV_SATFINITE, __NV_E4M3);
+    const std::uint16_t p2 = __nv_cvt_float2_to_fp8x2(
+        make_float2(fminf(fmaxf(vals[4] * inv_scale, -448.0f), 448.0f),
+                    fminf(fmaxf(vals[5] * inv_scale, -448.0f), 448.0f)),
+        __NV_SATFINITE, __NV_E4M3);
+    const std::uint16_t p3 = __nv_cvt_float2_to_fp8x2(
+        make_float2(fminf(fmaxf(vals[6] * inv_scale, -448.0f), 448.0f),
+                    fminf(fmaxf(vals[7] * inv_scale, -448.0f), 448.0f)),
+        __NV_SATFINITE, __NV_E4M3);
+    *reinterpret_cast<uint2*>(q_row + col_base) = make_uint2(
+        static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16),
+        static_cast<std::uint32_t>(p2) | (static_cast<std::uint32_t>(p3) << 16));
     if ((lane & 3) == 0) {
         s_row[col_base >> 5] = static_cast<std::uint8_t>(e8);
     }
@@ -1342,15 +1530,20 @@ __device__ __forceinline__ void wr_store_norm_out(const float (&x)[8],
                                                   int col_base,
                                                   int lane) {
     const float inv_rms = rsqrtf(total_sq * (1.0f / static_cast<float>(kWrHidden)) + eps);
-    alignas(16) __nv_bfloat16 out_b[8];
+    std::uint32_t packed[4];
     float out_f[8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        out_b[i] = __float2bfloat16_rn(x[i] * inv_rms * w[i]);
-        out_f[i] = __bfloat162float(out_b[i]);
+    for (int i = 0; i < 8; i += 2) {
+        const __nv_bfloat16 lo = __float2bfloat16_rn(x[i] * inv_rms * w[i]);
+        const __nv_bfloat16 hi = __float2bfloat16_rn(x[i + 1] * inv_rms * w[i + 1]);
+        packed[i >> 1] = static_cast<std::uint32_t>(__bfloat16_as_ushort(lo)) |
+                         (static_cast<std::uint32_t>(__bfloat16_as_ushort(hi)) << 16);
+        out_f[i]     = __bfloat162float(lo);
+        out_f[i + 1] = __bfloat162float(hi);
     }
     if (out_bf16 != nullptr) {
-        *reinterpret_cast<uint4*>(out_bf16 + col_base) = *reinterpret_cast<const uint4*>(out_b);
+        *reinterpret_cast<uint4*>(out_bf16 + col_base) =
+            make_uint4(packed[0], packed[1], packed[2], packed[3]);
     }
     if (out_q != nullptr && out_s != nullptr) {
         wr_quantize_block32_mxfp8(out_f, lane, out_q, out_s, col_base);
@@ -1438,10 +1631,10 @@ __device__ __forceinline__ void wr_finish_reads(float (&mix1)[8],
             (void)w1_pre;
             (void)w2_pre;
             float nw1[8];
-            wr_load_norm_w(r1.norm_w, col_base, nw1);
+            wr_load_norm_w_nc(r1.norm_w, col_base, nw1);
             wr_store_read_row(mix1, total_sq1, r1, nw1, t, col_base, lane);
             float nw2[8];
-            wr_load_norm_w(r2.norm_w, col_base, nw2);
+            wr_load_norm_w_nc(r2.norm_w, col_base, nw2);
             wr_store_read_row(mix2, total_sq2, r2, nw2, t, col_base, lane);
         }
     } else {
@@ -1463,7 +1656,7 @@ __device__ __forceinline__ void wr_finish_reads(float (&mix1)[8],
         } else {
             (void)w1_pre;
             float nw1[8];
-            wr_load_norm_w(r1.norm_w, col_base, nw1);
+            wr_load_norm_w_nc(r1.norm_w, col_base, nw1);
             wr_store_read_row(mix1, total_sq1, r1, nw1, t, col_base, lane);
         }
     }
@@ -1509,8 +1702,8 @@ __device__ __forceinline__ void wr_store_y_lat_maybe_norm(uint4 y_sum,
     const int col_begin = tp_rank * local_dim;
     if (col_base < col_begin || col_base >= col_begin + local_dim) return;
 
-    const float4 w0  = ld_ca_f4(y_lat_norm_w + col_base);
-    const float4 w1  = ld_ca_f4(y_lat_norm_w + col_base + 4);
+    const float4 w0  = ld_nc_f4(y_lat_norm_w + col_base);
+    const float4 w1  = ld_nc_f4(y_lat_norm_w + col_base + 4);
     const float w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
 
     alignas(16) __nv_bfloat16 ob[8];
@@ -1520,16 +1713,13 @@ __device__ __forceinline__ void wr_store_y_lat_maybe_norm(uint4 y_sum,
                               (col_base - col_begin)) = *reinterpret_cast<const uint4*>(ob);
 }
 
-// Per-thread operands preloaded from local DRAM while RDMA is in flight (T <= 8 low-latency path).
+// Per-thread operands preloaded from local DRAM while RDMA is in flight (T <= 32 low-latency path).
+// Scalar WideRes logits (wr/ret/fac1/fac2) are hoisted to shared memory once per CTA (tid < 3).
 template <bool DoRead1, bool DoRead2, bool HasYLat>
 struct WrPreloaded {
     uint4 tx_m{};
     uint4 tx_y{};
     uint4 x_raw[kWrStreams]{};
-    float wr[kWrStreams]{};
-    float ret[kWrStreams]{};
-    float fac1[kWrStreams]{};
-    float fac2[kWrStreams]{};
     float w1[8]{};
     float w2[8]{};
 
@@ -1541,7 +1731,11 @@ struct WrPreloaded {
                                             int col_base,
                                             const WideResWriteSpec& write_spec,
                                             const WideResReadSpec& r1,
-                                            const WideResReadSpec& r2) {
+                                            const WideResReadSpec& r2,
+                                            float (&s_wr)[kWrStreams],
+                                            float (&s_ret)[kWrStreams],
+                                            float (&s_f1)[kWrStreams],
+                                            float (&s_f2)[kWrStreams]) {
         const auto* tx4 = reinterpret_cast<const uint4*>(tx);
         tx_m            = ld_cs_u4(tx4 + t * kWrVecsPerRow + tid);
         if constexpr (HasYLat) {
@@ -1556,31 +1750,30 @@ struct WrPreloaded {
             x_raw[s] = ld_ca_u4(X + (t * kWrStreams + static_cast<std::size_t>(s)) * kWrHidden +
                                 col_base);
         }
-#pragma unroll
-        for (int s = 0; s < kWrStreams; ++s) {
-            wr[s]  = wr_fast_sigmoid(ld_ca_f32(write_spec.write_logit + s)) * 2.0f;
-            ret[s] = fmaf(wr_fast_sigmoid(-ld_ca_f32(write_spec.retention_logit + s)),
-                          -write_spec.max_forget, 1.0f);
+        if (tid < kWrStreams) {
+            s_wr[tid]  = wr_fast_sigmoid(ld_nc_f32(write_spec.write_logit + tid)) * 2.0f;
+            s_ret[tid] = fmaf(wr_fast_sigmoid(-ld_nc_f32(write_spec.retention_logit + tid)),
+                              -write_spec.max_forget, 1.0f);
+            if constexpr (DoRead1) {
+                s_f1[tid] = __bfloat162float(
+                    __float2bfloat16_rn(wr_fast_sigmoid(ld_nc_f32(r1.read_logit + tid))));
+            }
+            if constexpr (DoRead2) {
+                s_f2[tid] = __bfloat162float(
+                    __float2bfloat16_rn(wr_fast_sigmoid(ld_nc_f32(r2.read_logit + tid))));
+            }
         }
         if constexpr (DoRead1) {
-#pragma unroll
-            for (int s = 0; s < kWrStreams; ++s) {
-                fac1[s] = __bfloat162float(
-                    __float2bfloat16_rn(wr_fast_sigmoid(ld_ca_f32(r1.read_logit + s))));
-            }
-            wr_load_norm_w_ca(r1.norm_w, col_base, w1);
+            wr_load_norm_w_nc(r1.norm_w, col_base, w1);
         } else {
             (void)r1;
+            (void)s_f1;
         }
         if constexpr (DoRead2) {
-#pragma unroll
-            for (int s = 0; s < kWrStreams; ++s) {
-                fac2[s] = __bfloat162float(
-                    __float2bfloat16_rn(wr_fast_sigmoid(ld_ca_f32(r2.read_logit + s))));
-            }
-            wr_load_norm_w_ca(r2.norm_w, col_base, w2);
+            wr_load_norm_w_nc(r2.norm_w, col_base, w2);
         } else {
             (void)r2;
+            (void)s_f2;
         }
     }
 
@@ -1598,16 +1791,20 @@ struct WrPreloaded {
                                            int col_base,
                                            const WideResReadSpec& r1,
                                            const WideResReadSpec& r2,
+                                           const float (&s_wr)[kWrStreams],
+                                           const float (&s_ret)[kWrStreams],
+                                           const float (&s_f1)[kWrStreams],
+                                           const float (&s_f2)[kWrStreams],
                                            float* smem1,
                                            float* smem2,
                                            float* smem_lat) const {
         const auto* rx4  = reinterpret_cast<const uint4*>(rx);
-        const uint4 rx_m = ld_cv_u4(rx4 + t * kWrVecsPerRow + tid);
+        const uint4 rx_m = ld_rx_u4(rx4 + t * kWrVecsPerRow + tid);
 
         if constexpr (HasYLat) {
             if (tid < kWrLatVecsPerRow) {
                 const uint4 rx_y =
-                    ld_cv_u4(rx4 + T_sz * kWrVecsPerRow + t * kWrLatVecsPerRow + tid);
+                    ld_rx_u4(rx4 + T_sz * kWrVecsPerRow + t * kWrLatVecsPerRow + tid);
                 wr_store_y_lat_maybe_norm(wr_add_u4_bf16(tx_y, rx_y), y_lat_out, y_lat_norm_w, t,
                                           lane, warp, col_base, tp_size, tp_rank, smem_lat);
             }
@@ -1630,10 +1827,12 @@ struct WrPreloaded {
         for (int s = 0; s < kWrStreams; ++s) {
             float xv[8];
             wr_unpack_u4_to_f32(x_raw[s], xv);
+            const float wr  = s_wr[s];
+            const float ret = s_ret[s];
             alignas(16) __nv_bfloat16 out_b[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const __nv_bfloat16 b = __float2bfloat16_rn(fmaf(upd[i], wr[s], xv[i] * ret[s]));
+                const __nv_bfloat16 b = __float2bfloat16_rn(fmaf(upd[i], wr, xv[i] * ret));
                 out_b[i]              = b;
                 xv[i]                 = __bfloat162float(b);
             }
@@ -1642,12 +1841,14 @@ struct WrPreloaded {
                 *reinterpret_cast<const uint4*>(out_b);
 
             if constexpr (DoRead1) {
+                const float fac1 = s_f1[s];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) mix1[i] = fmaf(fac1[s], xv[i], mix1[i]);
+                for (int i = 0; i < 8; ++i) mix1[i] = fmaf(fac1, xv[i], mix1[i]);
             }
             if constexpr (DoRead2) {
+                const float fac2 = s_f2[s];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) mix2[i] = fmaf(fac2[s], xv[i], mix2[i]);
+                for (int i = 0; i < 8; ++i) mix2[i] = fmaf(fac2, xv[i], mix2[i]);
             }
         }
 
@@ -1659,6 +1860,8 @@ struct WrPreloaded {
             (void)warp;
             (void)r1;
             (void)r2;
+            (void)s_f1;
+            (void)s_f2;
             (void)smem1;
             (void)smem2;
             (void)mix1;
@@ -1666,6 +1869,71 @@ struct WrPreloaded {
         }
     }
 };
+
+// Fast-path blockIdx.x == 0 + fallback AtomicCAS multi-CTA publish helper (zero Cycle-0 atomic
+// contention on GB10 while remaining 100% scheduler-order-independent and deadlock-free on any GPU).
+__device__ __forceinline__ bool grid_sync_try_publish_b0(const DeviceCommHandle& handle,
+                                                         std::uint32_t slot,
+                                                         std::uint32_t bytes,
+                                                         std::uint64_t& tag_out) {
+    GridSyncLine* sync = grid_sync_line(handle.d_seq);
+    if (atomicCAS(&sync->leader_claimed, 0u, 1u) == 0u) {
+        const std::uint64_t tag = publish_collective<false, true>(handle, slot, bytes);
+        st_relaxed_gpu_u64(&sync->tag, tag);
+        st_release_gpu_u32(&sync->ready, 1u);
+        tag_out = tag;
+        return true;
+    }
+    return false;
+}
+
+__device__ __forceinline__ std::uint64_t grid_sync_resolve_and_reset(const DeviceCommHandle& handle,
+                                                                     std::uint32_t slot,
+                                                                     std::uint32_t bytes,
+                                                                     bool is_leader,
+                                                                     std::uint64_t leader_tag) {
+    GridSyncLine* sync = grid_sync_line(handle.d_seq);
+    std::uint64_t tag  = leader_tag;
+    if (!is_leader) {
+        if (ld_acquire_gpu_u32(&sync->ready) == 0u) {
+            if (atomicCAS(&sync->leader_claimed, 0u, 1u) == 0u) {
+                tag = publish_collective<false, true>(handle, slot, bytes);
+                st_relaxed_gpu_u64(&sync->tag, tag);
+                st_release_gpu_u32(&sync->ready, 1u);
+                is_leader = true;
+            } else {
+                while (ld_acquire_gpu_u32(&sync->ready) == 0u) {}
+            }
+        }
+        if (!is_leader) {
+            tag = ld_relaxed_gpu_u64(&sync->tag);
+        }
+    }
+    if (atom_add_acq_rel_gpu_u32(&sync->done_cnt, 1u) == gridDim.x - 1u) {
+        st_relaxed_gpu_u32(&sync->done_cnt, 0u);
+        st_relaxed_gpu_u32(&sync->ready, 0u);
+        st_release_gpu_u32(&sync->leader_claimed, 0u);
+    }
+    return tag;
+}
+
+__device__ __forceinline__ void wait_small_slot_tag(const DeviceCommHandle& handle,
+                                                    std::uint32_t slot,
+                                                    const void* rx_base,
+                                                    std::uint32_t bytes,
+                                                    std::uint64_t expected_tag) {
+    const bool dual = trailer_tag_dual_rail(expected_tag);
+    if (can_use_one_wqe(handle.one_wqe_bf_active, slot, bytes, dual)) {
+        const auto* inline_tr = reinterpret_cast<const std::uint64_t*>(
+            reinterpret_cast<const std::uint8_t*>(rx_base) + kSmallSlotBytes);
+        wait_for_trailer(handle.d_seq, inline_tr, expected_tag);
+    } else {
+        wait_for_trailer(handle.d_seq, &handle.d_rx_trailer_a[slot].seq, expected_tag);
+        if (dual) {
+            wait_for_trailer(handle.d_seq, &handle.d_rx_trailer_b[slot].seq, expected_tag);
+        }
+    }
+}
 
 // Single-CTA T=1 fused kernel: publishes RDMA immediately in thread 0, overlaps all local DRAM
 // loads (X[0][0..2], tx, logits, norm_w) with RoCEv2 RTT, waits for completion trailer(s), then
@@ -1694,6 +1962,10 @@ __global__ __launch_bounds__(kWrThreads, 1) void tp2_allreduce_wide_res_t1_kerne
     const int warp     = tid >> 5;
     const int col_base = tid * 8;
 
+    __shared__ float s_wr[kWrStreams];
+    __shared__ float s_ret[kWrStreams];
+    __shared__ float s_f1[kWrStreams];
+    __shared__ float s_f2[kWrStreams];
     __shared__ float smem1[DoRead1 ? kWrWarps : 1];
     __shared__ float smem2[DoRead2 ? kWrWarps : 1];
     __shared__ float smem_lat[HasYLat ? 3 : 1];
@@ -1725,36 +1997,208 @@ __global__ __launch_bounds__(kWrThreads, 1) void tp2_allreduce_wide_res_t1_kerne
     // Publish RDMA doorbell first, then trigger programmatic dependent launch BEFORE spinning
     // on the RDMA trailer so the 47 idle SMs immediately launch next-layer GEMV CTAs and stream
     // immutable weights from LPDDR5X during the RoCEv2 RTT.
-    // Use system-scope fence inside publish_collective<false> so direct_tx writes from a
-    // PDL-overlapped predecessor grid are flushed to NIC/CPU coherence before cmd->seq is visible.
     std::uint64_t expected_tag = 0ull;
     if (tid == 0) {
-        expected_tag = publish_collective<false>(handle, slot, kBytes);
+        expected_tag = publish_collective<false, true>(handle, slot, kBytes);
     }
     kernels::pdl_trigger();
 
     WrPreloaded<DoRead1, DoRead2, HasYLat> pre;
-    pre.preload(tx, X, 0u, 1u, tid, col_base, write_spec, r1, r2);
+    pre.preload(tx, X, 0u, 1u, tid, col_base, write_spec, r1, r2, s_wr, s_ret, s_f1, s_f2);
 
     if (tid == 0) {
-        wait_for_trailer(handle.d_seq, &handle.d_rx_trailer_a[slot].seq, expected_tag);
-        if (trailer_tag_dual_rail(expected_tag)) {
-            wait_for_trailer(handle.d_seq, &handle.d_rx_trailer_b[slot].seq, expected_tag);
-        }
+        wait_small_slot_tag(handle, slot, rx, kBytes, expected_tag);
     }
     __syncthreads();
+    const bool dual = compute_dual_rail_split(kBytes, handle.dual_rail_threshold_bytes,
+                                              handle.dual_rail_active != 0u)
+                          .use_dual_rail;
+    const auto* rx_data = reinterpret_cast<const __nv_bfloat16*>(
+        reinterpret_cast<const std::uint8_t*>(rx) +
+        one_wqe_rx_byte_offset(handle, slot, kBytes, dual));
 
-    pre.finish(rx, X, y_lat_out, y_lat_norm_w, handle.world_size, handle.rank, 0u, 1u, tid, lane,
-               warp, col_base, r1, r2, smem1, smem2, smem_lat);
+    pre.finish(rx_data, X, y_lat_out, y_lat_norm_w, handle.world_size, handle.rank, 0u, 1u, tid,
+               lane, warp, col_base, r1, r2, s_wr, s_ret, s_f1, s_f2, smem1, smem2, smem_lat);
 }
 
-// Multi-CTA (1 CTA per token, 384 threads/CTA) WideRes AllReduce consumer:
-// - FuseWait=true  (Tp2=true, 2 <= T <= 32 direct_tx): preloads X[t][0..2], tx, logits, norm_w
-//   while RDMA is in flight, then waits for completion trailer(s) in thread 0 (deadlock-free
-//   because RDMA was already published in a preceding 1-thread kernel).
-// - FuseWait=false (Tp2=true bulk/R2 prefill, or Tp2=false world_size <= 1): optionally waits for
-//   an R2 stripe trailer in thread 0, then streams one X stream at a time for high SM occupancy.
-template <bool Tp2, bool FuseWait, bool DoRead1, bool DoRead2, bool HasYLat>
+// 1-Kernel fused multi-CTA (2 <= T <= 32, direct_tx) WideRes AllReduce:
+// Eliminates the standalone tp2_publish_gr_kernel launch and PDL serialization hop.
+// CTA 0 publishes the RDMA doorbell immediately (with scheduler-order-independent AtomicCAS
+// fallback in followers), triggers PDL, overlaps all local DRAM loads (X, tx, logits, norm_w)
+// with the RoCEv2 RTT, waits for completion trailer(s), and finishes WideRes + RMSNorm + MXFP8.
+template <bool DoRead1, bool DoRead2, bool HasYLat>
+__global__ __launch_bounds__(kWrThreads) void tp2_allreduce_wide_res_multi_kernel(
+    DeviceCommHandle handle,
+    std::uint32_t slot,
+    __nv_bfloat16* __restrict__ X,
+    std::int32_t T,
+    WideResWriteSpec write_spec,
+    WideResReadSpec r1,
+    WideResReadSpec r2,
+    __nv_bfloat16* __restrict__ y_lat_out,
+    const float* __restrict__ y_lat_norm_w) {
+    static_assert(!DoRead2 || DoRead1, "DoRead2 requires DoRead1");
+
+    kernels::pdl_wait();
+    X            = kernels::pdl_coherent(X);
+    handle.d_seq = kernels::pdl_coherent(handle.d_seq);
+    auto* tx     = kernels::pdl_coherent(handle.tx_buf_as<const __nv_bfloat16>(slot));
+    auto* rx     = kernels::pdl_coherent(handle.rx_buf_as<const __nv_bfloat16>(slot));
+
+    const std::size_t t    = static_cast<std::size_t>(blockIdx.x);
+    const std::size_t T_sz = static_cast<std::size_t>(T);
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int lane         = tid & 31;
+    const int warp         = tid >> 5;
+    const int col_base     = tid * 8;
+
+    constexpr std::size_t kElemsPerTok = HasYLat ? (kWrHidden + kWrLatent) : kWrHidden;
+    const std::uint32_t bytes =
+        static_cast<std::uint32_t>(T_sz * kElemsPerTok * sizeof(__nv_bfloat16));
+
+    bool is_leader             = false;
+    std::uint64_t expected_tag = 0ull;
+    if (tid == 0 && blockIdx.x == 0) {
+        is_leader = grid_sync_try_publish_b0(handle, slot, bytes, expected_tag);
+    }
+    kernels::pdl_trigger();
+
+    __shared__ float s_wr[kWrStreams];
+    __shared__ float s_ret[kWrStreams];
+    __shared__ float s_f1[kWrStreams];
+    __shared__ float s_f2[kWrStreams];
+    __shared__ float smem1[DoRead1 ? kWrWarps : 1];
+    __shared__ float smem2[DoRead2 ? kWrWarps : 1];
+    __shared__ float smem_lat[HasYLat ? 3 : 1];
+
+    WrPreloaded<DoRead1, DoRead2, HasYLat> pre;
+    pre.preload(tx, X, t, T_sz, tid, col_base, write_spec, r1, r2, s_wr, s_ret, s_f1, s_f2);
+
+    if (tid == 0) {
+        expected_tag = grid_sync_resolve_and_reset(handle, slot, bytes, is_leader, expected_tag);
+        wait_small_slot_tag(handle, slot, rx, bytes, expected_tag);
+    }
+    __syncthreads();
+    const bool dual = compute_dual_rail_split(bytes, handle.dual_rail_threshold_bytes,
+                                              handle.dual_rail_active != 0u)
+                          .use_dual_rail;
+    const auto* rx_data = reinterpret_cast<const __nv_bfloat16*>(
+        reinterpret_cast<const std::uint8_t*>(rx) +
+        one_wqe_rx_byte_offset(handle, slot, bytes, dual));
+
+    pre.finish(rx_data, X, y_lat_out, y_lat_norm_w, handle.world_size, handle.rank, t, T_sz, tid,
+               lane, warp, col_base, r1, r2, s_wr, s_ret, s_f1, s_f2, smem1, smem2, smem_lat);
+}
+
+// Geometric wave-aligned R2 stripe descriptor and disjoint trailer slot allocator.
+// Uses 12 free % 3 == 2 slots per large AR slot (26..59 for slot 129, 62..95 for slot 128).
+constexpr std::uint32_t kR2MaxStripes = 12u;
+
+struct R2StripePlan {
+    std::uint32_t count;
+    std::uint32_t row_off[kR2MaxStripes];
+    std::uint32_t rows[kR2MaxStripes];
+    std::uint32_t bytes[kR2MaxStripes];
+};
+
+constexpr std::uint32_t r2_geom_trailer_base(std::uint32_t large_slot) noexcept {
+    return (large_slot == kSmallSlots) ? 62u : 26u;
+}
+
+constexpr bool verify_r2_geom_trailers_disjoint() noexcept {
+    bool used[kTotalSlots]{};
+    auto claim = [&](std::uint32_t s) noexcept -> bool {
+        if (s >= kTotalSlots || used[s]) return false;
+        used[s] = true;
+        return true;
+    };
+    for (std::uint32_t b = 0; b < 40; ++b) {
+        if (!claim(trunk_mixer_slot(b)) || !claim(trunk_ffn_slot(b))) return false;
+    }
+    for (std::uint32_t d = 0; d < 8; ++d) {
+        if (!claim(dsa_exchange_small_slot(d))) return false;
+    }
+    for (std::uint32_t ls = kSmallSlots; ls < kSmallSlots + kLargeArSlots; ++ls) {
+        if (!claim(ls)) return false;
+        for (std::uint32_t j = 0; j < kR2MaxStripes; ++j) {
+            if (!claim(r2_geom_trailer_base(ls) + j * kR2TrailerStride)) return false;
+        }
+        if (!claim(r1_trailer_mixer(ls)) || !claim(r1_trailer_latent(ls))) return false;
+    }
+    if (!claim(kDsaPrefillExchangeSlot)) return false;
+    for (std::uint32_t s : {kMtpCacheOnlySlot, kMtpLinearSlot, kMtpPackedSlot, 123u, kMtpFfnSlot,
+                            kMtpDsaExchangeSlot, kTopKVerifySlot, kTopKMtpSlot}) {
+        if (!claim(s)) return false;
+    }
+    return true;
+}
+static_assert(verify_r2_geom_trailers_disjoint(),
+              "R2 geometric stripe trailers must be strictly disjoint from all other RDMA slots");
+
+inline R2StripePlan make_r2_stripe_plan(std::uint32_t T) noexcept {
+    // Wave-aligned geometric progression (~1.33x growth) starting from 48 rows (1 CTA/SM on GB10,
+    // 288 KiB wire transfer) so every stripe's RoCEv2 transfer hides inside the previous stripe's
+    // WideRes DRAM sweep. Yields exact 10-stripe [48,64,96,128,160,208,256,320,384,384] at T=2048.
+    constexpr std::uint32_t kSeeds[kR2MaxStripes - 1u] = {
+        48u, 64u, 96u, 128u, 160u, 208u, 256u, 320u, 384u, 480u, 640u};
+    constexpr std::uint32_t kRowBytes = static_cast<std::uint32_t>(kWrHidden * sizeof(__nv_bfloat16));
+    R2StripePlan plan{};
+    std::uint32_t off = 0u;
+    for (std::uint32_t i = 0u; i + 1u < kR2MaxStripes; ++i) {
+        const std::uint32_t rem = T - off;
+        const std::uint32_t s   = kSeeds[i];
+        if (rem <= s + (s >> 1)) { break; }
+        plan.row_off[plan.count] = off;
+        plan.rows[plan.count]    = s;
+        plan.bytes[plan.count]   = s * kRowBytes;
+        off += s;
+        ++plan.count;
+    }
+    const std::uint32_t last_rows = T - off;
+    plan.row_off[plan.count]      = off;
+    plan.rows[plan.count]         = last_rows;
+    plan.bytes[plan.count]        = last_rows * kRowBytes;
+    ++plan.count;
+    return plan;
+}
+
+__global__ void tp2_signal_r2_plan_kernel(DeviceCommHandle handle,
+                                          std::uint32_t slot,
+                                          R2StripePlan plan,
+                                          std::uint32_t trailer_slot_base) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+
+    constexpr std::uint32_t kRowBytes = static_cast<std::uint32_t>(kWrHidden * sizeof(__nv_bfloat16));
+    const std::uint64_t base_seq      = ld_ar_seq(handle.d_seq);
+    st_ar_seq(handle.d_seq, base_seq + static_cast<std::uint64_t>(plan.count));
+
+#if !defined(CHONKENGINE_GB10)
+    __threadfence_system();
+#endif
+    for (std::uint32_t i = 0u; i < plan.count; ++i) {
+        const std::uint32_t bytes = plan.bytes[i];
+        const DualRailSplit split = compute_dual_rail_split(
+            bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+        const std::uint64_t seq = base_seq + 1ull + static_cast<std::uint64_t>(i);
+        RingCmd* cmd            = &handle.d_ring[ring_index(seq)];
+        cmd->slot               = slot;
+        cmd->bytes              = bytes;
+        cmd->flags              = (split.use_dual_rail ? kRingFlagDualRail : 0u) |
+                                  kRingFlagSubStripe;
+        cmd->byte_offset        = plan.row_off[i] * kRowBytes;
+        cmd->trailer_slot       = trailer_slot_base + i * kR2TrailerStride;
+        cmd->trailer_tag        = make_trailer_tag(seq, bytes, split.use_dual_rail);
+        st_release_sys_u64(&cmd->seq, seq);
+    }
+}
+
+// Multi-CTA (1 CTA per token, 384 threads/CTA) WideRes streaming consumer:
+// - PdlRole == 0: standard PDL (pdl_wait at entry, pdl_trigger immediately after) — TP=1, R1-Ready, Bulk.
+// - PdlRole == 1: R2 non-final geometric stripes (0..count-2): waits on its own stripe trailer,
+//   then calls pdl_trigger() so the next disjoint stripe overlaps its tail wave with 0 launch gap.
+// - PdlRole == 2: R2 final geometric stripe (count-1): overlaps stripe count-2's tail wave, never
+//   triggers early, and executes pdl_wait() at exit so ALL sibling stripes strictly complete before exit.
+template <bool Tp2, bool DoRead1, bool DoRead2, bool HasYLat, int PdlRole = 0>
 __global__ __launch_bounds__(kWrThreads) void tp2_wide_res_reduce_kernel(
     const __nv_bfloat16* __restrict__ tx,
     const __nv_bfloat16* __restrict__ rx,
@@ -1772,17 +2216,21 @@ __global__ __launch_bounds__(kWrThreads) void tp2_wide_res_reduce_kernel(
     const float* y_lat_norm_w           = nullptr,
     int tp_size                         = 1,
     int tp_rank                         = 0) {
-    static_assert(!FuseWait || Tp2, "FuseWait requires Tp2");
     static_assert(!DoRead2 || DoRead1, "DoRead2 requires DoRead1");
+    static_assert(PdlRole == 0 || Tp2, "R2 PdlRole requires Tp2");
 
-    kernels::pdl_wait();
+    if constexpr (PdlRole == 0) {
+        kernels::pdl_wait();
+    }
     tx = kernels::pdl_coherent(tx);
     rx = kernels::pdl_coherent(rx);
     X  = kernels::pdl_coherent(X);
     if (wait_state != nullptr) {
         wait_state = kernels::pdl_coherent(wait_state);
     }
-    kernels::pdl_trigger();
+    if constexpr (PdlRole == 0) {
+        kernels::pdl_trigger();
+    }
 
     const std::size_t t    = static_cast<std::size_t>(blockIdx.x);
     const std::size_t T_sz = static_cast<std::size_t>(T);
@@ -1791,144 +2239,155 @@ __global__ __launch_bounds__(kWrThreads) void tp2_wide_res_reduce_kernel(
     const int warp         = tid >> 5;
     const int col_base     = tid * 8;
 
+    __shared__ float s_wr[kWrStreams];
+    __shared__ float s_ret[kWrStreams];
+    __shared__ float s_f1[kWrStreams];
+    __shared__ float s_f2[kWrStreams];
     __shared__ float smem1[DoRead1 ? kWrWarps : 1];
     __shared__ float smem2[DoRead2 ? kWrWarps : 1];
     __shared__ float smem_lat[HasYLat ? 3 : 1];
 
-    if constexpr (FuseWait) {
-        WrPreloaded<DoRead1, DoRead2, HasYLat> pre;
-        pre.preload(tx, X, t, T_sz, tid, col_base, write_spec, r1, r2);
+    if (tid < kWrStreams) {
+        s_wr[tid]  = wr_fast_sigmoid(ld_nc_f32(write_spec.write_logit + tid)) * 2.0f;
+        s_ret[tid] = fmaf(wr_fast_sigmoid(-ld_nc_f32(write_spec.retention_logit + tid)),
+                          -write_spec.max_forget, 1.0f);
+        if constexpr (DoRead1) {
+            s_f1[tid] = __bfloat162float(
+                __float2bfloat16_rn(wr_fast_sigmoid(ld_nc_f32(r1.read_logit + tid))));
+        }
+        if constexpr (DoRead2) {
+            s_f2[tid] = __bfloat162float(
+                __float2bfloat16_rn(wr_fast_sigmoid(ld_nc_f32(r2.read_logit + tid))));
+        }
+    }
 
-        if (tid == 0) {
-            const std::uint64_t expected_tag = make_trailer_tag(
-                wait_state->ar_seq - static_cast<std::uint64_t>(wait_seq_back), wait_bytes,
-                wait_trailer_b != nullptr);
-            wait_for_trailer(wait_state, wait_trailer_a, expected_tag);
-            if (wait_trailer_b != nullptr) {
-                wait_for_trailer(wait_state, wait_trailer_b, expected_tag);
+    bool fused_stripe_wait = false;
+    if constexpr (Tp2) {
+        if (wait_trailer_a != nullptr) {
+            fused_stripe_wait = true;
+            if (tid == 0) {
+                const std::uint64_t expected_tag = make_trailer_tag(
+                    ld_ar_seq(wait_state) - static_cast<std::uint64_t>(wait_seq_back), wait_bytes,
+                    wait_trailer_b != nullptr);
+                const unsigned sleep_ns = (blockIdx.x == 0) ? kDefaultTrailerSleepNs : 256u;
+                wait_for_trailer_ns<true>(wait_state, wait_trailer_a, expected_tag, sleep_ns);
+                if (wait_trailer_b != nullptr) {
+                    wait_for_trailer_ns<true>(wait_state, wait_trailer_b, expected_tag, sleep_ns);
+                }
             }
         }
-        __syncthreads();
-
-        pre.finish(rx, X, y_lat_out, y_lat_norm_w, tp_size, tp_rank, t, T_sz, tid, lane, warp,
-                   col_base, r1, r2, smem1, smem2, smem_lat);
     } else {
-        if constexpr (Tp2) {
-            if (wait_trailer_a != nullptr) {
-                if (tid == 0) {
-                    const std::uint64_t expected_tag = make_trailer_tag(
-                        wait_state->ar_seq - static_cast<std::uint64_t>(wait_seq_back), wait_bytes,
-                        wait_trailer_b != nullptr);
-                    wait_for_trailer(wait_state, wait_trailer_a, expected_tag);
-                    if (wait_trailer_b != nullptr) {
-                        wait_for_trailer(wait_state, wait_trailer_b, expected_tag);
-                    }
-                }
-                __syncthreads();
+        (void)wait_trailer_a;
+        (void)wait_trailer_b;
+        (void)wait_state;
+        (void)wait_bytes;
+        (void)wait_seq_back;
+    }
+    __syncthreads();
+    if constexpr (PdlRole == 1) {
+        kernels::pdl_trigger();
+    }
+
+    float upd[8];
+    if constexpr (Tp2) {
+        const auto* tx4  = reinterpret_cast<const uint4*>(tx);
+        const auto* rx4  = reinterpret_cast<const uint4*>(rx);
+        const uint4 tx_m = ld_cs_u4(tx4 + t * kWrVecsPerRow + tid);
+        const uint4 rx_m = fused_stripe_wait ? ld_rx_u4(rx4 + t * kWrVecsPerRow + tid)
+                                             : ld_cv_u4(rx4 + t * kWrVecsPerRow + tid);
+        wr_unpack_u4_to_f32(wr_add_u4_bf16(tx_m, rx_m), upd);
+
+        if constexpr (HasYLat) {
+            if (tid < kWrLatVecsPerRow) {
+                const std::size_t y_vec = T_sz * kWrVecsPerRow + t * kWrLatVecsPerRow + tid;
+                const uint4 tx_y        = ld_cs_u4(tx4 + y_vec);
+                const uint4 rx_y        = fused_stripe_wait ? ld_rx_u4(rx4 + y_vec)
+                                                            : ld_cv_u4(rx4 + y_vec);
+                wr_store_y_lat_maybe_norm(wr_add_u4_bf16(tx_y, rx_y), y_lat_out, y_lat_norm_w, t,
+                                          lane, warp, col_base, tp_size, tp_rank, smem_lat);
             }
         } else {
-            (void)wait_trailer_a;
-            (void)wait_trailer_b;
-            (void)wait_state;
-            (void)wait_bytes;
-            (void)wait_seq_back;
+            (void)y_lat_out;
+            (void)y_lat_norm_w;
+            (void)tp_size;
+            (void)tp_rank;
+            (void)T_sz;
+            (void)smem_lat;
         }
+    } else {
+        (void)rx;
+        (void)fused_stripe_wait;
+        const uint4 p_m = wr_load_bf16x8(tx + t * kWrHidden, col_base);
+        wr_unpack_u4_to_f32(p_m, upd);
 
-        float upd[8];
-        if constexpr (Tp2) {
-            const auto* tx4  = reinterpret_cast<const uint4*>(tx);
-            const auto* rx4  = reinterpret_cast<const uint4*>(rx);
-            const uint4 tx_m = ld_cs_u4(tx4 + t * kWrVecsPerRow + tid);
-            const uint4 rx_m = ld_cv_u4(rx4 + t * kWrVecsPerRow + tid);
-            wr_unpack_u4_to_f32(wr_add_u4_bf16(tx_m, rx_m), upd);
-
-            if constexpr (HasYLat) {
-                if (tid < kWrLatVecsPerRow) {
-                    const std::size_t y_vec = T_sz * kWrVecsPerRow + t * kWrLatVecsPerRow + tid;
-                    const uint4 tx_y        = ld_cs_u4(tx4 + y_vec);
-                    const uint4 rx_y        = ld_cv_u4(rx4 + y_vec);
-                    wr_store_y_lat_maybe_norm(wr_add_u4_bf16(tx_y, rx_y), y_lat_out, y_lat_norm_w,
-                                              t, lane, warp, col_base, tp_size, tp_rank, smem_lat);
-                }
-            } else {
-                (void)y_lat_out;
-                (void)y_lat_norm_w;
-                (void)tp_size;
-                (void)tp_rank;
-                (void)T_sz;
-                (void)smem_lat;
+        if constexpr (HasYLat) {
+            if (tid < kWrLatVecsPerRow) {
+                const __nv_bfloat16* y_src = tx + T_sz * kWrHidden + t * kWrLatent;
+                const uint4 p_y            = wr_load_bf16x8(y_src, col_base);
+                wr_store_y_lat_maybe_norm(p_y, y_lat_out, y_lat_norm_w, t, lane, warp, col_base,
+                                          tp_size, tp_rank, smem_lat);
             }
         } else {
-            (void)rx;
-            const uint4 p_m = wr_load_bf16x8(tx + t * kWrHidden, col_base);
-            wr_unpack_u4_to_f32(p_m, upd);
-
-            if constexpr (HasYLat) {
-                if (tid < kWrLatVecsPerRow) {
-                    const __nv_bfloat16* y_src = tx + T_sz * kWrHidden + t * kWrLatent;
-                    const uint4 p_y            = wr_load_bf16x8(y_src, col_base);
-                    wr_store_y_lat_maybe_norm(p_y, y_lat_out, y_lat_norm_w, t, lane, warp, col_base,
-                                              tp_size, tp_rank, smem_lat);
-                }
-            } else {
-                (void)y_lat_out;
-                (void)y_lat_norm_w;
-                (void)tp_size;
-                (void)tp_rank;
-                (void)T_sz;
-                (void)smem_lat;
-            }
+            (void)y_lat_out;
+            (void)y_lat_norm_w;
+            (void)tp_size;
+            (void)tp_rank;
+            (void)T_sz;
+            (void)smem_lat;
         }
+    }
 
-        float mix1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        float mix2[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float mix1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float mix2[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
 #pragma unroll
-        for (int s = 0; s < kWrStreams; ++s) {
-            __nv_bfloat16* x_ptr =
-                X + (t * kWrStreams + static_cast<std::size_t>(s)) * kWrHidden + col_base;
-            const uint4 x_raw = *reinterpret_cast<const uint4*>(x_ptr);
-            float xv[8];
-            wr_unpack_u4_to_f32(x_raw, xv);
+    for (int s = 0; s < kWrStreams; ++s) {
+        __nv_bfloat16* x_ptr =
+            X + (t * kWrStreams + static_cast<std::size_t>(s)) * kWrHidden + col_base;
+        const uint4 x_raw = *reinterpret_cast<const uint4*>(x_ptr);
+        float xv[8];
+        wr_unpack_u4_to_f32(x_raw, xv);
 
-            const float wr = wr_fast_sigmoid(write_spec.write_logit[s]) * 2.0f;
-            const float ret = fmaf(wr_fast_sigmoid(-write_spec.retention_logit[s]),
-                                   -write_spec.max_forget, 1.0f);
-            alignas(16) __nv_bfloat16 out_b[8];
+        const float wr  = s_wr[s];
+        const float ret = s_ret[s];
+        alignas(16) __nv_bfloat16 out_b[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const __nv_bfloat16 b = __float2bfloat16_rn(fmaf(upd[i], wr, xv[i] * ret));
-                out_b[i]              = b;
-                xv[i]                 = __bfloat162float(b);
-            }
-            *reinterpret_cast<uint4*>(x_ptr) = *reinterpret_cast<const uint4*>(out_b);
-
-            if constexpr (DoRead1) {
-                const float fac =
-                    __bfloat162float(__float2bfloat16_rn(wr_fast_sigmoid(r1.read_logit[s])));
-#pragma unroll
-                for (int i = 0; i < 8; ++i) mix1[i] = fmaf(fac, xv[i], mix1[i]);
-            }
-            if constexpr (DoRead2) {
-                const float fac =
-                    __bfloat162float(__float2bfloat16_rn(wr_fast_sigmoid(r2.read_logit[s])));
-#pragma unroll
-                for (int i = 0; i < 8; ++i) mix2[i] = fmaf(fac, xv[i], mix2[i]);
-            }
+        for (int i = 0; i < 8; ++i) {
+            const __nv_bfloat16 b = __float2bfloat16_rn(fmaf(upd[i], wr, xv[i] * ret));
+            out_b[i]              = b;
+            xv[i]                 = __bfloat162float(b);
         }
+        *reinterpret_cast<uint4*>(x_ptr) = *reinterpret_cast<const uint4*>(out_b);
 
         if constexpr (DoRead1) {
-            float dummy_w[8] = {};
-            wr_finish_reads<DoRead1, DoRead2, false>(
-                mix1, mix2, r1, r2, dummy_w, dummy_w, t, col_base, lane, warp, smem1, smem2);
-        } else {
-            (void)lane;
-            (void)warp;
-            (void)smem1;
-            (void)smem2;
-            (void)mix1;
-            (void)mix2;
+            const float fac = s_f1[s];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) mix1[i] = fmaf(fac, xv[i], mix1[i]);
         }
+        if constexpr (DoRead2) {
+            const float fac = s_f2[s];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) mix2[i] = fmaf(fac, xv[i], mix2[i]);
+        }
+    }
+
+    if constexpr (DoRead1) {
+        float dummy_w[8] = {};
+        wr_finish_reads<DoRead1, DoRead2, false>(
+            mix1, mix2, r1, r2, dummy_w, dummy_w, t, col_base, lane, warp, smem1, smem2);
+    } else {
+        (void)lane;
+        (void)warp;
+        (void)s_f1;
+        (void)s_f2;
+        (void)smem1;
+        (void)smem2;
+        (void)mix1;
+        (void)mix2;
+    }
+
+    if constexpr (PdlRole == 2) {
+        kernels::pdl_wait();
     }
 }
 
@@ -1947,7 +2406,7 @@ void dispatch_wide_res_impl(cudaStream_t stream,
     if (handle.world_size <= 1) {
         check_comm_launch(
             kernels::pdl_launch(
-                tp2_wide_res_reduce_kernel<false, false, DoRead1, DoRead2, HasYLat>,
+                tp2_wide_res_reduce_kernel<false, DoRead1, DoRead2, HasYLat, 0>,
                 dim3(static_cast<unsigned int>(T)), dim3(kWrThreads), 0, stream,
                 partial_in, static_cast<const __nv_bfloat16*>(nullptr), X, T, write_spec, r1, r2,
                 y_lat_out, static_cast<const std::uint64_t*>(nullptr),
@@ -1972,38 +2431,27 @@ void dispatch_wide_res_impl(cudaStream_t stream,
                 handle, slot, partial_in, X, write_spec, r1, r2, y_lat_out, y_lat_norm_w,
                 direct_tx),
             "tp2_allreduce_wide_res_t1_kernel");
-    } else if (T <= kWrLowLatencyMaxT && direct_tx && bytes <= kSmallSlotBytes) {
-        const auto size           = static_cast<std::uint32_t>(bytes);
-        const DualRailSplit split = compute_dual_rail_split(
-            size, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
-        check_comm_launch(
-            kernels::pdl_launch(tp2_publish_gr_kernel, dim3(1), dim3(1), 0, stream, handle, slot,
-                                size),
-            "tp2_publish_gr_kernel");
+    } else if (T <= kWrLowLatencyMaxT && bytes <= kSmallSlotBytes) {
+        if (!direct_tx) {
+            const int copy_grid = bulk_grid_size((total_elems + 7u) >> 3);
+            tp2_copy_bf16_to_tx_kernel<<<copy_grid, kBulkThreads, 0, stream>>>(
+                partial_in, tx, total_elems);
+            check_comm_launch(cudaGetLastError(), "tp2_copy_bf16_to_tx_kernel");
+        }
         check_comm_launch(
             kernels::pdl_launch(
-                tp2_wide_res_reduce_kernel<true, true, DoRead1, DoRead2, HasYLat>,
+                tp2_allreduce_wide_res_multi_kernel<DoRead1, DoRead2, HasYLat>,
                 dim3(static_cast<unsigned int>(T)), dim3(kWrThreads), 0, stream,
-                tx, rx, X, T, write_spec, r1, r2, y_lat_out,
-                &handle.d_rx_trailer_a[slot].seq,
-                split.use_dual_rail ? &handle.d_rx_trailer_b[slot].seq : nullptr,
-                handle.d_seq, size, 0u, y_lat_norm_w, handle.world_size, handle.rank),
-            "tp2_wide_res_reduce_kernel(lowlat)");
+                handle, slot, X, T, write_spec, r1, r2, y_lat_out, y_lat_norm_w),
+            "tp2_allreduce_wide_res_multi_kernel");
     } else if (!HasYLat && direct_tx && slot >= kSmallSlots &&
-               slot < kSmallSlots + kLargeArSlots && T >= 512 && (T % 4 == 0)) {
-        // R2: 4-stripe row-pipelined AllReduce + WideRes (4 x T/4 rows, e.g. 4 x 768 KiB at T=512
-        // up to 4 x 6 MiB at T=4096): overlaps stripes 1..3 RoCEv2 wire transfers (75% of all 44
-        // non-MoE-mixer prefill collectives) behind WideRes DRAM write + dual read + RMSNorm + MXFP8.
-        // Stripe trailer wait is fused directly into tp2_wide_res_reduce_kernel (saving 4 x 44 =
-        // 176 standalone tp2_wait_stripe_kernel barrier launches per prefill chunk!).
-        constexpr std::uint32_t kStripes  = kR2TrailerStripes;
-        constexpr std::uint32_t kTrStride = kR2TrailerStride;
-        const std::int32_t T_s            = T / static_cast<std::int32_t>(kStripes);
-        const std::uint32_t stripe_bytes =
-            static_cast<std::uint32_t>(static_cast<std::size_t>(T_s) * kWrHidden * sizeof(__nv_bfloat16));
-        const std::uint32_t tr_base = r2_trailer_base(slot);
-        const DualRailSplit split   = compute_dual_rail_split(
-            stripe_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+               slot < kSmallSlots + kLargeArSlots && T >= 512) {
+        // R2: Wave-aligned geometric row-pipelined AllReduce + WideRes (e.g. 10 stripes starting
+        // at 48 rows / 288 KiB for T=2048): shrinks unhidden Stripe-0 wire latency by >4x and
+        // overlaps inter-stripe tail waves via safe PDL (final stripe calls pdl_wait() at exit so
+        // all sibling stripes strictly finish before the next layer starts).
+        const R2StripePlan plan     = make_r2_stripe_plan(static_cast<std::uint32_t>(T));
+        const std::uint32_t tr_base = r2_geom_trailer_base(slot);
         auto offset_read = [](const WideResReadSpec& rs, std::size_t row_off) -> WideResReadSpec {
             WideResReadSpec out = rs;
             if (out.out_bf16 != nullptr) out.out_bf16 += row_off * kWrHidden;
@@ -2011,27 +2459,55 @@ void dispatch_wide_res_impl(cudaStream_t stream,
             if (out.out_s != nullptr)    out.out_s    += row_off * (kWrHidden / 32u);
             return out;
         };
-        tp2_signal_stripes_range_kernel<<<1, 32, 0, stream>>>(
-            handle, slot, 0u, kStripes, stripe_bytes, stripe_bytes, tr_base, kTrStride);
-        for (std::uint32_t i = 0; i < kStripes; ++i) {
-            const std::size_t row_off   = static_cast<std::size_t>(i) * static_cast<std::size_t>(T_s);
-            const std::uint32_t tr_slot = tr_base + i * kTrStride;
-            // Launch R2 stripes without PDL overlap between sibling stripes so stripes 0..2
-            // strictly complete before stripe 3 triggers PDL into the next layer's GEMM.
-            tp2_wide_res_reduce_kernel<true, false, DoRead1, DoRead2, false>
-                <<<static_cast<unsigned int>(T_s), kWrThreads, 0, stream>>>(
-                    tx + row_off * kWrHidden,
-                    rx + row_off * kWrHidden,
-                    X + row_off * kWrStreams * kWrHidden,
-                    T_s, write_spec,
-                    offset_read(r1, row_off),
-                    offset_read(r2, row_off),
-                    static_cast<__nv_bfloat16*>(nullptr),
-                    &handle.d_rx_trailer_a[tr_slot].seq,
-                    split.use_dual_rail ? &handle.d_rx_trailer_b[tr_slot].seq : nullptr,
-                    handle.d_seq, stripe_bytes, kStripes - 1u - i,
-                    static_cast<const float*>(nullptr), handle.world_size, handle.rank);
-            check_comm_launch(cudaGetLastError(), "tp2_wide_res_reduce_kernel(r2)");
+        tp2_signal_r2_plan_kernel<<<1, 32, 0, stream>>>(handle, slot, plan, tr_base);
+        check_comm_launch(cudaGetLastError(), "tp2_signal_r2_plan_kernel");
+        for (std::uint32_t i = 0u; i < plan.count; ++i) {
+            const std::size_t row_off   = static_cast<std::size_t>(plan.row_off[i]);
+            const std::int32_t T_s      = static_cast<std::int32_t>(plan.rows[i]);
+            const std::uint32_t s_bytes = plan.bytes[i];
+            const std::uint32_t tr_slot = tr_base + i * kR2TrailerStride;
+            const DualRailSplit split   = compute_dual_rail_split(
+                s_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+            const auto* tr_a = &handle.d_rx_trailer_a[tr_slot].seq;
+            const auto* tr_b = split.use_dual_rail ? &handle.d_rx_trailer_b[tr_slot].seq : nullptr;
+            const std::uint32_t seq_back = plan.count - 1u - i;
+            if (i == 0u) {
+                // Stripe 0 uses a normal launch so signal_r2_plan and producer GEMM are 100% done.
+                tp2_wide_res_reduce_kernel<true, DoRead1, DoRead2, false, 1>
+                    <<<static_cast<unsigned int>(T_s), kWrThreads, 0, stream>>>(
+                        tx + row_off * kWrHidden,
+                        rx + row_off * kWrHidden,
+                        X + row_off * kWrStreams * kWrHidden,
+                        T_s, write_spec, offset_read(r1, row_off), offset_read(r2, row_off),
+                        static_cast<__nv_bfloat16*>(nullptr), tr_a, tr_b, handle.d_seq, s_bytes,
+                        seq_back, static_cast<const float*>(nullptr), handle.world_size,
+                        handle.rank);
+                check_comm_launch(cudaGetLastError(), "tp2_wide_res_reduce_kernel(r2_s0)");
+            } else if (i + 1u == plan.count) {
+                check_comm_launch(
+                    kernels::pdl_launch(
+                        tp2_wide_res_reduce_kernel<true, DoRead1, DoRead2, false, 2>,
+                        dim3(static_cast<unsigned int>(T_s)), dim3(kWrThreads), 0, stream,
+                        tx + row_off * kWrHidden, rx + row_off * kWrHidden,
+                        X + row_off * kWrStreams * kWrHidden, T_s, write_spec,
+                        offset_read(r1, row_off), offset_read(r2, row_off),
+                        static_cast<__nv_bfloat16*>(nullptr), tr_a, tr_b, handle.d_seq, s_bytes,
+                        seq_back, static_cast<const float*>(nullptr), handle.world_size,
+                        handle.rank),
+                    "tp2_wide_res_reduce_kernel(r2_last)");
+            } else {
+                check_comm_launch(
+                    kernels::pdl_launch(
+                        tp2_wide_res_reduce_kernel<true, DoRead1, DoRead2, false, 1>,
+                        dim3(static_cast<unsigned int>(T_s)), dim3(kWrThreads), 0, stream,
+                        tx + row_off * kWrHidden, rx + row_off * kWrHidden,
+                        X + row_off * kWrStreams * kWrHidden, T_s, write_spec,
+                        offset_read(r1, row_off), offset_read(r2, row_off),
+                        static_cast<__nv_bfloat16*>(nullptr), tr_a, tr_b, handle.d_seq, s_bytes,
+                        seq_back, static_cast<const float*>(nullptr), handle.world_size,
+                        handle.rank),
+                    "tp2_wide_res_reduce_kernel(r2_mid)");
+            }
         }
     } else {
         if (!direct_tx) {
@@ -2043,7 +2519,7 @@ void dispatch_wide_res_impl(cudaStream_t stream,
             handle, slot, static_cast<std::uint32_t>(bytes));
         check_comm_launch(
             kernels::pdl_launch(
-                tp2_wide_res_reduce_kernel<true, false, DoRead1, DoRead2, HasYLat>,
+                tp2_wide_res_reduce_kernel<true, DoRead1, DoRead2, HasYLat, 0>,
                 dim3(static_cast<unsigned int>(T)), dim3(kWrThreads), 0, stream,
                 tx, rx, X, T, write_spec, r1, r2, y_lat_out,
                 static_cast<const std::uint64_t*>(nullptr),
@@ -2074,10 +2550,9 @@ struct MtpNormParams {
 
 enum class MtpOp { Linear, LinearShortcut, Attention, Moe };
 
-template <MtpOp Op, bool FuseWait, bool Publish = false>
+template <MtpOp Op, bool FuseWait>
 __global__ __launch_bounds__(kWrThreads) void tp2_mtp_norm_kernel(
     DeviceCommHandle handle, std::uint32_t slot, std::uint32_t bytes, MtpNormParams p) {
-    static_assert(!Publish || FuseWait);
     constexpr bool add         = Op == MtpOp::Attention || Op == MtpOp::Moe;
     const int tid              = static_cast<int>(threadIdx.x);
     const int lane             = tid & 31;
@@ -2094,9 +2569,17 @@ __global__ __launch_bounds__(kWrThreads) void tp2_mtp_norm_kernel(
     p.residual   = kernels::pdl_coherent(p.residual);
     handle.d_seq = kernels::pdl_coherent(handle.d_seq);
 
+    bool is_leader    = false;
     std::uint64_t tag = 0;
-    if constexpr (Publish) {
-        if (tid == 0) tag = publish_collective<false>(handle, slot, bytes);
+    if constexpr (FuseWait) {
+        if (tid == 0 && blockIdx.x == 0) {
+            if (gridDim.x == 1u) {
+                tag       = publish_collective<false, true>(handle, slot, bytes);
+                is_leader = true;
+            } else {
+                is_leader = grid_sync_try_publish_b0(handle, slot, bytes, tag);
+            }
+        }
     }
     kernels::pdl_trigger();
 
@@ -2106,31 +2589,36 @@ __global__ __launch_bounds__(kWrThreads) void tp2_mtp_norm_kernel(
         if (tid < kWrLatVecsPerRow) local_y = ld_cs_u4(p.tx + packed_y);
     }
     if constexpr (add) prev = ld_ca_u4(p.residual + t * kWrHidden + col);
-    float w[8], w2[8];
-    wr_load_norm_w_ca(p.norm_w, col, w);
-    if constexpr (Op == MtpOp::LinearShortcut) wr_load_norm_w_ca(p.norm_w2, col, w2);
+    float w[8];
+    wr_load_norm_w_nc(p.norm_w, col, w);
 
+    const uint4* rx_data = p.rx;
     if constexpr (FuseWait) {
         if (tid == 0) {
-            if constexpr (!Publish) {
-                // A separate publication node fixes ar_seq for the whole grid.
-                const auto split = compute_dual_rail_split(
-                    bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
-                tag = make_trailer_tag(handle.d_seq->ar_seq, bytes, split.use_dual_rail);
+            if (gridDim.x > 1u) {
+                tag = grid_sync_resolve_and_reset(handle, slot, bytes, is_leader, tag);
             }
-            wait_for_trailer(handle.d_seq, &handle.d_rx_trailer_a[slot].seq, tag);
-            if (trailer_tag_dual_rail(tag)) {
-                wait_for_trailer(handle.d_seq, &handle.d_rx_trailer_b[slot].seq, tag);
-            }
+            wait_small_slot_tag(handle, slot, p.rx, bytes, tag);
         }
         __syncthreads();
+        const bool dual = compute_dual_rail_split(bytes, handle.dual_rail_threshold_bytes,
+                                                  handle.dual_rail_active != 0u)
+                              .use_dual_rail;
+        rx_data = reinterpret_cast<const uint4*>(
+            reinterpret_cast<const std::uint8_t*>(p.rx) +
+            one_wqe_rx_byte_offset(handle, slot, bytes, dual));
+    } else {
+        (void)is_leader;
+        (void)tag;
     }
 
-    const uint4 update = wr_add_u4_bf16(local, ld_cv_u4(p.rx + m));
+    const uint4 peer_m = FuseWait ? ld_rx_u4(rx_data + m) : ld_cv_u4(rx_data + m);
+    const uint4 update = wr_add_u4_bf16(local, peer_m);
     __shared__ float smem_lat[Op == MtpOp::Attention ? 3 : 1];
     if constexpr (Op == MtpOp::Attention) {
         if (tid < kWrLatVecsPerRow) {
-            const uint4 peer_y = ld_cv_u4(p.rx + packed_y);
+            const uint4 peer_y =
+                FuseWait ? ld_rx_u4(rx_data + packed_y) : ld_cv_u4(rx_data + packed_y);
             wr_store_y_lat_maybe_norm(wr_add_u4_bf16(local_y, peer_y), p.y_lat, p.y_lat_norm_w, t,
                                       lane, warp, col, p.tp_size, p.tp_rank, smem_lat);
         }
@@ -2177,7 +2665,8 @@ __global__ __launch_bounds__(kWrThreads) void tp2_mtp_norm_kernel(
     wr_store_norm_out(v, total_sq, dims::kRmsEps, w, p.out + t * kWrHidden, nullptr, nullptr,
                       col, lane);
     if constexpr (Op == MtpOp::LinearShortcut) {
-        wr_store_norm_out(v, total_sq, dims::kRmsEps, w2, p.out2 + t * kWrHidden, nullptr, nullptr,
+        wr_load_norm_w_nc(p.norm_w2, col, w);
+        wr_store_norm_out(v, total_sq, dims::kRmsEps, w, p.out2 + t * kWrHidden, nullptr, nullptr,
                           col, lane);
     }
 }
@@ -2236,22 +2725,17 @@ void dispatch_mtp_norm(cudaStream_t stream, const DeviceCommHandle& handle, std:
 
     const auto size = static_cast<std::uint32_t>(bytes);
     const auto grid = static_cast<unsigned>(T);
-    if (direct_tx && T <= kWrLowLatencyMaxT && bytes <= kSmallSlotBytes) {
-        if (T == 1) {
-            check_comm_launch(
-                kernels::pdl_launch(tp2_mtp_norm_kernel<Op, true, true>, dim3(1),
-                                    dim3(kWrThreads), 0, stream, handle, slot, size, p),
-                "tp2_mtp_norm_kernel(t1)");
-        } else {
-            check_comm_launch(
-                kernels::pdl_launch(tp2_publish_gr_kernel, dim3(1), dim3(1), 0, stream, handle,
-                                    slot, size),
-                "tp2_publish_gr_kernel(mtp)");
-            check_comm_launch(
-                kernels::pdl_launch(tp2_mtp_norm_kernel<Op, true, false>, dim3(grid),
-                                    dim3(kWrThreads), 0, stream, handle, slot, size, p),
-                "tp2_mtp_norm_kernel(lowlat)");
+    if (T <= kWrLowLatencyMaxT && bytes <= kSmallSlotBytes) {
+        if (!direct_tx) {
+            const auto elems = bytes / sizeof(__nv_bfloat16);
+            tp2_copy_bf16_to_tx_kernel<<<bulk_grid_size(elems / 8), kBulkThreads, 0, stream>>>(
+                partial_in, tx, elems);
+            check_comm_launch(cudaGetLastError(), "tp2_copy_bf16_to_tx_kernel");
         }
+        check_comm_launch(
+            kernels::pdl_launch(tp2_mtp_norm_kernel<Op, true>, dim3(grid), dim3(kWrThreads), 0,
+                                stream, handle, slot, size, p),
+            "tp2_mtp_norm_kernel(lowlat)");
     } else {
         if (!direct_tx) {
             const auto elems = bytes / sizeof(__nv_bfloat16);
@@ -2260,8 +2744,8 @@ void dispatch_mtp_norm(cudaStream_t stream, const DeviceCommHandle& handle, std:
         }
         tp2_signal_and_wait_kernel<<<1, 1, 0, stream>>>(handle, slot, size);
         check_comm_launch(
-            kernels::pdl_launch(tp2_mtp_norm_kernel<Op, false, false>, dim3(grid),
-                                dim3(kWrThreads), 0, stream, handle, slot, size, p),
+            kernels::pdl_launch(tp2_mtp_norm_kernel<Op, false>, dim3(grid), dim3(kWrThreads), 0,
+                                stream, handle, slot, size, p),
             "tp2_mtp_norm_kernel(bulk)");
     }
 }
@@ -2450,7 +2934,7 @@ void launch_tp2_exchange_publish(cudaStream_t stream,
             "tp2_copy_u64_to_tx_kernel(publish)");
     }
     check_comm_launch(
-        kernels::pdl_launch(tp2_publish_gr_kernel, dim3(1), dim3(1), 0, stream, handle, slot,
+        kernels::pdl_launch(tp2_publish_gr_kernel<false>, dim3(1), dim3(1), 0, stream, handle, slot,
                             static_cast<std::uint32_t>(bytes)),
         "tp2_publish_gr_kernel(exchange)");
 }
@@ -2513,7 +2997,7 @@ void launch_tp2_allreduce_gr_write(cudaStream_t stream,
         const auto size = static_cast<std::uint32_t>(bytes);
         const auto split = compute_dual_rail_split(size, handle.dual_rail_threshold_bytes,
                                                    handle.dual_rail_active != 0u);
-        tp2_publish_gr_kernel<<<1, 1, 0, stream>>>(handle, slot, size);
+        tp2_publish_gr_kernel<false><<<1, 1, 0, stream>>>(handle, slot, size);
         tp2_decode_gr_kernel<<<grid, threads, 0, stream>>>(
             reinterpret_cast<const uint4*>(tx), reinterpret_cast<const uint4*>(rx), inj, X,
             &handle.d_rx_trailer_a[slot].seq,
@@ -3052,7 +3536,7 @@ void launch_tp2_wide_res_reduce_ready(cudaStream_t stream,
     auto run = [&]<bool R1, bool R2, bool YLat>() {
         check_comm_launch(
             kernels::pdl_launch(
-                tp2_wide_res_reduce_kernel<true, false, R1, R2, YLat>,
+                tp2_wide_res_reduce_kernel<true, R1, R2, YLat, 0>,
                 dim3(static_cast<unsigned int>(T)), dim3(kWrThreads), 0, stream,
                 tx, rx, X, T, write_spec, eff_r1, eff_r2, y_lat_out,
                 static_cast<const std::uint64_t*>(nullptr),

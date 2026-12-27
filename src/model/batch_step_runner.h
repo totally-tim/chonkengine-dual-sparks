@@ -38,6 +38,7 @@ struct BatchDecodeEntry {
     kernels::SamplingConfig sampling{};
     uint64_t seed = 0;
     bool enable_mtp = false;  // Maintain the MTP cache, including on temporarily forced rows.
+    bool has_any_logit_mask = false;  // True if ANY TP shard has a non-null logit mask this step.
     std::span<const uint32_t* const> local_logit_masks;  // per verify column; null = unmasked
     int32_t eos_token = dims::kTokEos;
     int32_t next_mtp_drafts = -1;  // 0 appends cache only. -1 follows the caller's verify cap.
@@ -174,30 +175,38 @@ private:
     };
 
     using GraphKey            = std::tuple<int32_t, int32_t, int32_t, bool>;     // (B, T, max_keys, compute_logits)
-    using MtpGraphKey         = std::tuple<int32_t, int32_t, int32_t>;           // (commit_count, depth, max_keys_bucket)
+    using MtpGraphKey         = std::tuple<int32_t, int32_t, int32_t, bool>;     // (commit_count, depth, max_keys_bucket, fused_head)
     using MtpBatchGraphKey    = std::tuple<int32_t, int32_t, int32_t, int32_t>;  // (B_bucket, W_c, depth, max_keys_bucket)
-    using FusedGraphKey       = std::tuple<int32_t, int32_t, int32_t>;           // (verify_width, depth, max_keys_bucket)
-    using CondGraphKey        = std::tuple<int32_t, int32_t, int32_t, bool>;     // (verify_width, depth, max_keys_bucket, allow_tree4)
+    using FusedGraphKey       = std::tuple<int32_t, int32_t, int32_t, bool>;     // (verify_width, depth, max_keys_bucket, fused_head)
+    using CondGraphKey        = std::tuple<int32_t, int32_t, int32_t, bool, bool>;  // (verify_width, depth, max_keys_bucket, allow_tree4, fused_head)
     using TreeGraphKey        = std::tuple<int32_t, int32_t>;                    // (M, max_keys_bucket)
-    using MtpPass0GraphKey    = std::tuple<int32_t, int32_t>;                    // (commit_count, max_keys_bucket)
-    using MtpTailLinGraphKey  = std::tuple<int32_t, int32_t>;                    // (depth, max_keys_bucket)
+    using MtpPass0GraphKey    = std::tuple<int32_t, int32_t, bool>;              // (commit_count, max_keys_bucket, fused_head)
+    using MtpTailLinGraphKey  = std::tuple<int32_t, int32_t, bool>;              // (depth, max_keys_bucket, fused_head)
     using MtpTailTreeGraphKey = std::tuple<int32_t, int32_t>;                    // (M, max_keys_bucket)
 
     static int32_t select_batch_bucket(int32_t actual_b) noexcept;
+    [[nodiscard]] bool can_fuse_mtp_head(const kernels::SamplingConfig& cfg) const noexcept;
+    void enqueue_mtp_head_topk1(bool fused_mtp_head, bool force_full_topk, cudaStream_t s);
     DecodeGraphExecutable& get_or_capture_graph(int32_t B_bucket, int32_t T_bucket,
                                                 int32_t max_keys, bool compute_logits = true);
     void enqueue_step_graph(int32_t B_bucket, int32_t T_bucket, int32_t max_keys,
                             bool compute_logits, cudaStream_t s);
-    DecodeGraphExecutable& get_or_capture_fused_graph(int32_t W, int32_t depth, int32_t max_keys);
-    void enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, int32_t max_keys, cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_fused_graph(int32_t W, int32_t depth, int32_t max_keys,
+                                                      bool fused_mtp_head);
+    void enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, int32_t max_keys,
+                                        bool fused_mtp_head, cudaStream_t s);
     CondGraphExecutable& get_or_build_cond_graph(int32_t W, int32_t depth, int32_t max_keys,
-                                                 bool allow_tree4);
+                                                 bool allow_tree4, bool fused_mtp_head);
     DecodeGraphExecutable& get_or_capture_tree_graph(int32_t M, int32_t max_keys);
     void enqueue_tree_step_graph(int32_t M, int32_t max_keys, cudaStream_t s);
-    DecodeGraphExecutable& get_or_capture_mtp_pass0_graph(int32_t commit_count, int32_t max_keys);
-    void enqueue_mtp_pass0_graph(int32_t commit_count, int32_t max_keys, cudaStream_t s);
-    DecodeGraphExecutable& get_or_capture_mtp_tail_lin_graph(int32_t depth, int32_t max_keys);
-    void enqueue_mtp_tail_lin_graph(int32_t depth, int32_t max_keys, cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_mtp_pass0_graph(int32_t commit_count, int32_t max_keys,
+                                                          bool fused_mtp_head);
+    void enqueue_mtp_pass0_graph(int32_t commit_count, int32_t max_keys, bool fused_mtp_head,
+                                 cudaStream_t s);
+    DecodeGraphExecutable& get_or_capture_mtp_tail_lin_graph(int32_t depth, int32_t max_keys,
+                                                             bool fused_mtp_head);
+    void enqueue_mtp_tail_lin_graph(int32_t depth, int32_t max_keys, bool fused_mtp_head,
+                                    cudaStream_t s);
     DecodeGraphExecutable& get_or_capture_mtp_tail_tree_graph(int32_t M, int32_t max_keys);
     void enqueue_mtp_tail_tree_graph(int32_t M, int32_t max_keys, cudaStream_t s);
     bool try_run_single_tree_verify_and_draft(const BatchDecodeEntry& entry, BatchDecodeOutput& out);
@@ -206,8 +215,9 @@ private:
     bool try_run_single_verify_and_mtp_draft(const BatchDecodeEntry& entry, BatchDecodeOutput& out);
     std::vector<BatchDecodeOutput> step_two_graph(std::span<const BatchDecodeEntry> entries);
     DecodeGraphExecutable& get_or_capture_mtp_graph(int32_t commit_count, int32_t depth,
-                                                    int32_t max_keys);
-    void enqueue_mtp_graph(int32_t commit_count, int32_t depth, int32_t max_keys, cudaStream_t s);
+                                                    int32_t max_keys, bool fused_mtp_head);
+    void enqueue_mtp_graph(int32_t commit_count, int32_t depth, int32_t max_keys,
+                           bool fused_mtp_head, cudaStream_t s);
     DecodeGraphExecutable& get_or_capture_mtp_batch_graph(int32_t B_bucket, int32_t W_c,
                                                           int32_t depth, int32_t max_keys);
     void enqueue_mtp_batch_graph(int32_t B_bucket, int32_t W_c, int32_t depth, int32_t max_keys,
@@ -302,6 +312,8 @@ private:
     kernels::SpecTreeMode spec_tree_mode_ = kernels::SpecTreeMode::Off;
     int32_t max_running_                  = 1;
     cudaStream_t gdp_fold_stream_         = nullptr;
+    cudaEvent_t gdp_fold_fork_ev_         = nullptr;
+    cudaEvent_t gdp_fold_join_ev_         = nullptr;
 
     // Device & mapped host I/O for CUDA-graphed trunk steps.
     DeviceBuffer dev_buf_;

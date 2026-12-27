@@ -2,6 +2,7 @@
 #include "core/device.h"
 #include "kernels/common/mx_mma.cuh"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/q5_q6_v5.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -612,6 +613,194 @@ void pack_bf16_to_lbf12(const __nv_bfloat16* src, std::int32_t n, std::int32_t k
     const auto grid = static_cast<unsigned int>((total_blocks + 255) / 256);
     pack_bf16_to_lbf12_kernel<<<grid, 256, 0, stream>>>(src, n, k, sm_out, ec_out, ebase_out);
     CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+__device__ __forceinline__ std::uint32_t interleave_lo4_u32(std::uint32_t lo) {
+    std::uint32_t out = 0u;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        out |= (((lo >> (p * 8)) & 0xFu) << (p * 4)) |
+               (((lo >> (p * 8 + 4)) & 0xFu) << (16 + p * 4));
+    }
+    return out;
+}
+
+__device__ __forceinline__ std::uint32_t interleave_lo2_u32(std::uint32_t v) {
+    std::uint32_t out = 0u;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        out |= (((v >> (p * 4)) & 3u) << (p * 2)) |
+               (((v >> (p * 4 + 2)) & 3u) << (16 + p * 2));
+    }
+    return out;
+}
+
+__device__ __forceinline__ std::uint32_t interleave_b1_u32(std::uint32_t v) {
+    std::uint32_t out = 0u;
+#pragma unroll
+    for (int p = 0; p < 16; ++p) {
+        out |= (((v >> (2 * p)) & 1u) << p) |
+               (((v >> (2 * p + 1)) & 1u) << (16 + p));
+    }
+    return out;
+}
+
+__global__ __launch_bounds__(256) void pack_q5_aligned8x16_kernel(Q5Weight src,
+                                                                  std::uint8_t* __restrict__ dst) {
+    const std::int32_t n8_tot  = src.n >> 3;
+    const std::int32_t k16_tot = src.k >> 9;
+    const std::int64_t total   = static_cast<std::int64_t>(n8_tot) * k16_tot * 32;
+    const std::int64_t idx     = static_cast<std::int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= total) return;
+
+    const int lane           = static_cast<int>(idx & 31);
+    const std::int64_t tid_t = idx >> 5;
+    const std::int32_t n8    = static_cast<std::int32_t>(tid_t / k16_tot);
+    const std::int32_t k16   = static_cast<std::int32_t>(tid_t % k16_tot);
+    const int r8             = lane >> 2;
+    const int kb4            = lane & 3;
+    const std::int64_t row   = static_cast<std::int64_t>(n8) * 8 + r8;
+    const std::int32_t k_blk = src.k >> 5;
+    std::uint8_t* base       = dst + tid_t * 2688;
+
+    std::uint32_t hi4[4];
+    std::uint8_t sc4[4];
+#pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        const std::int32_t kb = k16 * 16 + sub * 4 + kb4;
+        const uint4 lo        = *reinterpret_cast<const uint4*>(
+            src.lo4 + row * (src.k >> 1) + static_cast<std::int64_t>(kb) * 16);
+        const std::uint32_t hi = *reinterpret_cast<const std::uint32_t*>(
+            src.hi1 + row * (src.k >> 3) + static_cast<std::int64_t>(kb) * 4);
+        reinterpret_cast<uint4*>(base + sub * 512)[lane] =
+            make_uint4(interleave_lo4_u32(lo.x), interleave_lo4_u32(lo.y),
+                       interleave_lo4_u32(lo.z), interleave_lo4_u32(lo.w));
+        hi4[sub] = interleave_b1_u32(hi);
+        sc4[sub] = src.scales[row * k_blk + kb];
+    }
+    reinterpret_cast<uint4*>(base + 2048)[lane] = make_uint4(hi4[0], hi4[1], hi4[2], hi4[3]);
+    reinterpret_cast<std::uint32_t*>(base + 2560)[lane] =
+        static_cast<std::uint32_t>(sc4[0]) | (static_cast<std::uint32_t>(sc4[1]) << 8) |
+        (static_cast<std::uint32_t>(sc4[2]) << 16) | (static_cast<std::uint32_t>(sc4[3]) << 24);
+}
+
+__global__ __launch_bounds__(256) void pack_q6_split_hi3_sb8x16_kernel(
+    Q6SplitWeight src, std::uint8_t* __restrict__ dst) {
+    const std::int32_t n8_tot  = src.n >> 3;
+    const std::int32_t k16_tot = src.k >> 9;
+    const std::int64_t total   = static_cast<std::int64_t>(n8_tot) * k16_tot * 32;
+    const std::int64_t idx     = static_cast<std::int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= total) return;
+
+    const int lane           = static_cast<int>(idx & 31);
+    const std::int64_t tid_t = idx >> 5;
+    const std::int32_t n8    = static_cast<std::int32_t>(tid_t / k16_tot);
+    const std::int32_t k16   = static_cast<std::int32_t>(tid_t % k16_tot);
+    const int r8             = lane >> 2;
+    const int kb4            = lane & 3;
+    const std::int64_t row   = static_cast<std::int64_t>(n8) * 8 + r8;
+    const std::int32_t k_blk = src.k >> 5;
+    std::uint8_t* base       = dst + tid_t * 1664;
+
+    uint2 lo_s[4];
+    std::uint32_t b2_s[4];
+    std::uint8_t sc_s[4];
+#pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        const std::int32_t kb = k16 * 16 + sub * 4 + kb4;
+        const uint2 hl        = *reinterpret_cast<const uint2*>(
+            src.hi3_lo2 + row * (src.k >> 2) + static_cast<std::int64_t>(kb) * 8);
+        const std::uint32_t hb = *reinterpret_cast<const std::uint32_t*>(
+            src.hi3_b2 + row * (src.k >> 3) + static_cast<std::int64_t>(kb) * 4);
+        lo_s[sub] = make_uint2(interleave_lo2_u32(hl.x), interleave_lo2_u32(hl.y));
+        b2_s[sub] = interleave_b1_u32(hb);
+        sc_s[sub] = src.scales[row * k_blk + kb];
+    }
+    reinterpret_cast<uint4*>(base + 0)[lane] =
+        make_uint4(lo_s[0].x, lo_s[0].y, lo_s[1].x, lo_s[1].y);
+    reinterpret_cast<uint4*>(base + 512)[lane] =
+        make_uint4(lo_s[2].x, lo_s[2].y, lo_s[3].x, lo_s[3].y);
+    reinterpret_cast<uint4*>(base + 1024)[lane] =
+        make_uint4(b2_s[0], b2_s[1], b2_s[2], b2_s[3]);
+    reinterpret_cast<std::uint32_t*>(base + 1536)[lane] =
+        static_cast<std::uint32_t>(sc_s[0]) | (static_cast<std::uint32_t>(sc_s[1]) << 8) |
+        (static_cast<std::uint32_t>(sc_s[2]) << 16) | (static_cast<std::uint32_t>(sc_s[3]) << 24);
+}
+
+__global__ __launch_bounds__(256) void pack_q6_split_lo3_rows_kernel(
+    Q6SplitWeight src, std::uint8_t* __restrict__ dst_std, std::uint8_t* __restrict__ dst_int) {
+    const std::int32_t k32_tot = src.k >> 10;
+    const std::int32_t k_blk   = src.k >> 5;
+    const std::int64_t total   = static_cast<std::int64_t>(src.n) * k32_tot * 32;
+    const std::int64_t idx     = static_cast<std::int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= total) return;
+
+    const int lane           = static_cast<int>(idx & 31);
+    const std::int64_t rc    = idx >> 5;
+    const std::int64_t row   = rc / k32_tot;
+    const std::int32_t k32   = static_cast<std::int32_t>(rc % k32_tot);
+    const std::int32_t kb    = k32 * 32 + lane;
+
+    const uint2 ll        = *reinterpret_cast<const uint2*>(
+        src.lo3_lo2 + row * (src.k >> 2) + static_cast<std::int64_t>(kb) * 8);
+    const std::uint32_t lb = *reinterpret_cast<const std::uint32_t*>(
+        src.lo3_b2 + row * (src.k >> 3) + static_cast<std::int64_t>(kb) * 4);
+    const std::uint8_t sc = src.scales[row * k_blk + kb];
+
+    if (dst_std != nullptr) {
+        std::uint8_t* ps = dst_std + rc * 416;
+        reinterpret_cast<uint2*>(ps)[lane]               = ll;
+        reinterpret_cast<std::uint32_t*>(ps + 256)[lane] = lb;
+        (ps + 384)[lane]                                 = sc;
+    }
+    if (dst_int != nullptr) {
+        std::uint8_t* pi = dst_int + rc * 416;
+        reinterpret_cast<uint2*>(pi)[lane] =
+            make_uint2(interleave_lo2_u32(ll.x), interleave_lo2_u32(ll.y));
+        reinterpret_cast<std::uint32_t*>(pi + 256)[lane] = interleave_b1_u32(lb);
+        (pi + 384)[lane]                                 = sc;
+    }
+}
+
+}  // namespace
+
+void pack_q5_aligned8x16(const Q5Weight& src, std::uint8_t* dst, cudaStream_t stream) {
+    if (src.n <= 0 || src.k <= 0) return;
+    if ((src.n & 7) != 0 || (src.k & 511) != 0) {
+        throw std::invalid_argument("pack_q5_aligned8x16: requires n % 8 == 0 and k % 512 == 0");
+    }
+    const std::int64_t total = static_cast<std::int64_t>(src.n >> 3) * (src.k >> 9) * 32;
+    const auto grid          = static_cast<unsigned int>((total + 255) / 256);
+    pack_q5_aligned8x16_kernel<<<grid, 256, 0, stream>>>(src, dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void pack_q6_split_sb8x16(const Q6SplitWeight& src, std::uint8_t* hi3_sb8x16_dst,
+                          std::uint8_t* lo3_row_std_dst, std::uint8_t* lo3_row_int_dst,
+                          cudaStream_t stream) {
+    if (src.n <= 0 || src.k <= 0) return;
+    if (hi3_sb8x16_dst != nullptr) {
+        if ((src.n & 7) != 0 || (src.k & 511) != 0) {
+            throw std::invalid_argument(
+                "pack_q6_split_sb8x16: hi3_sb8x16 requires n % 8 == 0 and k % 512 == 0");
+        }
+        const std::int64_t total = static_cast<std::int64_t>(src.n >> 3) * (src.k >> 9) * 32;
+        const auto grid          = static_cast<unsigned int>((total + 255) / 256);
+        pack_q6_split_hi3_sb8x16_kernel<<<grid, 256, 0, stream>>>(src, hi3_sb8x16_dst);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (lo3_row_std_dst != nullptr || lo3_row_int_dst != nullptr) {
+        if ((src.k & 1023) != 0) {
+            throw std::invalid_argument("pack_q6_split_sb8x16: lo3_row requires k % 1024 == 0");
+        }
+        const std::int64_t total = static_cast<std::int64_t>(src.n) * (src.k >> 10) * 32;
+        const auto grid          = static_cast<unsigned int>((total + 255) / 256);
+        pack_q6_split_lo3_rows_kernel<<<grid, 256, 0, stream>>>(src, lo3_row_std_dst,
+                                                                lo3_row_int_dst);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 }  // namespace chonkengine::kernels

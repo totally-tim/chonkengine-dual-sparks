@@ -237,8 +237,47 @@ void gdp_recurrent_record_batched(const __nv_bfloat16* conv_out, const float* g,
                                   const GdpRecords& records, __nv_bfloat16* core_out,
                                   cudaStream_t stream, bool anchor0_in_place = false);
 
+// Super-fused GDP mixer (conv1d + SiLU + FP32 recurrence + gated RMSNorm [+ optional MXFP8 quant])
+// in a single launch (zero ws.gdp_conv_out / ws.gdp_core DRAM traffic, -64 launches/step).
+// When out_mx_codes && out_mx_scales are non-null, emits block-32 OCP MXFP8 directly (and skips
+// out_bf16 if null); otherwise emits BF16 into out_bf16.
+// For B == 1, T_per_seq <= 16 (specifically T_per_seq >= 9), !anchor0_in_place, and workspace >=
+// gdp_record_wy16_workspace_bytes(tp) on SM >= 9.0, dispatches the 2-stage Chunked WY-16 Tensor
+// Core path (FusedConv + all 4 GdpRecords + Cluster(4) DSMEM out_norm/MXFP8, 2.25x faster at T=16).
+[[nodiscard]] std::size_t gdp_record_wy16_workspace_bytes(std::int32_t tp = 1);
+
+void gdp_decode_fused(const __nv_bfloat16* qkv_gate, const float* conv_w, const float* g,
+                      const float* beta, const float* o_norm_w, const GdpStatePool& pool,
+                      std::int32_t layer, const GdpStepControl* control,
+                      __nv_bfloat16* out_bf16, std::uint8_t* out_mx_codes,
+                      std::uint8_t* out_mx_scales, cudaStream_t stream,
+                      void* workspace = nullptr, std::size_t workspace_bytes = 0);
+
+void gdp_decode_fused_batched(const __nv_bfloat16* qkv_gate, const float* conv_w, const float* g,
+                              const float* beta, const float* o_norm_w, const GdpStatePool& pool,
+                              std::int32_t layer, std::int32_t B, const std::int32_t* active_slots,
+                              __nv_bfloat16* out_bf16, std::uint8_t* out_mx_codes,
+                              std::uint8_t* out_mx_scales, cudaStream_t stream,
+                              void* workspace = nullptr, std::size_t workspace_bytes = 0);
+
+void gdp_record_fused(const __nv_bfloat16* qkv_gate, const float* conv_w, const float* g,
+                      const float* beta, const float* o_norm_w, const GdpStatePool& pool,
+                      std::int32_t layer, const GdpStepControl* control, const GdpRecords& records,
+                      std::int32_t T, __nv_bfloat16* out_bf16, std::uint8_t* out_mx_codes,
+                      std::uint8_t* out_mx_scales, cudaStream_t stream,
+                      void* workspace = nullptr, std::size_t workspace_bytes = 0);
+
+void gdp_record_fused_batched(const __nv_bfloat16* qkv_gate, const float* conv_w, const float* g,
+                              const float* beta, const float* o_norm_w, const GdpStatePool& pool,
+                              std::int32_t layer, std::int32_t B, std::int32_t T_per_seq,
+                              const std::int32_t* active_slots, const GdpRecords& records,
+                              __nv_bfloat16* out_bf16, std::uint8_t* out_mx_codes,
+                              std::uint8_t* out_mx_scales, cudaStream_t stream,
+                              bool anchor0_in_place = false, void* workspace = nullptr,
+                              std::size_t workspace_bytes = 0);
+
 // Speculative fold: replays accepted [0, commit) (or [1, commit) when anchor0_in_place == true)
-// records across all 32 layers in one launch!
+// records across all 32 layers in one fused launch (recurrent + conv state together)!
 void gdp_fold(const GdpStatePool& pool, const GdpRecords& records, const GdpStepControl* control,
               std::int32_t width, cudaStream_t stream);
 

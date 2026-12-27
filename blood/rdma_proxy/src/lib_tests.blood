@@ -1,0 +1,75 @@
+namespace blood_rdma_proxy
+
+@budget(max_heap_allocs: 0)
+priv fn run_wqe_zero_alloc_check(buf_addr: u64) -> u64 needs { std.Unsafe } {
+    let lkey_be = std.u32.swap_bytes(0x001820ddu32)
+    let rkey_be = std.u32.swap_bytes(0x00179957u32)
+    let bf: u64 = 0u64
+    for i in 0u32..1000u32 {
+        bf = write_wqe_pair(
+            buf_addr,
+            255u32,
+            (i * 2u32) & 255u32,
+            457u32,
+            lkey_be,
+            rkey_be,
+            0x0000f2ad2d600000u64,
+            0x0000e468ecd00000u64,
+            64u32,
+            0x0000e468ece00000u64,
+            0xAABBCCDD00000001u64,
+            true,
+        )
+    }
+    bf
+}
+
+test "connectx7_wqe_bit_exact_and_zero_alloc" {
+    let sq_addr = provide { Mlx5Mmio } { Mlx5Mmio.test_sq_addr() }
+    provide { std.Unsafe } {
+        let lkey_be = std.u32.swap_bytes(0x001820ddu32)
+        let rkey_be = std.u32.swap_bytes(0x00179957u32)
+        let bf0 = write_wqe_pair(
+            sq_addr,
+            255u32,
+            0u32,
+            457u32,
+            lkey_be,
+            rkey_be,
+            0x0000f2ad2d600000u64,
+            0x0000e468ecd00000u64,
+            64u32,
+            0x0000e468ece00000u64,
+            0xAABBCCDD00000001u64,
+            true,
+        )
+        let w0 = std.ffi.MutPtr.from_raw<u32>(sq_addr)
+        assert(w0.read_at(0u64) == 0x08000000u32)
+        assert(w0.read_at(1u64) == 0x03c90100u32)
+        assert(w0.read_at(4u64) == 0x68e40000u32)
+        assert(w0.read_at(5u64) == 0x0000d0ecu32)
+        assert(w0.read_at(6u64) == 0x57991700u32)
+        assert(w0.read_at(8u64) == 0x40000000u32)
+        assert(w0.read_at(9u64) == 0xdd201800u32)
+        assert(w0.read_at(10u64) == 0xadf20000u32)
+        assert(w0.read_at(11u64) == 0x0000602du32)
+
+        let w1 = std.ffi.MutPtr.from_raw<u32>(sq_addr + 64u64)
+        assert(w1.read_at(0u64) == 0x08010000u32)
+        assert(w1.read_at(1u64) == 0x03c90100u32)
+        assert(w1.read_at(2u64) == 0x08000000u32)
+        assert(w1.read_at(8u64) == 0x08000080u32)
+        assert(w1.read_at(9u64) == 0x00000001u32)
+        assert(w1.read_at(10u64) == 0xAABBCCDDu32)
+        assert(bf0 == 0x03c9010008010000u64)
+
+        let _ = run_wqe_zero_alloc_check(sq_addr)
+    }
+
+    assert(compute_dual_rail_split_a(6144u32, 16384u32, true) == 6144u32)
+    assert(compute_dual_rail_split_a(16384u32, 16384u32, true) == 16384u32)
+    assert(compute_dual_rail_split_a(24576u32, 16384u32, true) == 12288u32)
+    assert(compute_dual_rail_split_a(30720u32, 16384u32, true) == 15360u32)
+    assert(compute_dual_rail_split_a(98304u32, 16384u32, true) == 49152u32)
+    assert(compute_dual_rail_split_a(122880u32, 16384u32, true) == 61440u32)
+}

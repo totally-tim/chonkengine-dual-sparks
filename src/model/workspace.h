@@ -111,6 +111,7 @@ class WorkspaceBuffer {
 public:
     static std::size_t device_bytes(const WorkspaceOptions& options);
     explicit WorkspaceBuffer(const WorkspaceOptions& options);
+    ~WorkspaceBuffer();
     WorkspaceBuffer(const WorkspaceBuffer&)            = delete;
     WorkspaceBuffer& operator=(const WorkspaceBuffer&) = delete;
 
@@ -121,6 +122,9 @@ public:
 private:
     DeviceBuffer buffer_;
     Workspace ws_;
+    cudaStream_t moe_hot_stream_ = nullptr;
+    cudaEvent_t moe_ev_fork_     = nullptr;
+    cudaEvent_t moe_ev_join_     = nullptr;
 };
 
 }  // namespace chonkengine::model

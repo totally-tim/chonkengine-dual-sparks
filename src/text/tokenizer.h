@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -65,6 +66,8 @@ private:
     std::size_t mask_ = 0;
 };
 
+struct BloodBpeTable;
+
 class Tokenizer {
 public:
     explicit Tokenizer(TokenizerResources resources);
@@ -110,6 +113,7 @@ private:
     std::vector<SpecialTokenEntry> special_tokens_;
     std::array<std::vector<std::size_t>, 256> special_candidates_;
     TekkenRankTable rank_table_;
+    std::shared_ptr<const BloodBpeTable> blood_bpe_table_;
     std::vector<int> default_stop_token_ids_;
     std::string default_reasoning_effort_ = "high";
     std::vector<std::string> valid_reasoning_efforts_{"low", "high", "max"};
