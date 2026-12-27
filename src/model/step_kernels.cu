@@ -590,7 +590,14 @@ __launch_bounds__(32) __global__ void mtp_sample_from_topk_kernel(
     kernels::DraftDistribution* __restrict__ out_dists) {
     const int b = static_cast<int>(blockIdx.x);
     if (b >= B) return;
-    const int lane                    = static_cast<int>(threadIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (positions != nullptr && positions[b] < 0) {
+        if (lane == 0) {
+            out_tokens[b] = 0;
+            if (out_dists) out_dists[b].n = 0;
+        }
+        return;
+    }
     const kernels::SamplingConfig cfg = seq_cfgs ? seq_cfgs[b] : kernels::SamplingConfig{};
 
     __shared__ float cand_val[kernels::kSamplerCandidateCap];
@@ -1090,21 +1097,203 @@ __global__ void mtp_batch_finish_kernel(const int32_t* __restrict__ drafts_dev,
                                         const MtpBatchInDev* __restrict__ in_dev, int32_t B_bucket,
                                         int32_t max_depth,
                                         kernels::DraftDistribution* __restrict__ slot_dists_pool,
-                                        MtpBatchOutDev* __restrict__ out_mapped) {
+                                        MtpBatchOutDev* __restrict__ out_mapped,
+                                        FusedStepTimingDev* __restrict__ timing_mapped) {
     const int b   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     if (b >= B_bucket) return;
-    if (tid < max_depth) {
-        const int32_t slot         = in_dev->slots[b];
-        const int32_t dep          = in_dev->depth[b];
+    const int32_t slot = in_dev->slots[b];
+    const int32_t dep  = in_dev->depth[b];
+    if (tid < max_depth && drafts_dev != nullptr) {
         out_mapped->drafts[tid][b] = drafts_dev[static_cast<std::size_t>(tid) * B_bucket + b];
         if (slot >= 0 && tid < dep && slot_dists_pool != nullptr && tmp_dists != nullptr) {
             slot_dists_pool[static_cast<std::size_t>(slot) * kMtpDrafts + tid] =
                 tmp_dists[static_cast<std::size_t>(tid) * B_bucket + b];
         }
     }
+    if (tid == 0) {
+        out_mapped->actual_depth[b] = (slot >= 0 && dep > 0) ? dep : 0;
+        if (b == 0 && timing_mapped != nullptr) {
+            timing_mapped->t_end_ns = read_globaltimer_ns();
+        }
+    }
     __syncwarp();
     if (tid == 0) __threadfence_system();
+}
+
+__global__ void batched_verify_to_mtp_bridge_kernel(
+    const BatchStepInDev* __restrict__ batch_in_dev,
+    const BatchStepOutDev* __restrict__ batch_out_dev,
+    const kernels::SamplingConfig* __restrict__ seq_cfgs,
+    const __nv_bfloat16* __restrict__ trunk_hidden,
+    const int32_t* __restrict__ state_block_tables, int32_t max_pages_per_seq, int32_t B_bucket,
+    int32_t T_bucket, int32_t max_depth, int32_t eos_token, int32_t capacity,
+    const MtpBatchInDev* __restrict__ mtp_batch_in_mapped,
+    MtpBatchInDev* __restrict__ mtp_batch_in_dev, int32_t* __restrict__ mtp_btable_out,
+    __nv_bfloat16* __restrict__ mtp_commit_h_out, __nv_bfloat16* __restrict__ mtp_prev_h_out,
+    kernels::SamplingConfig* __restrict__ mtp_cfg_out,
+    FusedStepTimingDev* __restrict__ timing_mapped) {
+    const int b   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (b >= B_bucket) return;
+
+    if (b == 0 && tid == 0) {
+        if (timing_mapped != nullptr) {
+            timing_mapped->t_mid_ns = read_globaltimer_ns();
+        }
+        mtp_batch_in_dev->B_active  = mtp_batch_in_mapped->B_active;
+        mtp_batch_in_dev->nt_w      = (T_bucket > 1) ? T_bucket : 0;
+        mtp_batch_in_dev->max_depth = max_depth;
+    }
+
+    if (tid == 0) {
+        const int32_t slot   = batch_in_dev->active_slots[b];
+        const int32_t start  = batch_in_dev->pos0[b];
+        const int32_t en_mtp = batch_in_dev->enable_mtp[b];
+        int32_t cnt          = (slot >= 0) ? batch_out_dev->licensed_count[b] : 0;
+        if (cnt < 0) cnt = 0;
+        if (cnt > T_bucket) cnt = T_bucket;
+
+        const int32_t base   = b * T_bucket;
+        const int32_t seq_eos =
+            (batch_in_dev->has_seq_eos != 0) ? batch_in_dev->seq_eos_tokens[b] : eos_token;
+        const int32_t last_tok = (cnt > 0) ? batch_out_dev->licensed[base + cnt - 1] : -1;
+        const bool hit_eos     = (seq_eos >= 0 && cnt > 0 && last_tok == seq_eos);
+
+        const int32_t rem       = batch_in_dev->remaining_tokens[b];
+        const int32_t rem_after = (rem > 0) ? (rem - cnt) : 999999;
+        const int32_t vp        = mtp_batch_in_mapped->copy_pages[b];
+        const int32_t vp_pos    = (vp > 0) ? (vp * 64) : capacity;
+        const int32_t mpos      = (vp_pos < capacity) ? vp_pos : capacity;
+        const int32_t d0        = start + cnt - 1;
+
+        const bool active = (slot >= 0) && (start >= 0) && (cnt > 0) && (en_mtp != 0) && !hit_eos &&
+                            (rem_after > 0) && (d0 < mpos) && (d0 + 1 < capacity);
+        if (!active) {
+            mtp_batch_in_dev->slots[b]        = -1;
+            mtp_batch_in_dev->commit_count[b] = 0;
+            mtp_batch_in_dev->depth[b]        = 0;
+            mtp_batch_in_dev->copy_pages[b]   = 0;
+            mtp_batch_in_dev->term_toks[b]    = 0;
+            mtp_batch_in_dev->draw_ctr[b]     = 0u;
+            const kernels::SamplingConfig empty_cfg{};
+            mtp_batch_in_dev->cfgs[b] = empty_cfg;
+            mtp_cfg_out[b]            = empty_cfg;
+            for (int32_t d = 0; d < kMtpDrafts; ++d) {
+                mtp_batch_in_dev->dpos[d][b] = -1;
+            }
+            if (T_bucket > 1) {
+                for (int32_t r = 0; r < T_bucket; ++r) {
+                    mtp_batch_in_dev->nt_toks[base + r] = 0;
+                    mtp_batch_in_dev->nt_pos[base + r]  = -1;
+                }
+            }
+        } else {
+            int32_t eff_d = mtp_batch_in_mapped->depth[b];
+            if (eff_d < 0) eff_d = 0;
+            if (eff_d > max_depth) eff_d = max_depth;
+            if (eff_d > kMtpDrafts) eff_d = kMtpDrafts;
+            if (eff_d > rem_after - 1) eff_d = rem_after - 1;
+            if (eff_d > mpos - d0) eff_d = mpos - d0;
+            if (eff_d < 0) eff_d = 0;
+
+            int32_t needed_pages = (d0 + (eff_d > 0 ? eff_d : 1) + 63) / 64;
+            if (needed_pages < 0) needed_pages = 0;
+            if (vp > 0 && needed_pages > vp) needed_pages = vp;
+            if (needed_pages > max_pages_per_seq) needed_pages = max_pages_per_seq;
+
+            const int32_t safe_term = (last_tok >= 0) ? last_tok : 0;
+            mtp_batch_in_dev->slots[b]        = slot;
+            mtp_batch_in_dev->commit_count[b] = cnt;
+            mtp_batch_in_dev->depth[b]        = eff_d;
+            mtp_batch_in_dev->copy_pages[b]   = needed_pages;
+            mtp_batch_in_dev->term_toks[b]    = safe_term;
+            mtp_batch_in_dev->draw_ctr[b]     = (eff_d > 0) ? mtp_batch_in_mapped->draw_ctr[b] : 0u;
+            const kernels::SamplingConfig cf  = seq_cfgs[b];
+            mtp_batch_in_dev->cfgs[b]         = cf;
+            mtp_cfg_out[b]                    = cf;
+            for (int32_t d = 0; d < kMtpDrafts; ++d) {
+                if (d == 0) {
+                    // When T_bucket > 1, KV append reads nt_pos while dpos[0] drives Pass-0
+                    // sampling and MTP MoE filler-row masking, so eff_d == 0 slots skip both!
+                    // When T_bucket == 1, Pass 0 uses dpos[0] directly for KV append.
+                    mtp_batch_in_dev->dpos[0][b] = (T_bucket > 1 && eff_d <= 0) ? -1 : d0;
+                } else {
+                    mtp_batch_in_dev->dpos[d][b] = (d < eff_d) ? (d0 + d) : -1;
+                }
+            }
+            if (T_bucket > 1) {
+                const int32_t pad_left = T_bucket - cnt;
+                for (int32_t r = 0; r < T_bucket; ++r) {
+                    if (r < pad_left) {
+                        mtp_batch_in_dev->nt_toks[base + r] = 0;
+                        mtp_batch_in_dev->nt_pos[base + r]  = -1;
+                    } else {
+                        const int32_t src = r - pad_left;
+                        const int32_t tk  = batch_out_dev->licensed[base + src];
+                        mtp_batch_in_dev->nt_toks[base + r] = (tk >= 0) ? tk : 0;
+                        mtp_batch_in_dev->nt_pos[base + r]  = start + src;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int32_t slot  = mtp_batch_in_dev->slots[b];
+    const int32_t cnt   = mtp_batch_in_dev->commit_count[b];
+    const int32_t pages = mtp_batch_in_dev->copy_pages[b];
+
+    if (slot >= 0 && state_block_tables != nullptr && mtp_btable_out != nullptr && pages > 0) {
+        const int32_t clamped = (pages > max_pages_per_seq) ? max_pages_per_seq : pages;
+        const int32_t* src_bt = state_block_tables +
+                                static_cast<std::size_t>(slot) *
+                                    static_cast<std::size_t>(max_pages_per_seq);
+        int32_t* dst_bt = mtp_btable_out +
+                          static_cast<std::size_t>(b) *
+                              static_cast<std::size_t>(max_pages_per_seq);
+        for (int i = tid; i < clamped; i += static_cast<int>(blockDim.x)) {
+            dst_bt[i] = src_bt[i];
+        }
+    }
+
+    constexpr int kVecCols = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
+    const uint4 z          = make_uint4(0u, 0u, 0u, 0u);
+    if (T_bucket <= 1) {
+        if (mtp_prev_h_out != nullptr) {
+            uint4* dv = reinterpret_cast<uint4*>(
+                mtp_prev_h_out + static_cast<std::size_t>(b) * dims::kHidden);
+            if (slot >= 0 && cnt > 0 && trunk_hidden != nullptr) {
+                const uint4* sv = reinterpret_cast<const uint4*>(
+                    trunk_hidden + static_cast<std::size_t>(b) * dims::kHidden);
+                for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                    dv[i] = sv[i];
+                }
+            } else {
+                for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                    dv[i] = z;
+                }
+            }
+        }
+    } else if (mtp_commit_h_out != nullptr) {
+        const int32_t pad_left = (slot >= 0 && cnt > 0) ? (T_bucket - cnt) : T_bucket;
+        for (int32_t r = 0; r < T_bucket; ++r) {
+            uint4* dv = reinterpret_cast<uint4*>(
+                mtp_commit_h_out + static_cast<std::size_t>(b * T_bucket + r) * dims::kHidden);
+            if (r < pad_left || trunk_hidden == nullptr) {
+                for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                    dv[i] = z;
+                }
+            } else {
+                const int32_t sr = r - pad_left;
+                const uint4* sv  = reinterpret_cast<const uint4*>(
+                    trunk_hidden + static_cast<std::size_t>(b * T_bucket + sr) * dims::kHidden);
+                for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                    dv[i] = sv[i];
+                }
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -1169,10 +1358,35 @@ void step_mtp_batch_prep(const MtpBatchInDev* in_mapped, MtpBatchInDev* in_dev, 
 void step_mtp_batch_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
                            const MtpBatchInDev* in_dev, int32_t B_bucket, int32_t max_depth,
                            kernels::DraftDistribution* slot_dists_pool, MtpBatchOutDev* out_mapped,
-                           cudaStream_t s) {
-    if (B_bucket <= 0 || max_depth <= 0) return;
+                           cudaStream_t s, FusedStepTimingDev* timing_mapped) {
+    if (B_bucket <= 0 || max_depth < 0) return;
     mtp_batch_finish_kernel<<<B_bucket, 32, 0, s>>>(drafts_dev, tmp_dists, in_dev, B_bucket,
-                                                    max_depth, slot_dists_pool, out_mapped);
+                                                    max_depth, slot_dists_pool, out_mapped,
+                                                    timing_mapped);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_batched_verify_to_mtp_bridge(
+    const BatchStepInDev* batch_in_dev, const BatchStepOutDev* batch_out_dev,
+    const kernels::SamplingConfig* seq_cfgs, const __nv_bfloat16* trunk_hidden,
+    const int32_t* state_block_tables, int32_t max_pages_per_seq, int32_t B_bucket,
+    int32_t T_bucket, int32_t max_depth, int32_t eos_token, int32_t capacity,
+    const MtpBatchInDev* mtp_batch_in_mapped, MtpBatchInDev* mtp_batch_in_dev,
+    int32_t* mtp_btable_out, __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* mtp_prev_h_out,
+    kernels::SamplingConfig* mtp_cfg_out, FusedStepTimingDev* timing_mapped, cudaStream_t s) {
+    if (B_bucket <= 0 || B_bucket > kMaxBatchSeqs) {
+        throw std::invalid_argument("step_batched_verify_to_mtp_bridge: B_bucket out of range");
+    }
+    if (T_bucket <= 0 || T_bucket > kStepMaxTokens) {
+        throw std::invalid_argument("step_batched_verify_to_mtp_bridge: T_bucket out of range");
+    }
+    if (max_depth < 0 || max_depth > kMtpDrafts) {
+        throw std::invalid_argument("step_batched_verify_to_mtp_bridge: max_depth out of range");
+    }
+    batched_verify_to_mtp_bridge_kernel<<<B_bucket, 256, 0, s>>>(
+        batch_in_dev, batch_out_dev, seq_cfgs, trunk_hidden, state_block_tables, max_pages_per_seq,
+        B_bucket, T_bucket, max_depth, eos_token, capacity, mtp_batch_in_mapped, mtp_batch_in_dev,
+        mtp_btable_out, mtp_commit_h_out, mtp_prev_h_out, mtp_cfg_out, timing_mapped);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1927,7 +2141,14 @@ __launch_bounds__(32) __global__ void mtp_sample_from_topk_cond_kernel(
     kernels::DraftDistribution* __restrict__ out_dists, CondMtpEarlyExitParams cond) {
     const int b = static_cast<int>(blockIdx.x);
     if (b >= B) return;
-    const int lane                    = static_cast<int>(threadIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (positions != nullptr && positions[b] < 0) {
+        if (lane == 0) {
+            out_tokens[b] = 0;
+            if (out_dists) out_dists[b].n = 0;
+        }
+        return;
+    }
     const kernels::SamplingConfig cfg = seq_cfgs ? seq_cfgs[b] : kernels::SamplingConfig{};
 
     __shared__ float cand_val[kernels::kSamplerCandidateCap];

@@ -3660,6 +3660,11 @@ void test_16_non_clamping_decode_and_priority_lanes() {
         cfg.default_spec_width = 8;
         cfg.high_batch_spec_width = 4;
         Scheduler sched(cfg, kv, active, gdn, tips, tree);
+        require(sched.batch_spec_width_for(1) == 8, "16A B=1 batch_spec_width_for");
+        require(sched.batch_spec_width_for(2) == 4, "16A B=2 batch_spec_width_for");
+        require(sched.batch_spec_width_for(4) == 4, "16A B=4 batch_spec_width_for");
+        require(sched.batch_spec_width_for(5) == 2, "16A B=5 batch_spec_width_for");
+        require(sched.batch_spec_width_for(8) == 2, "16A B=8 batch_spec_width_for");
 
         // Submit 4 requests whose prompt lengths end at 61..63 mod 64 (1..3 toks before page edge).
         for (int i = 0; i < 4; ++i) {

@@ -2222,6 +2222,10 @@ std::vector<CompletedRequestInfo> Scheduler::take_completed() {
     return out;
 }
 
+int Scheduler::batch_spec_width_for(int active_dec) const noexcept {
+    return select_batch_spec_width(active_dec, config_.default_spec_width);
+}
+
 SchedulerMetrics Scheduler::metrics() const noexcept {
     SchedulerMetrics m = metrics_;
     m.waiting_requests = waiting_.size();

@@ -195,7 +195,8 @@ __global__ __launch_bounds__(256) void moe_pack_w2_scale_kernel(
 // -----------------------------------------------------------------------------
 __global__ __launch_bounds__(128, 8) void moe_route_kernel(
     const float* __restrict__ logits, const float* __restrict__ biases, std::int32_t M,
-    std::int32_t* __restrict__ idx_out, float* __restrict__ wts_out) {
+    std::int32_t* __restrict__ idx_out, float* __restrict__ wts_out,
+    const std::int32_t* __restrict__ row_positions) {
     pdl_wait();
     pdl_trigger();
 
@@ -203,6 +204,14 @@ __global__ __launch_bounds__(128, 8) void moe_route_kernel(
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int m    = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + warp;
     if (m >= M) return;
+
+    if (row_positions != nullptr && __ldg(pdl_coherent(row_positions) + m) < 0) {
+        if (lane < kTopK) {
+            idx_out[static_cast<std::int64_t>(m) * kTopK + lane] = -1;
+            wts_out[static_cast<std::int64_t>(m) * kTopK + lane] = 0.0f;
+        }
+        return;
+    }
 
     const float* row = pdl_coherent(logits) + static_cast<std::int64_t>(m) * kE;
 
@@ -810,7 +819,7 @@ __global__ __launch_bounds__(256) void moe_down_combine_decode_m1_kernel(
     const float* wts_m           = pdl_coherent(wts) + static_cast<std::int64_t>(m) * kTopK;
 
     float total_acc = 0.0f;
-    if (d < kLatent) {
+    if (d < kLatent && e0 >= 0 && e0 < kE) {
         if (k_blocks == 64) {
             // TP=2 hot path: exactly 1 kb per warp per expert; software-pipeline slot+1 load!
 #pragma unroll
@@ -830,7 +839,7 @@ __global__ __launch_bounds__(256) void moe_down_combine_decode_m1_kernel(
                     }
                 }
 
-                if (e_cur >= 0 && e_cur < kE) {
+                if (e_cur >= 0 && e_cur < kE && wt != 0.0f) {
                     total_acc = fmaf(dot32_e2m1_h2_ptr(w_cur, ap) * sc_cur, wt, total_acc);
                 }
                 if (slot + 1 < kTopK) {
@@ -842,8 +851,8 @@ __global__ __launch_bounds__(256) void moe_down_combine_decode_m1_kernel(
             // General path (TP=1 k_blocks=128, etc.).
             for (int slot = 0; slot < kTopK; ++slot) {
                 const int e_cur = idx_coh[slot];
-                if (e_cur < 0 || e_cur >= kE) continue;
                 const float wt           = wts_m[slot];
+                if (e_cur < 0 || e_cur >= kE || wt == 0.0f) continue;
                 const __half* a_row      = act_m + static_cast<std::int64_t>(slot) * inter_dim;
                 const std::int64_t w_row = static_cast<std::int64_t>(e_cur) * kLatent + d;
                 float slot_acc           = 0.0f;
@@ -4026,11 +4035,12 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base, std::int32_t max_m,
 }
 
 void moe_route(const float* router_logits, const float* router_biases, std::int32_t M,
-               std::int32_t* idx, float* wts, cudaStream_t stream) {
+               std::int32_t* idx, float* wts, cudaStream_t stream,
+               const std::int32_t* row_positions) {
     if (M <= 0) return;
     const int blocks = div_up(M, 4);
     CUDA_CHECK(pdl_launch(moe_route_kernel, dim3(blocks), dim3(128), 0, stream, router_logits,
-                          router_biases, M, idx, wts));
+                          router_biases, M, idx, wts, row_positions));
 }
 
 void moe_group_decode(const std::int32_t* idx, std::int32_t M, const MoeDecodeWorkspace& ws,

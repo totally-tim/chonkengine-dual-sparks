@@ -133,7 +133,8 @@ public:
                       const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
                       cudaStream_t s, bool cache_only = false, bool last_row_only = false,
                       bool reuse_selected_from_prev = false,
-                      const kernels::SpecTreeDesc* tree = nullptr);
+                      const kernels::SpecTreeDesc* tree = nullptr,
+                      const std::int32_t* moe_row_positions = nullptr);
 
     [[nodiscard]] const PathCounts& path_counts() const noexcept { return paths_; }
 
@@ -167,7 +168,7 @@ private:
                  bool use_mtp_cached_nvfp4 = false);
     void run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* shortcut_in,
                                 __nv_bfloat16* lat_partial_dst, std::int32_t T, Pass pass,
-                                cudaStream_t s);
+                                cudaStream_t s, const std::int32_t* row_positions = nullptr);
     void run_moe_finish(const MoeWeights& w, std::int32_t slot_id, const __nv_bfloat16* ffn_in,
                         const __nv_bfloat16* y_lat, __nv_bfloat16* combined_out, std::int32_t T,
                         bool overlap, cudaStream_t s, bool prequant_a = false,

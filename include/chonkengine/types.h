@@ -581,9 +581,14 @@ struct RuntimeStats {
     std::uint64_t decode_steps            = 0;
     double prefill_seconds                = 0.0;
     double decode_seconds                 = 0.0;
+    double spec_verify_seconds            = 0.0;
+    double spec_draft_seconds             = 0.0;
     std::uint64_t mtp_rounds                 = 0;
     std::uint64_t mtp_drafted_tokens         = 0;
     std::uint64_t mtp_accepted_tokens        = 0;
+    std::uint64_t mtp_discarded_drafts       = 0;
+    std::array<std::uint64_t, 6> spec_batch_depth_steps{};  // decode steps by chosen batch depth 0..5
+    std::uint32_t spec_last_batch_depth      = 0;
     std::uint64_t lookup_rounds              = 0;
     std::uint64_t lookup_drafted_tokens      = 0;
     std::uint64_t lookup_accepted_tokens     = 0;

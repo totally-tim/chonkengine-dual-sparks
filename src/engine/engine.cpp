@@ -970,6 +970,11 @@ private:
             const int32_t token_budget_depth =
                 std::max<int32_t>(0, model::kMaxBatchTokens / static_cast<int32_t>(batch) - 1);
             depth = std::min(depth, token_budget_depth);
+            if (scheduler_ != nullptr) {
+                const int32_t sched_max_drafts = std::max<int32_t>(
+                    0, scheduler_->batch_spec_width_for(static_cast<int>(batch)) - 1);
+                depth = std::min(depth, sched_max_drafts);
+            }
         }
         if (spec.backend == SpeculativeBackend::Auto) {
             static const bool dynamic = env_on("CHONKENGINE_AUTO_DYNAMIC_MTP");
@@ -996,7 +1001,13 @@ private:
         const kernels::SamplingConfig& sampling, std::size_t batch, bool finished) const {
         const bool cache = rt_->has_mtp() && !finished && req.remaining_output_tokens() > 0;
         const int32_t room = req.remaining_model_tokens();
-        int32_t depth = cache && room > 1 ? std::min(mtp_depth(batch, req, end_len), room - 1) : 0;
+        const std::size_t eff_batch =
+            scheduler_ != nullptr
+                ? std::max<std::size_t>(batch, scheduler_->running_count() +
+                                                   scheduler_->waiting_count())
+                : batch;
+        int32_t depth =
+            cache && room > 1 ? std::min(mtp_depth(eff_batch, req, end_len), room - 1) : 0;
         if (depth > 0 && req.constraints().active()) {
             // The next round takes a longer forced run instead of these drafts.
             const auto run = engine::forced_run(req.constraints(), static_cast<std::size_t>(depth));
@@ -1837,40 +1848,106 @@ private:
             int32_t max_allowed_mtp  = 0;
         };
         std::vector<SlotMatchMeta> match_meta(B);
+        const int32_t sched_batch_max_drafts =
+            std::max<int32_t>(0, scheduler_->batch_spec_width_for(static_cast<int>(B)) - 1);
         const int32_t batch_max_mtp_cap = [&]() {
             int32_t d = model::kMtpDrafts;
             if (options_.speculative.max_mtp_drafts > 0) {
-                d = static_cast<int32_t>(std::min<std::uint32_t>(options_.speculative.max_mtp_drafts, d));
+                d = static_cast<int32_t>(
+                    std::min<std::uint32_t>(options_.speculative.max_mtp_drafts, d));
             }
             const int32_t token_budget_depth =
                 std::max<int32_t>(0, model::kMaxBatchTokens / static_cast<int32_t>(B) - 1);
-            return std::min(d, token_budget_depth);
+            return std::min({d, token_budget_depth, sched_batch_max_drafts});
         }();
 
-        // Precompute per-slot target MTP depth and baseline ready draft counts across the batch so
-        // choose_lookup_for_batch() receives accurate peer `other_drafts` instead of -1.
+        // Precompute per-slot target MTP depth and baseline ready draft counts across the batch.
+        // For B >= 2 in Auto dynamic mode, jointly optimize depth across the entire batch via
+        // SpecPolicy::choose_batch_plan() so we maximize sum_b E[committed_b(d_b)] / T_round(B, d)
+        // and never draft tokens beyond the scheduler's next-step width cap.
         std::vector<int32_t> slot_depths(B, 0);
         std::vector<int32_t> peer_base_drafts(B, 0);
-        for (std::size_t b = 0; b < B; ++b) {
-            const auto& de       = decode_entries[b];
-            const auto& req      = *active_.at(de.request_id);
-            const auto constr    = req.constraints();
-            const bool may_draft = (constrained_spec() && engine::allow_constrained_spec(req.sampling)) ||
-                                   !constr.active();
-            const int32_t model_tokens = req.remaining_model_tokens();
-            const int32_t budget =
-                constr.control().empty() ? model_tokens : req.remaining_output_tokens();
-            const int32_t room =
-                std::max(0, std::min(rt_->state().capacity() - static_cast<int32_t>(de.pos), budget) - 1);
-            const int32_t max_sched = may_draft ? std::clamp(de.spec_width - 1, 0, room) : 0;
-            const int32_t depth =
-                (rt_->has_mtp() && de.enable_dflash && may_draft)
-                    ? mtp_depth(B, req, static_cast<int32_t>(de.pos), /*allow_probe=*/b == 0)
-                    : 0;
-            slot_depths[b] = depth;
-            const auto cached = runner_->peek_slot_drafts(de.active_slot);
-            peer_base_drafts[b] = static_cast<int32_t>(std::min<std::size_t>(
-                cached.size(), static_cast<std::size_t>(std::min(max_sched, depth))));
+        std::vector<int32_t> cached_mtp_sizes(B, 0);
+        static const bool dynamic_auto_mtp = env_on("CHONKENGINE_AUTO_DYNAMIC_MTP");
+        const bool use_joint_batch_plan =
+            (B >= 2) && rt_->has_mtp() &&
+            (options_.speculative.backend == SpeculativeBackend::Auto) && dynamic_auto_mtp;
+        int32_t chosen_batch_depth = 0;
+
+        if (use_joint_batch_plan) {
+            std::array<engine::BatchSlotSpecInput, engine::BatchDepthPlan::kMaxSlots> slot_inputs{};
+            const std::size_t n_plan =
+                std::min<std::size_t>(B, static_cast<std::size_t>(engine::BatchDepthPlan::kMaxSlots));
+            int32_t max_ctx_pos = 0;
+            for (std::size_t b = 0; b < n_plan; ++b) {
+                const auto& de       = decode_entries[b];
+                const auto& req      = *active_.at(de.request_id);
+                const auto constr    = req.constraints();
+                const bool may_draft = (constrained_spec() && engine::allow_constrained_spec(req.sampling)) ||
+                                       !constr.active();
+                const int32_t model_tokens = req.remaining_model_tokens();
+                const int32_t budget =
+                    constr.control().empty() ? model_tokens : req.remaining_output_tokens();
+                const int32_t room =
+                    std::max(0, std::min(rt_->state().capacity() - static_cast<int32_t>(de.pos), budget) - 1);
+                const bool eligible = de.enable_dflash && may_draft && (batch_max_mtp_cap > 0);
+                const auto cached   = runner_->peek_slot_drafts(de.active_slot);
+                slot_inputs[b]      = engine::BatchSlotSpecInput{
+                    .policy     = &req.draft_depth,
+                    .max_depth  = eligible ? std::min(batch_max_mtp_cap, room) : 0,
+                    .eligible   = eligible,
+                    .prev_depth = static_cast<int>(cached.size()),
+                };
+                max_ctx_pos = std::max(max_ctx_pos, static_cast<int32_t>(de.pos));
+            }
+            const auto plan = spec_policy_.choose_batch_plan(
+                static_cast<int>(B), max_ctx_pos, slot_inputs.data(), static_cast<int>(n_plan),
+                batch_max_mtp_cap, /*allow_probe=*/true, /*allow_uneven=*/true);
+            chosen_batch_depth = plan.batch_depth;
+            for (std::size_t b = 0; b < B; ++b) {
+                const auto& de       = decode_entries[b];
+                const auto& req      = *active_.at(de.request_id);
+                const auto constr    = req.constraints();
+                const bool may_draft = (constrained_spec() && engine::allow_constrained_spec(req.sampling)) ||
+                                       !constr.active();
+                const int32_t model_tokens = req.remaining_model_tokens();
+                const int32_t budget =
+                    constr.control().empty() ? model_tokens : req.remaining_output_tokens();
+                const int32_t room =
+                    std::max(0, std::min(rt_->state().capacity() - static_cast<int32_t>(de.pos), budget) - 1);
+                const int32_t max_sched = may_draft ? std::clamp(de.spec_width - 1, 0, room) : 0;
+                const int32_t depth =
+                    (b < n_plan) ? plan.slot_depths[b] : 0;
+                slot_depths[b]      = depth;
+                const auto cached   = runner_->peek_slot_drafts(de.active_slot);
+                cached_mtp_sizes[b] = static_cast<int32_t>(cached.size());
+                peer_base_drafts[b] = static_cast<int32_t>(std::min<std::size_t>(
+                    cached.size(), static_cast<std::size_t>(max_sched)));
+            }
+        } else {
+            for (std::size_t b = 0; b < B; ++b) {
+                const auto& de       = decode_entries[b];
+                const auto& req      = *active_.at(de.request_id);
+                const auto constr    = req.constraints();
+                const bool may_draft = (constrained_spec() && engine::allow_constrained_spec(req.sampling)) ||
+                                       !constr.active();
+                const int32_t model_tokens = req.remaining_model_tokens();
+                const int32_t budget =
+                    constr.control().empty() ? model_tokens : req.remaining_output_tokens();
+                const int32_t room =
+                    std::max(0, std::min(rt_->state().capacity() - static_cast<int32_t>(de.pos), budget) - 1);
+                const int32_t max_sched = may_draft ? std::clamp(de.spec_width - 1, 0, room) : 0;
+                const int32_t depth =
+                    (rt_->has_mtp() && de.enable_dflash && may_draft)
+                        ? mtp_depth(B, req, static_cast<int32_t>(de.pos), /*allow_probe=*/b == 0)
+                        : 0;
+                slot_depths[b]      = depth;
+                chosen_batch_depth  = std::max(chosen_batch_depth, depth);
+                const auto cached   = runner_->peek_slot_drafts(de.active_slot);
+                cached_mtp_sizes[b] = static_cast<int32_t>(cached.size());
+                peer_base_drafts[b] = static_cast<int32_t>(std::min<std::size_t>(
+                    cached.size(), static_cast<std::size_t>(max_sched)));
+            }
         }
 
         for (std::size_t b = 0; b < B; ++b) {
@@ -1925,8 +2002,12 @@ private:
                 return static_cast<int32_t>(rounds[b].drafts);
             };
             const auto cached = runner_->peek_slot_drafts(de.active_slot);
-            const auto ready  = cached.first(std::min<std::size_t>(
-                cached.size(), static_cast<std::size_t>(std::min(max_sched_drafts, depth))));
+            // Always verify already-cached drafts up to the scheduler's width cap (their draft
+            // cost is already sunk, and skipping them would throw away width/re-probe drafts
+            // before observing verify_ms or acceptance!). Pruned/d=0 slots set next_mtp_drafts=0
+            // so cached is naturally empty on subsequent steps.
+            const auto ready = cached.first(
+                std::min<std::size_t>(cached.size(), static_cast<std::size_t>(max_sched_drafts)));
 
             // One token more than fits shows whether the run goes on after this round.
             const auto run = engine::forced_run(constraints,
@@ -2005,9 +2086,11 @@ private:
                             e.next_mtp_drafts = next_drafts(static_cast<int32_t>(proposal.size()));
                         }
                         match_meta[b].can_expand_next_mtp =
-                            e.enable_mtp && de.enable_dflash && may_draft && batch_max_mtp_cap > 0;
+                            !use_joint_batch_plan && e.enable_mtp && de.enable_dflash &&
+                            may_draft && batch_max_mtp_cap > 0;
                         match_meta[b].model_tokens    = model_tokens;
-                        match_meta[b].max_allowed_mtp = batch_max_mtp_cap;
+                        match_meta[b].max_allowed_mtp =
+                            use_joint_batch_plan ? depth : batch_max_mtp_cap;
                         plain_cause[b] = PlainCause::Constraint;
                         continue;
                     }
@@ -2021,9 +2104,11 @@ private:
                         e.next_mtp_drafts = next_drafts(static_cast<int32_t>(proposal.size()));
                     }
                     match_meta[b].can_expand_next_mtp =
-                        e.enable_mtp && de.enable_dflash && may_draft && batch_max_mtp_cap > 0;
+                        !use_joint_batch_plan && e.enable_mtp && de.enable_dflash && may_draft &&
+                        batch_max_mtp_cap > 0;
                     match_meta[b].model_tokens    = model_tokens;
-                    match_meta[b].max_allowed_mtp = batch_max_mtp_cap;
+                    match_meta[b].max_allowed_mtp =
+                        use_joint_batch_plan ? depth : batch_max_mtp_cap;
                     plain_cause[b] = PlainCause::Constraint;
                     continue;
                 }
@@ -2033,12 +2118,14 @@ private:
             e.max_valid_drafts = constrain(ready, 0);
             e.next_mtp_drafts  = next_drafts(e.max_valid_drafts);
             match_meta[b].can_expand_verify =
-                e.enable_mtp && de.enable_dflash && may_draft && max_sched_drafts > 0;
+                e.enable_mtp && de.enable_dflash && may_draft && max_sched_drafts > 0 &&
+                (!use_joint_batch_plan || depth > 0);
             match_meta[b].can_expand_next_mtp =
-                e.enable_mtp && de.enable_dflash && may_draft && batch_max_mtp_cap > 0;
+                !use_joint_batch_plan && e.enable_mtp && de.enable_dflash && may_draft &&
+                batch_max_mtp_cap > 0;
             match_meta[b].max_sched_drafts = max_sched_drafts;
             match_meta[b].model_tokens     = model_tokens;
-            match_meta[b].max_allowed_mtp  = batch_max_mtp_cap;
+            match_meta[b].max_allowed_mtp  = use_joint_batch_plan ? depth : batch_max_mtp_cap;
             plain_cause[b]     = !ready.empty()         ? PlainCause::Constraint
                                  : depth == 0           ? PlainCause::Off
                                  : max_sched_drafts > 0 ? PlainCause::NoDraft
@@ -2099,6 +2186,19 @@ private:
             }
         }
 
+        std::uint64_t step_discarded_drafts = 0;
+        for (std::size_t b = 0; b < B; ++b) {
+            if (cached_mtp_sizes[b] <= 0) continue;
+            const int32_t verified_from_cache =
+                (entries[b].forced_token < 0 && entries[b].override_drafts.empty())
+                    ? std::max<int32_t>(0, entries[b].max_valid_drafts)
+                    : 0;
+            if (cached_mtp_sizes[b] > verified_from_cache) {
+                step_discarded_drafts +=
+                    static_cast<std::uint64_t>(cached_mtp_sizes[b] - verified_from_cache);
+            }
+        }
+
         if (options_.tp_size == 2) {
             BinWriter w;
             w.put(static_cast<std::uint32_t>(B));
@@ -2136,7 +2236,8 @@ private:
         if (!outs.empty()) {
             spec_policy_.observe_timing(static_cast<int>(B), outs[0].max_keys_bucket,
                                         outs[0].verify_ms, outs[0].draft_ms,
-                                        outs[0].drafted_depth, outs[0].verified_drafts);
+                                        outs[0].drafted_depth, outs[0].verified_drafts,
+                                        outs[0].active_verified_drafts);
         }
 
         std::vector<cache::DecodeStepResult> commits(B);
@@ -2178,6 +2279,7 @@ private:
                 req.spec_stats.lookup_accepted += accepted;
             } else if (!o.used_override) {
                 req.spec_stats.plain_steps += 1;
+                if (rt_->has_mtp() && B >= 2) req.draft_depth.note_skipped_round();
             }
 
             const auto decision = handle_emitted_tokens(req, o.tokens());
@@ -2207,6 +2309,17 @@ private:
         stats_.decode_steps += 1;
         stats_.committed_decode_tokens += total_committed;
         stats_.decode_seconds += step_secs;
+        if (!outs.empty()) {
+            stats_.spec_verify_seconds += outs[0].verify_ms * 1e-3;
+            stats_.spec_draft_seconds += outs[0].draft_ms * 1e-3;
+        }
+        stats_.mtp_discarded_drafts += step_discarded_drafts;
+        {
+            const int32_t dep_clamped =
+                std::clamp<int32_t>(chosen_batch_depth, 0, engine::kMaxMtpDepth);
+            stats_.spec_batch_depth_steps[static_cast<std::size_t>(dep_clamped)] += 1;
+            stats_.spec_last_batch_depth = static_cast<std::uint32_t>(dep_clamped);
+        }
         for (std::size_t b = 0; b < B; ++b) {
             const auto& o       = outs[b];
             const auto offered  = static_cast<std::uint64_t>(o.offered - o.forced);

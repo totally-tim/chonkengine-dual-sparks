@@ -420,12 +420,30 @@ void HttpServer::handle_metrics(const httplib::Request&, httplib::Response& res)
              s.prefill_seconds);
     emit_f64("chonkengine_decode_seconds_total", "counter", "Cumulative decode seconds.", "",
              s.decode_seconds);
+    emit_f64("chonkengine_spec_verify_seconds_total", "counter",
+             "Cumulative trunk verify/decode seconds (GPU-timed in fused 1-graph).", "",
+             s.spec_verify_seconds);
+    emit_f64("chonkengine_spec_draft_seconds_total", "counter",
+             "Cumulative MTP drafting seconds (GPU-timed in fused 1-graph).", "",
+             s.spec_draft_seconds);
     emit_u64("chonkengine_mtp_rounds_total", "counter", "Total built-in MTP speculative rounds.", "",
              s.mtp_rounds);
     emit_u64("chonkengine_mtp_drafted_tokens_total", "counter", "Total MTP drafted tokens.", "",
              s.mtp_drafted_tokens);
     emit_u64("chonkengine_mtp_accepted_tokens_total", "counter", "Total MTP accepted tokens.",
              "", s.mtp_accepted_tokens);
+    emit_u64("chonkengine_mtp_discarded_drafts_total", "counter",
+             "Total cached MTP draft tokens discarded without verification.", "",
+             s.mtp_discarded_drafts);
+    out << "# HELP chonkengine_spec_batch_depth_steps_total Decode steps by chosen batch MTP depth.\n"
+           "# TYPE chonkengine_spec_batch_depth_steps_total counter\n";
+    for (std::size_t d = 0; d < s.spec_batch_depth_steps.size(); ++d) {
+        out << "chonkengine_spec_batch_depth_steps_total{depth=\"" << d << "\"} "
+            << s.spec_batch_depth_steps[d] << '\n';
+    }
+    emit_u64("chonkengine_spec_last_batch_depth", "gauge",
+             "Chosen batch MTP draft depth on the most recent decode step.", "",
+             s.spec_last_batch_depth);
     emit_u64("chonkengine_lookup_rounds_total", "counter", "Total prompt-lookup speculative rounds.",
              "", s.lookup_rounds);
     emit_u64("chonkengine_lookup_drafted_tokens_total", "counter",

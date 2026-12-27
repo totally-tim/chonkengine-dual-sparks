@@ -1,7 +1,10 @@
 #include "kernels/mtp/mtp.h"
 
 #include "core/device.h"
+#include "kernels/common/math.cuh"
 #include "kernels/common/math.h"
+#include "kernels/common/memory.cuh"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/mx_mma.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
@@ -21,7 +24,8 @@ namespace {
 constexpr int kH                  = dims::kHidden;  // 3072
 constexpr int kThreads            = 384;            // 12 warps x 8 elems = 3072
 constexpr int kWarps              = 12;
-constexpr int kMtpLmHeadFusedCtas = 96;             // 2.00 exact waves x 8 warps on GB10 48 SMs
+constexpr int kMtpLmHeadFusedCtas        = 96;   // 2.00 exact waves x 8 warps on GB10 48 SMs (T=1)
+constexpr int kMtpLmHeadFusedBatchedCtas = 128;  // Exact 2/4/8 tiles/CTA for 16K/32K/64K vocab (T>=2)
 constexpr int kMtpGemvPersCtas    = 96;             // 2.00 exact waves x 8 warps for T=3..4 hot-L2 GEMV
 
 __device__ __forceinline__ float4 mtp_ld_const_f4(const void* p) {
@@ -38,6 +42,40 @@ __device__ __forceinline__ uint4 mtp_ld_cached_u4(const void* p) {
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
     return v;
+}
+
+__device__ __forceinline__ std::uint32_t mtp_ld_cached_u1(const void* p) {
+    std::uint32_t v;
+    asm volatile("ld.global.nc.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ int mtp_swiz16(int row, int byte_col) {
+    return byte_col ^ (((row >> 1) & 3) << 4);
+}
+
+__device__ __forceinline__ void mtp_transpose_4x4_u32(std::uint32_t u0, std::uint32_t u1,
+                                                      std::uint32_t u2, std::uint32_t u3,
+                                                      int thr_in_g,
+                                                      std::uint32_t& o0, std::uint32_t& o1,
+                                                      std::uint32_t& o2, std::uint32_t& o3) {
+    const std::uint32_t x0 = __shfl_xor_sync(0xffffffffu, (thr_in_g & 2) ? u0 : u2, 2);
+    const std::uint32_t x1 = __shfl_xor_sync(0xffffffffu, (thr_in_g & 2) ? u1 : u3, 2);
+    const std::uint32_t v0 = (thr_in_g & 2) ? x0 : u0;
+    const std::uint32_t v1 = (thr_in_g & 2) ? x1 : u1;
+    const std::uint32_t v2 = (thr_in_g & 2) ? u2 : x0;
+    const std::uint32_t v3 = (thr_in_g & 2) ? u3 : x1;
+    const std::uint32_t y0 = __shfl_xor_sync(0xffffffffu, (thr_in_g & 1) ? v0 : v1, 1);
+    const std::uint32_t y1 = __shfl_xor_sync(0xffffffffu, (thr_in_g & 1) ? v2 : v3, 1);
+    o0                     = (thr_in_g & 1) ? y0 : v0;
+    o1                     = (thr_in_g & 1) ? v1 : y0;
+    o2                     = (thr_in_g & 1) ? y1 : v2;
+    o3                     = (thr_in_g & 1) ? v3 : y1;
+}
+
+__device__ __forceinline__ std::uint32_t mtp_h2_to_bf2(std::uint32_t h2_u) {
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2_u));
+    return pack_bf16x2(f.x, f.y);
 }
 
 __device__ __forceinline__ uint4 mtp_ld_stream_u4(const void* p) {
@@ -842,6 +880,428 @@ __global__ __launch_bounds__(256) void mtp_topk32_merge_1cta_kernel(
     }
 }
 
+// 128-CTA x 8-warp BF16 Tensor Core MMA Fused Batched NVFP4 MTP lm_head + Exact Top-32 (2 <= T <= 16).
+// Reads cold lm_head weights ONCE across all T tokens with L1::no_allocate (preserving hot MTP
+// layer weights in GB10's 24 MiB L2!), eliminates ws.logits DRAM round-trip & head_verify_topk!
+// SmallTokens=true (tokens <= 8) halves SMEM (2x CTA occupancy) and halves accumulator FMAs.
+template <bool SmallTokens>
+__global__ __launch_bounds__(256) void mtp_lm_head_fused_topk32_batched_kernel(
+    const __nv_bfloat16* __restrict__ x, Nvfp4Weight w, std::int32_t tokens,
+    std::int32_t vocab_offset, const std::int32_t* __restrict__ id_map,
+    unsigned long long* __restrict__ cta_top32) {
+    constexpr int kLocalWarps = 8;
+    constexpr int kRowCap     = SmallTokens ? 8 : 16;
+    const int tid             = static_cast<int>(threadIdx.x);
+    const int warp            = tid >> 5;
+    const int lane            = tid & 31;
+    const int group_id        = lane >> 2;
+    const int thr_in_g        = lane & 3;
+    pdl_trigger();
+
+    const std::int32_t k_blocks = w.k >> 5;
+    const std::int32_t stride   = static_cast<std::int32_t>(gridDim.x) * (kLocalWarps * 8);
+    const std::int32_t r_start  = static_cast<std::int32_t>(blockIdx.x) * (kLocalWarps * 8);
+
+    struct Nvfp4Reg {
+        std::uint32_t codes;
+        float sc0;
+        float sc1;
+    };
+    auto load_b = [&](std::int32_t b_row, std::int32_t kb) -> Nvfp4Reg {
+        Nvfp4Reg r{0u, 0.0f, 0.0f};
+        if (b_row < w.n && kb < k_blocks) {
+            const std::int64_t row64 = b_row;
+            r.codes = mtp_ld_stream_u1(
+                w.codes + row64 * (w.k >> 1) + static_cast<std::int64_t>(kb) * 16 + thr_in_g * 4);
+            if (thr_in_g == 0) {
+                const std::uint16_t raw = __ldg(reinterpret_cast<const std::uint16_t*>(
+                    w.scales + row64 * (w.k >> 4) + kb * 2));
+                const std::uint32_t f = mx::f16x2_from_e4m3x2(raw);
+                const float2 sc       = __half22float2(*reinterpret_cast<const __half2*>(&f));
+                r.sc0                 = sc.x;
+                r.sc1                 = sc.y;
+            }
+        }
+        return r;
+    };
+
+    // Preload tile-0 kb=0 weights ahead of pdl_wait()!
+    Nvfp4Reg b_first{0u, 0.0f, 0.0f};
+    if (r_start < w.n) {
+        b_first = load_b(r_start + warp * 8 + group_id, 0);
+    }
+
+    pdl_wait();
+    x = pdl_coherent(x);
+
+    __shared__ alignas(16) std::uint8_t sA[2][kRowCap][64];
+    __shared__ float s_logits[kRowCap][64];
+    __shared__ unsigned long long s_top32[kRowCap][32];
+
+    for (int t = warp; t < tokens; t += kLocalWarps) {
+        s_top32[t][lane] = 0ull;
+    }
+
+    auto load_sa = [&](int buf, std::int32_t kb) {
+        if (tid < kRowCap * 4) {
+            const int r           = tid >> 2;
+            const std::int32_t k0 = kb << 5;
+            const int c_elems     = (tid & 3) * 8;
+            const int c_bytes     = (tid & 3) * 16;
+            const uint4 v         = (r < tokens && k0 < w.k)
+                                        ? *reinterpret_cast<const uint4*>(
+                                              x + static_cast<std::int64_t>(r) * w.k + k0 + c_elems)
+                                        : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sA[buf][r][mtp_swiz16(r, c_bytes)]) = v;
+        }
+    };
+
+    for (std::int32_t r_cta = r_start; r_cta < w.n; r_cta += stride) {
+        const std::int32_t n_base = r_cta + warp * 8;
+        const std::int32_t b_row  = n_base + group_id;
+        Nvfp4Reg b_cur            = (r_cta == r_start) ? b_first : load_b(b_row, 0);
+        load_sa(0, 0);
+        __syncthreads();
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        int buf      = 0;
+        for (std::int32_t kb = 0; kb < k_blocks; ++kb) {
+            const bool has_next = (kb + 1 < k_blocks);
+            Nvfp4Reg b_nx{0u, 0.0f, 0.0f};
+            if (has_next) {
+                b_nx = load_b(b_row, kb + 1);
+                load_sa(buf ^ 1, kb + 1);
+            }
+
+            std::uint32_t f16[4];
+            mx::f16x2_from_e2m1x8(b_cur.codes, f16);
+            const std::uint32_t u0 = mtp_h2_to_bf2(f16[0]);
+            const std::uint32_t u1 = mtp_h2_to_bf2(f16[1]);
+            const std::uint32_t u2 = mtp_h2_to_bf2(f16[2]);
+            const std::uint32_t u3 = mtp_h2_to_bf2(f16[3]);
+
+            std::uint32_t b0_k0, b1_k0, b0_k1, b1_k1;
+            mtp_transpose_4x4_u32(u0, u1, u2, u3, thr_in_g, b0_k0, b1_k0, b0_k1, b1_k1);
+
+            const float sc0_n0 = __shfl_sync(0xffffffffu, b_cur.sc0, (thr_in_g * 2) * 4);
+            const float sc0_n1 = __shfl_sync(0xffffffffu, b_cur.sc0, (thr_in_g * 2 + 1) * 4);
+            const float sc1_n0 = __shfl_sync(0xffffffffu, b_cur.sc1, (thr_in_g * 2) * 4);
+            const float sc1_n1 = __shfl_sync(0xffffffffu, b_cur.sc1, (thr_in_g * 2 + 1) * 4);
+
+            const int a_r  = SmallTokens ? (lane & 7) : (lane & 15);
+            const int a_c0 = (lane >> 4) * 16;
+            const int a_c1 = 32 + a_c0;
+            std::uint32_t a0, a1, a2, a3;
+
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            ldmatrix_x4(a0, a1, a2, a3, smem_addr(&sA[buf][a_r][mtp_swiz16(a_r, a_c0)]));
+            mma_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0_k0, b1_k0);
+            acc[0] = fmaf(d0, sc0_n0, acc[0]);
+            acc[1] = fmaf(d1, sc0_n1, acc[1]);
+            if constexpr (!SmallTokens) {
+                acc[2] = fmaf(d2, sc0_n0, acc[2]);
+                acc[3] = fmaf(d3, sc0_n1, acc[3]);
+            }
+
+            d0 = 0.0f;
+            d1 = 0.0f;
+            d2 = 0.0f;
+            d3 = 0.0f;
+            ldmatrix_x4(a0, a1, a2, a3, smem_addr(&sA[buf][a_r][mtp_swiz16(a_r, a_c1)]));
+            mma_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0_k1, b1_k1);
+            acc[0] = fmaf(d0, sc1_n0, acc[0]);
+            acc[1] = fmaf(d1, sc1_n1, acc[1]);
+            if constexpr (!SmallTokens) {
+                acc[2] = fmaf(d2, sc1_n0, acc[2]);
+                acc[3] = fmaf(d3, sc1_n1, acc[3]);
+            }
+
+            if (has_next) {
+                b_cur = b_nx;
+                __syncthreads();
+                buf ^= 1;
+            }
+        }
+
+        const std::int32_t n0 = n_base + thr_in_g * 2;
+        const std::int32_t n1 = n0 + 1;
+        const float rsc0      = (n0 < w.n) ? __ldg(w.row_scales + n0) : 0.0f;
+        const float rsc1      = (n1 < w.n) ? __ldg(w.row_scales + n1) : 0.0f;
+        const int ln0         = warp * 8 + thr_in_g * 2;
+        const int ln1         = ln0 + 1;
+        const int m0          = group_id;
+        if (m0 < tokens) {
+            s_logits[m0][ln0] = (n0 < w.n) ? (acc[0] * rsc0) : -CUDART_INF_F;
+            s_logits[m0][ln1] = (n1 < w.n) ? (acc[1] * rsc1) : -CUDART_INF_F;
+        }
+        if constexpr (!SmallTokens) {
+            const int m1 = group_id + 8;
+            if (m1 < tokens) {
+                s_logits[m1][ln0] = (n0 < w.n) ? (acc[2] * rsc0) : -CUDART_INF_F;
+                s_logits[m1][ln1] = (n1 < w.n) ? (acc[3] * rsc1) : -CUDART_INF_F;
+            }
+        }
+        __syncthreads();
+
+        for (int t = warp; t < tokens; t += kLocalWarps) {
+            unsigned long long top = s_top32[t][lane];
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int c            = half * 32 + lane;
+                const std::int32_t row = r_cta + c;
+                unsigned long long key = 0ull;
+                if (row < w.n) {
+                    const std::int32_t gid =
+                        (id_map != nullptr) ? __ldg(id_map + row) : (vocab_offset + row);
+                    key = mtp_sort_key(s_logits[t][c], gid);
+                }
+                top = mtp_warp_merge_top32(top, mtp_warp_bitonic_sort_desc(key, lane), lane);
+            }
+            s_top32[t][lane] = top;
+        }
+        __syncthreads();
+    }
+
+    for (int t = warp; t < tokens; t += kLocalWarps) {
+        cta_top32[(static_cast<std::size_t>(t) * gridDim.x + blockIdx.x) * 32 + lane] =
+            s_top32[t][lane];
+    }
+}
+
+__global__ __launch_bounds__(256) void mtp_topk32_merge_batched_kernel(
+    const unsigned long long* __restrict__ cta_top32, std::int32_t num_ctas, std::int32_t v_local,
+    LocalTopKEntry* __restrict__ out_topk) {
+    pdl_wait();
+    pdl_trigger();
+    cta_top32      = pdl_coherent(cta_top32);
+    const int t    = static_cast<int>(blockIdx.x);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+
+    const unsigned long long* row_cta =
+        cta_top32 + static_cast<std::size_t>(t) * static_cast<std::size_t>(num_ctas) * 32u;
+    unsigned long long best = 0ull;
+    for (int c = warp; c < num_ctas; c += 8) {
+        best = mtp_warp_merge_top32(best, row_cta[static_cast<std::size_t>(c) * 32u + lane], lane);
+    }
+    __shared__ unsigned long long st[8][32];
+    st[warp][lane] = best;
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long m = st[0][lane];
+#pragma unroll
+        for (int wi = 1; wi < 8; ++wi) {
+            m = mtp_warp_merge_top32(m, st[wi][lane], lane);
+        }
+        LocalTopKEntry entry;
+        if (lane < v_local && m != 0ull) {
+            entry.logit    = mtp_ordered_to_float(static_cast<std::uint32_t>(m >> 32));
+            entry.token_id = static_cast<std::int32_t>(0xFFFFFFFFu - static_cast<std::uint32_t>(m));
+        } else {
+            entry.logit    = -CUDART_INF_F;
+            entry.token_id = INT_MAX;
+        }
+        out_topk[static_cast<std::size_t>(t) * 32u + lane] = entry;
+    }
+}
+
+// L2-cached BF16 Tensor Core MMA for hot reused MTP NVFP4 weights at 9 <= T <= 16.
+template <int RowWarps, int KSplit, bool Relu2>
+__global__ __launch_bounds__(RowWarps * KSplit * 32) void mtp_nvfp4_cached_mma_kernel(
+    const __nv_bfloat16* __restrict__ x, Nvfp4Weight w, std::int32_t live_tokens,
+    float clamp_scale, __nv_bfloat16* __restrict__ out) {
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int row_warp   = warp / KSplit;
+    const int k_slice    = warp % KSplit;
+    const int tid_in_ks  = row_warp * 32 + lane;
+    const int group_id   = lane >> 2;
+    const int thr_in_g   = lane & 3;
+    const int cta_n_base = static_cast<int>(blockIdx.x) * RowWarps * 8;
+    const int n_base     = cta_n_base + row_warp * 8;
+
+    pdl_trigger();
+
+    const int b_row             = n_base + group_id;
+    const bool b_valid          = (b_row < w.n);
+    const std::int32_t k_step   = KSplit * 32;
+    const std::int32_t num_iter = (w.k + k_step - 1) / k_step;
+
+    struct Nvfp4Reg {
+        std::uint32_t codes;
+        float sc0;
+        float sc1;
+    };
+    const auto load_b = [&](std::int32_t k0) -> Nvfp4Reg {
+        Nvfp4Reg r{0u, 0.0f, 0.0f};
+        if (b_valid && k0 < w.k) {
+            const std::int32_t kb    = k0 >> 5;
+            const std::int64_t row64 = b_row;
+            r.codes = mtp_ld_cached_u1(
+                w.codes + row64 * (w.k >> 1) + static_cast<std::int64_t>(kb) * 16 + thr_in_g * 4);
+            if (thr_in_g == 0) {
+                const std::uint16_t raw = __ldg(reinterpret_cast<const std::uint16_t*>(
+                    w.scales + row64 * (w.k >> 4) + kb * 2));
+                const std::uint32_t f = mx::f16x2_from_e4m3x2(raw);
+                const float2 sc       = __half22float2(*reinterpret_cast<const __half2*>(&f));
+                r.sc0                 = sc.x;
+                r.sc1                 = sc.y;
+            }
+        }
+        return r;
+    };
+
+    const std::int32_t k0_init = k_slice * 32;
+    Nvfp4Reg b_cur             = load_b(k0_init);
+
+    pdl_wait();
+    x = pdl_coherent(x);
+
+    union SmemMtpMma {
+        struct {
+            alignas(16) std::uint8_t sA[2][KSplit][16][64];
+        } k;
+        float red[RowWarps][16][8];
+    };
+    __shared__ SmemMtpMma smem;
+
+    auto load_sa = [&](int buf, std::int32_t k0) {
+        const bool k_ok = (k0 < w.k);
+#pragma unroll
+        for (int i = tid_in_ks; i < 64; i += RowWarps * 32) {
+            const int r       = i >> 2;
+            const int c_elems = (i & 3) * 8;
+            const int c_bytes = (i & 3) * 16;
+            const uint4 v     = (k_ok && r < live_tokens)
+                                    ? *reinterpret_cast<const uint4*>(
+                                          x + static_cast<std::int64_t>(r) * w.k + k0 + c_elems)
+                                    : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&smem.k.sA[buf][k_slice][r][mtp_swiz16(r, c_bytes)]) = v;
+        }
+    };
+
+    load_sa(0, k0_init);
+    __syncthreads();
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int buf      = 0;
+    for (std::int32_t it = 0; it < num_iter; ++it) {
+        const std::int32_t k0   = it * k_step + k0_init;
+        const std::int32_t k_nx = k0 + k_step;
+        const bool has_next     = (it + 1 < num_iter);
+
+        Nvfp4Reg b_nx{0u, 0.0f, 0.0f};
+        if (has_next) {
+            b_nx = load_b(k_nx);
+            load_sa(buf ^ 1, k_nx);
+        }
+
+        if (k0 < w.k) {
+            std::uint32_t f16[4];
+            mx::f16x2_from_e2m1x8(b_cur.codes, f16);
+            const std::uint32_t u0 = mtp_h2_to_bf2(f16[0]);
+            const std::uint32_t u1 = mtp_h2_to_bf2(f16[1]);
+            const std::uint32_t u2 = mtp_h2_to_bf2(f16[2]);
+            const std::uint32_t u3 = mtp_h2_to_bf2(f16[3]);
+
+            std::uint32_t b0_k0, b1_k0, b0_k1, b1_k1;
+            mtp_transpose_4x4_u32(u0, u1, u2, u3, thr_in_g, b0_k0, b1_k0, b0_k1, b1_k1);
+
+            const float sc0_n0 = __shfl_sync(0xffffffffu, b_cur.sc0, (thr_in_g * 2) * 4);
+            const float sc0_n1 = __shfl_sync(0xffffffffu, b_cur.sc0, (thr_in_g * 2 + 1) * 4);
+            const float sc1_n0 = __shfl_sync(0xffffffffu, b_cur.sc1, (thr_in_g * 2) * 4);
+            const float sc1_n1 = __shfl_sync(0xffffffffu, b_cur.sc1, (thr_in_g * 2 + 1) * 4);
+
+            const int a_r  = lane & 15;
+            const int a_c0 = (lane >> 4) * 16;
+            const int a_c1 = 32 + a_c0;
+            std::uint32_t a0, a1, a2, a3;
+
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            ldmatrix_x4(a0, a1, a2, a3,
+                        smem_addr(&smem.k.sA[buf][k_slice][a_r][mtp_swiz16(a_r, a_c0)]));
+            mma_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0_k0, b1_k0);
+            acc[0] = fmaf(d0, sc0_n0, acc[0]);
+            acc[1] = fmaf(d1, sc0_n1, acc[1]);
+            acc[2] = fmaf(d2, sc0_n0, acc[2]);
+            acc[3] = fmaf(d3, sc0_n1, acc[3]);
+
+            d0 = 0.0f;
+            d1 = 0.0f;
+            d2 = 0.0f;
+            d3 = 0.0f;
+            ldmatrix_x4(a0, a1, a2, a3,
+                        smem_addr(&smem.k.sA[buf][k_slice][a_r][mtp_swiz16(a_r, a_c1)]));
+            mma_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0_k1, b1_k1);
+            acc[0] = fmaf(d0, sc1_n0, acc[0]);
+            acc[1] = fmaf(d1, sc1_n1, acc[1]);
+            acc[2] = fmaf(d2, sc1_n0, acc[2]);
+            acc[3] = fmaf(d3, sc1_n1, acc[3]);
+        }
+        if (has_next) {
+            b_cur = b_nx;
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+
+    const int n0     = n_base + thr_in_g * 2;
+    const int n1     = n0 + 1;
+    const float rsc0 = (n0 < w.n) ? __ldg(w.row_scales + n0) : 0.0f;
+    const float rsc1 = (n1 < w.n) ? __ldg(w.row_scales + n1) : 0.0f;
+    const auto store_val = [&](int n, int m, float v) {
+        const float y = Relu2 ? mx::clamped_relu2_f32(v, clamp_scale) : v;
+        out[static_cast<std::int64_t>(m) * w.n + n] = __float2bfloat16_rn(y);
+    };
+
+    if constexpr (KSplit == 1) {
+        const int m0 = group_id;
+        const int m1 = group_id + 8;
+        if (m0 < live_tokens) {
+            if (n0 < w.n) store_val(n0, m0, acc[0] * rsc0);
+            if (n1 < w.n) store_val(n1, m0, acc[1] * rsc1);
+        }
+        if (m1 < live_tokens) {
+            if (n0 < w.n) store_val(n0, m1, acc[2] * rsc0);
+            if (n1 < w.n) store_val(n1, m1, acc[3] * rsc1);
+        }
+    } else {
+        static_assert(KSplit == 2);
+        __syncthreads();
+        if (k_slice == 1) {
+            smem.red[row_warp][group_id][thr_in_g * 2]         = acc[0];
+            smem.red[row_warp][group_id][thr_in_g * 2 + 1]     = acc[1];
+            smem.red[row_warp][group_id + 8][thr_in_g * 2]     = acc[2];
+            smem.red[row_warp][group_id + 8][thr_in_g * 2 + 1] = acc[3];
+        }
+        __syncthreads();
+        if (k_slice == 0) {
+            const int m0 = group_id;
+            const int m1 = group_id + 8;
+            if (m0 < live_tokens) {
+                if (n0 < w.n) {
+                    store_val(n0, m0, (acc[0] + smem.red[row_warp][group_id][thr_in_g * 2]) * rsc0);
+                }
+                if (n1 < w.n) {
+                    store_val(n1, m0,
+                              (acc[1] + smem.red[row_warp][group_id][thr_in_g * 2 + 1]) * rsc1);
+                }
+            }
+            if (m1 < live_tokens) {
+                if (n0 < w.n) {
+                    store_val(n0, m1,
+                              (acc[2] + smem.red[row_warp][group_id + 8][thr_in_g * 2]) * rsc0);
+                }
+                if (n1 < w.n) {
+                    store_val(n1, m1,
+                              (acc[3] + smem.red[row_warp][group_id + 8][thr_in_g * 2 + 1]) * rsc1);
+                }
+            }
+        }
+    }
+}
+
 // Persistent 96-CTA x 256t contiguous-row strided L2-cached NVFP4 GEMV with cross-row
 // double-buffered prefetch for T=3..4 (eliminates 75% of CTA startup/drain waves on hot L2!).
 template <int Tokens, bool Relu2>
@@ -1315,12 +1775,38 @@ void mtp_embed_gather_prepare_input(const __nv_bfloat16* emb_table, const std::i
 void mtp_nvfp4_cached_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight& weight,
                            const LinearEpilogueParams& epilogue, cudaStream_t stream) {
     if (tokens <= 0) return;
-    if (tokens > 8 || (weight.k & 31) != 0) {
-        throw std::invalid_argument("mtp_nvfp4_cached_gemv: requires tokens in [1,8] and k%32==0");
+    if (tokens > 16 || (weight.k & 31) != 0) {
+        throw std::invalid_argument("mtp_nvfp4_cached_gemv: requires tokens in [1,16] and k%32==0");
     }
     if (epilogue.kind != LinearEpilogue::StoreBf16 &&
         epilogue.kind != LinearEpilogue::ClampedRelu2) {
         throw std::invalid_argument("mtp_nvfp4_cached_gemv: only StoreBf16/ClampedRelu2 supported");
+    }
+    if (tokens > 8) {
+        auto* out        = static_cast<__nv_bfloat16*>(epilogue.out);
+        const int blocks = div_up(weight.n, 32);
+        if (weight.k <= 1024) {
+            if (epilogue.kind == LinearEpilogue::ClampedRelu2) {
+                CUDA_CHECK(pdl_launch(mtp_nvfp4_cached_mma_kernel<4, 1, true>, dim3(blocks),
+                                      dim3(128), 0, stream, x, weight, tokens, epilogue.clamp_scale,
+                                      out));
+            } else {
+                CUDA_CHECK(pdl_launch(mtp_nvfp4_cached_mma_kernel<4, 1, false>, dim3(blocks),
+                                      dim3(128), 0, stream, x, weight, tokens, epilogue.clamp_scale,
+                                      out));
+            }
+        } else {
+            if (epilogue.kind == LinearEpilogue::ClampedRelu2) {
+                CUDA_CHECK(pdl_launch(mtp_nvfp4_cached_mma_kernel<4, 2, true>, dim3(blocks),
+                                      dim3(256), 0, stream, x, weight, tokens, epilogue.clamp_scale,
+                                      out));
+            } else {
+                CUDA_CHECK(pdl_launch(mtp_nvfp4_cached_mma_kernel<4, 2, false>, dim3(blocks),
+                                      dim3(256), 0, stream, x, weight, tokens, epilogue.clamp_scale,
+                                      out));
+            }
+        }
+        return;
     }
     switch (tokens) {
     case 1: launch_mtp_nvfp4_cached_t<1>(x, weight, epilogue, stream); return;
@@ -1355,26 +1841,49 @@ void mtp_nvfp4_plus_bf16_gemv(const __nv_bfloat16* x_fp4, const Nvfp4Weight& w_f
     }
 }
 
-std::size_t mtp_lm_head_topk32_workspace_bytes() noexcept {
-    return static_cast<std::size_t>(kMtpLmHeadFusedCtas) * 32u * sizeof(unsigned long long);
+std::size_t mtp_lm_head_topk32_workspace_bytes(std::int32_t tokens) noexcept {
+    if (tokens <= 1) {
+        return static_cast<std::size_t>(kMtpLmHeadFusedCtas) * 32u * sizeof(unsigned long long);
+    }
+    return static_cast<std::size_t>(tokens) *
+           static_cast<std::size_t>(kMtpLmHeadFusedBatchedCtas) * 32u * sizeof(unsigned long long);
 }
 
 void mtp_lm_head_nvfp4_local_topk32(const __nv_bfloat16* x, const Nvfp4Weight& lm_head,
                                     std::int32_t vocab_offset, const std::int32_t* id_map,
                                     LocalTopKEntry* out_topk32, void* workspace,
-                                    std::size_t workspace_bytes, cudaStream_t stream) {
-    if (lm_head.n <= 0) return;
+                                    std::size_t workspace_bytes, cudaStream_t stream,
+                                    std::int32_t tokens) {
+    if (lm_head.n <= 0 || tokens <= 0) return;
+    if (tokens > 16) {
+        throw std::invalid_argument("mtp_lm_head_nvfp4_local_topk32: requires tokens in [1,16]");
+    }
     if ((lm_head.k & 31) != 0) {
         throw std::invalid_argument("mtp_lm_head_nvfp4_local_topk32: k must be multiple of 32");
     }
-    if (workspace == nullptr || workspace_bytes < mtp_lm_head_topk32_workspace_bytes()) {
+    if (workspace == nullptr || workspace_bytes < mtp_lm_head_topk32_workspace_bytes(tokens)) {
         throw std::invalid_argument("mtp_lm_head_nvfp4_local_topk32: insufficient workspace");
     }
     auto* cta_ws = static_cast<unsigned long long*>(workspace);
-    CUDA_CHECK(pdl_launch(mtp_lm_head_fused_topk32_kernel, dim3(kMtpLmHeadFusedCtas), dim3(256), 0,
-                          stream, x, lm_head, vocab_offset, id_map, cta_ws));
-    CUDA_CHECK(pdl_launch(mtp_topk32_merge_1cta_kernel, dim3(1), dim3(256), 0, stream, cta_ws,
-                          kMtpLmHeadFusedCtas, lm_head.n, out_topk32));
+    if (tokens == 1) {
+        CUDA_CHECK(pdl_launch(mtp_lm_head_fused_topk32_kernel, dim3(kMtpLmHeadFusedCtas), dim3(256),
+                              0, stream, x, lm_head, vocab_offset, id_map, cta_ws));
+        CUDA_CHECK(pdl_launch(mtp_topk32_merge_1cta_kernel, dim3(1), dim3(256), 0, stream, cta_ws,
+                              kMtpLmHeadFusedCtas, lm_head.n, out_topk32));
+        return;
+    }
+    if (tokens <= 8) {
+        CUDA_CHECK(pdl_launch(mtp_lm_head_fused_topk32_batched_kernel<true>,
+                              dim3(kMtpLmHeadFusedBatchedCtas), dim3(256), 0, stream, x, lm_head,
+                              tokens, vocab_offset, id_map, cta_ws));
+    } else {
+        CUDA_CHECK(pdl_launch(mtp_lm_head_fused_topk32_batched_kernel<false>,
+                              dim3(kMtpLmHeadFusedBatchedCtas), dim3(256), 0, stream, x, lm_head,
+                              tokens, vocab_offset, id_map, cta_ws));
+    }
+    CUDA_CHECK(pdl_launch(mtp_topk32_merge_batched_kernel, dim3(static_cast<unsigned int>(tokens)),
+                          dim3(256), 0, stream, cta_ws, kMtpLmHeadFusedBatchedCtas, lm_head.n,
+                          out_topk32));
 }
 
 void mtp_eagle3_concat_rms_norm(const __nv_bfloat16* tap0, const __nv_bfloat16* tap1,

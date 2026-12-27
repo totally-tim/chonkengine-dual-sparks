@@ -197,6 +197,7 @@ struct alignas(16) MtpBatchInDev {
 
 struct alignas(16) MtpBatchOutDev {
     int32_t drafts[kMtpDrafts][kMaxBatchSeqs];
+    int32_t actual_depth[kMaxBatchSeqs];
 };
 
 static_assert(sizeof(MtpBatchInDev) % 16 == 0, "MtpBatchInDev must be 16B-aligned");
@@ -219,7 +220,22 @@ void step_mtp_batch_prep(const MtpBatchInDev* in_mapped, MtpBatchInDev* in_dev, 
 void step_mtp_batch_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
                            const MtpBatchInDev* in_dev, int32_t B_bucket, int32_t max_depth,
                            kernels::DraftDistribution* slot_dists_pool, MtpBatchOutDev* out_mapped,
-                           cudaStream_t s);
+                           cudaStream_t s, FusedStepTimingDev* timing_mapped = nullptr);
+
+// Batched device-side bridge from B >= 2 trunk verify-accept output directly into batched MTP
+// inputs inside a single CUDA graph (eliminates mid-step host sync and overlaps gdp_fold_batched).
+// Reads requested per-slot `depth[b]`, `copy_pages[b]` (valid KV pages), and `draw_ctr[b]` from
+// `mtp_batch_in_mapped`, handles EOS / remaining-token / page-bound / padded-slot masking on GPU,
+// and copies right-aligned committed hidden rows directly from `trunk_hidden` into
+// `mtp_commit_h_out` (T_bucket > 1) or `mtp_prev_h_out` (T_bucket == 1).
+void step_batched_verify_to_mtp_bridge(
+    const BatchStepInDev* batch_in_dev, const BatchStepOutDev* batch_out_dev,
+    const kernels::SamplingConfig* seq_cfgs, const __nv_bfloat16* trunk_hidden,
+    const int32_t* state_block_tables, int32_t max_pages_per_seq, int32_t B_bucket,
+    int32_t T_bucket, int32_t max_depth, int32_t eos_token, int32_t capacity,
+    const MtpBatchInDev* mtp_batch_in_mapped, MtpBatchInDev* mtp_batch_in_dev,
+    int32_t* mtp_btable_out, __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* mtp_prev_h_out,
+    kernels::SamplingConfig* mtp_cfg_out, FusedStepTimingDev* timing_mapped, cudaStream_t s);
 
 // -----------------------------------------------------------------------------
 // Lossless B=1 Speculative Tree Verification & Parallel T=2 MTP Tree Drafting.
