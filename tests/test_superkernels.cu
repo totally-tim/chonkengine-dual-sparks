@@ -4847,15 +4847,19 @@ void test_dsa_longctx_overhaul(cudaStream_t stream, bool stress) {
                     std::fill_n(weights.data() + r * 4, 4, 0.0f);
                     weights[r * 4] = 1.0f + 0.0625f * static_cast<float>(r - 4);
                 }
-                const int unsh_step = std::max(1, (pages - 64) / 64);
-                const int sh_step   = std::max(1, ((pages / 2) - 64) / 64);
-                for (int lp = 32; lp < pages - 32; ++lp) {
+                auto is_bres_seeded = [](int lp, int eff_span, int M) {
                     const int d = lp - 32;
-                    if (d < 64 * unsh_step && (d % unsh_step) == 0) continue;
+                    if (d < 0 || d >= eff_span) return false;
+                    const int m = (d * M + eff_span - 1) / eff_span;
+                    return (m < M) && ((m * eff_span) / M == d);
+                };
+                const int unsh_span = dsa_seed_eff_span(std::max(64, pages - 64), 64);
+                const int sh_span   = dsa_seed_eff_span(std::max(64, (pages / 2) - 64), 64);
+                for (int lp = 32; lp < pages - 32; ++lp) {
+                    if (is_bres_seeded(lp, unsh_span, 64)) continue;
                     const int slp = lp / 2;
-                    if (slp >= 32 && slp < (pages / 2) - 32) {
-                        const int sd = slp - 32;
-                        if (sd < 64 * sh_step && (sd % sh_step) == 0) continue;
+                    if (slp >= 32 && slp < (pages / 2) - 32 && is_bres_seeded(slp, sh_span, 64)) {
+                        continue;
                     }
                     const int pp = tables[lp];
                     for (int off = 0; off < 64; ++off) {
@@ -5275,6 +5279,385 @@ void test_lane4_filler_mask_and_batched_mtp(cudaStream_t stream) {
     std::cout << "[PASS] Lane 4 filler-row MoE masking + mtp_nvfp4_cached_gemv(T=9..16) + fused batched mtp_lm_head_nvfp4_local_topk32(T=1..16)\n";
 }
 
+// Verify strict 0-diff exact top-2048 set & deterministic smaller-pos tie-break parity against a
+// pure CPU ground-truth oracle for Track 1 across 32K, 215K, and 512K (stress):
+//   - Prefill 128-thread ks-outer 2x2 MMA + 11-bit bitonic merge + single-call 2048<cnt<=4096
+//     merge + 1.5x tail coalescing + kSlabMaxQChunk=1024 + outlier keys + negative w_eff
+//   - Zero-scores_out streaming exact decode (Path 1B, T=1/4/8/16, unsharded + TP=2 sharded),
+//     including unsorted cand_row tie-at-cutoff (>4096 beaters), >cand_cap decode overflow
+//     fallback, all-zero plateau, mixed causal lengths (<2048 local sharded keys), partial last
+//     page, outlier key on unseeded page, AND post-dsa_tree_commit_kv parity!
+void test_dsa_exact_track1_parity(cudaStream_t stream, bool stress) {
+    constexpr int top_k = dims::kIndexerTopK;
+    constexpr std::uint8_t kExactCodes[5] = {0x00, 0x38, 0xB8, 0x40, 0xC0};
+    auto decode_exact_e4m3 = [](std::uint8_t c) -> int {
+        switch (c) {
+            case 0x38: return 1;
+            case 0xB8: return -1;
+            case 0x40: return 2;
+            case 0xC0: return -2;
+            default:   return 0;
+        }
+    };
+
+    auto cpu_exact_topk = [&](const std::vector<std::uint8_t>& q, const std::vector<float>& w,
+                              const std::vector<std::uint8_t>& k, const std::vector<float>& sc,
+                              const std::vector<int>& bt, int row, int pos_inclusive) {
+        const int n = pos_inclusive + 1;
+        std::vector<int> out;
+        if (n <= top_k) return out;
+        int qi[4][128];
+        for (int h = 0; h < 4; ++h) {
+            for (int d = 0; d < 128; ++d) {
+                qi[h][d] = decode_exact_e4m3(q[(static_cast<std::size_t>(row) * 4 + h) * 128 + d]);
+            }
+        }
+        const float wh[4] = {w[row * 4 + 0], w[row * 4 + 1], w[row * 4 + 2], w[row * 4 + 3]};
+        std::vector<std::pair<float, int>> scored(n);
+        for (int p = 0; p < n; ++p) {
+            const int slot = bt[p / 64] * 64 + (p % 64);
+            const std::uint8_t* kp = k.data() + static_cast<std::size_t>(slot) * 128;
+            float sum = 0.0f;
+            for (int h = 0; h < 4; ++h) {
+                int dot = 0;
+                for (int d = 0; d < 128; ++d) {
+                    const int kv = decode_exact_e4m3(kp[d]);
+                    dot += qi[h][d] * kv;
+                }
+                if (dot > 0) sum = std::fmaf(wh[h], static_cast<float>(dot), sum);
+            }
+            float score = sum * sc[slot];
+            if (score == 0.0f) score = 0.0f;
+            scored[p] = {score, p};
+        }
+        auto better = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        };
+        std::nth_element(scored.begin(), scored.begin() + top_k, scored.end(), better);
+        out.resize(top_k);
+        for (int i = 0; i < top_k; ++i) out[i] = scored[i].second;
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+
+    // 1. Adversarial zero-scores_out streaming decode (Path 1B) + prefill across 32K, 215K, 512K.
+    std::vector<int> lengths = {32768 + 19, 215040 + 37};
+    if (stress) lengths.push_back(524288 + 13);
+
+    for (int max_keys : lengths) {
+        const int pages  = (max_keys + 63) / 64;  // includes partial last page!
+        const int stride = pages * 64;
+        auto tables      = page_tables(1, pages, false);
+        std::mt19937 rng(424242 + max_keys);
+
+        std::vector<std::uint8_t> k(static_cast<std::size_t>(stride) * 128, 0);
+        std::vector<float> scales(stride, 1.0f);
+        // Active dims [8..39] filled with exact small ints + dims [0..7] reserved for adversarial
+        // channels (tie plateaus, outlier injection, >4096 tie-at-cutoff, >cand_cap overflow).
+        for (int s = 0; s < stride; ++s) {
+            scales[s] = std::ldexp(1.0f, (s % 3) - 1);  // {0.5, 1.0, 2.0}
+            for (int d = 8; d < 128; ++d) {
+                k[static_cast<std::size_t>(s) * 128 + d] = (d < 40) ? kExactCodes[rng() % 5] : 0;
+            }
+        }
+
+        // Build 16 adversarial decode queries exercising every Path 1B branch + tie-break:
+        constexpr int kDecRows = 16;
+        std::vector<std::uint8_t> q(static_cast<std::size_t>(kDecRows) * 512, 0);
+        std::vector<float> weights(kDecRows * 4, 0.5f);
+        std::vector<int> positions(kDecRows, max_keys - 1);
+        for (int t = 0; t < kDecRows; ++t) {
+            for (int h = 0; h < 4; ++h) {
+                weights[t * 4 + h] = ((t + h) & 1) ? 0.5f : -0.5f;
+                for (int d = 8; d < 40; ++d) {
+                    q[(static_cast<std::size_t>(t) * 4 + h) * 128 + d] = kExactCodes[rng() % 5];
+                }
+            }
+        }
+
+        // Row 0: normal mixed +/- w_eff + adversarial high-scoring outlier buried on unseeded page.
+        const int outlier_lp = std::min(pages - 35, 37);
+        const int outlier_pos = outlier_lp * 64 + 17;
+        {
+            const int oslot = tables[outlier_lp] * 64 + 17;
+            scales[oslot]   = 2.0f;
+            weights[0 * 4]  = 2.0f;
+            for (int d = 8; d < 40; ++d) {
+                q[0 * 512 + d] = 0x40;  // +2.0
+                k[static_cast<std::size_t>(oslot) * 128 + d] = 0x40;  // dot = +128 -> guaranteed #1!
+            }
+        }
+
+        auto is_bres_seeded = [](int lp, int eff_span, int M) {
+            const int d = lp - 32;
+            if (d < 0 || d >= eff_span) return false;
+            const int m = (d * M + eff_span - 1) / eff_span;
+            return (m < M) && ((m * eff_span) / M == d);
+        };
+        const int unsh_span =
+            dsa_seed_eff_span(std::max(kSeedMidPages, pages - 64), kSeedMidPages);
+        const int sh_span = dsa_seed_eff_span(
+            std::max(kSeedMidPages, (pages / 2) - 64), kSeedMidPages);
+
+        // Row 1: Adversarial concentrated tie-at-cutoff (`cnt ~ 5000` identical-score beaters on
+        // unseeded pages) -> exercises 2-stage 10b+10b `merge_topk_smem` + rare tie-plateau
+        // fallback + 10-bit parallel radix `pop_hi` refinement!
+        std::fill_n(q.data() + 1 * 512, 512, 0);
+        std::fill_n(weights.data() + 1 * 4, 4, 0.0f);
+        q[1 * 512 + 2]     = 0x38;  // +1.0
+        weights[1 * 4 + 0] = 1.0f;
+        {
+            int placed = 0;
+            for (int lp = 32; lp < pages - 32 && placed < 5000; ++lp) {
+                if (is_bres_seeded(lp, unsh_span, kSeedMidPages)) continue;
+                const int slp = lp / 2;
+                if (slp >= 32 && slp < (pages / 2) - 32 &&
+                    is_bres_seeded(slp, sh_span, kSeedMidPages)) {
+                    continue;
+                }
+                const int pp = tables[lp];
+                for (int off = 0; off < 64 && placed < 5000; ++off) {
+                    const int slot = pp * 64 + off;
+                    scales[slot] = 1.0f;
+                    k[static_cast<std::size_t>(slot) * 128 + 2] = 0x40;  // dot = +2.0 everywhere!
+                    ++placed;
+                }
+            }
+        }
+
+        // Row 2: Adversarial >cand_cap prefill OVERFLOW + narrow-band scores (all beaters share
+        // the SAME 10-bit high bin so `hits_10 > 256` -> exercises 2-stage 10b+10b merge_topk_smem
+        // AND overflow_fallback AND 10-bit parallel radix overflow path)!
+        std::fill_n(q.data() + 2 * 512, 512, 0);
+        std::fill_n(weights.data() + 2 * 4, 4, 0.0f);
+        q[2 * 512 + 3]     = 0x40;  // +2.0
+        weights[2 * 4 + 0] = 1.0f;
+        {
+            for (int lp = 32; lp < pages - 32; ++lp) {
+                if (is_bres_seeded(lp, unsh_span, kSeedMidPages)) continue;
+                const int slp = lp / 2;
+                if (slp >= 32 && slp < (pages / 2) - 32 &&
+                    is_bres_seeded(slp, sh_span, kSeedMidPages)) {
+                    continue;
+                }
+                const int pp = tables[lp];
+                for (int off = 0; off < 64; ++off) {
+                    const int slot = pp * 64 + off;
+                    k[static_cast<std::size_t>(slot) * 128 + 3] = ((lp + off) & 1) ? 0x40 : 0x38;
+                }
+            }
+        }
+
+        // Row 3: All-zero tie plateau -> MUST select [0..2047]!
+        std::fill_n(q.data() + 3 * 512, 512, 0);
+        std::fill_n(weights.data() + 3 * 4, 4, 0.0f);
+
+        // Row 4: Single-call 2048 < cnt <= 4096 path inside compact_merge!
+        std::fill_n(q.data() + 4 * 512, 512, 0);
+        std::fill_n(weights.data() + 4 * 4, 4, 0.0f);
+        q[4 * 512 + 4]     = 0x40;
+        weights[4 * 4 + 0] = 1.0f;
+        {
+            int placed = 0;
+            for (int lp = 32; lp < pages - 32 && placed < 3200; ++lp) {
+                if (is_bres_seeded(lp, unsh_span, kSeedMidPages)) continue;
+                const int slp = lp / 2;
+                if (slp >= 32 && slp < (pages / 2) - 32 &&
+                    is_bres_seeded(slp, sh_span, kSeedMidPages)) {
+                    continue;
+                }
+                const int pp = tables[lp];
+                for (int off = 0; off < 64 && placed < 3200; ++off) {
+                    const int slot = pp * 64 + off;
+                    k[static_cast<std::size_t>(slot) * 128 + 4] = ((lp + off) % 3 == 0) ? 0x40 : 0x38;
+                    ++placed;
+                }
+            }
+        }
+
+        // Rows 5, 6, 7: Mixed causal boundaries (dense 2047, first sparse 2048, short 3000 where
+        // TP=2 local_n < 2048!).
+        positions[5] = 2047;
+        positions[6] = 2048;
+        positions[7] = 3000;
+        // Row 8: All 4 heads strictly negative weights!
+        for (int h = 0; h < 4; ++h) weights[8 * 4 + h] = -0.5f;
+        // Row 9..15: Partial-page and staggered causal endings.
+        for (int r = 9; r < kDecRows; ++r) positions[r] = max_keys - 1 - (r - 9) * 3;
+
+        // Compute pure CPU ground-truth exact top-2048 for all 16 decode rows!
+        std::vector<std::vector<int>> cpu_ref(kDecRows);
+        for (int t = 0; t < kDecRows; ++t) {
+            cpu_ref[t] = cpu_exact_topk(q, weights, k, scales, tables, t, positions[t]);
+        }
+        // Sanity check that our adversarial outlier IS in Row 0's true top-2048!
+        CHECK(std::binary_search(cpu_ref[0].begin(), cpu_ref[0].end(), outlier_pos),
+              "adversarial outlier must be in CPU ground-truth top-2048");
+
+        TestBuffer<std::uint8_t> dk(k), dq(q);
+        TestBuffer<float> ds(scales), dw(weights);
+        TestBuffer<int> dp(positions), dt(tables);
+        DsaIndexerCache cache{pages, dk.p, ds.p};
+
+        const std::size_t ws_dec_bytes = std::max<std::size_t>(
+            dsa_indexer_workspace_bytes(64, max_keys),
+            static_cast<std::size_t>(kDecRows) * stride * sizeof(float) +
+                dsa_parallel_radix_scratch_bytes(kDecRows, 48, kParallelRadixCompactCapMax) + 4096u);
+        DeviceBuffer ws_dec(ws_dec_bytes);
+
+        for (int Td : {1, 3, 4, 8, 12, 16}) {
+            TestBuffer<int> ids_u(Td * top_k), cnt_u(Td);
+            TestBuffer<int> ids_s(Td * top_k), cnt_s(Td);
+            TestBuffer<DsaScorePos> p0(Td * top_k), p1(Td * top_k);
+            ws_dec.fill(0x5a);
+            dsa_indexer_score_topk(dq.p, dw.p, cache, dp.p, Td, max_keys, ws_dec.p, ws_dec.bytes,
+                                   ids_u.p, cnt_u.p, stream, dt.p);
+            ws_dec.fill(0xa5);
+            dsa_indexer_score_topk_sharded(dq.p, dw.p, cache, dp.p, Td, max_keys, 0, ws_dec.p,
+                                           ws_dec.bytes, p0.p, stream, dt.p);
+            ws_dec.fill(0x3c);
+            dsa_indexer_score_topk_sharded(dq.p, dw.p, cache, dp.p, Td, max_keys, 1, ws_dec.p,
+                                           ws_dec.bytes, p1.p, stream, dt.p);
+            dsa_indexer_merge_topk_pairs(p0.p, p1.p, dp.p, Td, ids_s.p, cnt_s.p, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            const auto iu = ids_u.read();
+            const auto cu = cnt_u.read();
+            const auto is = ids_s.read();
+            const auto cs = cnt_s.read();
+            for (int t = 0; t < Td; ++t) {
+                const int exp_cnt = std::min(positions[t] + 1, top_k);
+                CHECK(cu[t] == exp_cnt && cs[t] == exp_cnt, "Track 1 decode counts mismatch");
+                if (positions[t] + 1 <= top_k) continue;
+                std::vector<int> a(iu.begin() + t * top_k, iu.begin() + (t + 1) * top_k);
+                std::vector<int> s(is.begin() + t * top_k, is.begin() + (t + 1) * top_k);
+                std::sort(a.begin(), a.end());
+                std::sort(s.begin(), s.end());
+                CHECK(a == cpu_ref[t], "Track 1 unsharded decode top-2048 mismatch vs CPU oracle");
+                CHECK(s == cpu_ref[t], "Track 1 TP=2 sharded decode top-2048 mismatch vs CPU oracle");
+            }
+        }
+
+        // Prefill streaming 128-thread ks-outer MMA + 2-stage 10b+10b bitonic merge + multi-chunk
+        // `base = 0, 512` & `sub_base = 0, 256` (T = 1024 at 32K, T = 640 at 215K) vs CPU oracle!
+        if (max_keys <= 215040 + 37) {
+            const int Tp = (max_keys < 100000) ? 1024 : 640;
+            std::vector<std::uint8_t> qp(static_cast<std::size_t>(Tp) * 512);
+            std::vector<float> wp(Tp * 4);
+            std::vector<int> posp(Tp);
+            for (int t = 0; t < Tp; ++t) {
+                const int src = t % kDecRows;
+                std::copy_n(q.data() + static_cast<std::size_t>(src) * 512, 512,
+                            qp.data() + static_cast<std::size_t>(t) * 512);
+                std::copy_n(weights.data() + src * 4, 4, wp.data() + t * 4);
+                posp[t] = positions[src];
+            }
+            TestBuffer<std::uint8_t> dqp(qp);
+            TestBuffer<float> dwp(wp);
+            TestBuffer<int> dpp(posp);
+            TestBuffer<int> ids_pu(Tp * top_k), cnt_pu(Tp);
+            TestBuffer<int> ids_ps(Tp * top_k), cnt_ps(Tp);
+            TestBuffer<DsaScorePos> pp0(Tp * top_k), pp1(Tp * top_k);
+            DeviceBuffer ws_p(dsa_indexer_workspace_bytes(Tp, max_keys));
+            dsa_indexer_score_topk(dqp.p, dwp.p, cache, dpp.p, Tp, max_keys, ws_p.p, ws_p.bytes,
+                                   ids_pu.p, cnt_pu.p, stream, dt.p);
+            dsa_indexer_score_topk_sharded(dqp.p, dwp.p, cache, dpp.p, Tp, max_keys, 0, ws_p.p,
+                                           ws_p.bytes, pp0.p, stream, dt.p);
+            dsa_indexer_score_topk_sharded(dqp.p, dwp.p, cache, dpp.p, Tp, max_keys, 1, ws_p.p,
+                                           ws_p.bytes, pp1.p, stream, dt.p);
+            dsa_indexer_merge_topk_pairs(pp0.p, pp1.p, dpp.p, Tp, ids_ps.p, cnt_ps.p, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            const auto ipu = ids_pu.read();
+            const auto ips = ids_ps.read();
+            for (int t = 0; t < Tp; ++t) {
+                const int src = t % kDecRows;
+                if (posp[t] + 1 <= top_k) continue;
+                std::vector<int> a(ipu.begin() + t * top_k, ipu.begin() + (t + 1) * top_k);
+                std::vector<int> s(ips.begin() + t * top_k, ips.begin() + (t + 1) * top_k);
+                std::sort(a.begin(), a.end());
+                std::sort(s.begin(), s.end());
+                CHECK(a == cpu_ref[src], "Track 1 prefill unsharded top-2048 mismatch vs CPU oracle");
+                CHECK(s == cpu_ref[src], "Track 1 prefill TP=2 sharded top-2048 mismatch vs CPU oracle");
+            }
+        }
+    }
+
+    // 2. Post-dsa_tree_commit_kv parity: commit a winning draft branch containing an adversarial
+    //    high-scoring token from tree node 2 into pos0+1 and verify exact 0-diff top-2048!
+    {
+        constexpr int base_pos = 32768 + 10;
+        constexpr int total_k  = base_pos + 8;
+        constexpr int pages    = (total_k + 63) / 64;
+        constexpr int stride   = pages * 64;
+        auto tables            = page_tables(1, pages, false);
+        std::mt19937 rng(98765);
+        std::vector<std::uint8_t> k(static_cast<std::size_t>(stride) * 128, 0);
+        std::vector<float> scales(stride, 1.0f);
+        for (int s = 0; s < stride; ++s) {
+            for (int d = 4; d < 36; ++d) k[static_cast<std::size_t>(s) * 128 + d] = kExactCodes[rng() % 5];
+        }
+        // Draft node 2 at base_pos+2 gets an adversarial outlier across dims 0..15!
+        const int src_slot = tables[(base_pos + 2) / 64] * 64 + ((base_pos + 2) % 64);
+        scales[src_slot]   = 2.0f;
+        for (int d = 0; d < 16; ++d) k[static_cast<std::size_t>(src_slot) * 128 + d] = 0x40;
+
+        std::vector<std::uint8_t> q(512, 0);
+        std::vector<float> weights = {2.0f, -0.5f, 0.5f, -0.5f};
+        for (int h = 0; h < 4; ++h) {
+            for (int d = 4; d < 36; ++d) q[h * 128 + d] = kExactCodes[rng() % 5];
+        }
+        for (int d = 0; d < 16; ++d) q[d] = 0x40;
+
+        DeviceBuffer d_kv_mem(dsa_kv_layer_bytes(DsaKvFormat::Fp8, pages));
+        d_kv_mem.fill(0);
+        auto kv_cache = dsa_kv_cache_bind(DsaKvFormat::Fp8, d_kv_mem.p, d_kv_mem.bytes, pages);
+        TestBuffer<std::uint8_t> dk(k), dq(q);
+        TestBuffer<float> ds(scales), dw(weights);
+        TestBuffer<int> dt(tables);
+        DsaIndexerCache idx_cache{pages, dk.p, ds.p};
+
+        // Commit winning path [0, 2] into [base_pos, base_pos+1].
+        SpecTreeCommit commit{};
+        commit.active_slot = 0;
+        commit.pos0        = base_pos;
+        commit.count       = 2;
+        commit.path[0]     = 0;
+        commit.path[1]     = 2;
+        TestBuffer<SpecTreeCommit> d_commit({commit});
+        DsaTreeCommitCaches tcc{};
+        tcc.kv[0]      = kv_cache;
+        tcc.indexer[0] = idx_cache;
+        tcc.num_layers = 1;
+        dsa_tree_commit_kv(tcc, dt.p, d_commit.p, stream);
+
+        // Mirror commit on host for CPU oracle!
+        const int dst_slot = tables[(base_pos + 1) / 64] * 64 + ((base_pos + 1) % 64);
+        scales[dst_slot]   = scales[src_slot];
+        std::copy_n(k.data() + static_cast<std::size_t>(src_slot) * 128, 128,
+                    k.data() + static_cast<std::size_t>(dst_slot) * 128);
+        const int eval_pos = base_pos + 1;
+        auto ref_ids       = cpu_exact_topk(q, weights, k, scales, tables, 0, eval_pos);
+        CHECK(std::binary_search(ref_ids.begin(), ref_ids.end(), eval_pos),
+              "committed outlier must enter CPU top-2048");
+
+        TestBuffer<int> d_pos(std::vector<int>{eval_pos}), ids_u(top_k), cnt_u(1);
+        DeviceBuffer ws(dsa_indexer_workspace_bytes(4, eval_pos + 1));
+        dsa_indexer_score_topk(dq.p, dw.p, idx_cache, d_pos.p, 1, eval_pos + 1, ws.p, ws.bytes,
+                               ids_u.p, cnt_u.p, stream, dt.p);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto got = ids_u.read();
+        std::sort(got.begin(), got.end());
+        CHECK(got == ref_ids, "post-dsa_tree_commit_kv top-2048 mismatch vs CPU oracle");
+    }
+
+    std::cout << "[PASS] Track 1 exact 0-diff CPU-oracle parity (32K/215K"
+              << (stress ? "/512K" : "")
+              << ", partial pages, 96-CTA headpacked+multiq & 12b radix T=1..16, multi-chunk T=640/1024, "
+                 "2-stage 10b+10b merge, >cand_cap overflow, negative w_eff, outlier, & tree commit)\n";
+}
+
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     if (argc > 2 || (!mode.empty() && mode != "--dsa-only" && mode != "--dsa-quick" &&
@@ -5312,6 +5695,7 @@ int main(int argc, char** argv) {
     }
     test_dsa_oracles(stream, mode != "--dsa-quick");
     test_dsa_longctx_overhaul(stream, mode != "--dsa-quick");
+    test_dsa_exact_track1_parity(stream, mode != "--dsa-quick");
     test_dsa_layernorm_mxfp8_and_fused_prep(stream);
     if (mode != "--dsa-quick") {
         test_dsa_sparse_and_dense(stream);
