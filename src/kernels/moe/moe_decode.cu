@@ -194,7 +194,8 @@ __global__ __launch_bounds__(256) void moe_pack_w2_scale_kernel(
 // -----------------------------------------------------------------------------
 __global__ __launch_bounds__(128, 8) void moe_route_kernel(
     const float* __restrict__ logits, const float* __restrict__ biases, std::int32_t M,
-    std::int32_t* __restrict__ idx_out, float* __restrict__ wts_out) {
+    std::int32_t* __restrict__ idx_out, float* __restrict__ wts_out,
+    const std::int32_t* __restrict__ row_positions) {
     pdl_wait();
     pdl_trigger();
 
@@ -202,6 +203,14 @@ __global__ __launch_bounds__(128, 8) void moe_route_kernel(
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int m    = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + warp;
     if (m >= M) return;
+
+    if (row_positions != nullptr && __ldg(pdl_coherent(row_positions) + m) < 0) {
+        if (lane < kTopK) {
+            idx_out[static_cast<std::int64_t>(m) * kTopK + lane] = -1;
+            wts_out[static_cast<std::int64_t>(m) * kTopK + lane] = 0.0f;
+        }
+        return;
+    }
 
     const float* row = pdl_coherent(logits) + static_cast<std::int64_t>(m) * kE;
 
@@ -487,6 +496,7 @@ __global__ __launch_bounds__(256, 4) void moe_up_decode_m1_kernel(
     const int row    = tile * 32 + row_in;
 
     const int e             = pdl_coherent(idx)[pair];
+    if (e < 0 || e >= kE) return;
     const std::uint64_t pol = l2::policy<l2::Evict::first>();
     const std::uint64_t s2w = load_w1_s2_warp(w1_scale_s2, e, tile, inter_dim, tid);
     // Keep both streams in flight across the latent conversion and its two barriers.
@@ -786,7 +796,7 @@ __global__ __launch_bounds__(256) void moe_down_combine_decode_m1_kernel(
     const std::int32_t kb0 = k_slice * 32 + lane;
     uint4 w_cur            = make_uint4(0u, 0u, 0u, 0u);
     float sc_cur           = 0.0f;
-    if (d < kLatent && kb0 < k_blocks) {
+    if (e0 >= 0 && e0 < kE && d < kLatent && kb0 < k_blocks) {
         const std::int64_t w_row0 = static_cast<std::int64_t>(e0) * kLatent + d;
         w_cur  = ld_stream_u4(w2 + w_row0 * row_bytes + kb0 * 16, pol);
         sc_cur = mx::ue8m0_to_f32(w2_scale[w_row0 * k_blocks + kb0]);
@@ -798,24 +808,30 @@ __global__ __launch_bounds__(256) void moe_down_combine_decode_m1_kernel(
     const float* wts_m           = pdl_coherent(wts) + static_cast<std::int64_t>(m) * kTopK;
 
     float total_acc = 0.0f;
-    if (d < kLatent) {
+    if (d < kLatent && e0 >= 0 && e0 < kE) {
         if (k_blocks == 64) {
             // TP=2 hot path: exactly 1 kb per warp per expert; software-pipeline slot+1 load!
 #pragma unroll
             for (int slot = 0; slot < kTopK; ++slot) {
+                const int e_cur  = idx_coh[slot];
                 const __half* ap = act_m + static_cast<std::int64_t>(slot) * 2048 + kb0 * 32;
                 const float wt   = wts_m[slot];
 
                 uint4 w_next  = make_uint4(0u, 0u, 0u, 0u);
                 float sc_next = 0.0f;
                 if (slot + 1 < kTopK) {
-                    const std::int64_t next_row =
-                        static_cast<std::int64_t>(idx_coh[slot + 1]) * kLatent + d;
-                    w_next  = ld_stream_u4(w2 + next_row * 1024 + kb0 * 16, pol);
-                    sc_next = mx::ue8m0_to_f32(w2_scale[next_row * 64 + kb0]);
+                    const int e_nx = idx_coh[slot + 1];
+                    if (e_nx >= 0 && e_nx < kE) {
+                        const std::int64_t next_row =
+                            static_cast<std::int64_t>(e_nx) * kLatent + d;
+                        w_next  = ld_stream_u4(w2 + next_row * 1024 + kb0 * 16, pol);
+                        sc_next = mx::ue8m0_to_f32(w2_scale[next_row * 64 + kb0]);
+                    }
                 }
 
-                total_acc = fmaf(dot32_e2m1_h2_ptr(w_cur, ap) * sc_cur, wt, total_acc);
+                if (e_cur >= 0 && e_cur < kE && wt != 0.0f) {
+                    total_acc = fmaf(dot32_e2m1_h2_ptr(w_cur, ap) * sc_cur, wt, total_acc);
+                }
                 if (slot + 1 < kTopK) {
                     w_cur  = w_next;
                     sc_cur = sc_next;
@@ -824,9 +840,11 @@ __global__ __launch_bounds__(256) void moe_down_combine_decode_m1_kernel(
         } else {
             // General path (TP=1 k_blocks=128, etc.).
             for (int slot = 0; slot < kTopK; ++slot) {
-                const float wt           = wts_m[slot];
+                const int e_cur = idx_coh[slot];
+                const float wt  = wts_m[slot];
+                if (e_cur < 0 || e_cur >= kE || wt == 0.0f) continue;
                 const __half* a_row      = act_m + static_cast<std::int64_t>(slot) * inter_dim;
-                const std::int64_t w_row = static_cast<std::int64_t>(idx_coh[slot]) * kLatent + d;
+                const std::int64_t w_row = static_cast<std::int64_t>(e_cur) * kLatent + d;
                 float slot_acc           = 0.0f;
                 for (std::int32_t kb = kb0; kb < k_blocks; kb += 64) {
                     const uint4 w_v = (slot == 0 && kb == kb0)
@@ -1195,6 +1213,7 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_m1_s2_kern
     pdl_trigger();
     const int pair = static_cast<int>(blockIdx.y);
     const int e    = pdl_coherent(idx)[pair];
+    if (e < 0 || e >= kE) return;
     moe_down_sparse_single_pair_s2<DimsPerThread, KWarps>(
         static_cast<int>(blockIdx.x), e, pair, pdl_coherent(act), pdl_coherent(act_mask),
         w2_col, w2_scale, s2_base, s2_deltas, inter_dim, down_tmp);
@@ -1465,6 +1484,7 @@ __global__ __launch_bounds__(KWarps * 32) void moe_down_decode_sparse_m1_kernel(
     pdl_trigger();
     const int pair = static_cast<int>(blockIdx.y);
     const int e    = pdl_coherent(idx)[pair];
+    if (e < 0 || e >= kE) return;
     moe_down_sparse_single_pair<DimsPerThread, KWarps>(
         static_cast<int>(blockIdx.x), e, pair, pdl_coherent(act), pdl_coherent(act_mask),
         w2_col, w2_col_scale, inter_dim, down_tmp);
@@ -1640,6 +1660,7 @@ __global__ __launch_bounds__(96) void moe_combine_decode_kernel(
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
         const float wt      = wp[k];
+        if (wt == 0.0f) continue;
         const float* base   = dt + (m * kTopK + k) * kLatent + col;
         const float4 f0     = *reinterpret_cast<const float4*>(base);
         const float4 f1     = *reinterpret_cast<const float4*>(base + 4);
@@ -3660,11 +3681,12 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base, std::int32_t max_m,
 }
 
 void moe_route(const float* router_logits, const float* router_biases, std::int32_t M,
-               std::int32_t* idx, float* wts, cudaStream_t stream) {
+               std::int32_t* idx, float* wts, cudaStream_t stream,
+               const std::int32_t* row_positions) {
     if (M <= 0) return;
     const int blocks = div_up(M, 4);
     CUDA_CHECK(pdl_launch(moe_route_kernel, dim3(blocks), dim3(128), 0, stream, router_logits,
-                          router_biases, M, idx, wts));
+                          router_biases, M, idx, wts, row_positions));
 }
 
 void moe_group_decode(const std::int32_t* idx, std::int32_t M, const MoeDecodeWorkspace& ws,

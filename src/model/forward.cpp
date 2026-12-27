@@ -90,6 +90,11 @@ bool mtp_cached_nvfp4_enabled() noexcept {
     return enabled;
 }
 
+bool moe_filler_mask_enabled() noexcept {
+    static const bool enabled = parse_env_bool("CHONKENGINE_MOE_FILLER_MASK", true);
+    return enabled;
+}
+
 // Dedicated small RDMA slots (<= 1 MiB) for TP=2 sharded DSA top-2048 exchanges:
 //   - Trunk DSA layers 0..7 -> slots 2, 5, 8, 11, 14, 17, 20, 23 (% 3 == 2 and < 110,
 //     strictly disjoint from trunk b*3 / b*3+1, trailers 110/113/116/119, MTP 120..124, TopK 126..127).
@@ -562,7 +567,7 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
     auto dsa_dense = [&](const __nv_bfloat16* x, const DenseWeight& dw,
                          const k::LinearEpilogueParams& ep) {
         if (use_mtp_cached_nvfp4 && mtp_cached_nvfp4_enabled() && dw.is_nvfp4() &&
-            dw.reads_lowbit(T) && T <= 8 && ep.head_tiles == nullptr &&
+            dw.reads_lowbit(T) && T <= kDraftLowbitMaxT && ep.head_tiles == nullptr &&
             (ep.kind == k::LinearEpilogue::StoreBf16 ||
              ep.kind == k::LinearEpilogue::ClampedRelu2)) {
             ++paths_.dense_nvfp4;
@@ -738,7 +743,7 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
 
 void Forward::run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* shortcut_in,
                                      __nv_bfloat16* lat_partial_dst, std::int32_t T, Pass pass,
-                                     cudaStream_t s) {
+                                     cudaStream_t s, const std::int32_t* row_positions) {
     Workspace& ws = *ctx_.ws;
     if (coalesced_mma_enabled() && k::can_dispatch_coalesced_gate_down(T, w.gate, w.down_proj)) {
         k::linear_bf16_gate_down_coalesced_mma(shortcut_in, T, w.gate, w.down_proj, ws.router,
@@ -752,7 +757,9 @@ void Forward::run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* s
     const bool use_decode = (T <= k::kMoeDecodeMaxTokens);
     if (use_decode) {
         ++paths_.moe_decode;
-        k::moe_route(ws.router, w.router_biases.data, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
+        const std::int32_t* mask_pos = moe_filler_mask_enabled() ? row_positions : nullptr;
+        k::moe_route(ws.router, w.router_biases.data, T, ws.moe_decode.idx, ws.moe_decode.wts, s,
+                     mask_pos);
         if (w.experts.has_v5_decode()) {
             k::moe_decode_fused_v5(ws.h_lat, T, w.experts, lat_partial_dst, ws.moe_decode, s);
         } else {
@@ -815,8 +822,8 @@ void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
             ++paths_.dense_mxfp8;
             k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.mxfp8,
                                          k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
-        } else if (is_mtp && mtp_cached_nvfp4_enabled() && T <= 8 && w.shared_w1.is_nvfp4() &&
-                   w.shared_w1.reads_lowbit(T)) {
+        } else if (is_mtp && mtp_cached_nvfp4_enabled() && T <= kDraftLowbitMaxT &&
+                   w.shared_w1.is_nvfp4() && w.shared_w1.reads_lowbit(T)) {
             ++paths_.dense_nvfp4;
             k::mtp_nvfp4_cached_gemv(ffn_in, T, w.shared_w1.nvfp4,
                                      k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
@@ -1017,7 +1024,7 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                 CUDA_CHECK(cudaEventRecord(fork_ev_, s));
                 CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
                 run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass,
-                                       ctx_.aux_stream);
+                                       ctx_.aux_stream, io.positions);
                 CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
                 if (L.spec.is_dsa) {
                     run_dsa(L.dsa, L.spec.dsa_idx, mixer_small_slot, ws.norm_a, ws.out_a, io, s, tx,
@@ -1059,7 +1066,8 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
 
                     comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, 0u, 1u,
                                                           mixer_bytes, mixer_bytes, tr_mix);
-                    run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
+                    run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s,
+                                           io.positions);
                     comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, mixer_bytes, 1u,
                                                           lat_bytes, lat_bytes, tr_lat);
                     comm::launch_tp2_wait_stripe(s, handle, tr_mix, 1u, mixer_bytes);
@@ -1070,7 +1078,8 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                                                            ws.y_lat_norm, L.moe.latent_norm.data);
                 } else {
                     if (is_moe) {
-                        run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
+                        run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s,
+                                               io.positions);
                     }
                     comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
                                                         to_comm_read(post_mixer_r1),
@@ -1083,7 +1092,8 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
             if (can_overlap) {
                 CUDA_CHECK(cudaEventRecord(fork_ev_, s));
                 CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
-                run_moe_routed_partial(L.moe, ws.norm_b, ws.y_lat, T, io.pass, ctx_.aux_stream);
+                run_moe_routed_partial(L.moe, ws.norm_b, ws.y_lat, T, io.pass, ctx_.aux_stream,
+                                       io.positions);
                 CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
                 if (L.spec.is_dsa) {
                     run_dsa(L.dsa, L.spec.dsa_idx, b * 3, ws.norm_a, ws.out_a, io, s, nullptr, prequant_a);
@@ -1098,7 +1108,8 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                     run_gdp(b, io, s, nullptr, prequant_a);
                 }
                 if (is_moe) {
-                    run_moe_routed_partial(L.moe, ws.norm_b, ws.y_lat, T, io.pass, s);
+                    run_moe_routed_partial(L.moe, ws.norm_b, ws.y_lat, T, io.pass, s,
+                                           io.positions);
                 }
             }
             k::WideResWriteParams attn_w{ws.out_a, nullptr, L.attn_conn.write_logit.data,
@@ -1248,7 +1259,8 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
                            std::int32_t B, std::int32_t T_per_seq,
                            const std::int32_t* block_tables, std::int32_t max_pages_per_seq,
                            cudaStream_t s, bool cache_only, bool last_row_only,
-                           bool reuse_selected_from_prev, const k::SpecTreeDesc* tree) {
+                           bool reuse_selected_from_prev, const k::SpecTreeDesc* tree,
+                           const std::int32_t* moe_row_positions) {
     if (T <= 0 || !ctx_.weights->has_mtp()) return;
     Workspace& ws                   = *ctx_.ws;
     const auto& mw                  = ctx_.weights->mtp();
@@ -1274,7 +1286,7 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
     auto mtp_dense = [&](const __nv_bfloat16* x, std::int32_t rows_n, const DenseWeight& dw,
                          const k::LinearEpilogueParams& ep) {
         if (mtp_cached_nvfp4_enabled() && dw.is_nvfp4() && dw.reads_lowbit(rows_n) &&
-            rows_n <= 8 && ep.head_tiles == nullptr &&
+            rows_n <= kDraftLowbitMaxT && ep.head_tiles == nullptr &&
             (ep.kind == k::LinearEpilogue::StoreBf16 ||
              ep.kind == k::LinearEpilogue::ClampedRelu2)) {
             ++paths_.dense_nvfp4;
@@ -1329,7 +1341,8 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
         CUDA_CHECK(cudaEventRecord(fork_ev_, s));
         CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
         k::mtp_rms_norm(residual, mw.moe.shortcut_norm.data, 1, ws.norm_b, ctx_.aux_stream);
-        run_moe_routed_partial(mw.moe, ws.norm_b, lat_dst, 1, pass, ctx_.aux_stream);
+        run_moe_routed_partial(mw.moe, ws.norm_b, lat_dst, 1, pass, ctx_.aux_stream,
+                               positions + (T - 1));
         CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
         moe_forked = true;
     }
@@ -1374,7 +1387,12 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
         }
         CUDA_CHECK(cudaEventRecord(fork_ev_, s));
         CUDA_CHECK(cudaStreamWaitEvent(ctx_.aux_stream, fork_ev_, 0));
-        run_moe_routed_partial(mw.moe, ws.norm_b, lat_dst, rows, pass, ctx_.aux_stream);
+        const std::int32_t* moe_pos =
+            (moe_row_positions != nullptr)
+                ? moe_row_positions
+                : (do_last_only_batched ? ws.vision_chunk_pos
+                                        : (do_last_only_single ? (positions + (T - 1)) : positions));
+        run_moe_routed_partial(mw.moe, ws.norm_b, lat_dst, rows, pass, ctx_.aux_stream, moe_pos);
         CUDA_CHECK(cudaEventRecord(join_ev_, ctx_.aux_stream));
         moe_forked = true;
     }
@@ -1478,7 +1496,12 @@ void Forward::run_mtp_step(const std::int32_t* tokens, const __nv_bfloat16* prev
     if (moe_forked) {
         CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
     } else {
-        run_moe_routed_partial(mw.moe, ws.norm_b, lat_dst, rows, pass, s);
+        const std::int32_t* moe_pos =
+            (moe_row_positions != nullptr)
+                ? moe_row_positions
+                : (do_last_only_batched ? ws.vision_chunk_pos
+                                        : (do_last_only_single ? (positions + (T - 1)) : positions));
+        run_moe_routed_partial(mw.moe, ws.norm_b, lat_dst, rows, pass, s, moe_pos);
     }
 
     if (tp > 1) {

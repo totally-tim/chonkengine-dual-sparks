@@ -2342,6 +2342,224 @@ static void run_fused_mtp_batch_prep_and_tree_finish_test(cudaStream_t s) {
     std::cout << "[PASS] step_mtp_batch_prep(fused_stage0=true) right-aligned staging\n";
 }
 
+static void run_batched_verify_to_mtp_bridge_test(cudaStream_t s) {
+    constexpr int32_t H          = dims::kHidden;
+    constexpr int32_t max_pages  = 8;
+    constexpr int32_t max_slots  = 8;
+    constexpr int32_t capacity   = 512;
+    constexpr int32_t eos_tok    = 2;
+
+    std::vector<int32_t> h_bt(max_slots * max_pages);
+    for (int32_t sl = 0; sl < max_slots; ++sl) {
+        for (int32_t p = 0; p < max_pages; ++p) h_bt[sl * max_pages + p] = sl * 100 + p;
+    }
+    DeviceBuffer d_bt(h_bt.size() * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpy(d_bt.p, h_bt.data(), d_bt.bytes, cudaMemcpyHostToDevice));
+
+    // Case 1: B_bucket=4, B=3, T_bucket=2, max_depth=2
+    //   b=0: active slot=1, pos0=10, cnt=2, normal -> eff_d=2, right-aligned [0,1]
+    //   b=1: active slot=3, pos0=20, cnt=2, last_tok==eos -> inactive (-1), actual_depth=0
+    //   b=2: active slot=5, pos0=62, cnt=2, valid_pages=1 (mpos=64) -> d0=63 -> eff_d=1 (clamped!)
+    //   b=3: padded (active_slot=-1) -> inactive (-1), zero hidden, actual_depth=0
+    {
+        constexpr int32_t B_bucket = 4;
+        constexpr int32_t T_bucket = 2;
+        constexpr int32_t depth    = 2;
+
+        model::BatchStepInDev h_in{};
+        model::BatchStepOutDev h_out{};
+        model::MtpBatchInDev h_mtp_map{};
+        std::vector<kernels::SamplingConfig> h_cfgs(B_bucket);
+        std::vector<__nv_bfloat16> h_hid(B_bucket * T_bucket * H);
+        for (int b = 0; b < B_bucket; ++b) {
+            for (int r = 0; r < T_bucket; ++r) {
+                const float v = static_cast<float>(b * 10 + r + 1);
+                for (int c = 0; c < H; ++c) {
+                    h_hid[(b * T_bucket + r) * H + c] = __float2bfloat16(v);
+                }
+            }
+            h_cfgs[b].seed = 100u + b;
+        }
+        h_in.has_seq_eos = 1;
+        // b=0
+        h_in.active_slots[0] = 1; h_in.pos0[0] = 10; h_in.enable_mtp[0] = 1;
+        h_in.remaining_tokens[0] = 20; h_in.seq_eos_tokens[0] = eos_tok;
+        h_out.licensed_count[0] = 2; h_out.licensed[0] = 111; h_out.licensed[1] = 112;
+        h_mtp_map.depth[0] = 2; h_mtp_map.copy_pages[0] = 4; h_mtp_map.draw_ctr[0] = 77;
+        // b=1 (EOS)
+        h_in.active_slots[1] = 3; h_in.pos0[1] = 20; h_in.enable_mtp[1] = 1;
+        h_in.remaining_tokens[1] = 20; h_in.seq_eos_tokens[1] = eos_tok;
+        h_out.licensed_count[1] = 2; h_out.licensed[2] = 221; h_out.licensed[3] = eos_tok;
+        h_mtp_map.depth[1] = 2; h_mtp_map.copy_pages[1] = 4; h_mtp_map.draw_ctr[1] = 88;
+        // b=2 (page boundary clamp: pos0=62, cnt=2 -> d0=63, vp=1 -> mpos=64 -> mpos-d0=1)
+        h_in.active_slots[2] = 5; h_in.pos0[2] = 62; h_in.enable_mtp[2] = 1;
+        h_in.remaining_tokens[2] = 20; h_in.seq_eos_tokens[2] = eos_tok;
+        h_out.licensed_count[2] = 2; h_out.licensed[4] = 331; h_out.licensed[5] = 332;
+        h_mtp_map.depth[2] = 2; h_mtp_map.copy_pages[2] = 1; h_mtp_map.draw_ctr[2] = 99;
+        // b=3 (active slot pruned to depth=0 -> KV still appends via nt_pos, but dpos[0]==-1 skips MTP MoE/sampling!)
+        h_in.active_slots[3] = 7; h_in.pos0[3] = 30; h_in.enable_mtp[3] = 1;
+        h_in.remaining_tokens[3] = 20; h_in.seq_eos_tokens[3] = eos_tok;
+        h_out.licensed_count[3] = 1; h_out.licensed[6] = 441;
+        h_mtp_map.depth[3] = 0; h_mtp_map.copy_pages[3] = 4;
+        h_mtp_map.B_active = 4;
+
+        DeviceBuffer d_in(sizeof(h_in)), d_out(sizeof(h_out));
+        DeviceBuffer d_cfgs(B_bucket * sizeof(kernels::SamplingConfig));
+        DeviceBuffer d_hid(h_hid.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_mtp_map(sizeof(model::MtpBatchInDev)), d_mtp_dev(sizeof(model::MtpBatchInDev));
+        DeviceBuffer d_mtp_bt(B_bucket * max_pages * sizeof(int32_t));
+        DeviceBuffer d_commit_h(B_bucket * T_bucket * H * sizeof(__nv_bfloat16));
+        DeviceBuffer d_prev_h(B_bucket * H * sizeof(__nv_bfloat16));
+        DeviceBuffer d_mtp_cfg(B_bucket * sizeof(kernels::SamplingConfig));
+        DeviceBuffer d_drafts(depth * B_bucket * sizeof(int32_t));
+        DeviceBuffer d_mtp_out(sizeof(model::MtpBatchOutDev));
+        DeviceBuffer d_timing(sizeof(model::FusedStepTimingDev));
+
+        CUDA_CHECK(cudaMemcpy(d_in.p, &h_in, sizeof(h_in), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_out.p, &h_out, sizeof(h_out), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cfgs.p, h_cfgs.data(), d_cfgs.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hid.p, h_hid.data(), d_hid.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mtp_map.p, &h_mtp_map, sizeof(h_mtp_map), cudaMemcpyHostToDevice));
+        std::vector<int32_t> fake_drafts = {501, 502, 503, 504, 601, 602, 603, 604};
+        CUDA_CHECK(cudaMemcpy(d_drafts.p, fake_drafts.data(), d_drafts.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_timing.p, 0, d_timing.bytes));
+
+        model::step_batched_verify_to_mtp_bridge(
+            static_cast<const model::BatchStepInDev*>(d_in.p),
+            static_cast<const model::BatchStepOutDev*>(d_out.p),
+            static_cast<const kernels::SamplingConfig*>(d_cfgs.p),
+            static_cast<const __nv_bfloat16*>(d_hid.p), static_cast<const int32_t*>(d_bt.p),
+            max_pages, B_bucket, T_bucket, depth, eos_tok, capacity,
+            static_cast<const model::MtpBatchInDev*>(d_mtp_map.p),
+            static_cast<model::MtpBatchInDev*>(d_mtp_dev.p), static_cast<int32_t*>(d_mtp_bt.p),
+            static_cast<__nv_bfloat16*>(d_commit_h.p), static_cast<__nv_bfloat16*>(d_prev_h.p),
+            static_cast<kernels::SamplingConfig*>(d_mtp_cfg.p),
+            static_cast<model::FusedStepTimingDev*>(d_timing.p), s);
+        model::step_mtp_batch_finish(
+            static_cast<const int32_t*>(d_drafts.p), nullptr,
+            static_cast<const model::MtpBatchInDev*>(d_mtp_dev.p), B_bucket, depth, nullptr,
+            static_cast<model::MtpBatchOutDev*>(d_mtp_out.p), s,
+            static_cast<model::FusedStepTimingDev*>(d_timing.p));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+
+        model::MtpBatchInDev got_in{};
+        model::MtpBatchOutDev got_out{};
+        model::FusedStepTimingDev got_t{};
+        std::vector<__nv_bfloat16> got_ch(B_bucket * T_bucket * H);
+        std::vector<int32_t> got_bt(B_bucket * max_pages);
+        CUDA_CHECK(cudaMemcpy(&got_in, d_mtp_dev.p, sizeof(got_in), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&got_out, d_mtp_out.p, sizeof(got_out), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&got_t, d_timing.p, sizeof(got_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_ch.data(), d_commit_h.p, d_commit_h.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_bt.data(), d_mtp_bt.p, d_mtp_bt.bytes, cudaMemcpyDeviceToHost));
+
+        CHECK(got_in.slots[0] == 1 && got_in.depth[0] == 2 && got_in.dpos[0][0] == 11 &&
+                  got_in.dpos[1][0] == 12 && got_in.nt_pos[0] == 10 && got_in.nt_pos[1] == 11 &&
+                  got_in.nt_toks[0] == 111 && got_in.nt_toks[1] == 112,
+              "bridge b=0 active mismatch");
+        CHECK(got_in.slots[1] == -1 && got_in.depth[1] == 0 && got_in.dpos[0][1] == -1 &&
+                  got_in.nt_pos[2] == -1 && got_in.nt_pos[3] == -1,
+              "bridge b=1 EOS masking mismatch");
+        CHECK(got_in.slots[2] == 5 && got_in.depth[2] == 1 && got_in.dpos[0][2] == 63 &&
+                  got_in.dpos[1][2] == -1,
+              "bridge b=2 page-bound clamp mismatch");
+        CHECK(got_in.slots[3] == 7 && got_in.depth[3] == 0 && got_in.dpos[0][3] == -1 &&
+                  got_in.nt_pos[6] == -1 && got_in.nt_pos[7] == 30 && got_in.nt_toks[7] == 441,
+              "bridge b=3 pruned eff_d=0 mismatch");
+        CHECK(got_bt[0] == 100 && got_bt[2 * max_pages] == 500, "bridge block table copy mismatch");
+        CHECK(std::abs(__bfloat162float(got_ch[0]) - 1.0f) < 1e-3f &&
+                  std::abs(__bfloat162float(got_ch[H]) - 2.0f) < 1e-3f &&
+                  std::abs(__bfloat162float(got_ch[2 * H]) - 0.0f) < 1e-3f &&
+                  std::abs(__bfloat162float(got_ch[6 * H]) - 0.0f) < 1e-3f &&
+                  std::abs(__bfloat162float(got_ch[7 * H]) - 31.0f) < 1e-3f,
+              "bridge hidden staging mismatch");
+        CHECK(got_out.actual_depth[0] == 2 && got_out.actual_depth[1] == 0 &&
+                  got_out.actual_depth[2] == 1 && got_out.actual_depth[3] == 0,
+              "finish actual_depth mismatch");
+        CHECK(got_out.drafts[0][0] == 501 && got_out.drafts[1][0] == 601 &&
+                  got_out.drafts[0][2] == 503,
+              "finish drafts mismatch");
+        CHECK(got_t.t_mid_ns > 0 && got_t.t_end_ns >= got_t.t_mid_ns,
+              "bridge/finish GPU timing mismatch");
+    }
+
+    // Case 2: B_bucket=8, T_bucket=1, max_depth=0 (d=0 cache-only 1-graph bridge!)
+    {
+        constexpr int32_t B_bucket = 8;
+        model::BatchStepInDev h_in{};
+        model::BatchStepOutDev h_out{};
+        model::MtpBatchInDev h_mtp_map{};
+        std::vector<kernels::SamplingConfig> h_cfgs(B_bucket);
+        std::vector<__nv_bfloat16> h_hid(B_bucket * H);
+        h_in.has_seq_eos   = 1;
+        h_mtp_map.B_active = 6;
+        for (int b = 0; b < B_bucket; ++b) {
+            h_in.active_slots[b]     = (b < 6) ? b : -1;
+            h_in.pos0[b]             = (b < 6) ? (5 + b) : -1;
+            h_in.enable_mtp[b]       = (b < 6) ? 1 : 0;
+            h_in.remaining_tokens[b] = 10;
+            h_in.seq_eos_tokens[b]   = eos_tok;
+            h_out.licensed_count[b]  = (b < 6) ? 1 : 0;
+            h_out.licensed[b]        = 100 + b;
+            h_mtp_map.depth[b]       = 0;
+            h_mtp_map.copy_pages[b]  = 2;
+            for (int c = 0; c < H; ++c) h_hid[b * H + c] = __float2bfloat16(static_cast<float>(b + 1));
+        }
+
+        DeviceBuffer d_in(sizeof(h_in)), d_out(sizeof(h_out)), d_cfgs(B_bucket * sizeof(kernels::SamplingConfig));
+        DeviceBuffer d_hid(h_hid.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_mtp_map(sizeof(model::MtpBatchInDev)), d_mtp_dev(sizeof(model::MtpBatchInDev));
+        DeviceBuffer d_mtp_bt(B_bucket * max_pages * sizeof(int32_t));
+        DeviceBuffer d_prev_h(B_bucket * H * sizeof(__nv_bfloat16));
+        DeviceBuffer d_mtp_cfg(B_bucket * sizeof(kernels::SamplingConfig));
+        DeviceBuffer d_mtp_out(sizeof(model::MtpBatchOutDev));
+        DeviceBuffer d_timing(sizeof(model::FusedStepTimingDev));
+        CUDA_CHECK(cudaMemcpy(d_in.p, &h_in, sizeof(h_in), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_out.p, &h_out, sizeof(h_out), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cfgs.p, h_cfgs.data(), d_cfgs.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hid.p, h_hid.data(), d_hid.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mtp_map.p, &h_mtp_map, sizeof(h_mtp_map), cudaMemcpyHostToDevice));
+
+        model::step_batched_verify_to_mtp_bridge(
+            static_cast<const model::BatchStepInDev*>(d_in.p),
+            static_cast<const model::BatchStepOutDev*>(d_out.p),
+            static_cast<const kernels::SamplingConfig*>(d_cfgs.p),
+            static_cast<const __nv_bfloat16*>(d_hid.p), static_cast<const int32_t*>(d_bt.p),
+            max_pages, B_bucket, 1, 0, eos_tok, capacity,
+            static_cast<const model::MtpBatchInDev*>(d_mtp_map.p),
+            static_cast<model::MtpBatchInDev*>(d_mtp_dev.p), static_cast<int32_t*>(d_mtp_bt.p),
+            nullptr, static_cast<__nv_bfloat16*>(d_prev_h.p),
+            static_cast<kernels::SamplingConfig*>(d_mtp_cfg.p),
+            static_cast<model::FusedStepTimingDev*>(d_timing.p), s);
+        model::step_mtp_batch_finish(
+            nullptr, nullptr, static_cast<const model::MtpBatchInDev*>(d_mtp_dev.p), B_bucket, 0,
+            nullptr, static_cast<model::MtpBatchOutDev*>(d_mtp_out.p), s,
+            static_cast<model::FusedStepTimingDev*>(d_timing.p));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+
+        model::MtpBatchInDev got_in{};
+        model::MtpBatchOutDev got_out{};
+        std::vector<__nv_bfloat16> got_ph(B_bucket * H);
+        CUDA_CHECK(cudaMemcpy(&got_in, d_mtp_dev.p, sizeof(got_in), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&got_out, d_mtp_out.p, sizeof(got_out), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_ph.data(), d_prev_h.p, d_prev_h.bytes, cudaMemcpyDeviceToHost));
+        for (int b = 0; b < B_bucket; ++b) {
+            CHECK(got_out.actual_depth[b] == 0, "d=0 actual_depth must be 0");
+            if (b < 6) {
+                CHECK(got_in.slots[b] == b && got_in.dpos[0][b] == 5 + b &&
+                          got_in.term_toks[b] == 100 + b &&
+                          std::abs(__bfloat162float(got_ph[b * H]) - static_cast<float>(b + 1)) < 1e-3f,
+                      "d=0 active slot bridge mismatch");
+            } else {
+                CHECK(got_in.slots[b] == -1 && got_in.dpos[0][b] == -1 &&
+                          std::abs(__bfloat162float(got_ph[b * H])) < 1e-6f,
+                      "d=0 padded slot bridge mismatch");
+            }
+        }
+    }
+    std::cout << "[PASS] step_batched_verify_to_mtp_bridge + step_mtp_batch_finish (B=4/8, EOS, page clamp, d=0)\n";
+}
+
 int main() {
     cudaStream_t s = nullptr;
     CUDA_CHECK(cudaStreamCreate(&s));
@@ -2359,6 +2577,7 @@ int main() {
     run_verify_split_id_map_and_tree_mask_test(s);
     run_mtp_bf16_kv_and_workspace_test(s);
     run_fused_mtp_batch_prep_and_tree_finish_test(s);
+    run_batched_verify_to_mtp_bridge_test(s);
     CUDA_CHECK(cudaStreamDestroy(s));
     std::cout << "ALL BLOCK VERIFICATION GPU TESTS PASSED!\n";
     return 0;

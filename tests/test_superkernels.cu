@@ -4139,6 +4139,230 @@ void test_gdp_anchor0_inplace_and_fused_prefill(cudaStream_t stream) {
     std::cout << "[PASS] GDP out_norm_mxfp8, anchor0_in_place verify+fold, fused conv+WY prefill (kPanelT=256), & batched packed WY prefill (0-diff!)\n";
 }
 
+void test_lane4_filler_mask_and_batched_mtp(cudaStream_t stream) {
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+    // 1. Filler-row expert masking in moe_route (row_positions[m] < 0 -> idx=-1, wts=0) +
+    //    bit-exact active rows and zeroed filler rows in both V5 and non-V5 moe_decode!
+    {
+        constexpr int E = 512, K = 768, Inter = 2048, TopK = 10;
+        constexpr int M_pad = 8, M_act = 3;
+        const int act_rows[M_act] = {0, 2, 4};
+        std::vector<std::int32_t> h_pos(M_pad, -1);
+        for (int a = 0; a < M_act; ++a) h_pos[act_rows[a]] = 10 + a * 5;
+
+        std::vector<float> h_r_pad(M_pad * E), h_r_act(M_act * E), h_bias(E);
+        std::vector<__nv_bfloat16> h_x_pad(M_pad * K), h_x_act(M_act * K);
+        for (auto& v : h_r_pad) v = dist(rng) * 3.0f;
+        for (auto& v : h_bias) v = dist(rng) * 0.5f;
+        for (auto& v : h_x_pad) v = f2bf(dist(rng));
+        for (int a = 0; a < M_act; ++a) {
+            std::copy_n(h_r_pad.data() + act_rows[a] * E, E, h_r_act.data() + a * E);
+            std::copy_n(h_x_pad.data() + act_rows[a] * K, K, h_x_act.data() + a * K);
+        }
+
+        // Quantize random MXFP4 expert weights for the few experts actually selected.
+        DeviceBuffer d_r_pad(h_r_pad.size() * 4), d_r_act(h_r_act.size() * 4), d_bias(E * 4);
+        DeviceBuffer d_x_pad(h_x_pad.size() * 2), d_x_act(h_x_act.size() * 2), d_pos(M_pad * 4);
+        CUDA_CHECK(cudaMemcpy(d_r_pad.p, h_r_pad.data(), d_r_pad.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_r_act.p, h_r_act.data(), d_r_act.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bias.p, h_bias.data(), d_bias.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x_pad.p, h_x_pad.data(), d_x_pad.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x_act.p, h_x_act.data(), d_x_act.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+
+        DeviceBuffer d_ws_pad(moe_decode_workspace_bytes(M_pad, 2));
+        DeviceBuffer d_ws_act(moe_decode_workspace_bytes(M_act, 2));
+        auto ws_pad = make_moe_decode_workspace(d_ws_pad.p, M_pad, 2);
+        auto ws_act = make_moe_decode_workspace(d_ws_act.p, M_act, 2);
+
+        moe_route(static_cast<const float*>(d_r_pad.p), static_cast<const float*>(d_bias.p), M_pad,
+                  ws_pad.idx, ws_pad.wts, stream, static_cast<const std::int32_t*>(d_pos.p));
+        moe_route(static_cast<const float*>(d_r_act.p), static_cast<const float*>(d_bias.p), M_act,
+                  ws_act.idx, ws_act.wts, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<std::int32_t> idx_pad(M_pad * TopK), idx_act(M_act * TopK);
+        std::vector<float> wts_pad(M_pad * TopK), wts_act(M_act * TopK);
+        CUDA_CHECK(cudaMemcpy(idx_pad.data(), ws_pad.idx, idx_pad.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(idx_act.data(), ws_act.idx, idx_act.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(wts_pad.data(), ws_pad.wts, wts_pad.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(wts_act.data(), ws_act.wts, wts_act.size() * 4, cudaMemcpyDeviceToHost));
+
+        for (int m = 0; m < M_pad; ++m) {
+            if (h_pos[m] < 0) {
+                for (int k = 0; k < TopK; ++k) {
+                    CHECK(idx_pad[m * TopK + k] == -1 && wts_pad[m * TopK + k] == 0.0f,
+                          "filler row must emit idx=-1, wts=0");
+                }
+            }
+        }
+        for (int a = 0; a < M_act; ++a) {
+            for (int k = 0; k < TopK; ++k) {
+                CHECK(idx_pad[act_rows[a] * TopK + k] == idx_act[a * TopK + k],
+                      "active row idx mismatch with filler masking");
+                CHECK(wts_pad[act_rows[a] * TopK + k] == wts_act[a * TopK + k],
+                      "active row wts mismatch with filler masking");
+            }
+        }
+
+        // Verify moe_group_decode produces IDENTICAL num_unique on padded vs active-only!
+        moe_group_decode(ws_pad.idx, M_pad, ws_pad, stream);
+        moe_group_decode(ws_act.idx, M_act, ws_act, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::int32_t nu_pad = 0, nu_act = 0;
+        CUDA_CHECK(cudaMemcpy(&nu_pad, ws_pad.num_unique, 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&nu_act, ws_act.num_unique, 4, cudaMemcpyDeviceToHost));
+        CHECK(nu_pad == nu_act && nu_pad > 0,
+              "filler-masked moe_group_decode must touch exact same unique experts as unpadded!");
+
+        // Run non-V5 grouped MoE decode with NaN-seeded down_tmp to prove filler rows emit 0.0 (no NaN!).
+        const std::size_t w1_bytes = static_cast<std::size_t>(E) * Inter * (K / 2);
+        const std::size_t w1s_bytes = static_cast<std::size_t>(E) * Inter * (K / 32);
+        const std::size_t w2_bytes = static_cast<std::size_t>(E) * K * (Inter / 2);
+        const std::size_t w2s_bytes = static_cast<std::size_t>(E) * K * (Inter / 32);
+        DeviceBuffer d_w1(w1_bytes), d_w1s(w1s_bytes), d_w2(w2_bytes), d_w2s(w2s_bytes);
+        CUDA_CHECK(cudaMemset(d_w1.p, 0x22, w1_bytes));
+        CUDA_CHECK(cudaMemset(d_w1s.p, 124, w1s_bytes));
+        CUDA_CHECK(cudaMemset(d_w2.p, 0x13, w2_bytes));
+        CUDA_CHECK(cudaMemset(d_w2s.p, 124, w2s_bytes));
+        Mxfp4Experts ex{};
+        ex.w1        = static_cast<const std::uint8_t*>(d_w1.p);
+        ex.w1_scale  = static_cast<const std::uint8_t*>(d_w1s.p);
+        ex.w2        = static_cast<const std::uint8_t*>(d_w2.p);
+        ex.w2_scale  = static_cast<const std::uint8_t*>(d_w2s.p);
+        ex.inter_dim = Inter;
+
+        // Poison down_tmp with 0xFF (NaN floats) before running!
+        CUDA_CHECK(cudaMemset(ws_pad.down_tmp, 0xFF, static_cast<std::size_t>(M_pad) * TopK * K * 4));
+        DeviceBuffer d_y_pad(M_pad * K * 2), d_y_act(M_act * K * 2);
+        moe_up_decode(static_cast<const __nv_bfloat16*>(d_x_pad.p), M_pad, ws_pad.idx, ex,
+                      ws_pad.act, stream, &ws_pad);
+        moe_down_combine_decode(ws_pad.act, M_pad, ws_pad.idx, ws_pad.wts, ex,
+                                static_cast<__nv_bfloat16*>(d_y_pad.p), stream, &ws_pad);
+        moe_up_decode(static_cast<const __nv_bfloat16*>(d_x_act.p), M_act, ws_act.idx, ex,
+                      ws_act.act, stream, &ws_act);
+        moe_down_combine_decode(ws_act.act, M_act, ws_act.idx, ws_act.wts, ex,
+                                static_cast<__nv_bfloat16*>(d_y_act.p), stream, &ws_act);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<__nv_bfloat16> yp(M_pad * K), ya(M_act * K);
+        CUDA_CHECK(cudaMemcpy(yp.data(), d_y_pad.p, d_y_pad.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ya.data(), d_y_act.p, d_y_act.bytes, cudaMemcpyDeviceToHost));
+        for (int a = 0; a < M_act; ++a) {
+            CHECK(std::memcmp(yp.data() + act_rows[a] * K, ya.data() + a * K, K * 2) == 0,
+                  "filler-masked non-V5 MoE active row not bit-exact!");
+        }
+        for (int m = 0; m < M_pad; ++m) {
+            if (h_pos[m] < 0) {
+                for (int c = 0; c < K; ++c) {
+                    const float v = bf2f(yp[m * K + c]);
+                    CHECK(std::isfinite(v) && v == 0.0f, "filler row MoE output must be exact 0.0!");
+                }
+            }
+        }
+    }
+
+    // 2. mtp_nvfp4_cached_gemv for T = 9, 12, 16 (StoreBf16 & ClampedRelu2) AND
+    //    fused batched mtp_lm_head_nvfp4_local_topk32 for T in {1, 2, 4, 8, 13, 16} (with & without id_map)!
+    {
+        constexpr int K = 3072;
+        constexpr int N = 1031;  // non-multiple of 64 to exercise tail guards!
+        std::vector<__nv_bfloat16> hw(static_cast<std::size_t>(N) * K);
+        for (auto& v : hw) v = f2bf(dist(rng) * 0.25f);
+        DeviceBuffer dw_bf(hw.size() * 2);
+        CUDA_CHECK(cudaMemcpy(dw_bf.p, hw.data(), dw_bf.bytes, cudaMemcpyHostToDevice));
+
+        DeviceBuffer d_codes(static_cast<std::size_t>(N) * (K / 2));
+        DeviceBuffer d_scales(static_cast<std::size_t>(N) * (K / 16));
+        DeviceBuffer d_rscales(static_cast<std::size_t>(N) * 4);
+        quantize_bf16_to_nvfp4_auto(static_cast<const __nv_bfloat16*>(dw_bf.p), N, K,
+                                    static_cast<std::uint8_t*>(d_codes.p),
+                                    static_cast<std::uint8_t*>(d_scales.p),
+                                    static_cast<float*>(d_rscales.p), stream);
+        Nvfp4Weight nw{static_cast<const std::uint8_t*>(d_codes.p),
+                       static_cast<const std::uint8_t*>(d_scales.p),
+                       static_cast<const float*>(d_rscales.p), N, K};
+
+        std::vector<__nv_bfloat16> hx(16 * K);
+        for (auto& v : hx) v = f2bf(dist(rng));
+        DeviceBuffer dx(hx.size() * 2);
+        CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), dx.bytes, cudaMemcpyHostToDevice));
+
+        // 2a. mtp_nvfp4_cached_gemv (T=9, 12, 16) vs linear_nvfp4!
+        DeviceBuffer d_got(16 * N * 2), d_ref(16 * N * 2);
+        for (int T : {9, 12, 16}) {
+            for (bool relu2 : {false, true}) {
+                const auto ep_got = relu2 ? linear_clamped_relu2(static_cast<__nv_bfloat16*>(d_got.p), 16.0f)
+                                          : linear_store_bf16(static_cast<__nv_bfloat16*>(d_got.p));
+                const auto ep_ref = relu2 ? linear_clamped_relu2(static_cast<__nv_bfloat16*>(d_ref.p), 16.0f)
+                                          : linear_store_bf16(static_cast<__nv_bfloat16*>(d_ref.p));
+                mtp_nvfp4_cached_gemv(static_cast<const __nv_bfloat16*>(dx.p), T, nw, ep_got, stream);
+                linear_nvfp4(static_cast<const __nv_bfloat16*>(dx.p), T, nw, ep_ref, stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<__nv_bfloat16> hg(T * N), hr(T * N);
+                CUDA_CHECK(cudaMemcpy(hg.data(), d_got.p, hg.size() * 2, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(hr.data(), d_ref.p, hr.size() * 2, cudaMemcpyDeviceToHost));
+                CHECK(std::memcmp(hg.data(), hr.data(), hg.size() * 2) == 0,
+                      "mtp_nvfp4_cached_gemv T>8 mismatch vs linear_nvfp4!");
+            }
+        }
+
+        // 2b. Fused batched mtp_lm_head_nvfp4_local_topk32 (T=1,2,4,8,13,16) vs exact linear_nvfp4 + CPU sort!
+        std::vector<std::int32_t> h_id_map(N);
+        for (int r = 0; r < N; ++r) h_id_map[r] = 50000 + (N - 1 - r) * 3;
+        DeviceBuffer d_id_map(N * 4);
+        CUDA_CHECK(cudaMemcpy(d_id_map.p, h_id_map.data(), d_id_map.bytes, cudaMemcpyHostToDevice));
+        DeviceBuffer d_logits(16 * N * 4);
+        linear_nvfp4(static_cast<const __nv_bfloat16*>(dx.p), 16, nw,
+                     linear_store_f32(static_cast<float*>(d_logits.p)), stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> ref_logits(16 * N);
+        CUDA_CHECK(cudaMemcpy(ref_logits.data(), d_logits.p, d_logits.bytes, cudaMemcpyDeviceToHost));
+
+        DeviceBuffer d_ws(mtp_lm_head_topk32_workspace_bytes(16));
+        DeviceBuffer d_topk(16 * 32 * sizeof(LocalTopKEntry));
+        for (bool use_map : {false, true}) {
+            const std::int32_t* idm = use_map ? static_cast<const std::int32_t*>(d_id_map.p) : nullptr;
+            const std::int32_t voff = 1234;
+            for (int T : {1, 2, 4, 8, 13, 16}) {
+                mtp_lm_head_nvfp4_local_topk32(
+                    static_cast<const __nv_bfloat16*>(dx.p), nw, voff, idm,
+                    static_cast<LocalTopKEntry*>(d_topk.p), d_ws.p, d_ws.bytes, stream, T);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<LocalTopKEntry> got(static_cast<std::size_t>(T) * 32u);
+                CUDA_CHECK(cudaMemcpy(got.data(), d_topk.p, got.size() * sizeof(LocalTopKEntry),
+                                      cudaMemcpyDeviceToHost));
+                for (int t = 0; t < T; ++t) {
+                    std::vector<std::pair<float, std::int32_t>> ref(N);
+                    for (int r = 0; r < N; ++r) {
+                        const std::int32_t gid = use_map ? h_id_map[r] : (voff + r);
+                        ref[r] = {ref_logits[t * N + r], gid};
+                    }
+                    std::sort(ref.begin(), ref.end(), [](const auto& a, const auto& b) {
+                        if (a.first != b.first) return a.first > b.first;
+                        return a.second < b.second;
+                    });
+                    for (int k = 0; k < 32; ++k) {
+                        const auto& g = got[t * 32 + k];
+                        CHECK(std::abs(g.logit - ref[k].first) < 5e-3f,
+                              "fused batched mtp_lm_head topk32 logit mismatch");
+                        if (k == 0 || std::abs(ref[k].first - ref[k - 1].first) > 1e-3f) {
+                            // Verify exact ID when logits aren't near-tied within BF16 MMA rounding.
+                            if (k + 1 < N && std::abs(ref[k].first - ref[k + 1].first) > 1e-3f) {
+                                CHECK(g.token_id == ref[k].second,
+                                      "fused batched mtp_lm_head topk32 token_id mismatch");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "[PASS] Lane 4 filler-row MoE masking + mtp_nvfp4_cached_gemv(T=9..16) + fused batched mtp_lm_head_nvfp4_local_topk32(T=1..16)\n";
+}
+
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
@@ -4163,7 +4387,8 @@ int main(int argc, char** argv) {
         test_moe_decode_large_m(stream);
         test_moe_sparse_w2(stream);
         test_moe_w1_scale_s2(stream);
-    test_moe_w2_col_s2(stream);
+        test_moe_w2_col_s2(stream);
+        test_lane4_filler_mask_and_batched_mtp(stream);
         test_gdp_parity(stream);
         test_tree_gdp_dsa(stream);
         test_gdp_anchor0_inplace_and_fused_prefill(stream);

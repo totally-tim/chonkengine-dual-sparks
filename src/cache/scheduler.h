@@ -280,6 +280,7 @@ public:
     [[nodiscard]] std::size_t prefilling_count() const noexcept { return prefilling_.size(); }
     [[nodiscard]] std::size_t decoding_count() const noexcept { return decoding_.size(); }
     [[nodiscard]] const SchedulerConfig& config() const noexcept { return config_; }
+    [[nodiscard]] int batch_spec_width_for(int active_dec) const noexcept;
     [[nodiscard]] SchedulerMetrics metrics() const noexcept;
 
     // Verifies scheduler + allocator + radix invariants when idle or between steps.

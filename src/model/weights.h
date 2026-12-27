@@ -29,8 +29,8 @@ namespace chonkengine::model {
 // Format a projection is read in on narrow decode steps. Fp8 means no copy beside the base weight.
 enum class WeightFormat : std::int32_t { Fp8, Q6, Nvfp4, Q5 };
 
-// Widest step for which the 4-bit GEMV of the draft head and MTP layer beats MXFP8.
-inline constexpr std::int32_t kDraftLowbitMaxT = 8;
+// Widest step for which the 4-bit NVFP4 kernels of the draft head and MTP layer beat MXFP8.
+inline constexpr std::int32_t kDraftLowbitMaxT = 16;
 
 // A dense projection stored either in OCP MXFP8 (mxfp8.codes != nullptr) or BF16 (bf16.data != nullptr).
 struct DenseWeight {

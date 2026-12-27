@@ -121,8 +121,11 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base, std::int32_t max_m = kM
 
 // Sigmoid + score-space bias top-10 + renormalized * 3.16f routing.
 // router_logits: FP32 [M][512], router_biases: FP32 [512] -> idx: I32 [M][10], wts: FP32 [M][10].
+// When `row_positions != nullptr`, any filler/inactive row with `row_positions[m] < 0` emits
+// `idx = -1, wts = 0.0f` so downstream MoE kernels skip all 10 expert weight loads for that row.
 void moe_route(const float* router_logits, const float* router_biases, std::int32_t M,
-               std::int32_t* idx, float* wts, cudaStream_t stream);
+               std::int32_t* idx, float* wts, cudaStream_t stream,
+               const std::int32_t* row_positions = nullptr);
 
 // Groups [M * 10] routed pairs by unique expert ID on GPU (1 CTA, CUDA-graph capturable).
 void moe_group_decode(const std::int32_t* idx, std::int32_t M, const MoeDecodeWorkspace& ws,

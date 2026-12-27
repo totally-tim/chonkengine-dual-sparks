@@ -3306,6 +3306,258 @@ void launch_q6_small_m(const __nv_bfloat16* x, std::int32_t tokens, const Q6Weig
     }
 }
 
+// -----------------------------------------------------------------------------
+// 5C. Exact BF16 Tensor Core MMA kernel for NVFP4 (9 <= T <= 32, zero workspace!).
+//     Reads 4-bit weights ONCE across all tokens (instead of looping T=8 twice!),
+//     decoding E2M1 losslessly into BF16 and applying exact block-16 E4M3 scales
+//     separately on k0..k0+15 and k0+16..k0+31.
+// -----------------------------------------------------------------------------
+template <int MTiles, int RowWarps, int KSplit, class Output>
+__global__ __launch_bounds__(RowWarps * KSplit * 32) void nvfp4_gemm_small_m_kernel(
+    const __nv_bfloat16* __restrict__ x, Nvfp4Weight w, std::int32_t live_tokens, Output output) {
+    constexpr int kBM    = MTiles * 16;
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int row_warp   = warp / KSplit;
+    const int k_slice    = warp % KSplit;
+    const int tid_in_ks  = row_warp * 32 + lane;
+    const int group_id   = lane >> 2;
+    const int thr_in_g   = lane & 3;
+    const int cta_n_base = static_cast<int>(blockIdx.x) * RowWarps * 8;
+    if (detail::head_tile_inactive(output, cta_n_base, RowWarps * 8)) return;
+    const int n_base = cta_n_base + row_warp * 8;
+
+    pdl_trigger();
+
+    const int b_row             = n_base + group_id;
+    const bool b_valid          = (b_row < w.n);
+    const std::int32_t k_step   = KSplit * 32;
+    const std::int32_t num_iter = (w.k + k_step - 1) / k_step;
+    const std::uint64_t pol     = l2::policy<l2::Evict::first>();
+
+    struct Nvfp4Reg {
+        std::uint32_t codes;
+        float sc0;
+        float sc1;
+    };
+    const auto load_b = [&](std::int32_t k0) -> Nvfp4Reg {
+        Nvfp4Reg r{0u, 0.0f, 0.0f};
+        if (b_valid && k0 < w.k) {
+            const std::int32_t kb    = k0 >> 5;
+            const std::int64_t row64 = b_row;
+            r.codes = ld_evict_first_u1(
+                w.codes + row64 * (w.k >> 1) + static_cast<std::int64_t>(kb) * 16 + thr_in_g * 4,
+                pol);
+            if (thr_in_g == 0) {
+                const std::uint16_t raw = __ldg(reinterpret_cast<const std::uint16_t*>(
+                    w.scales + row64 * (w.k >> 4) + kb * 2));
+                const std::uint32_t f = mx::f16x2_from_e4m3x2(raw);
+                const float2 sc       = __half22float2(*reinterpret_cast<const __half2*>(&f));
+                r.sc0                 = sc.x;
+                r.sc1                 = sc.y;
+            }
+        }
+        return r;
+    };
+
+    const std::int32_t k0_init = k_slice * 32;
+    Nvfp4Reg b_cur             = load_b(k0_init);
+
+    pdl_wait();
+    x = pdl_coherent(x);
+
+    union SmemNvfp4Mma {
+        struct {
+            alignas(16) std::uint8_t sA[2][KSplit][kBM][64];
+        } k;
+        float red[RowWarps][MTiles][16][8];
+    };
+    __shared__ SmemNvfp4Mma smem;
+
+    auto load_sa = [&](int buf, std::int32_t k0) {
+        const bool k_ok = (k0 < w.k);
+#pragma unroll
+        for (int i = tid_in_ks; i < kBM * 4; i += RowWarps * 32) {
+            const int r       = i >> 2;
+            const int c_elems = (i & 3) * 8;
+            const int c_bytes = (i & 3) * 16;
+            const uint4 v     = (k_ok && r < live_tokens)
+                                    ? *reinterpret_cast<const uint4*>(
+                                          x + static_cast<std::int64_t>(r) * w.k + k0 + c_elems)
+                                    : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&smem.k.sA[buf][k_slice][r][mx_swiz16(r, c_bytes)]) = v;
+        }
+    };
+
+    load_sa(0, k0_init);
+    __syncthreads();
+
+    float acc[MTiles][4];
+#pragma unroll
+    for (int mt = 0; mt < MTiles; ++mt) {
+        acc[mt][0] = 0.0f;
+        acc[mt][1] = 0.0f;
+        acc[mt][2] = 0.0f;
+        acc[mt][3] = 0.0f;
+    }
+
+    int buf = 0;
+    for (std::int32_t it = 0; it < num_iter; ++it) {
+        const std::int32_t k0   = it * k_step + k0_init;
+        const std::int32_t k_nx = k0 + k_step;
+        const bool has_next     = (it + 1 < num_iter);
+
+        Nvfp4Reg b_nx{0u, 0.0f, 0.0f};
+        if (has_next) {
+            b_nx = load_b(k_nx);
+            load_sa(buf ^ 1, k_nx);
+        }
+
+        if (k0 < w.k) {
+            std::uint32_t f16[4];
+            mx::f16x2_from_e2m1x8(b_cur.codes, f16);
+            auto h2_to_bf2 = [](std::uint32_t h2_u) -> std::uint32_t {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2_u));
+                return pack_bf16x2(f.x, f.y);
+            };
+            const std::uint32_t u0 = h2_to_bf2(f16[0]);
+            const std::uint32_t u1 = h2_to_bf2(f16[1]);
+            const std::uint32_t u2 = h2_to_bf2(f16[2]);
+            const std::uint32_t u3 = h2_to_bf2(f16[3]);
+
+            std::uint32_t b0_k0, b1_k0, b0_k1, b1_k1;
+            mx_transpose_4x4_u32(u0, u1, u2, u3, thr_in_g, b0_k0, b1_k0, b0_k1, b1_k1);
+
+            const float sc0_n0 = __shfl_sync(0xffffffffu, b_cur.sc0, (thr_in_g * 2) * 4);
+            const float sc0_n1 = __shfl_sync(0xffffffffu, b_cur.sc0, (thr_in_g * 2 + 1) * 4);
+            const float sc1_n0 = __shfl_sync(0xffffffffu, b_cur.sc1, (thr_in_g * 2) * 4);
+            const float sc1_n1 = __shfl_sync(0xffffffffu, b_cur.sc1, (thr_in_g * 2 + 1) * 4);
+
+#pragma unroll
+            for (int mt = 0; mt < MTiles; ++mt) {
+                const int m_base = mt * 16;
+                const int a_r    = m_base + (lane & 15);
+                const int a_c0   = (lane >> 4) * 16;
+                const int a_c1   = 32 + a_c0;
+                std::uint32_t a0, a1, a2, a3;
+
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                ldmatrix_x4(a0, a1, a2, a3,
+                            smem_addr(&smem.k.sA[buf][k_slice][a_r][mx_swiz16(a_r, a_c0)]));
+                mma_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0_k0, b1_k0);
+                acc[mt][0] = fmaf(d0, sc0_n0, acc[mt][0]);
+                acc[mt][1] = fmaf(d1, sc0_n1, acc[mt][1]);
+                acc[mt][2] = fmaf(d2, sc0_n0, acc[mt][2]);
+                acc[mt][3] = fmaf(d3, sc0_n1, acc[mt][3]);
+
+                d0 = 0.0f;
+                d1 = 0.0f;
+                d2 = 0.0f;
+                d3 = 0.0f;
+                ldmatrix_x4(a0, a1, a2, a3,
+                            smem_addr(&smem.k.sA[buf][k_slice][a_r][mx_swiz16(a_r, a_c1)]));
+                mma_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0_k1, b1_k1);
+                acc[mt][0] = fmaf(d0, sc1_n0, acc[mt][0]);
+                acc[mt][1] = fmaf(d1, sc1_n1, acc[mt][1]);
+                acc[mt][2] = fmaf(d2, sc1_n0, acc[mt][2]);
+                acc[mt][3] = fmaf(d3, sc1_n1, acc[mt][3]);
+            }
+        }
+        if (has_next) {
+            b_cur = b_nx;
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+
+    const int n0     = n_base + thr_in_g * 2;
+    const int n1     = n0 + 1;
+    const float rsc0 = (n0 < w.n) ? __ldg(w.row_scales + n0) : 0.0f;
+    const float rsc1 = (n1 < w.n) ? __ldg(w.row_scales + n1) : 0.0f;
+
+    if constexpr (KSplit == 1) {
+#pragma unroll
+        for (int mt = 0; mt < MTiles; ++mt) {
+            const int m0 = mt * 16 + group_id;
+            const int m1 = m0 + 8;
+            if (m0 < live_tokens) {
+                if (n0 < w.n) output.store(n0, m0, acc[mt][0] * rsc0);
+                if (n1 < w.n) output.store(n1, m0, acc[mt][1] * rsc1);
+            }
+            if (m1 < live_tokens) {
+                if (n0 < w.n) output.store(n0, m1, acc[mt][2] * rsc0);
+                if (n1 < w.n) output.store(n1, m1, acc[mt][3] * rsc1);
+            }
+        }
+    } else {
+        static_assert(KSplit == 2);
+        __syncthreads();
+        if (k_slice == 1) {
+#pragma unroll
+            for (int mt = 0; mt < MTiles; ++mt) {
+                smem.red[row_warp][mt][group_id][thr_in_g * 2]         = acc[mt][0];
+                smem.red[row_warp][mt][group_id][thr_in_g * 2 + 1]     = acc[mt][1];
+                smem.red[row_warp][mt][group_id + 8][thr_in_g * 2]     = acc[mt][2];
+                smem.red[row_warp][mt][group_id + 8][thr_in_g * 2 + 1] = acc[mt][3];
+            }
+        }
+        __syncthreads();
+        if (k_slice == 0) {
+#pragma unroll
+            for (int mt = 0; mt < MTiles; ++mt) {
+                const int m0 = mt * 16 + group_id;
+                const int m1 = m0 + 8;
+                if (m0 < live_tokens) {
+                    if (n0 < w.n) {
+                        output.store(n0, m0,
+                                     (acc[mt][0] + smem.red[row_warp][mt][group_id][thr_in_g * 2]) *
+                                         rsc0);
+                    }
+                    if (n1 < w.n) {
+                        output.store(
+                            n1, m0,
+                            (acc[mt][1] + smem.red[row_warp][mt][group_id][thr_in_g * 2 + 1]) *
+                                rsc1);
+                    }
+                }
+                if (m1 < live_tokens) {
+                    if (n0 < w.n) {
+                        output.store(
+                            n0, m1,
+                            (acc[mt][2] + smem.red[row_warp][mt][group_id + 8][thr_in_g * 2]) *
+                                rsc0);
+                    }
+                    if (n1 < w.n) {
+                        output.store(
+                            n1, m1,
+                            (acc[mt][3] + smem.red[row_warp][mt][group_id + 8][thr_in_g * 2 + 1]) *
+                                rsc1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int MTiles, class Output>
+void launch_nvfp4_small_m(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight& w,
+                          Output output, cudaStream_t stream) {
+    if (w.k <= 1024) {
+        const int blocks = div_up(w.n, 32);
+        CUDA_CHECK(pdl_launch(nvfp4_gemm_small_m_kernel<MTiles, 4, 1, Output>, dim3(blocks),
+                              dim3(128), 0, stream, x, w, tokens, output));
+    } else if (w.n <= 768) {
+        const int blocks = div_up(w.n, 16);
+        CUDA_CHECK(pdl_launch(nvfp4_gemm_small_m_kernel<MTiles, 2, 2, Output>, dim3(blocks),
+                              dim3(128), 0, stream, x, w, tokens, output));
+    } else {
+        const int blocks = div_up(w.n, 32);
+        CUDA_CHECK(pdl_launch(nvfp4_gemm_small_m_kernel<MTiles, 4, 2, Output>, dim3(blocks),
+                              dim3(256), 0, stream, x, w, tokens, output));
+    }
+}
+
 template <class Format, int Tokens, int RowsPerWarp, int RowWarps, class Output, bool FullTokens>
 __global__ __launch_bounds__(RowWarps * 32) void lowbit_gemv_kernel(
     const __nv_bfloat16* x, typename Format::Weight w, std::int32_t live_tokens, Output output) {
@@ -3440,6 +3692,15 @@ void dispatch_lowbit_gemv(const __nv_bfloat16* x, std::int32_t tokens,
         }
         if (tokens > 16) return launch_q6_small_m<2>(x, tokens, w, output, stream);
         if (tokens > 8)  return launch_q6_small_m<1>(x, tokens, w, output, stream);
+    } else if constexpr (std::is_same_v<Format, Nvfp4Format>) {
+        // Exact BF16 Tensor Core MMA for T >= 9 (single pass over 4-bit weights, zero workspace!).
+        for (; tokens > 32; tokens -= 32) {
+            launch_nvfp4_small_m<2>(x, 32, w, output, stream);
+            x += static_cast<std::int64_t>(32) * w.k;
+            output.data += static_cast<std::int64_t>(32) * output.ld;
+        }
+        if (tokens > 16) return launch_nvfp4_small_m<2>(x, tokens, w, output, stream);
+        if (tokens > 8)  return launch_nvfp4_small_m<1>(x, tokens, w, output, stream);
     } else {
         for (; tokens > 8; tokens -= 8) {
             launch_lowbit_gemv<Format, 8>(x, 8, w, output, stream);

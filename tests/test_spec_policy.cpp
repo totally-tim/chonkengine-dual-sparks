@@ -225,9 +225,9 @@ int main() {
         CHECK(SpecPolicy::batch_bucket_size(SpecPolicy::batch_bucket_index(24)) == 24);
 
         SpecPolicy policy;
-        // At B = 8, low prose acceptance picks d = 0 (M=8, avoiding M=16 MoE/Q6 cliff!),
-        // whereas high repetitive acceptance picks d >= 1.
-        CHECK(policy.choose_depth(8, 4096, 0.35, 5) == 0);
+        // At B = 8, very low prose acceptance (<= 24%) picks d = 0 (M=8, avoiding M=16 MoE/fold
+        // cost), whereas moderate/high acceptance picks d >= 1 with fused 1-graph + NVFP4 T<=16.
+        CHECK(policy.choose_depth(8, 4096, 0.24, 5) == 0);
         CHECK(policy.choose_depth(8, 4096, 0.78, 5) >= 1);
         CHECK(policy.choose_depth(16, 4096, 0.25, 5) == 0);
         // Explicit allow_zero on B=1 chooses d=0 only at near-zero acceptance.
@@ -287,7 +287,7 @@ int main() {
         CHECK(policy.choose_depth(1, 4096, hold_2, 5) == 2);
         CHECK(policy.choose_depth(1, 4096, hold_3, 5) == 3);
         DraftDepthPolicy weak_prose(2);
-        for (int i = 0; i < 32; ++i) weak_prose.observe((i % 3 == 0) ? 1 : 0, 2);  // ~0.33
+        for (int i = 0; i < 32; ++i) weak_prose.observe((i % 5 == 0) ? 1 : 0, 2);  // ~0.20
         CHECK(policy.choose_depth(8, 4096, weak_prose, 5) == 0);
 
         // Periodic width probe fires after 64 flat rounds so verify_slope_ms stays identifiable.
@@ -365,6 +365,140 @@ int main() {
         CHECK(grafted_agree.num_children[a1_node] == 2);  // branches to MTP 20 and SAM 88->89!
         CHECK(grafted_agree.child_is_point_mass[a1_node][0] == 0);
         CHECK(grafted_agree.child_is_point_mass[a1_node][1] == 1);
+    }
+
+    // 7. Lane 4 Joint Batch Speculation Policy:
+    //    - eval_zero enabled for ALL B >= 2 (including B = 2, 4, 6)
+    //    - 1 fresh slot joining 7 settled low-acc slots NEVER overrides the batch to d > 0
+    //    - Joint batch evaluation beats independent max-of-slots
+    //    - Per-slot uneven pruning drops settled near-zero slots to d_b = 0 with filler-row savings
+    //      and re-probes skipped slots after 16 rounds
+    //    - Split Pass-0 overhead vs extra-pass draft cost identification via LMS
+    {
+        SpecPolicy policy;
+
+        // eval_zero works for B = 2, 4, 6 (not just B >= 8!).
+        CHECK(policy.choose_depth(2, 4096, 0.05, 3) == 0);
+        CHECK(policy.choose_depth(4, 4096, 0.10, 3) == 0);
+        CHECK(policy.choose_depth(6, 4096, 0.15, 3) == 0);
+
+        // 7 settled very-low-acceptance requests (~16.7%, below B=8's 24% post-Run-2 break-even)
+        // + 1 brand-new fresh request (0 rounds) at B=8:
+        // Previously the fresh slot's 0.60 prior + batch_max_next forced all 8 slots to d >= 1!
+        // Joint batch plan shrinks the fresh slot toward settled peers and picks d = 0.
+        std::array<DraftDepthPolicy, 8> slot_pols;
+        for (int b = 0; b < 7; ++b) {
+            for (int r = 0; r < 24; ++r) slot_pols[static_cast<std::size_t>(b)].observe((r % 6 == 0) ? 1 : 0, 1);
+        }
+        // slot 7 has 0 observations (fresh arrival!).
+        std::array<BatchSlotSpecInput, 8> inputs{};
+        for (int b = 0; b < 8; ++b) {
+            inputs[static_cast<std::size_t>(b)] = BatchSlotSpecInput{
+                .policy    = &slot_pols[static_cast<std::size_t>(b)],
+                .max_depth = 1,
+                .eligible  = true,
+            };
+        }
+        const auto plan_low = policy.choose_batch_plan(8, 4096, inputs.data(), 8, 1);
+        CHECK(plan_low.batch_depth == 0);
+        for (int b = 0; b < 8; ++b) CHECK(plan_low.slot_depths[static_cast<std::size_t>(b)] == 0);
+
+        // Once fused 1-graph lowers B=8 d=1 timing (verify_base=19.5, verify_slope=2.0, draft=1.2),
+        // even moderate 45% acceptance beats d=0 and chooses d=1!
+        SpecPolicy fast_b8;
+        for (int i = 0; i < 60; ++i) {
+            const int v = (i % 2 == 0) ? 0 : 1;
+            fast_b8.observe_timing(8, 4096, 19.5 + 2.0 * v, v == 0 ? 0.18 : 1.20, v, v);
+        }
+        CHECK(fast_b8.cost(8, 4096).verify_slope_ms < 2.8);
+        std::array<DraftDepthPolicy, 8> mod_pols;
+        for (int b = 0; b < 8; ++b) {
+            for (int r = 0; r < 24; ++r) mod_pols[static_cast<std::size_t>(b)].observe((r % 2 == 0) ? 1 : 0, 1);
+            inputs[static_cast<std::size_t>(b)].policy = &mod_pols[static_cast<std::size_t>(b)];
+        }
+        const auto plan_mod = fast_b8.choose_batch_plan(8, 4096, inputs.data(), 8, 1);
+        CHECK(plan_mod.batch_depth == 1);
+
+        // Mixed batch at B=8: 5 high-acc slots (75%), 1 moderate-low prose slot (30% — MUST stay
+        // drafting since +0.30 tok for ~0.38ms beats batch rate!), and 2 dead slots (10% — pruned
+        // to d_b=0 saving filler-row MoE + GDP fold, then re-probed once skipped_rounds() >= 24).
+        std::array<DraftDepthPolicy, 8> mixed_pols;
+        for (int b = 0; b < 5; ++b) {
+            for (int r = 0; r < 24; ++r) {
+                mixed_pols[static_cast<std::size_t>(b)].observe((r % 4 != 0) ? 1 : 0, 1);
+            }
+        }
+        for (int r = 0; r < 30; ++r) {
+            mixed_pols[5].observe((r % 10 < 3) ? 1 : 0, 1);  // 30% prose
+        }
+        for (int b = 6; b < 8; ++b) {
+            for (int r = 0; r < 30; ++r) {
+                mixed_pols[static_cast<std::size_t>(b)].observe((r % 10 == 0) ? 1 : 0, 1);  // 10%
+            }
+        }
+        for (int b = 0; b < 8; ++b) {
+            inputs[static_cast<std::size_t>(b)].policy = &mixed_pols[static_cast<std::size_t>(b)];
+        }
+        const auto plan_mixed = policy.choose_batch_plan(8, 4096, inputs.data(), 8, 1);
+        CHECK(plan_mixed.batch_depth == 1);
+        for (int b = 0; b < 6; ++b) CHECK(plan_mixed.slot_depths[static_cast<std::size_t>(b)] == 1);
+        CHECK(plan_mixed.slot_depths[6] == 0);
+        CHECK(plan_mixed.slot_depths[7] == 0);
+
+        for (int k = 0; k < 24; ++k) mixed_pols[6].note_skipped_round();
+        const auto plan_reprobe = policy.choose_batch_plan(8, 4096, inputs.data(), 8, 1);
+        CHECK(plan_reprobe.slot_depths[6] == 1);  // re-probed after 24 skipped rounds
+        CHECK(plan_reprobe.slot_depths[7] == 0);
+
+        // First-sample proportional scaling (B=5 in bucket 6): observing faster-than-prior d=1
+        // must scale base & slope together instead of crushing verify_base_ms below reality!
+        SpecPolicy b5_pol;
+        b5_pol.observe_timing(5, 4096, 18.8, 0.95, 1, 1, 5);
+        CHECK(b5_pol.cost(5, 4096).verify_base_ms > 15.5);
+        CHECK(b5_pol.cost(5, 4096).verify_slope_ms < 3.6);
+
+        // Active-row LMS at B=8: varying active_verified_drafts (4 vs 8) inside v=1 identifies
+        // true verify_slope_ms without needing full d=0 switches!
+        SpecPolicy active_lms;
+        for (int i = 0; i < 60; ++i) {
+            const int act = (i % 2 == 0) ? 4 : 8;
+            const double vd = (1.0 - kFillerMoeSavingsFrac) + kFillerMoeSavingsFrac * (act / 8.0);
+            active_lms.observe_timing(8, 4096, 19.65 + 6.0 * vd, 0.87, 1, 1, act);
+        }
+        CHECK(std::abs(active_lms.cost(8, 4096).verify_slope_ms - 6.0) < 0.8);
+
+        // Non-linear B=2 M=4->M=6 cliff regression test:
+        // Observing v=1 (12.8 ms) and v=2 (15.8 ms, +3.0 ms cliff!) must NOT linearly extrapolate
+        // v=0 down to 9.8 ms and trap B=2 in d=0! Direct per-width EMA keeps D=1 winning cleanly.
+        SpecPolicy b2_cliff;
+        for (int i = 0; i < 40; ++i) {
+            const int v = (i % 2 == 0) ? 1 : 2;
+            b2_cliff.observe_timing(2, 4096, v == 1 ? 12.8 : 15.8, v == 1 ? 0.60 : 1.20, v, v,
+                                    2 * v);
+        }
+        std::array<DraftDepthPolicy, 2> b2_pols;
+        for (int b = 0; b < 2; ++b) {
+            for (int r = 0; r < 20; ++r) b2_pols[static_cast<std::size_t>(b)].observe((r % 5 < 2) ? 1 : 0, 1);
+        }
+        std::array<BatchSlotSpecInput, 2> b2_in = {
+            BatchSlotSpecInput{.policy = &b2_pols[0], .max_depth = 3, .eligible = true},
+            BatchSlotSpecInput{.policy = &b2_pols[1], .max_depth = 3, .eligible = true},
+        };
+        const auto b2_plan = b2_cliff.choose_batch_plan(2, 4096, b2_in.data(), 2, 3);
+        CHECK(b2_plan.batch_depth == 1);  // NEVER falls into d=0!
+        CHECK(b2_cliff.cost(2, 4096).verify_base_ms >= 9.9);
+
+        // Split Pass-0 fixed overhead vs extra-pass draft cost LMS identification:
+        // true draft_total(d) = 0.8 + 0.6 * d -> d=1: 1.4ms, d=3: 2.6ms.
+        SpecPolicy split_draft;
+        for (int i = 0; i < 60; ++i) {
+            const int d = (i % 2 == 0) ? 1 : 3;
+            split_draft.observe_timing(4, 4096, 14.2 + 2.8 * d, 0.8 + 0.6 * d, d, d);
+        }
+        const auto sc = split_draft.cost(4, 4096);
+        CHECK(std::abs(sc.draft_total_ms(1) - 1.4) < 0.12);
+        CHECK(std::abs(sc.draft_total_ms(3) - 2.6) < 0.15);
+        CHECK(sc.draft_overhead_ms > 0.4);
     }
 
     double first = 1.0;

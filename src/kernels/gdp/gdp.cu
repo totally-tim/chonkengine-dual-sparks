@@ -2330,8 +2330,8 @@ __global__ __launch_bounds__(128) void gdp_recurrent_turbo_128_kernel(
         if constexpr (RecordMode && InPlaceAnchor0) {
             if (t == 0) {
                 float4* dp = reinterpret_cast<float4*>(st + head_off);
-                dp[0]      = make_float4(S_reg[0], S_reg[1], S_reg[2], S_reg[3]);
-                dp[1]      = make_float4(S_reg[4], S_reg[5], S_reg[6], S_reg[7]);
+                gdp_st_stream_f4(dp + 0, make_float4(S_reg[0], S_reg[1], S_reg[2], S_reg[3]));
+                gdp_st_stream_f4(dp + 1, make_float4(S_reg[4], S_reg[5], S_reg[6], S_reg[7]));
                 pdl_trigger();
             }
         }
@@ -2754,8 +2754,9 @@ __global__ __launch_bounds__(Threads) void gdp_super_fused_v4_kernel(
                 float4* dp = reinterpret_cast<float4*>(rec_st + head_off);
 #pragma unroll
                 for (int i = 0; i < kVecs; ++i) {
-                    dp[i] = make_float4(S_reg[i * 4 + 0], S_reg[i * 4 + 1], S_reg[i * 4 + 2],
-                                        S_reg[i * 4 + 3]);
+                    gdp_st_stream_f4(dp + i,
+                                     make_float4(S_reg[i * 4 + 0], S_reg[i * 4 + 1],
+                                                 S_reg[i * 4 + 2], S_reg[i * 4 + 3]));
                 }
             }
         }

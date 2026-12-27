@@ -46,10 +46,11 @@ void mtp_embed_gather_prepare_input(const __nv_bfloat16* emb_table, const std::i
                                     const float* norm_h, std::int32_t T, std::int32_t tp_size,
                                     std::int32_t tp_rank, __nv_bfloat16* out, cudaStream_t stream);
 
-// Free L2 reuse NVFP4 GEMV for hot reused MTP weights (<= 18.1 MB total across d=0..2):
+// Free L2 reuse NVFP4 GEMV/MMA for hot reused MTP weights (<= 18.1 MB total across d=0..2):
 // uses plain ld.global.nc.L2::256B (no L1::no_allocate, no L2::cache_hint) so weights stay
 // resident in GB10's 24 MiB L2 while cold lm_head/experts/LBF12 stream with L1::no_allocate!
-// Supports T in [1, 8], epilogue StoreBf16 or ClampedRelu2.
+// Supports T in [1, 16] (SIMT GEMV for T <= 8, BF16 Tensor Core MMA for 9 <= T <= 16),
+// epilogue StoreBf16 or ClampedRelu2.
 void mtp_nvfp4_cached_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight& weight,
                            const LinearEpilogueParams& epilogue, cudaStream_t stream);
 
@@ -59,18 +60,20 @@ void mtp_nvfp4_plus_bf16_gemv(const __nv_bfloat16* x_fp4, const Nvfp4Weight& w_f
                               const __nv_bfloat16* x_bf16, const Bf16Weight& w_bf16,
                               std::int32_t tokens, __nv_bfloat16* out, cudaStream_t stream);
 
-// Workspace bytes required by mtp_lm_head_nvfp4_local_topk32 (96 CTAs x 32 u64 keys = 24,576 B).
-[[nodiscard]] std::size_t mtp_lm_head_topk32_workspace_bytes() noexcept;
+// Workspace bytes required by mtp_lm_head_nvfp4_local_topk32 (96 CTAs x 32 u64 keys per row).
+[[nodiscard]] std::size_t mtp_lm_head_topk32_workspace_bytes(std::int32_t tokens = 1) noexcept;
 
-// Fused T=1 NVFP4 MTP lm_head + exact Top-32 LocalTopKEntry extraction (96-CTA x 8-warp
-// contiguous-row strided streaming L1::no_allocate on codes + PDL preload -> 1-CTA bitonic merge).
-// Eliminates ws.logits write/read and head_local_topk launch while preserving hot MTP layer weights
-// in GB10's 24 MiB L2 (~256 GB/s on N=16384, ~242 GB/s on N=32768).
-// Caller should use this when penalties, logit masks, and target_filter are all inactive.
+// Fused NVFP4 MTP lm_head + exact Top-32 LocalTopKEntry extraction for T in [1, 16]:
+//   - T == 1: 96-CTA x 8-warp contiguous-row strided streaming L1::no_allocate + 1-CTA merge.
+//   - 2 <= T <= 16: 96-CTA x 8-warp BF16 Tensor Core MMA streaming codes with L1::no_allocate +
+//     per-CTA SMEM top-32 + T-CTA bitonic merge into out_topk32[t * 32 .. t * 32 + 31].
+// Eliminates ws.logits write/read and head_verify_topk launch while preserving hot MTP layer
+// weights in GB10's 24 MiB L2. Caller should use when penalties, masks, and target_filter are off.
 void mtp_lm_head_nvfp4_local_topk32(const __nv_bfloat16* x, const Nvfp4Weight& lm_head,
                                     std::int32_t vocab_offset, const std::int32_t* id_map,
                                     LocalTopKEntry* out_topk32, void* workspace,
-                                    std::size_t workspace_bytes, cudaStream_t stream);
+                                    std::size_t workspace_bytes, cudaStream_t stream,
+                                    std::int32_t tokens = 1);
 
 // Fused 3x RMSNorm(3072, eps=1e-5) + concat -> [T][9216] BF16 for EAGLE-3 trunk feature fusion:
 //   out_cat[t][0..3071]    = bf16(rmsnorm(tap0[t]) * norm0)
