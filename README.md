@@ -2,7 +2,7 @@
 
 A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`). It runs the model across two NVIDIA DGX Sparks with a 1M-token context and serves an OpenAI-compatible API. It also runs on one Blackwell GPU with enough memory.
 
-- **6.0 to 8.3x faster than official vLLM on DGX Spark:** about 160 tokens/s for one user on two Sparks (129 to 137 tokens/s even at 215K context) and 401 tokens/s in total for eight (up to 406 peak), versus 19 to 27 tokens/s for Mistral's official single-Spark vLLM recipe, with 4x the context window (1M vs 262K) and no quality, feature, or driver downsides.
+- **6.0 to 8.3x faster than official vLLM on DGX Spark:** about 160 tokens/s for one user on two Sparks (159 to 163 tokens/s even at 215K context) and 406 tokens/s in total for eight (up to 419 peak), versus 19 to 27 tokens/s for Mistral's official single-Spark vLLM recipe, with 4x the context window (1M vs 262K) and no quality, feature, or driver downsides.
 - **No conversion step:** it loads the official Hugging Face checkpoint directly.
 - **Complete API:** streaming, reasoning effort, tool calls, JSON schema, images and prefix caching.
 
@@ -12,28 +12,28 @@ A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/throughput-dark.svg">
-  <img alt="Total output speed on two DGX Sparks: 160 tokens/s with 1 user, 200 with 2, 291 with 4 and 401 with 8" src="docs/throughput-light.svg" width="720">
+  <img alt="Total output speed on two DGX Sparks: 160 tokens/s with 1 user, 204 with 2, 293 with 4 and 406 with 8" src="docs/throughput-light.svg" width="720">
 </picture>
 
 | Users at once | Total tokens/s | Per user |
 |---:|---:|---:|
 | 1 | 160 | 160 |
-| 2 | 200 | 100 |
-| 4 | 291 | 73 |
-| 8 | 401 | 50 |
+| 2 | 204 | 102 |
+| 4 | 293 | 73 |
+| 8 | 406 | 51 |
 
-One user is the average of seven task types: prose (124), code generation (171), code editing (187, peak 221), code review (139), incident reports (153), math (179) and tool calls (252, peak 261). Text that is easy to predict runs faster, because more drafts are accepted.
+One user is the average of seven task types: prose (126), code generation (163), code editing (197, peak 232), code review (141), incident reports (147), math (180) and tool calls (265, peak 268). Text that is easy to predict runs faster, because more drafts are accepted.
 
 | Other workloads, one user | Result |
 |---|---:|
-| Forced tool call, with thinking | 154 to 215 tokens/s |
-| 4K-token cold prefill | 0.57 s (7,561 tokens/s) |
-| 32K-token cold prefill | 3.9 s (8,434 tokens/s) |
-| 215K-token cold prefill | 27.5 s (7,855 tokens/s) |
-| 215K-token decode (cold / warm) | 129 / 137 tokens/s (`p95 ITL 22.7 to 22.9 ms`) |
+| Forced tool call, with thinking | 158 to 228 tokens/s |
+| 4K-token cold prefill | 0.54 s (8,052 tokens/s) |
+| 32K-token cold prefill | 3.7 s (8,917 tokens/s) |
+| 215K-token cold prefill | 26.4 s (8,193 tokens/s) |
+| 215K-token decode (cold / warm) | 159 / 163 tokens/s (`p95 ITL 21.7 to 23.7 ms`) |
 | 512K-token cold prefill / decode | 101 s (5,066 tokens/s) / 117 cold, 118 warm tokens/s |
-| Warm 215K-token prefix-cache hit (first token) | 0.10 s |
-| Concurrent 215K decode during 6K peer prefill | 106 tokens/s (`p95 ITL 24.4 ms`) |
+| Warm 215K-token prefix-cache hit (first token) | 0.12 s |
+| Concurrent 215K decode during 6K peer prefill | 125 tokens/s (`p95 ITL 22.9 ms`) |
 
 **How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`), the 32K FR-Spec draft shortlist (`CHONKENGINE_MTP_ID_MAP`), and the fine-tuned MTP safetensors overlay (`CHONKENGINE_MTP_OVERLAY`), no other traffic, measured on 2026-12-27 (512K row measured on 2026-12-25).
 
@@ -44,8 +44,8 @@ The [official vLLM DGX Spark recipe](https://recipes.vllm.ai/mistralai/NemoChonk
 | Metric | Official vLLM (1x DGX Spark, TP=1) | `chonkengine-dual-sparks` (2x DGX Spark, TP=2) | Speedup |
 |---|---:|---:|---:|
 | 1 user decode | 19.3 to 26.5 tokens/s | 160 tokens/s | **6.0x to 8.3x** (~3.0 to 4.1x per Spark) |
-| 4 users total | 60.6 to 65.6 tokens/s | 291 tokens/s | **4.4x to 4.8x** |
-| Long-prompt prefill | 2,457 tokens/s (27K) | 8,434 tokens/s (32K) / 7,855 (215K) | **3.2x to 3.4x** |
+| 4 users total | 60.6 to 65.6 tokens/s | 293 tokens/s | **4.5x to 4.8x** |
+| Long-prompt prefill | 2,457 tokens/s (27K) | 8,917 tokens/s (32K) / 8,193 (215K) | **3.3x to 3.6x** |
 | Context window | 262,144 tokens | 1,048,576 tokens | **4.0x** |
 | DGX OS driver | R595+ required (`620.73`) | Stock R580 (`580.196`) | No driver upgrade |
 
@@ -53,14 +53,14 @@ Note: vLLM numbers are from published single-Spark runs using separate prompt su
 
 ## Quality
 
-The default weights save time on narrow decode steps by reading GDP QKV projections in 5 bits (block-32 Q5), the screened LM head in 6 bits (Q6), and the remaining dense projections (`shared`, `dense`, `gdp_wo`, `dsa`) in 6-bit OCP MXFP6 (`E2M3`), while retaining 8-bit MXFP8 for prefill. These checks compare them with BF16 and 8-bit weights:
+The default weights save time on narrow decode steps by reading GDP QKV projections in 5 bits (block-32 Q5), the screened LM head in 6 bits (Q6), the remaining dense projections (`shared`, `dense`, `gdp_wo`, `dsa`) in 6-bit OCP MXFP6 (`E2M3`), and MoE `down_proj` in 8-bit symmetric Q8 (`T <= 32`), while retaining 8-bit MXFP8 and BF16 for prefill. These checks compare them with BF16 and 8-bit weights:
 
 | Check | Result |
 |---|---|
-| Difference from BF16 weights (mean KL & perplexity, 9,000 tokens, 6 domains) | KL 0.00535 (T=1) and 0.00534 (T=4); PPL 4.341 vs 4.336 BF16 (`1.0013x`, dNLL +0.0013) |
-| The same at 40K tokens of context (2,992 tokens) | KL 0.00552 (T=1), 0.00576 (T=4), 0.00547 (T=8); PPL 2.476 to 2.482 vs 2.481 BF16 (`0.9983x` to `1.0011x`), top-1 0.974 to 0.977 |
-| Exact 262,144-vocab TP=2 full-vocabulary comparison (1,536 tokens, 6 domains) | PPL 4.052 (T=1) / 4.057 (T=4) vs 4.075 / 4.067 BF16 (dNLL -0.0057 / -0.0024); exact tail beyond top-256 is +0.00036 KL |
-| 7-domain live intelligence suite (`scripts/quality_eval.py`, TP=2 1M ctx) | 174/174 (100%: math CoT 50/50, Python 30/30, STEM 30/30, tools 20/20, JSON schema 20/20, long context 12/12, Pixtral vision 12/12) |
+| Difference from BF16 weights (mean KL & perplexity, 9,000 tokens, 6 domains) | KL 0.00542 (T=1) and 0.00531 (T=4); PPL 4.344 (T=1) / 4.338 (T=4) vs 4.336 BF16 (`1.0006x` to `1.0019x`) |
+| The same at 40K tokens of context (2,992 tokens) | KL 0.00558 (T=1), 0.00555 (T=4), 0.00558 (T=8); PPL 2.473 to 2.478 vs 2.481 BF16 (`0.9971x` to `0.9989x`), top-1 0.973 to 0.975 |
+| Exact 262,144-vocab TP=2 full-vocabulary comparison (1,536 tokens, 6 domains) | PPL 4.059 (T=1) / 4.058 (T=4) vs 4.070 / 4.073 BF16 (`0.9961x` to `0.9973x`, dNLL -0.0027 / -0.0039); exact tail beyond top-256 is +0.00040 KL |
+| 7-domain live intelligence suite (`scripts/quality_eval.py`, TP=2 1M ctx) | 173/174 (99.4%: Python 30/30, STEM 30/30, tools 20/20, JSON schema 20/20, long context 12/12, Pixtral vision 12/12, math CoT 49/50 with 1 hit on `max_tokens=1024`) |
 | Paired BFCL v4 tools and German evals (120 tasks, Q5+FR-Spec vs Q6) | -2.5 points (95% interval -7.0 to +2.1, McNemar p=0.45); LiveCodeBench 24/25 (96%) |
 | Coding at high effort, 400 paired answers (Q6 vs 8-bit) | 73.8% solved, against 73.2% with 8-bit weights (difference +0.5 points, 95% interval -2.9 to +3.9) |
 | Coding at low and high effort, 468 earlier paired answers | -1.1 points (95% interval -4.4 to +2.3) |
