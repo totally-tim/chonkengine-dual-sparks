@@ -14,21 +14,21 @@
 
 namespace chonkengine::engine {
 
-// Calibrated post-PR#7 NVFP4 single-user defaults at 4K context (ms).
+// Calibrated post-E2M3 Dual-Spark GB10 single-user defaults at 4K context (ms).
 inline constexpr int kMaxMtpDepth               = 5;
 inline constexpr int kMaxVerifyDrafts           = 7;  // verify width <= 8 (anchor + 7 drafts)
-inline constexpr double kDefaultVerifyBaseMs    = 11.2;
-inline constexpr double kDefaultVerifySlopeMs   = 1.15;
-inline constexpr double kDefaultDraftMs         = 0.55;  // per MTP pass; pass 0 also refreshes KV
+inline constexpr double kDefaultVerifyBaseMs    = 9.75;
+inline constexpr double kDefaultVerifySlopeMs   = 0.90;
+inline constexpr double kDefaultDraftMs         = 0.50;  // per MTP pass; pass 0 also refreshes KV
 inline constexpr double kDefaultCacheOnlyMs     = 0.20;  // CUDA-graphed batched d=0 cache-only pass
-inline constexpr double kFillerMoeSavingsFrac   = 0.75;  // conservative fraction of verify slope saved per masked row
+inline constexpr double kFillerMoeSavingsFrac   = 0.20;  // measured fraction of verify slope saved per masked MoE filler row
 inline constexpr int kDefaultScreenedHeadMaxT   = 32;    // Wave D1 screened Q6Split supports T <= 32
 inline constexpr double kDefaultScreenedCliffMs = 0.61;  // extra ms when M > screened_head_max_t
 
 // Default single-user verify times in ms for 0..7 drafts (width 1..8), derived from the calibrated
-// NVFP4 linear cost model (V0 = 11.2 ms, slope = 1.15 ms/draft).
+// post-E2M3 linear cost model (V0 = 9.75 ms, slope = 0.90 ms/draft).
 inline constexpr std::array<double, 8> kVerifyMs{
-    11.20, 12.35, 13.50, 14.65, 15.80, 16.95, 18.10, 19.25};
+    9.75, 10.65, 11.55, 12.45, 13.35, 14.25, 15.15, 16.05};
 inline constexpr double kDraftMs = kDefaultDraftMs;
 
 struct StepCostModel {
@@ -367,9 +367,14 @@ struct LookupChoice {
     ready    = std::clamp(ready, 0, kMaxVerifyDrafts);
     depth    = std::clamp(depth, 0, kMaxMtpDepth);
 
-    if (match_len >= 0 && ready > 0) {
-        const int min_match = sampled ? 8 : 6;
-        if (match_len < min_match && lookup_p < 0.90) return {};
+    if (match_len >= 0) {
+        if (ready > 0) {
+            const int min_match = sampled ? 8 : 6;
+            if (match_len < min_match && lookup_p < 0.90) return {};
+        } else {
+            const int min_cold_match = sampled ? 5 : 3;
+            if (match_len < min_cold_match && lookup_p < 0.85) return {};
+        }
     }
 
     if (depth == 0) {
@@ -629,7 +634,9 @@ public:
             const double cliff = st.model.cliff_ms(v);
 
             // Direct per-width EMA (immune to non-linear cliffs such as B=2 M=4->M=6 or B=4 M=4->M=8).
-            {
+            // Only update full-width v>0 slots when >=75% of bucket draft rows are active so
+            // partial-batch / pruned steps never extrapolate inflated costs into width_verify_ms.
+            if (v == 0 || frac_active >= 0.75) {
                 const double base_ref =
                     (st.width_samples[0] > 0u) ? st.width_verify_ms[0] : st.model.verify_base_ms;
                 double full_v_ms = verify_ms;
@@ -676,11 +683,11 @@ public:
                 const double dv   = vd - st.recent_v;
                 if (std::abs(dv) >= 0.15) {
                     // Normalized LMS slope identification when observed effective load varies.
-                    constexpr double kSlopeLr = 0.16;
+                    constexpr double kSlopeLr = 0.12;
                     const double min_slope    = std::max(0.02, 0.01 * st.model.verify_base_ms);
                     const double max_slope    = std::max(min_slope, st.model.verify_base_ms);
                     st.model.verify_slope_ms = std::clamp(
-                        st.model.verify_slope_ms + kSlopeLr * err * dv / (dv * dv + 0.12),
+                        st.model.verify_slope_ms + kSlopeLr * err * dv / (dv * dv + 0.35),
                         min_slope, max_slope);
                     st.flat_v_rounds = 0;
                     st.has_slope_obs = true;
@@ -693,8 +700,8 @@ public:
                     std::clamp(st.model.verify_base_ms + alpha * post_err, 0.2, 5000.0);
                 // Prevent steep cross-cliff slopes (e.g., B=2 M=4->M=6) from extrapolating
                 // verify_base_ms unrealistically low when v=0 hasn't been measured, and lock to
-                // the direct v=0 EMA whenever v=0 has been observed.
-                if (st.width_samples[0] > 0u) {
+                // the direct v=0 EMA for batched buckets where d=0 is a real operating mode.
+                if (batch_size >= 2 && st.width_samples[0] > 0u) {
                     st.model.verify_base_ms = st.width_verify_ms[0];
                 } else if (batch_size >= 2 && verify_ms >= 0.5 * default_base) {
                     st.model.verify_base_ms =
@@ -720,12 +727,13 @@ public:
                            [static_cast<std::size_t>(ctx_bucket_index(ctx_bucket))];
         const std::uint32_t probe_interval =
             (chosen_depth == 0)
-                ? 24u
-                : (!st.has_slope_obs ? 12u
+                ? 16u
+                : (!st.has_slope_obs ? (batch_size <= 1 ? 32u : 16u)
                                      : ((st.width_samples[0] > 0u && st.width_samples[1] > 0u)
                                             ? 128u
                                             : 64u));
-        if (st.flat_v_rounds < probe_interval) return chosen_depth;
+        const bool d0_due = (chosen_depth == 0 && st.d0_rounds >= 16u);
+        if (!d0_due && st.flat_v_rounds < probe_interval) return chosen_depth;
 
         const int wider = (chosen_depth + 1 <= cap) ? (chosen_depth + 1) : -1;
         // At small batches (B <= 3 with cap >= 2), probing d=0 incurs a large throughput dip;
@@ -737,6 +745,7 @@ public:
         if (cand < 0 || cand == chosen_depth) return chosen_depth;
         st.probe_wider   = (cand < chosen_depth);
         st.flat_v_rounds = 0;
+        if (chosen_depth == 0) st.d0_rounds = 0;
         return cand;
     }
 
@@ -812,7 +821,7 @@ public:
         }
         cap = std::min(cap, max_slot_cap);
 
-        constexpr double kBatchNeutralPrior = 0.45;
+        constexpr double kBatchNeutralPrior = 0.48;
         const double batch_prior =
             (B == 1) ? 0.60
                      : ((settled_cnt > 0)
@@ -967,8 +976,8 @@ public:
         }
 
         if (allow_probe && cap > 0) {
-            const int probed_d =
-                maybe_probe_depth(eff_b, ctx_bucket, best.batch_depth, cap, /*allow_zero=*/true);
+            const int probed_d = maybe_probe_depth(eff_b, ctx_bucket, best.batch_depth, cap,
+                                                   /*allow_zero=*/eff_b >= 2);
             if (probed_d != best.batch_depth) {
                 // Probe without pruning so all eligible slots refresh acceptance and slope LMS.
                 best        = eval_plan(probed_d, /*prune_weak=*/false);
@@ -976,6 +985,11 @@ public:
             }
         }
         if (!best.probed) {
+            if (best.batch_depth == 0) {
+                if (st.d0_rounds < 10000u) ++st.d0_rounds;
+            } else {
+                st.d0_rounds = 0;
+            }
             if (best.batch_depth == st.last_batch_depth) {
                 if (st.rounds_at_depth < 10000u) ++st.rounds_at_depth;
             } else {
@@ -998,24 +1012,24 @@ public:
 private:
     [[nodiscard]] static constexpr StepCostModel default_cost_for_indices(int b_idx,
                                                                           int c_idx) noexcept {
-        // Calibrated Dual-Spark Run 2 GPU-timed priors (fused 1-graph + anchor0-in-place +
-        // SmallTokens batched MTP head) across 10 buckets {1,2,3,4,6,8,12,16,24,32} at 4K ctx.
+        // Calibrated post-E2M3 Dual-Spark GB10 priors (Blood E2M3 decode + fused 1-graph +
+        // anchor0-in-place + SmallTokens batched MTP head) across 10 buckets at 4K ctx.
         constexpr std::array<double, kBatchBuckets> kBaseB{
-            11.2, 11.7, 12.8, 14.2, 17.2, 19.65, 23.0, 27.0, 35.0, 43.0};
+            9.75, 10.60, 11.80, 13.40, 16.00, 18.20, 21.50, 25.50, 33.50, 41.50};
         constexpr std::array<double, kBatchBuckets> kSlopeB{
-            1.15, 1.35, 2.00, 3.00, 3.10, 4.10, 6.20, 8.20, 11.50, 14.50};
+            0.90, 1.35, 1.95, 2.85, 3.20, 4.30, 6.00, 8.00, 11.20, 14.20};
         constexpr std::array<double, kBatchBuckets> kDraftB{
-            0.55, 0.58, 0.65, 0.72, 0.78, 0.87, 1.15, 1.45, 2.00, 2.60};
+            0.50, 0.55, 0.62, 0.68, 0.78, 0.87, 1.10, 1.40, 1.95, 2.55};
         constexpr std::array<double, kBatchBuckets> kCacheB{
             0.14, 0.15, 0.16, 0.17, 0.19, 0.20, 0.24, 0.28, 0.35, 0.42};
         constexpr std::array<double, kBatchBuckets> kMoeM8CliffB{
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
         // Incremental DSA sparse-indexer + KV scan cost priors by context bucket
-        // (<=8K, <=32K, <=64K, <=128K, <=256K, >256K). Refined online by observe_timing().
-        constexpr std::array<double, kCtxBuckets> kCtxBaseAdd{0.0, 2.5, 6.0, 12.5, 25.0, 50.0};
-        constexpr std::array<double, kCtxBuckets> kCtxSlopeAdd{0.0, 0.15, 0.30, 0.55, 1.00, 1.90};
-        constexpr std::array<double, kCtxBuckets> kCtxDraftAdd{0.0, 0.15, 0.35, 0.70, 1.40, 2.80};
+        // (<=8K, <=32K, <=64K, <=128K, <=256K, >256K). Measured +1.35ms @ 215K with multi-Q DSA.
+        constexpr std::array<double, kCtxBuckets> kCtxBaseAdd{0.0, 0.35, 0.70, 1.20, 2.00, 4.50};
+        constexpr std::array<double, kCtxBuckets> kCtxSlopeAdd{0.0, 0.02, 0.04, 0.06, 0.08, 0.15};
+        constexpr std::array<double, kCtxBuckets> kCtxDraftAdd{0.0, 0.01, 0.02, 0.04, 0.06, 0.12};
 
         const auto bi = static_cast<std::size_t>(std::clamp(b_idx, 0, kBatchBuckets - 1));
         const auto ci = static_cast<std::size_t>(std::clamp(c_idx, 0, kCtxBuckets - 1));
@@ -1042,6 +1056,7 @@ private:
         std::uint64_t draft_samples      = 0;
         std::uint64_t cache_only_samples = 0;
         std::uint32_t flat_v_rounds      = 0;
+        std::uint32_t d0_rounds          = 0;
         bool has_slope_obs               = false;
         bool probe_wider                 = false;
         int last_batch_depth             = -1;

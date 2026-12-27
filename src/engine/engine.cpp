@@ -87,6 +87,11 @@ bool env_on(const char* name) {
     return v == nullptr || *v == '\0' || *v == '1';
 }
 
+bool env_opt_in(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && *v == '1';
+}
+
 kernels::SamplingConfig to_sampling_config(const ResolvedSamplingParameters& s,
                                            const TokenFilter& filter = {}) {
     kernels::SamplingConfig cfg{};
@@ -1016,14 +1021,13 @@ private:
                                     ? ctx_len
                                     : static_cast<int32_t>(req.prompt.token_ids.size() +
                                                            req.generated_tokens.size());
-            const int b_int = static_cast<int>(std::max<std::size_t>(1, batch));
+            const int b_int     = static_cast<int>(std::max<std::size_t>(1, batch));
+            const bool allow_z  = (b_int >= 2);
             int32_t chosen =
-                dynamic ? spec_policy_.choose_depth(b_int, ctx, req.draft_depth, depth,
-                                                    /*allow_zero=*/true)
+                dynamic ? spec_policy_.choose_depth(b_int, ctx, req.draft_depth, depth, allow_z)
                         : std::min<int32_t>(depth, req.sampling.temperature > 0.0f ? 2 : 3);
             if (dynamic && allow_probe && depth > 0) {
-                chosen = spec_policy_.maybe_probe_depth(b_int, ctx, chosen, depth,
-                                                        /*allow_zero=*/true);
+                chosen = spec_policy_.maybe_probe_depth(b_int, ctx, chosen, depth, allow_z);
             }
             depth = std::min(depth, chosen);
         }
@@ -2182,8 +2186,8 @@ private:
             e.max_valid_drafts = constrain(ready, 0);
             e.next_mtp_drafts  = next_drafts(e.max_valid_drafts);
             // Graft medium/high-confidence divergent SAM continuations onto B=1 greedy/low-temp
-            // MTP trees at 0.0000 KL when binary SAM override did not displace MTP.
-            static const bool graft_on = env_on("CHONKENGINE_LOOKUP_GRAFT");
+            // MTP trees at 0.0000 KL when explicitly opted in (CHONKENGINE_LOOKUP_GRAFT=1).
+            static const bool graft_on = env_opt_in("CHONKENGINE_LOOKUP_GRAFT");
             if (graft_on && B == 1 && e.enable_mtp && req.lookup && lookup_found > 0 &&
                 e.max_valid_drafts > 0 && !e.has_any_logit_mask &&
                 e.sampling.target_filter.size == 0) {
@@ -2354,7 +2358,7 @@ private:
                     req.draft_depth.observe(
                         static_cast<int>(accepted), static_cast<int>(offered),
                         spec_policy_.cost(static_cast<int>(B), outs[0].max_keys_bucket),
-                        batch_max_mtp_cap, /*allow_zero=*/true);
+                        batch_max_mtp_cap, /*allow_zero=*/B >= 2);
                 }
                 req.spec_stats.mtp_drafted += offered;
                 req.spec_stats.mtp_accepted += accepted;

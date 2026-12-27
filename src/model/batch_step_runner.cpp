@@ -2635,6 +2635,10 @@ void BatchStepRunner::warmup_graphs() {
         }
     }
 
+    const bool warm_trees =
+        (spec_tree_mode_ != k::SpecTreeMode::Off) ||
+        (std::getenv("CHONKENGINE_LOOKUP_GRAFT") != nullptr &&
+         std::getenv("CHONKENGINE_LOOKUP_GRAFT")[0] == '1');
     const bool default_fused_head = can_fuse_mtp_head(k::SamplingConfig{});
     auto warm_cond_graphs = [&](int32_t max_keys) {
         if (!cond_graph_ || !rt_.has_mtp()) return;
@@ -2674,10 +2678,12 @@ void BatchStepRunner::warmup_graphs() {
                 (void)get_or_capture_mtp_graph(4, 5, max_keys, default_fused_head);
                 (void)get_or_capture_mtp_graph(6, 5, max_keys, default_fused_head);
             }
-            if (spec_tree_mode_ != k::SpecTreeMode::Off) {
+            if (warm_trees) {
                 (void)get_or_capture_tree_graph(4, max_keys);
                 (void)get_or_capture_tree_graph(6, max_keys);
                 (void)get_or_capture_tree_graph(7, max_keys);
+            }
+            if (spec_tree_mode_ != k::SpecTreeMode::Off) {
                 (void)get_or_capture_mtp_pass0_graph(1, max_keys, default_fused_head);
                 (void)get_or_capture_mtp_pass0_graph(4, max_keys, default_fused_head);
                 (void)get_or_capture_mtp_tail_lin_graph(2, max_keys, default_fused_head);
@@ -2722,11 +2728,15 @@ void BatchStepRunner::warmup_graphs() {
             (void)get_or_capture_fused_graph(1, 2, dense_k, default_fused_head);
             (void)get_or_capture_fused_graph(1, 3, dense_k, default_fused_head);
         }
-        if (spec_tree_mode_ != k::SpecTreeMode::Off) {
+        if (warm_trees) {
             for (int32_t M : {4, 5, 6, 7}) {
                 (void)get_or_capture_tree_graph(M, dense_k);
-                if (M >= 5) (void)get_or_capture_mtp_tail_tree_graph(M, dense_k);
+                if (spec_tree_mode_ != k::SpecTreeMode::Off && M >= 5) {
+                    (void)get_or_capture_mtp_tail_tree_graph(M, dense_k);
+                }
             }
+        }
+        if (spec_tree_mode_ != k::SpecTreeMode::Off) {
             for (int32_t c = 1; c <= 4; ++c) {
                 (void)get_or_capture_mtp_pass0_graph(c, dense_k, default_fused_head);
             }

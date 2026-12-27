@@ -89,16 +89,16 @@ int main() {
     {
         SpecPolicy policy;
 
-        // Default 4K B=1 cost matches post-PR#7 NVFP4 calibration.
+        // Default 4K B=1 cost matches post-E2M3 Dual-Spark GB10 calibration.
         const auto c4k = policy.cost(1, 4096);
-        CHECK(std::abs(c4k.verify_base_ms - 11.2) < 1e-6);
-        CHECK(std::abs(c4k.verify_slope_ms - 1.15) < 1e-6);
-        CHECK(std::abs(c4k.draft_ms - 0.55) < 1e-6);
+        CHECK(std::abs(c4k.verify_base_ms - 9.75) < 1e-6);
+        CHECK(std::abs(c4k.verify_slope_ms - 0.90) < 1e-6);
+        CHECK(std::abs(c4k.draft_ms - 0.50) < 1e-6);
 
         // Long-context priors naturally favor deeper speculation than 4K at the same acceptance.
-        const int d_4k   = policy.choose_depth(1, 4096, 0.68, 5);
-        const int d_215k = policy.choose_depth(1, 215000, 0.68, 5);
-        const int d_512k = policy.choose_depth(1, 524288, 0.68, 5);
+        const int d_4k   = policy.choose_depth(1, 4096, 0.71, 5);
+        const int d_215k = policy.choose_depth(1, 215000, 0.71, 5);
+        const int d_512k = policy.choose_depth(1, 524288, 0.71, 5);
         CHECK(d_4k == 3);
         CHECK(d_215k >= 4);
         CHECK(d_512k >= 4);
@@ -129,7 +129,7 @@ int main() {
         CHECK(std::abs(learned_215k.verify_slope_ms - 1.8) < 0.35);
         CHECK(std::abs(learned_215k.draft_ms - 1.1) < 0.05);
         // 4K bucket remained completely isolated from 215K updates.
-        CHECK(std::abs(policy.cost(1, 4096).verify_base_ms - 11.2) < 1e-6);
+        CHECK(std::abs(policy.cost(1, 4096).verify_base_ms - 9.75) < 1e-6);
         // With high measured V0=42ms and low marginal=2.9ms, p=0.72 jumps to depth 5!
         CHECK(policy.choose_depth(1, 215000, 0.72, 5) == 5);
 
@@ -208,11 +208,14 @@ int main() {
             2, 215000, 7, 0.95, 3, 0.65, 3, 3, 16, false);
         CHECK(b2_215k.tokens >= 5);
 
-        // Match floor guard: short cold matches (<6 greedy, <8 sampled) don't displace ready MTP.
+        // Match floor guard: short cold matches (<6 greedy, <8 sampled) don't displace ready MTP,
+        // and even at d=0 (ready=0), accidental 1-2 token matches don't trigger garbage overrides.
         CHECK(policy.choose_lookup_for_batch(1, 4096, 7, 0.70, 2, 0.60, 2, -1, 5, false).tokens == 0);
         CHECK(policy.choose_lookup_for_batch(1, 4096, 7, 0.80, 2, 0.60, 2, -1, 6, false).tokens >= 4);
         CHECK(policy.choose_lookup_for_batch(1, 4096, 7, 0.83, 2, 0.60, 2, -1, 7, true).tokens == 0);
         CHECK(policy.choose_lookup_for_batch(1, 4096, 7, 0.86, 2, 0.60, 2, -1, 8, true).tokens >= 5);
+        CHECK(policy.choose_lookup_for_batch(1, 4096, 4, 0.45, 0, 0.30, 0, -1, 2, true).tokens == 0);
+        CHECK(policy.choose_lookup_for_batch(1, 4096, 4, 0.45, 0, 0.30, 0, -1, 2, false).tokens == 0);
     }
 
     // 5. SpecPolicy v2: 10 fine batch buckets, d=0 at B>=8, cache_only EMA isolation,
@@ -248,8 +251,8 @@ int main() {
         CHECK(std::abs(legacy_screen.cost(1, 4096).cliff_ms(3) - 0.0) < 1e-9);
         CHECK(std::abs(legacy_screen.cost(1, 4096).cliff_ms(4) - kDefaultScreenedCliffMs) < 1e-9);
         // Right at the 3->4 boundary, the +0.61ms cliff keeps depth at 3 instead of jumping to 4.
-        CHECK(policy.choose_depth(1, 4096, 0.74, 5) == 4);
-        CHECK(legacy_screen.choose_depth(1, 4096, 0.74, 5) == 3);
+        CHECK(policy.choose_depth(1, 4096, 0.73, 5) == 4);
+        CHECK(legacy_screen.choose_depth(1, 4096, 0.73, 5) == 3);
 
         // Per-position acceptance decay: stream where pos 0 hits ~75% but pos 1/2 always miss
         // (simulating steep prose decay) -> a[0] > a[1] and expected_tokens_for(3) stays below
@@ -419,8 +422,8 @@ int main() {
         const auto plan_mod = fast_b8.choose_batch_plan(8, 4096, inputs.data(), 8, 1);
         CHECK(plan_mod.batch_depth == 1);
 
-        // Mixed batch at B=8: 5 high-acc slots (75%), 1 moderate-low prose slot (30% — MUST stay
-        // drafting since +0.30 tok for ~0.38ms beats batch rate!), and 2 dead slots (10% — pruned
+        // Mixed batch at B=8: 5 high-acc slots (75%), 1 low prose slot (30% — MUST stay drafting
+        // since +0.30 tok for ~0.11ms beats batch rate!), and 2 completely dead slots (0% — pruned
         // to d_b=0 saving filler-row MoE + GDP fold, then re-probed once skipped_rounds() >= 24).
         std::array<DraftDepthPolicy, 8> mixed_pols;
         for (int b = 0; b < 5; ++b) {
@@ -433,7 +436,7 @@ int main() {
         }
         for (int b = 6; b < 8; ++b) {
             for (int r = 0; r < 30; ++r) {
-                mixed_pols[static_cast<std::size_t>(b)].observe((r % 10 == 0) ? 1 : 0, 1);  // 10%
+                mixed_pols[static_cast<std::size_t>(b)].observe(0, 1);  // 0% dead
             }
         }
         for (int b = 0; b < 8; ++b) {
@@ -450,30 +453,67 @@ int main() {
         CHECK(plan_reprobe.slot_depths[6] == 1);  // re-probed after 24 skipped rounds
         CHECK(plan_reprobe.slot_depths[7] == 0);
 
+        // Regression test: B=1 with allow_zero=false NEVER drops to or probes d=0 even on 18% prose.
+        {
+            SpecPolicy b1_pol;
+            DraftDepthPolicy low_prose(2);
+            for (int r = 0; r < 32; ++r) low_prose.observe((r % 6 == 0) ? 1 : 0, 2);
+            CHECK(b1_pol.choose_depth(1, 4096, low_prose, 5, /*allow_zero=*/false) >= 1);
+            for (int i = 0; i < 40; ++i) b1_pol.observe_timing(1, 4096, 10.65, 0.50, 1, 1);
+            CHECK(b1_pol.maybe_probe_depth(1, 4096, 1, 5, /*allow_zero=*/false) >= 1);
+        }
+
+        // Regression test: B=8 stuck at d=0 escapes via d0_rounds probe even if lookup overrides
+        // reset flat_v_rounds by producing v=1 observations.
+        {
+            SpecPolicy escape_pol;
+            std::array<DraftDepthPolicy, 8> dead_pols;
+            std::array<BatchSlotSpecInput, 8> dead_in{};
+            for (int b = 0; b < 8; ++b) {
+                for (int r = 0; r < 30; ++r) dead_pols[static_cast<std::size_t>(b)].observe(0, 1);
+                dead_in[static_cast<std::size_t>(b)] = BatchSlotSpecInput{
+                    .policy = &dead_pols[static_cast<std::size_t>(b)], .max_depth = 1, .eligible = true};
+            }
+            bool probed_out = false;
+            for (int step = 0; step < 20; ++step) {
+                const auto p = escape_pol.choose_batch_plan(8, 4096, dead_in.data(), 8, 1, true, true);
+                if (p.probed && p.batch_depth == 1) {
+                    probed_out = true;
+                    break;
+                }
+                // Simulate intermittent lookup override resetting flat_v_rounds.
+                escape_pol.observe_timing(8, 4096, 18.2, 0.20, 0, (step % 3 == 0) ? 1 : 0, 1);
+            }
+            CHECK(probed_out);
+        }
+
         // First-sample proportional scaling (B=5 in bucket 6): observing faster-than-prior d=1
         // must scale base & slope together instead of crushing verify_base_ms below reality!
         SpecPolicy b5_pol;
-        b5_pol.observe_timing(5, 4096, 18.8, 0.95, 1, 1, 5);
-        CHECK(b5_pol.cost(5, 4096).verify_base_ms > 15.5);
-        CHECK(b5_pol.cost(5, 4096).verify_slope_ms < 3.6);
+        b5_pol.observe_timing(5, 4096, 17.5, 0.90, 1, 1, 5);
+        CHECK(b5_pol.cost(5, 4096).verify_base_ms > 14.0);
+        CHECK(b5_pol.cost(5, 4096).verify_slope_ms < 3.4);
 
-        // Active-row LMS at B=8: varying active_verified_drafts (4 vs 8) inside v=1 identifies
-        // true verify_slope_ms without needing full d=0 switches!
+        // Width-0/1 LMS + partial-batch isolation at B=8: varying v in {0, 1} identifies true
+        // verify_slope_ms cleanly, while heavily pruned steps (act < 75%) do not inflate width_verify_ms[1].
         SpecPolicy active_lms;
         for (int i = 0; i < 60; ++i) {
-            const int act = (i % 2 == 0) ? 4 : 8;
-            const double vd = (1.0 - kFillerMoeSavingsFrac) + kFillerMoeSavingsFrac * (act / 8.0);
-            active_lms.observe_timing(8, 4096, 19.65 + 6.0 * vd, 0.87, 1, 1, act);
+            const int v     = (i % 2 == 0) ? 0 : 1;
+            const int act   = (v == 0) ? 0 : ((i % 6 == 1) ? 3 : 8);
+            const double vd = (v == 0)
+                                  ? 0.0
+                                  : ((1.0 - kFillerMoeSavingsFrac) + kFillerMoeSavingsFrac * (act / 8.0));
+            active_lms.observe_timing(8, 4096, 18.20 + 6.0 * vd, v == 0 ? 0.20 : 0.87, v, v, act);
         }
         CHECK(std::abs(active_lms.cost(8, 4096).verify_slope_ms - 6.0) < 0.8);
 
         // Non-linear B=2 M=4->M=6 cliff regression test:
-        // Observing v=1 (12.8 ms) and v=2 (15.8 ms, +3.0 ms cliff!) must NOT linearly extrapolate
-        // v=0 down to 9.8 ms and trap B=2 in d=0! Direct per-width EMA keeps D=1 winning cleanly.
+        // Observing v=1 (12.0 ms) and v=2 (15.0 ms, +3.0 ms cliff!) must NOT linearly extrapolate
+        // v=0 down to 9.0 ms and trap B=2 in d=0! Direct per-width EMA keeps D=1 winning cleanly.
         SpecPolicy b2_cliff;
         for (int i = 0; i < 40; ++i) {
             const int v = (i % 2 == 0) ? 1 : 2;
-            b2_cliff.observe_timing(2, 4096, v == 1 ? 12.8 : 15.8, v == 1 ? 0.60 : 1.20, v, v,
+            b2_cliff.observe_timing(2, 4096, v == 1 ? 12.0 : 15.0, v == 1 ? 0.55 : 1.10, v, v,
                                     2 * v);
         }
         std::array<DraftDepthPolicy, 2> b2_pols;
@@ -486,7 +526,7 @@ int main() {
         };
         const auto b2_plan = b2_cliff.choose_batch_plan(2, 4096, b2_in.data(), 2, 3);
         CHECK(b2_plan.batch_depth == 1);  // NEVER falls into d=0!
-        CHECK(b2_cliff.cost(2, 4096).verify_base_ms >= 9.9);
+        CHECK(b2_cliff.cost(2, 4096).verify_base_ms >= 9.0);
 
         // Split Pass-0 fixed overhead vs extra-pass draft cost LMS identification:
         // true draft_total(d) = 0.8 + 0.6 * d -> d=1: 1.4ms, d=3: 2.6ms.
