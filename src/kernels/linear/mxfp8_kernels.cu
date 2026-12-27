@@ -14,6 +14,7 @@
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
 #include "kernels/linear/blood_ptx_kernels.h"
+#include "kernels/linear/coalesced_mma.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/linear_output.cuh"
 
@@ -4523,6 +4524,22 @@ void linear_mxfp8_plus_bf16(const __nv_bfloat16* x_mxfp8, const Mxfp8Weight& w_m
 
 void linear_nvfp4(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight& weight,
                   const LinearEpilogueParams& epilogue, cudaStream_t stream) {
+    if (tokens <= 0) return;
+    if (epilogue.kind == LinearEpilogue::StoreBf16 && epilogue.head_tiles == nullptr &&
+        epilogue.out != nullptr) {
+        if (tokens <= 8 && blood_ptx_enabled() &&
+            blood_ptx::can_dispatch_nvfp4(tokens, weight.n, weight.k)) {
+            CUDA_CHECK(blood_ptx::launch_nvfp4(x, weight.codes, weight.scales, weight.row_scales,
+                                               epilogue.out, tokens, weight.n, weight.k, stream,
+                                               /*pdl=*/true));
+            return;
+        }
+        if (tokens >= 9 && tokens <= 32 &&
+            can_dispatch_coalesced_mma_nvfp4(tokens, weight, epilogue)) {
+            linear_nvfp4_coalesced_mma(x, tokens, weight, epilogue, stream);
+            return;
+        }
+    }
     linear_lowbit<Nvfp4Format>(x, tokens, weight, epilogue, stream);
 }
 

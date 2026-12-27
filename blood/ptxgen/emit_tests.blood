@@ -230,3 +230,53 @@ test "emit_e2m3_gemv_ptx and emit_e2m3_plus_lbf12_ptx emit PTX 8.8 Blackwell E2M
     assert pfl.contains("LBF_FAST_FB_")
     assert !pfl.contains("bar.sync")
 }
+
+test "emit_lbf12_gate_q8_down_ptx and emit_nvfp4_gemv_ptx emit PTX 8.8 Blackwell kernels" {
+    let gd1: Lbf12GateQ8DownConfig = Lbf12GateQ8DownConfig {
+        tokens: 1,
+        rows_per_warp: 2,
+        row_warps: 1,
+        k_split: 6,
+        k_dim: 3072,
+    }
+    let pgd1: str = emit_lbf12_gate_q8_down_ptx(gd1)
+    assert pgd1.contains(".version 8.8")
+    assert pgd1.contains(".target sm_121a")
+    assert pgd1.contains(".visible .entry lbf12_g_q8_d_t1_k3072_rw1_rpw2_ks6(")
+    assert pgd1.contains(".maxntid 192, 1, 1")
+    assert pgd1.contains("DOWN_PATH:")
+    assert pgd1.contains("GQ8D_GFB_0_0_0_0:")
+    assert pgd1.contains("bfe.s32 %s_tmp")
+    assert pgd1.contains("cvt.rn.f16x2.e4m3x2")
+    assert pgd1.contains("st.global.f32")
+    assert pgd1.contains("cvt.rn.bf16.f32")
+
+    let gd8: Lbf12GateQ8DownConfig = Lbf12GateQ8DownConfig {
+        tokens: 8,
+        rows_per_warp: 2,
+        row_warps: 1,
+        k_split: 6,
+        k_dim: 3072,
+    }
+    let pgd8: str = emit_lbf12_gate_q8_down_ptx(gd8)
+    assert pgd8.contains(".visible .entry lbf12_g_q8_d_t8_k3072_rw1_rpw2_ks6(")
+    assert pgd8.contains("GQ8D_GFB_0_1_1_1:")
+
+    let nv4: Nvfp4Config = Nvfp4Config {
+        tokens: 4,
+        rows_per_warp: 2,
+        row_warps: 1,
+        k_split: 3,
+        k_dim: 3072,
+        prefetch_depth: 1,
+    }
+    let pnv4: str = emit_nvfp4_gemv_ptx(nv4)
+    assert pnv4.contains(".version 8.8")
+    assert pnv4.contains(".target sm_121a")
+    assert pnv4.contains(".visible .entry nvfp4_t4_k3072_rw1_rpw2_ks3_pf1_f32(")
+    assert pnv4.contains(".maxntid 96, 1, 1")
+    assert pnv4.contains("cvt.rn.f16x2.e2m1x2")
+    assert pnv4.contains("cvt.rn.f16x2.e4m3x2")
+    assert !pnv4.contains("L2::cache_hint")
+    assert pnv4.contains("griddepcontrol.wait;")
+}
