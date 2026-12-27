@@ -1,6 +1,7 @@
 add_library(chonkengine_kernels_linear STATIC
   blood_ptx_kernels.cpp
   coalesced_mma.cu
+  e2m3_kernels.cu
   mxfp8_kernels.cu
   linear_bf16.cu
   q5_q6_v5.cu

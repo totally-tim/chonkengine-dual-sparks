@@ -156,6 +156,7 @@ public:
 
 private:
     static constexpr std::size_t kMaxCachedTreeGraphs = 32;
+    static constexpr std::size_t kMaxCachedCondGraphs = 128;
 
     // Self-contained RAII wrapper for manually composed CUDA 13.0 conditional graphs
     // (SWITCH(0..W) + IF early-exit + parallel gdp_fold_stream) without modifying DecodeGraph.
@@ -390,7 +391,7 @@ private:
     LruGraphCache<MtpGraphKey> mtp_graphs_{kMaxCachedGraphs};
     LruGraphCache<MtpBatchGraphKey> mtp_batch_graphs_{kMaxCachedGraphs};
     LruGraphCache<FusedGraphKey> fused_graphs_{kMaxCachedGraphs};
-    LruGraphCache<CondGraphKey, CondGraphExecutable> cond_graphs_{kMaxCachedTreeGraphs};
+    LruGraphCache<CondGraphKey, CondGraphExecutable> cond_graphs_{kMaxCachedCondGraphs};
     LruGraphCache<TreeGraphKey> tree_graphs_{kMaxCachedTreeGraphs};
     LruGraphCache<MtpPass0GraphKey> mtp_pass0_graphs_{kMaxCachedTreeGraphs};
     LruGraphCache<MtpTailLinGraphKey> mtp_tail_lin_graphs_{kMaxCachedTreeGraphs};

@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
@@ -1914,15 +1915,22 @@ void launch_q6_v3_simt(const __nv_bfloat16* x, const Q6SplitPackedV3Weight& w, f
                        const HeadTiles* tiles, const std::int32_t* force_exact_dev,
                        const std::uint32_t* exact_row_mask_dev, const Q6ScreenV3Workspace& sw,
                        std::int32_t k_cand, cudaStream_t stream) {
+    static_assert(offsetof(HeadTiles, bits) == 0, "Blood PTX expects HeadTiles::bits at offset 0");
+    static_assert(offsetof(HeadTiles, force_exact) == 512,
+                  "Blood PTX expects HeadTiles::force_exact at offset 512");
+    static_assert(offsetof(HeadTiles, exact_row_mask) == 516,
+                  "Blood PTX expects HeadTiles::exact_row_mask at offset 516");
+    static_assert(HeadTiles::kRows == 32 && HeadTiles::kWords == 128 && HeadTiles::kTiles == 4096,
+                  "Blood PTX HeadTiles geometry mismatch");
     static const bool kBloodPtxEnabled = []() {
         const char* v = std::getenv("CHONKENGINE_BLOOD_PTX");
         return (!v || !*v) ? true : (std::atoi(v) != 0);
     }();
-    if (tiles == nullptr && kBloodPtxEnabled &&
+    if (kBloodPtxEnabled &&
         blood_ptx::can_dispatch_q6_hi3_sb8x16(Tokens, w.base.n, w.base.k)) {
         CUDA_CHECK(blood_ptx::launch_q6_hi3_sb8x16(
-            x, w.hi3_sb8x16, w.base.row_scales, logits, force_exact_dev, exact_row_mask_dev,
-            sw.meta, sw.hist1, sw.hist2, Tokens, w.base.n, w.base.k, stream, /*pdl=*/true));
+            x, w.hi3_sb8x16, w.base.row_scales, logits, tiles, force_exact_dev, exact_row_mask_dev,
+            sw.meta, Tokens, w.base.n, w.base.k, stream, /*pdl=*/true));
     } else {
         constexpr int kRW = 1;
         constexpr int kKS = 3;

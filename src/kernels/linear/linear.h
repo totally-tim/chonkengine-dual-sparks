@@ -213,6 +213,48 @@ void linear_q5(const __nv_bfloat16* x, std::int32_t tokens, const Q5Weight& weig
 
 void quantize_bf16_to_q5(const __nv_bfloat16* src, const Q5Weight& dst, cudaStream_t stream);
 
+// OCP MXFP6 E2M3 (6.25 bpw, block-32 UE8M0 with 2-candidate MSE scale search {E_ceil, E_ceil-1}).
+// Planar 16-element half-block layout (zero padding for any K % 32 == 0):
+//   lo4:    [n][k/2]  u32 pairs {loA, loB}: byte j = lo(j) | (lo(j+4) << 4)
+//   hi2:    [n][k/4]  u32: byte j = (hi(j+8)<<0) | (hi(j+12)<<2) | (hi(j)<<4) | (hi(j+4)<<6)
+//   scales: [n][k/32] UE8M0 block-32 scales
+struct E2m3Weight {
+    const std::uint8_t* lo4    = nullptr;
+    const std::uint8_t* hi2    = nullptr;
+    const std::uint8_t* scales = nullptr;
+    std::int32_t n             = 0;
+    std::int32_t k             = 0;
+    [[nodiscard]] bool valid() const noexcept {
+        return lo4 != nullptr && hi2 != nullptr && scales != nullptr;
+    }
+};
+
+void quantize_bf16_to_e2m3(const __nv_bfloat16* src, const E2m3Weight& dst, cudaStream_t stream);
+
+void linear_e2m3(const __nv_bfloat16* x, std::int32_t tokens, const E2m3Weight& weight,
+                 const LinearEpilogueParams& epilogue, void* workspace,
+                 std::size_t workspace_bytes, cudaStream_t stream);
+
+void linear_e2m3_plus_bf16(const __nv_bfloat16* x_e2m3, const E2m3Weight& w_e2m3,
+                           const __nv_bfloat16* x_bf16, const Bf16Weight& w_bf16,
+                           std::int32_t tokens, __nv_bfloat16* out, CublasLtContext* cublas,
+                           void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+
+bool can_dispatch_e2m3_prequantized(std::int32_t tokens, const E2m3Weight& weight,
+                                    const LinearEpilogueParams& epilogue) noexcept;
+
+void linear_e2m3_prequantized(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
+                              std::int32_t tokens, const E2m3Weight& weight,
+                              const LinearEpilogueParams& epilogue, cudaStream_t stream);
+
+bool can_dispatch_e2m3_plus_bf16_prequantized(std::int32_t tokens, const E2m3Weight& w_e2m3,
+                                              const Bf16Weight& w_bf16) noexcept;
+
+void linear_e2m3_plus_bf16_prequantized(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
+                                        const E2m3Weight& w_e2m3, const __nv_bfloat16* x_bf16,
+                                        const Bf16Weight& w_bf16, std::int32_t tokens,
+                                        __nv_bfloat16* out, cudaStream_t stream);
+
 // Zero-extra-VRAM split-plane block-32 Q6 (6.25 bits/wt, signed E4M3 block-32 scales).
 // Uses additive separable 64-level encoding [-28..+35] (sign-flipped via E4M3 bit 7 when the
 // block's dominant extreme is negative):

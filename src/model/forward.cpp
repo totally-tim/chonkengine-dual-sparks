@@ -47,9 +47,15 @@ bool split_mxfp8_scratch(void* ws_base, std::size_t ws_bytes, std::int32_t T, st
     return true;
 }
 
-// Whether `w` can take norm_a as MXFP8 activations. Its low-bit copy needs them in BF16.
+// Whether `w` can take norm_a as MXFP8 activations. E2M3 reads pre-quantized MXFP8 activations
+// for T in [9, 32] via native Blackwell W6A8 Tensor Core MMA; other low-bit formats need BF16.
+bool reads_prequantized_e2m3(const DenseWeight& w, std::int32_t T) noexcept {
+    return w.is_e2m3() && w.reads_lowbit(T) && ((w.n & 31) == 0) &&
+           k::can_dispatch_e2m3_prequantized(T, w.e2m3, k::linear_store_bf16(nullptr));
+}
+
 bool reads_prequantized(const DenseWeight& w, std::int32_t T) noexcept {
-    return w.is_mxfp8() && !w.reads_lowbit(T);
+    return (w.is_mxfp8() && !w.reads_lowbit(T)) || reads_prequantized_e2m3(w, T);
 }
 
 bool parse_env_bool(const char* name, bool default_val) noexcept {
@@ -200,6 +206,9 @@ void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w
         } else if (w.is_q5()) {
             ++paths_.dense_q5;
             k::linear_q5(x, T, w.q5, ep, s);
+        } else if (w.is_e2m3()) {
+            ++paths_.dense_e2m3;
+            k::linear_e2m3(x, T, w.e2m3, ep, ws.linear_ws, ws.linear_ws_bytes, s);
         } else {
             ++paths_.dense_nvfp4;
             k::linear_nvfp4(x, T, w.nvfp4, ep, s);
@@ -216,7 +225,11 @@ void Forward::dense(const __nv_bfloat16* x, std::int32_t T, const DenseWeight& w
 void Forward::dense_norm_a(std::int32_t T, const DenseWeight& w, const k::LinearEpilogueParams& ep,
                            bool prequant_a, cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
-    if (prequant_a && reads_prequantized(w, T)) {
+    if (prequant_a && reads_prequantized_e2m3(w, T) &&
+        k::can_dispatch_e2m3_prequantized(T, w.e2m3, ep)) {
+        ++paths_.dense_e2m3;
+        k::linear_e2m3_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.e2m3, ep, s);
+    } else if (prequant_a && w.is_mxfp8() && !w.reads_lowbit(T)) {
         ++paths_.dense_mxfp8;
         k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.mxfp8, ep, s);
     } else {
@@ -387,12 +400,17 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
     }
 
     if (wo_prequant) {
-        ++paths_.dense_mxfp8;
         const auto wo_ep = k::linear_store_bf16(proj_dst);
-        if (coalesced_mma_enabled() && k::can_dispatch_coalesced_mma_mxfp8(T, w.wo.mxfp8, wo_ep)) {
-            k::linear_mxfp8_coalesced_mma(wo_codes, wo_scales, T, w.wo.mxfp8, wo_ep, s);
+        if (reads_prequantized_e2m3(w.wo, T)) {
+            ++paths_.dense_e2m3;
+            k::linear_e2m3_prequantized(wo_codes, wo_scales, T, w.wo.e2m3, wo_ep, s);
         } else {
-            k::linear_mxfp8_prequantized(wo_codes, wo_scales, T, w.wo.mxfp8, wo_ep, s);
+            ++paths_.dense_mxfp8;
+            if (coalesced_mma_enabled() && k::can_dispatch_coalesced_mma_mxfp8(T, w.wo.mxfp8, wo_ep)) {
+                k::linear_mxfp8_coalesced_mma(wo_codes, wo_scales, T, w.wo.mxfp8, wo_ep, s);
+            } else {
+                k::linear_mxfp8_prequantized(wo_codes, wo_scales, T, w.wo.mxfp8, wo_ep, s);
+            }
         }
     } else {
         dense(ws.gdp_normed, T, w.wo, k::linear_store_bf16(proj_dst), s);
@@ -575,12 +593,18 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
     // 1. QKV projection + Lightning indexer projections (reordered before append so KV append +
     //    indexer prepare fuse into a single kernel launch!).
     if (prequant_a && x_in == ws.norm_a && reads_prequantized(w.qkv, T)) {
-        ++paths_.dense_mxfp8;
         const auto qkv_ep = k::linear_store_bf16(ws.dsa_qkv);
-        if (coalesced_mma_enabled() && k::can_dispatch_coalesced_mma_mxfp8(T, w.qkv.mxfp8, qkv_ep)) {
-            k::linear_mxfp8_coalesced_mma(ws.norm_a_q, ws.norm_a_s, T, w.qkv.mxfp8, qkv_ep, s);
+        if (reads_prequantized_e2m3(w.qkv, T)) {
+            ++paths_.dense_e2m3;
+            k::linear_e2m3_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.qkv.e2m3, qkv_ep, s);
         } else {
-            k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.qkv.mxfp8, qkv_ep, s);
+            ++paths_.dense_mxfp8;
+            if (coalesced_mma_enabled() &&
+                k::can_dispatch_coalesced_mma_mxfp8(T, w.qkv.mxfp8, qkv_ep)) {
+                k::linear_mxfp8_coalesced_mma(ws.norm_a_q, ws.norm_a_s, T, w.qkv.mxfp8, qkv_ep, s);
+            } else {
+                k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.qkv.mxfp8, qkv_ep, s);
+            }
         }
     } else {
         dsa_dense(x_in, w.qkv, k::linear_store_bf16(ws.dsa_qkv));
@@ -594,13 +618,18 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
             split_mxfp8_scratch(ws.linear_ws, ws.linear_ws_bytes, T, kHidden, q_codes, q_scales)) {
             k::dsa_layernorm_3072_mxfp8(x_in, w.idx_q_norm_w.data, w.idx_q_norm_b.data, T, q_codes,
                                         q_scales, s);
-            ++paths_.dense_mxfp8;
             const auto idx_ep = k::linear_store_bf16(ws.idx_q);
-            if (coalesced_mma_enabled() &&
-                k::can_dispatch_coalesced_mma_mxfp8(T, w.idx_wq_b.mxfp8, idx_ep)) {
-                k::linear_mxfp8_coalesced_mma(q_codes, q_scales, T, w.idx_wq_b.mxfp8, idx_ep, s);
+            if (reads_prequantized_e2m3(w.idx_wq_b, T)) {
+                ++paths_.dense_e2m3;
+                k::linear_e2m3_prequantized(q_codes, q_scales, T, w.idx_wq_b.e2m3, idx_ep, s);
             } else {
-                k::linear_mxfp8_prequantized(q_codes, q_scales, T, w.idx_wq_b.mxfp8, idx_ep, s);
+                ++paths_.dense_mxfp8;
+                if (coalesced_mma_enabled() &&
+                    k::can_dispatch_coalesced_mma_mxfp8(T, w.idx_wq_b.mxfp8, idx_ep)) {
+                    k::linear_mxfp8_coalesced_mma(q_codes, q_scales, T, w.idx_wq_b.mxfp8, idx_ep, s);
+                } else {
+                    k::linear_mxfp8_prequantized(q_codes, q_scales, T, w.idx_wq_b.mxfp8, idx_ep, s);
+                }
             }
         } else {
             k::dsa_layernorm_3072(x_in, w.idx_q_norm_w.data, w.idx_q_norm_b.data, T, ws.idx_q_in, s);
@@ -794,6 +823,8 @@ void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
         split_mxfp8_scratch(ws.linear_ws, ws.linear_ws_bytes, T, w.shared_w1.n, h_codes, h_scales);
     const bool fuse_w2_up =
         !fuse_shared_mx && T <= 8 && w.shared_w2.is_mxfp8() && !w.shared_w2.reads_lowbit(T);
+    const bool fuse_e2m3_w2_up =
+        !fuse_shared_mx && T <= 8 && w.shared_w2.is_e2m3() && w.shared_w2.reads_lowbit(T);
     const bool fuse_mtp_nvfp4_w2_up =
         is_mtp && mtp_cached_nvfp4_enabled() && T <= 8 && w.shared_w2.is_nvfp4() &&
         w.shared_w2.reads_lowbit(T) && w.shared_w2.n == w.up_proj.n &&
@@ -801,20 +832,30 @@ void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
 
     auto run_shared_w1 = [&]() {
         if (fuse_shared_mx) {
-            ++paths_.dense_mxfp8;
             const auto ep1 = k::linear_clamped_relu2_mxfp8(h_codes, h_scales, kClampedRelu2Max);
-            if (coalesced_mma_enabled() &&
-                k::can_dispatch_coalesced_mma_mxfp8(T, w.shared_w1.mxfp8, ep1)) {
-                k::linear_mxfp8_coalesced_mma(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.mxfp8, ep1,
-                                              s);
+            if (reads_prequantized_e2m3(w.shared_w1, T)) {
+                ++paths_.dense_e2m3;
+                k::linear_e2m3_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.e2m3, ep1, s);
             } else {
-                k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.mxfp8, ep1,
-                                             s);
+                ++paths_.dense_mxfp8;
+                if (coalesced_mma_enabled() &&
+                    k::can_dispatch_coalesced_mma_mxfp8(T, w.shared_w1.mxfp8, ep1)) {
+                    k::linear_mxfp8_coalesced_mma(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.mxfp8,
+                                                  ep1, s);
+                } else {
+                    k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.mxfp8,
+                                                 ep1, s);
+                }
             }
         } else if (prequant_a && ffn_in == ws.norm_a && reads_prequantized(w.shared_w1, T)) {
-            ++paths_.dense_mxfp8;
-            k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.mxfp8,
-                                         k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max), s);
+            const auto ep1 = k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max);
+            if (reads_prequantized_e2m3(w.shared_w1, T)) {
+                ++paths_.dense_e2m3;
+                k::linear_e2m3_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.e2m3, ep1, s);
+            } else {
+                ++paths_.dense_mxfp8;
+                k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, w.shared_w1.mxfp8, ep1, s);
+            }
         } else if (is_mtp && mtp_cached_nvfp4_enabled() && T <= 8 && w.shared_w1.is_nvfp4() &&
                    w.shared_w1.reads_lowbit(T)) {
             ++paths_.dense_nvfp4;
@@ -833,6 +874,13 @@ void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
                                         sh_partial, s);
             return;
         }
+        if (fuse_e2m3_w2_up) {
+            if (wait_join) CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
+            ++paths_.dense_e2m3;
+            k::linear_e2m3_plus_bf16(ws.ffn_h, w.shared_w2.e2m3, ws.y_lat_norm, w.up_proj, T,
+                                     sh_partial, ctx_.cublas, ws.linear_ws, ws.linear_ws_bytes, s);
+            return;
+        }
         if (fuse_w2_up) {
             if (wait_join) CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
             ++paths_.dense_mxfp8;
@@ -842,21 +890,36 @@ void Forward::run_moe_finish(const MoeWeights& w, std::int32_t slot_id,
             return;
         }
         if (fuse_shared_mx) {
-            if (coalesced_mma_enabled() &&
-                k::can_dispatch_coalesced_w2_plus_up(T, w.shared_w2.mxfp8, w.up_proj)) {
-                if (wait_join) CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
-                ++paths_.dense_mxfp8;
-                k::linear_mxfp8_plus_bf16_coalesced_mma(h_codes, h_scales, w.shared_w2.mxfp8,
-                                                        ws.y_lat_norm, w.up_proj, T, sh_partial, s);
-                return;
-            }
-            ++paths_.dense_mxfp8;
-            const auto ep2 = k::linear_store_bf16(sh_partial);
-            if (coalesced_mma_enabled() &&
-                k::can_dispatch_coalesced_mma_mxfp8(T, w.shared_w2.mxfp8, ep2)) {
-                k::linear_mxfp8_coalesced_mma(h_codes, h_scales, T, w.shared_w2.mxfp8, ep2, s);
+            if (reads_prequantized_e2m3(w.shared_w2, T)) {
+                if (k::can_dispatch_e2m3_plus_bf16_prequantized(T, w.shared_w2.e2m3, w.up_proj)) {
+                    if (wait_join) CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
+                    ++paths_.dense_e2m3;
+                    k::linear_e2m3_plus_bf16_prequantized(h_codes, h_scales, w.shared_w2.e2m3,
+                                                          ws.y_lat_norm, w.up_proj, T, sh_partial,
+                                                          s);
+                    return;
+                }
+                ++paths_.dense_e2m3;
+                k::linear_e2m3_prequantized(h_codes, h_scales, T, w.shared_w2.e2m3,
+                                            k::linear_store_bf16(sh_partial), s);
             } else {
-                k::linear_mxfp8_prequantized(h_codes, h_scales, T, w.shared_w2.mxfp8, ep2, s);
+                if (coalesced_mma_enabled() &&
+                    k::can_dispatch_coalesced_w2_plus_up(T, w.shared_w2.mxfp8, w.up_proj)) {
+                    if (wait_join) CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
+                    ++paths_.dense_mxfp8;
+                    k::linear_mxfp8_plus_bf16_coalesced_mma(h_codes, h_scales, w.shared_w2.mxfp8,
+                                                            ws.y_lat_norm, w.up_proj, T, sh_partial,
+                                                            s);
+                    return;
+                }
+                ++paths_.dense_mxfp8;
+                const auto ep2 = k::linear_store_bf16(sh_partial);
+                if (coalesced_mma_enabled() &&
+                    k::can_dispatch_coalesced_mma_mxfp8(T, w.shared_w2.mxfp8, ep2)) {
+                    k::linear_mxfp8_coalesced_mma(h_codes, h_scales, T, w.shared_w2.mxfp8, ep2, s);
+                } else {
+                    k::linear_mxfp8_prequantized(h_codes, h_scales, T, w.shared_w2.mxfp8, ep2, s);
+                }
             }
         } else {
             dense(ws.ffn_h, T, w.shared_w2, k::linear_store_bf16(sh_partial), s);
@@ -1125,25 +1188,36 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                 reads_prequantized(L.dense_ffn.w2, T) &&
                 split_mxfp8_scratch(ws.linear_ws, ws.linear_ws_bytes, T, L.dense_ffn.w1.n, h_codes,
                                     h_scales)) {
-                ++paths_.dense_mxfp8;
                 const auto ep1 = k::linear_clamped_relu2_mxfp8(h_codes, h_scales, kClampedRelu2Max);
-                if (coalesced_mma_enabled() &&
-                    k::can_dispatch_coalesced_mma_mxfp8(T, L.dense_ffn.w1.mxfp8, ep1)) {
-                    k::linear_mxfp8_coalesced_mma(ws.norm_a_q, ws.norm_a_s, T, L.dense_ffn.w1.mxfp8,
-                                                  ep1, s);
+                if (reads_prequantized_e2m3(L.dense_ffn.w1, T)) {
+                    ++paths_.dense_e2m3;
+                    k::linear_e2m3_prequantized(ws.norm_a_q, ws.norm_a_s, T, L.dense_ffn.w1.e2m3,
+                                                ep1, s);
                 } else {
-                    k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T, L.dense_ffn.w1.mxfp8,
-                                                 ep1, s);
+                    ++paths_.dense_mxfp8;
+                    if (coalesced_mma_enabled() &&
+                        k::can_dispatch_coalesced_mma_mxfp8(T, L.dense_ffn.w1.mxfp8, ep1)) {
+                        k::linear_mxfp8_coalesced_mma(ws.norm_a_q, ws.norm_a_s, T,
+                                                      L.dense_ffn.w1.mxfp8, ep1, s);
+                    } else {
+                        k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T,
+                                                     L.dense_ffn.w1.mxfp8, ep1, s);
+                    }
                 }
-                ++paths_.dense_mxfp8;
                 const auto ep2 = k::linear_store_bf16(dst);
-                if (coalesced_mma_enabled() &&
-                    k::can_dispatch_coalesced_mma_mxfp8(T, L.dense_ffn.w2.mxfp8, ep2)) {
-                    k::linear_mxfp8_coalesced_mma(h_codes, h_scales, T, L.dense_ffn.w2.mxfp8, ep2,
-                                                  s);
+                if (reads_prequantized_e2m3(L.dense_ffn.w2, T)) {
+                    ++paths_.dense_e2m3;
+                    k::linear_e2m3_prequantized(h_codes, h_scales, T, L.dense_ffn.w2.e2m3, ep2, s);
                 } else {
-                    k::linear_mxfp8_prequantized(h_codes, h_scales, T, L.dense_ffn.w2.mxfp8, ep2,
-                                                 s);
+                    ++paths_.dense_mxfp8;
+                    if (coalesced_mma_enabled() &&
+                        k::can_dispatch_coalesced_mma_mxfp8(T, L.dense_ffn.w2.mxfp8, ep2)) {
+                        k::linear_mxfp8_coalesced_mma(h_codes, h_scales, T, L.dense_ffn.w2.mxfp8,
+                                                      ep2, s);
+                    } else {
+                        k::linear_mxfp8_prequantized(h_codes, h_scales, T, L.dense_ffn.w2.mxfp8,
+                                                     ep2, s);
+                    }
                 }
                 return;
             }

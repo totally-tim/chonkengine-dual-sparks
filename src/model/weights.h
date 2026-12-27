@@ -27,7 +27,7 @@
 namespace chonkengine::model {
 
 // Format a projection is read in on narrow decode steps. Fp8 means no copy beside the base weight.
-enum class WeightFormat : std::int32_t { Fp8, Q6, Nvfp4, Q5 };
+enum class WeightFormat : std::int32_t { Fp8, Q6, Nvfp4, Q5, E2m3 };
 
 // Widest step for which the 4-bit GEMV of the draft head and MTP layer beats MXFP8.
 inline constexpr std::int32_t kDraftLowbitMaxT = 8;
@@ -43,6 +43,7 @@ struct DenseWeight {
     kernels::Nvfp4Weight nvfp4{};
     kernels::Q5Weight q5{};
     kernels::Q5Aligned8x16Weight q5_aligned8x16{};
+    kernels::E2m3Weight e2m3{};
     kernels::Q6Weight q6{};
     kernels::Q6SplitWeight q6_split{};
     kernels::Q6SplitPackedV3Weight q6_split_v3{};
@@ -51,11 +52,13 @@ struct DenseWeight {
     [[nodiscard]] bool is_nvfp4() const noexcept { return nvfp4.codes != nullptr; }
     [[nodiscard]] bool is_q5() const noexcept { return q5.lo4 != nullptr; }
     [[nodiscard]] bool is_q5_aligned8x16() const noexcept { return q5_aligned8x16.valid(); }
+    [[nodiscard]] bool is_e2m3() const noexcept { return e2m3.valid(); }
     [[nodiscard]] bool is_q6() const noexcept { return q6.lo4 != nullptr; }
     [[nodiscard]] bool is_q6_split() const noexcept { return q6_split.valid(); }
     [[nodiscard]] bool is_q6_split_v3() const noexcept { return q6_split_v3.valid(); }
     [[nodiscard]] bool reads_lowbit(std::int32_t T) const noexcept {
-        return (is_nvfp4() || is_q5() || is_q5_aligned8x16() || is_q6() || is_q6_split()) &&
+        return (is_nvfp4() || is_q5() || is_q5_aligned8x16() || is_e2m3() || is_q6() ||
+                is_q6_split()) &&
                T <= lowbit_max_t;
     }
     [[nodiscard]] bool valid() const noexcept { return mxfp8.codes != nullptr || bf16.data != nullptr; }

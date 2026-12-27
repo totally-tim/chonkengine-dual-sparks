@@ -77,6 +77,47 @@ __device__ __forceinline__ std::uint32_t f16x2_from_e4m3x2(std::uint16_t v) {
     return r;
 }
 
+// Decode 2 OCP MXFP6 E2M3 codes packed in low 6 bits of each byte of u16 to FP16x2 (1 SASS inst on sm_121a).
+__device__ __forceinline__ std::uint32_t f16x2_from_e2m3x2(std::uint16_t v) {
+    std::uint32_t r;
+    asm("cvt.rn.f16x2.e2m3x2 %0, %1;" : "=r"(r) : "h"(v));
+    return r;
+}
+
+// Quantize 2 FP32 values (x0 -> low byte, x1 -> high byte) to round-to-nearest-even saturated E2M3x2.
+__device__ __forceinline__ std::uint16_t e2m3x2_from_f32x2(float x0, float x1) {
+    std::uint16_t r;
+    asm("cvt.rn.satfinite.e2m3x2.f32 %0, %2, %1;" : "=h"(r) : "f"(x0), "f"(x1));
+    return r;
+}
+
+// Exact reciprocal of ue8m0_to_f32(e): 2^(127 - e) for all e in [0, 254].
+__device__ __forceinline__ float ue8m0_inv_to_f32(std::uint8_t e) {
+    if (e == 254u) return __uint_as_float(0x00400000u);  // 2^-127
+    return __uint_as_float((254u - static_cast<std::uint32_t>(e)) << 23);
+}
+
+// Smallest UE8M0 biased exponent e in [0, 254] such that 7.5 * 2^(e - 127) >= amax.
+__device__ __forceinline__ std::uint8_t amax_to_ue8m0_e2m3_ceil(float amax) {
+    if (amax <= 0.0f) return 0u;
+    const float raw        = amax * (1.0f / 7.5f);
+    const std::uint32_t b  = __float_as_uint(raw);
+    const std::uint32_t e  = (b >> 23) & 0xFFu;
+    const std::uint32_t m  = b & 0x7FFFFFu;
+    const std::uint32_t up = (m != 0u) && ((e != 0u) || (m > 0x400000u)) ? 1u : 0u;
+    return static_cast<std::uint8_t>(min(e + up, 254u));
+}
+
+// Unpack 16 planar E2M3 codes (lo4 = uint2{loA, loB}, hi2 = uint32_t) into 4x uint32_t
+// holding consecutive bytes [00 | e2m3[5:0]] for w[0..3], w[4..7], w[8..11], w[12..15].
+__device__ __forceinline__ uint4 unpack_e2m3x16_to_u4(uint2 lo4, std::uint32_t hi2) {
+    const std::uint32_t u0 = (lo4.x & 0x0F0F0F0Fu) | (hi2 & 0x30303030u);
+    const std::uint32_t u1 = ((lo4.x >> 4) & 0x0F0F0F0Fu) | ((hi2 >> 2) & 0x30303030u);
+    const std::uint32_t u2 = (lo4.y & 0x0F0F0F0Fu) | ((hi2 << 4) & 0x30303030u);
+    const std::uint32_t u3 = ((lo4.y >> 4) & 0x0F0F0F0Fu) | ((hi2 << 2) & 0x30303030u);
+    return make_uint4(u0, u1, u2, u3);
+}
+
 // Decode 4 E2M1 nibbles packed in low 16 bits (2 bytes) to 2x FP16x2 (native on CUDA 13.0 sm_121a).
 __device__ __forceinline__ void f16x2_from_e2m1x4(std::uint16_t packed2b,
                                                   std::uint32_t& out0, std::uint32_t& out1) {
@@ -139,6 +180,25 @@ __device__ __forceinline__ void mma_mxfp8_mxfp4_m16n8k32(
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X."
         "f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(scale_a), "r"(scale_b));
+#endif
+}
+
+// Hardware Blackwell sm_120a / sm_121a W6A8 MXFP8 x MXFP6 (E2M3) MMA (m16n8k32, block-32 UE8M0).
+// A fragment (row-major 16x32 E4M3): same as above.
+// B fragment (col-major 32x8 E2M3):  b0 = cols 4t..4t+3, b1 = cols 4t+16..4t+19 (each byte [00|e2m3[5:0]]).
+// Scale A / Scale B: same UE8M0 per-thread byte-0 convention as above.
+__device__ __forceinline__ void mma_mxfp8_mxfp6_m16n8k32(
+    float& d0, float& d1, float& d2, float& d3,
+    std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
+    std::uint32_t b0, std::uint32_t b1,
+    std::uint32_t scale_a, std::uint32_t scale_b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X."
+        "f32.e4m3.e2m3.f32.ue8m0 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(scale_a), "r"(scale_b));

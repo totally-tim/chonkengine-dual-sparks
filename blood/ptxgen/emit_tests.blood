@@ -130,9 +130,44 @@ test "emit_q5_8x16_rolling_ptx and emit_q6_hi3_sb8x16_ptx emit Phase 4 Blackwell
     let ptx6: str = emit_q6_hi3_sb8x16_ptx(q6)
     assert ptx6.contains(".visible .entry q6_hi3_t4_k3072_rw2_g1_ks6(")
     assert ptx6.contains(".maxntid 384, 1, 1")
+    assert ptx6.contains(".param .u64 p_tiles,")
+    assert !ptx6.contains("p_hist1")
+    assert ptx6.contains("ld.global.u32 %u_tmp, [%tiles_ptr+512];")
+    assert ptx6.contains("ld.global.u32 %u_tmp, [%tiles_ptr+516];")
+    assert ptx6.contains("bar.red.and.pred %p_all_tiles, 0, %p_my_all;")
+    assert ptx6.contains("TILE_ACTIVE:")
     assert ptx6.contains("add.rn.bf16x2 %wf0, %wf0, %c_c331;")
     assert ptx6.contains("st.global.v4.u32 [%meta_ptr+400]")
     assert ptx6.contains("st.global.f32")
+
+    // Verify Q5Aligned8x16 rolling FP32 & half2 emitters across extended widths T=5..8
+    for t in 5u32..9u32 {
+        let q5_ext: Q5AlignedConfig = Q5AlignedConfig {
+            tokens: t,
+            n8_per_warp: 1,
+            row_warps: 2,
+            k_split: 3,
+            k_dim: 3072,
+            use_half2: false,
+            rolling_pf: true,
+        }
+        let ptx5e: str = emit_q5_8x16_rolling_ptx(q5_ext)
+        assert ptx5e.contains(".visible .entry q5_8x16_t${t}_k3072_rw2_g1_ks3_f32_rp(")
+        assert ptx5e.contains("add.rn.bf16x2 %wf0, %wf0, %c_c310;")
+
+        let q5_h2: Q5AlignedConfig = Q5AlignedConfig {
+            tokens: t,
+            n8_per_warp: 1,
+            row_warps: 2,
+            k_split: 3,
+            k_dim: 3072,
+            use_half2: true,
+            rolling_pf: false,
+        }
+        let ptx5h: str = emit_q5_8x16_ptx(q5_h2)
+        assert ptx5h.contains(".visible .entry q5_8x16_t${t}_k3072_rw2_g1_ks3_h2(")
+        assert ptx5h.contains("fma.rn.f16x2")
+    }
 
     let fl: FusedMxBfConfig = FusedMxBfConfig {
         tokens: 4,
@@ -148,4 +183,50 @@ test "emit_q5_8x16_rolling_ptx and emit_q6_hi3_sb8x16_ptx emit Phase 4 Blackwell
     let ptxf: str = emit_mxfp8_plus_bf16_ptx(fl)
     assert ptxf.contains(".visible .entry mxfp8_plus_lbf12f_k384_t4_rw8_rpw1_f32_na(")
     assert ptxf.contains("LBF_FAST_FB_")
+}
+
+test "emit_e2m3_gemv_ptx and emit_e2m3_plus_lbf12_ptx emit PTX 8.8 Blackwell E2M3 kernels" {
+    let e1: E2m3Config = E2m3Config {
+        tokens: 1,
+        rows_per_warp: 1,
+        row_warps: 4,
+        k_split: 1,
+        k_dim: 768,
+        prefetch_depth: 2,
+    }
+    let p1: str = emit_e2m3_gemv_ptx(e1)
+    assert p1.contains(".version 8.8")
+    assert p1.contains(".target sm_121a")
+    assert p1.contains(".visible .entry e2m3_t1_k768_rw4_rpw1_ks1_pf2_f32(")
+    assert p1.contains("cvt.rn.f16x2.e2m3x2")
+    assert p1.contains("lop3.b32 %wdec")
+    assert p1.contains("E2M3_SKIP_1:")
+    assert !p1.contains("bar.sync")
+
+    let e8r: E2m3Config = E2m3Config {
+        tokens: 8,
+        rows_per_warp: 1,
+        row_warps: 1,
+        k_split: 6,
+        k_dim: 3072,
+        prefetch_depth: 1,
+        epilogue_relu2: true,
+    }
+    let p8r: str = emit_e2m3_gemv_ptx(e8r)
+    assert p8r.contains(".visible .entry e2m3_t8_k3072_rw1_rpw1_ks6_pf1_f32_relu2(")
+    assert p8r.contains("tanh.approx.f32")
+    assert p8r.contains("bar.sync 0;")
+
+    let fl: FusedE2m3LbfConfig = FusedE2m3LbfConfig {
+        tokens: 4,
+        rows_per_warp: 1,
+        row_warps: 8,
+        k_e2m3: 2048,
+        k_bf: 384,
+    }
+    let pfl: str = emit_e2m3_plus_lbf12_ptx(fl)
+    assert pfl.contains(".visible .entry e2m3_plus_lbf12f_k384_t4_rw8_rpw1_f32(")
+    assert pfl.contains("cvt.rn.f16x2.e2m3x2")
+    assert pfl.contains("LBF_FAST_FB_")
+    assert !pfl.contains("bar.sync")
 }

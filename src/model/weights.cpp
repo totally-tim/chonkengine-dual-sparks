@@ -184,6 +184,8 @@ struct Bump {
                 } else {
                     w.q5 = alloc_q5(n, col);
                 }
+            } else if (lowbit == WeightFormat::E2m3) {
+                w.e2m3 = alloc_e2m3(n, col);
             } else {
                 w.nvfp4 = alloc_nvfp4(n, col);
             }
@@ -209,6 +211,16 @@ struct Bump {
         w.row_scales = alloc<float>(static_cast<std::size_t>(n));
         w.n          = n;
         w.k          = k;
+        return w;
+    }
+
+    k::E2m3Weight alloc_e2m3(std::int32_t n, std::int32_t k) {
+        k::E2m3Weight w{};
+        w.lo4    = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 1));
+        w.hi2    = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 2));
+        w.scales = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 5));
+        w.n      = n;
+        w.k      = k;
         return w;
     }
 
@@ -390,6 +402,10 @@ void upload_dense_mat(const std::uint16_t* host_bf16, const float* host_qscale,
         const k::Q5Weight q5_tmp = stg.ensure_q5_tmp(dst.n, dst.k, dst.q5_aligned8x16.row_scales);
         k::quantize_bf16_to_q5(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), q5_tmp, stream);
         k::pack_q5_aligned8x16(q5_tmp, const_cast<std::uint8_t*>(dst.q5_aligned8x16.data), stream);
+    }
+    if (dst.is_e2m3()) {
+        k::quantize_bf16_to_e2m3(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), dst.e2m3,
+                                 stream);
     }
     if (dst.is_q6()) {
         k::quantize_bf16_to_q6(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), dst.q6, stream);
@@ -929,8 +945,9 @@ WeightSwitches WeightSwitches::from_env() {
         if (s == "fp8") return WeightFormat::Fp8;
         if (s == "q5") return WeightFormat::Q5;
         if (s == "q6") return WeightFormat::Q6;
+        if (s == "e2m3") return WeightFormat::E2m3;
         if (s == "nvfp4" && allow_nvfp4) return WeightFormat::Nvfp4;
-        throw std::invalid_argument(std::string(name) + "=" + s + ": expected fp8, q5, q6" +
+        throw std::invalid_argument(std::string(name) + "=" + s + ": expected fp8, q5, q6, e2m3" +
                                     (allow_nvfp4 ? " or nvfp4" : ""));
     };
     // Q5Aligned8x16 BF16->FP32 MMA beats MXFP8 on GB10 across T=5..32 (-1.7..2.2 ms @ T=16),
@@ -952,13 +969,15 @@ WeightSwitches WeightSwitches::from_env() {
             .w1_scale_s2        = on("CHONKENGINE_W1_SCALE_S2"),
             .w2_scale_s2        = on("CHONKENGINE_W2_SCALE_S2"),
             // The checkpoint ships GDP and the head in BF16. Unified Q5Aligned8x16 (5.25 bpw) on
-            // GDP QKV beats MXFP8 across T=1..32 with lower KL; GDP wo stays FP8 and screened head
-            // uses Q6Split V3. Other groups ship in MXFP8.
+            // GDP QKV beats MXFP8 across T=1..32 with lower KL; OCP MXFP6 E2M3 (6.25 bpw,
+            // 2-candidate MSE UE8M0) on gdp.wo, shared, dense, and dsa hits 95-102% GB10 STREAM
+            // and lower 40K KL than MXFP8 while keeping MXFP8 for prefill; screened head uses
+            // Q6Split V3.
             .trunk_gdp_qkv      = format("CHONKENGINE_TRUNK_GDP_QKV", "q5"),
-            .trunk_gdp_wo       = format("CHONKENGINE_TRUNK_GDP_WO", "fp8"),
-            .trunk_shared       = format("CHONKENGINE_TRUNK_SHARED", "fp8"),
-            .trunk_dense        = format("CHONKENGINE_TRUNK_DENSE", "fp8"),
-            .trunk_dsa          = format("CHONKENGINE_TRUNK_DSA", "fp8"),
+            .trunk_gdp_wo       = format("CHONKENGINE_TRUNK_GDP_WO", "e2m3"),
+            .trunk_shared       = format("CHONKENGINE_TRUNK_SHARED", "e2m3"),
+            .trunk_dense        = format("CHONKENGINE_TRUNK_DENSE", "e2m3"),
+            .trunk_dsa          = format("CHONKENGINE_TRUNK_DSA", "e2m3"),
             .trunk_head         = format("CHONKENGINE_TRUNK_HEAD", "q6", false),
             .screened_head      = on("CHONKENGINE_SCREENED_HEAD"),
             .trunk_lowbit_max_t = max_t,
@@ -973,7 +992,7 @@ std::string WeightSwitches::describe() const {
         return std::string(name) + "=" + std::to_string(v);
     };
     const auto format = [](const char* name, WeightFormat f) {
-        constexpr const char* kNames[] = {"fp8", "q6", "nvfp4", "q5"};
+        constexpr const char* kNames[] = {"fp8", "q6", "nvfp4", "q5", "e2m3"};
         return std::string(name) + "=" + kNames[static_cast<int>(f)];
     };
     std::string out =
