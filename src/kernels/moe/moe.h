@@ -80,8 +80,9 @@ struct MoeDecodeWorkspace {
     std::int32_t* hot_cursor   = nullptr;  // [1]
     __half* h_lat_fp16         = nullptr;  // [max_m][768] pre-scaled FP16 h_lat staged once/layer
     float* h_lat_scale         = nullptr;  // [max_m] per-token FP16 rescale factor
-    // Optional pre-created secondary stream + non-timing events for concurrent Hot-MMA || SIMT
-    // CUDA-Graph fork-join (safe when nullptr: falls back to sequential launch on caller stream).
+    float* t1_partial          = nullptr;  // [96][768] L2-resident partial buffer for M==1
+    std::uint8_t* t1_chunk_nz  = nullptr;  // [96] nonzero CTA flags for M==1 reduce
+    // Legacy secondary stream + events kept for workspace ABI compatibility (V6 is single-stream).
     cudaStream_t hot_stream    = nullptr;
     cudaEvent_t ev_fork        = nullptr;
     cudaEvent_t ev_join        = nullptr;
@@ -143,16 +144,16 @@ void moe_down_combine_decode(const __half* act, std::int32_t M, const std::int32
                              const float* wts, const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
                              cudaStream_t stream, const MoeDecodeWorkspace* ws = nullptr);
 
-// V5 fused persistent MXFP4 MoE decode (1 <= M <= kMoeDecodeMaxTokens):
-//   - Bit-exact deterministic via associative 64-bit signed fixed-point Q37.26 (`y_lat_i64`) and
-//     deterministic ascending pair order inside expert groups (invariant across CTA steal order
-//     and concurrent `hot_stream` fork-join).
-//   - Eliminates ws.act, act_mask, down_tmp, moe_down, and moe_combine DRAM roundtrips and
-//     pre-scales `h_lat` -> `h_lat_fp16` once per layer.
-//   - M == 1: persistent register-accumulating Q37.26 fused Up+ClampedRelu2+sparse-Down.
-//   - M == 2..4: CTA-startup SMEM-resident `h_lat_fp16` cold kernel (zero-fork for M==2;
-//                concurrent Hot-MMA || SmallM-cold for M==3..4 when `has_v5_hot_mma()`).
-//   - M >= 5: concurrent CUDA-Graph fork-join Hybrid (Hot-MMA on cnt>=5 || sparse SIMT on cnt<5).
+// V6 fused persistent MXFP4 MoE decode (1 <= M <= kMoeDecodeMaxTokens, strict 0.0000 KL):
+//   - Bit-exact deterministic via L2-hot static FP32 reduce (M==1) and associative 64-bit signed
+//     fixed-point Q37.26 (`y_lat_i64`) with deterministic ascending pair grouping (M>=2).
+//   - M == 1: 96-CTA (2 CTAs/SM) static K-split=2 3-deep W1 + sparse W2 + 48-CTA float4 L2 reduce
+//     (zero prep kernel, zero global atomics, zero PDL spin-wait).
+//   - M == 2..4: 96-CTA (2 CTAs/SM) SMEM-resident `h_lat_fp16` cold kernel (`n=1..4`, 6-LDG.128
+//     unrolled W1, 1x sparse W2, 2-barrier Warps-6&7 overlapped preload).
+//   - M >= 5: single-launch 96-CTA (2 CTAs/SM) 2-loop unified persistent kernel (Hot cnt>=5 exact
+//     FP16-MMA W1 + cp.async double-buffered sparse w2_col MMA -> Cold n=1..4 with L2 prefetch;
+//     eliminates hot_stream fork-join overhead completely).
 // Caller must run `moe_route` first so `ws.idx` and `ws.wts` are populated.
 void moe_decode_fused_v5(const __nv_bfloat16* h_lat, std::int32_t M,
                          const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
