@@ -20,6 +20,8 @@ bool can_dispatch_lbf12_gate_down(int tokens, int n_gate, int n_down, int k) noe
 bool can_dispatch_q6_hi3_sb8x16(int tokens, int n, int k) noexcept;
 bool can_dispatch_e2m3(int tokens, int n, int k, bool relu2) noexcept;
 bool can_dispatch_e2m3_plus_lbf12(int tokens, int n, int k_e2m3, int k_bf) noexcept;
+bool can_dispatch_lbf12_gate_q8_down(int tokens, int n_gate, int n_down, int k) noexcept;
+bool can_dispatch_nvfp4(int tokens, int n, int k) noexcept;
 
 // MXFP8 GEMV (StoreBf16 or ClampedRelu2): x[T][K] BF16, codes[N][K] E4M3, scales[N][K/32] UE8M0 -> out[T][N] BF16.
 // Captures cleanly in cudaStreamBeginCapture with hardware PDL (CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION).
@@ -73,6 +75,21 @@ cudaError_t launch_e2m3_plus_lbf12(
     const void* lbf_sm, const void* lbf_ec, const void* lbf_eb,
     void* out, int tokens, int n, int k_e2m3, int k_bf,
     cudaStream_t stream, bool pdl = true) noexcept;
+
+// Fused LBF12 gate (FP32 router) + Q8 down_proj (8.25 bpw INT8 + E4M3 -> BF16 h_lat) GEMV (K=3072, T=1..8).
+// IMPORTANT: g_raw MUST be non-null (gate.data) for ebase == 255 raw BF16 fallback!
+cudaError_t launch_lbf12_gate_q8_down(
+    const void* x,
+    const void* g_raw, const void* g_sm, const void* g_ec, const void* g_eb,
+    const void* d_q8, const void* d_scales, const float* d_row_scales,
+    float* router_out, void* h_lat_out,
+    int tokens, int n_gate, int n_down, int k,
+    cudaStream_t stream, bool pdl = true) noexcept;
+
+// NVFP4 GEMV (StoreBf16, K=3072, T=1..8): x[T][K] BF16, codes[N][K/2], scales[N][K/16] E4M3, row_scales[N] -> out[T][N] BF16.
+cudaError_t launch_nvfp4(
+    const void* x, const void* codes, const void* scales, const float* row_scales, void* out,
+    int tokens, int n, int k, cudaStream_t stream, bool pdl = true) noexcept;
 
 // Byte size and host repacker for Q5Aligned8x16 ([N/8][K/512][2688B], bit-identical to GPU packer).
 std::size_t q5_aligned8x16_bytes(int n, int k) noexcept;

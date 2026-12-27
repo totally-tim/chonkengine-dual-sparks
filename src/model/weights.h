@@ -106,7 +106,7 @@ struct MoeWeights {
     F32Weight shortcut_norm;       // [3072]
     kernels::Bf16Weight gate;      // [512, 3072]
     F32Weight router_biases;       // [512]
-    kernels::Bf16Weight down_proj; // [768, 3072]
+    kernels::Bf16Weight down_proj; // [768, 3072] (optional Q8 8.25 bpw decode copy attached)
     F32Weight latent_norm;         // [768]
     kernels::Bf16Weight up_proj;   // [3072, 768]
     DenseWeight shared_w1;         // [4096 / tp, 3072]
@@ -172,6 +172,7 @@ struct WeightSwitches {
     std::int32_t trunk_lowbit_max_t;  // CHONKENGINE_TRUNK_LOWBIT_MAX_T, 1..32, widest step reading them
     std::int32_t nvfp4_46;          // CHONKENGINE_NVFP4_46, 1 = 4/6 NVFP4 block scale search
     std::uint32_t gdp_qkv_nvfp4_mask;  // CHONKENGINE_GDP_QKV_LAYERS, bitmask of GDP layers [0..31] in NVFP4
+    std::int32_t q8_moe_down;       // CHONKENGINE_Q8_MOE_DOWN, 1 = block-32 INT8 Q8 MoE down_proj (T <= 32)
     std::uint32_t moe_v5;              // CHONKENGINE_MOE_V5, 1 = in-place w1_blk8/w2_blk8 + fused V5 decode
     std::uint64_t mtp_id_map_hash;     // FNV-1a hash of CHONKENGINE_MTP_ID_MAP (0 = contiguous)
 

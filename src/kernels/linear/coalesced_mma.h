@@ -39,9 +39,18 @@ void linear_mxfp8_plus_bf16_coalesced_mma(const std::uint8_t* a_mx_codes,
                                                     const Bf16Weight& down_proj) noexcept;
 
 // Exact linear_bf16_gate_down contract: router is ALWAYS stored in FP32 (`float*`),
-// h_lat is stored in BF16 (`__nv_bfloat16*`).
+// h_lat is stored in BF16 (`__nv_bfloat16*`). Dispatches fused LBF12/BF16 gate + Q8 down_proj
+// automatically when down_proj.has_q8() is true.
 void linear_bf16_gate_down_coalesced_mma(const __nv_bfloat16* x, std::int32_t tokens,
                                          const Bf16Weight& gate, const Bf16Weight& down_proj,
                                          float* router, __nv_bfloat16* h_lat, cudaStream_t stream);
+
+[[nodiscard]] bool can_dispatch_coalesced_mma_nvfp4(std::int32_t tokens, const Nvfp4Weight& w,
+                                                    const LinearEpilogueParams& epilogue) noexcept;
+
+// Zero-workspace 64B/row-coalesced NVFP4 x BF16 Tensor Core MMA for T in [9, 32] (StoreBf16).
+void linear_nvfp4_coalesced_mma(const __nv_bfloat16* x, std::int32_t tokens,
+                                const Nvfp4Weight& weight, const LinearEpilogueParams& epilogue,
+                                cudaStream_t stream);
 
 }  // namespace chonkengine::kernels

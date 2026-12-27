@@ -45,7 +45,7 @@ priv fn emit_e2m3_relu2_f32(mut p: PtxBuf, val_reg: str) {
     p.indent("selp.f32 $val_reg, %f_lo, 0f00000000, %pe;")
 }
 
-priv fn emit_e2m3_unpack4(mut p: PtxBuf, lo_a: str, lo_b: str, hi: str, wword: u32) {
+pub fn emit_e2m3_unpack4(mut p: PtxBuf, lo_a: str, lo_b: str, hi: str, wword: u32) {
     if wword == 0 {
         p.indent("and.b32 %u_tmp, $lo_a, 0x0F0F0F0F;")
         p.indent("lop3.b32 %wdec, %u_tmp, $hi, %m30, 0xF8;")
@@ -181,67 +181,85 @@ priv fn emit_e2m3_compute_stage(
             p.indent("fma.rn.f32 %acc_${r}_0, %d0_0, %sc_${slot}_${r}, %acc_${r}_0;")
         }
     } else {
-        // 4-token chunked exact FP32 path for T=2..8 (caps register footprint at T=4, 0 spills!).
+        // Register-lean 4-token chunked half-j exact FP32 path for T=2..8:
+        // Loads 1x v4.u32 per token per half (16 regs max vs 32) and unpacks x on the fly (2 regs vs 16),
+        // eliminating the 8B stack spill in e2m3_plus_lbf12 T=4 and cutting T=4..8 pressure by ~30 regs!
         let num_chunks: u32 = (toks + 3) / 4
+        let use_dr1: bool = toks <= 2
         for ch in 0..num_chunks {
             let t0: u32 = ch * 4
             let clen: u32 = if t0 + 4 <= toks { 4 } else { toks - t0 }
-            for c in 0..clen {
-                let t: u32 = t0 + c
-                let tok_off: u64 = t.to_u64() * k_stride_bytes + x_byte_add
-                if tok_off == 0 {
-                    p.indent("mov.u64 %addr_tmp, %xbase;")
-                } else {
-                    p.indent("add.u64 %addr_tmp, %xbase, $tok_off;")
-                }
-                p.indent("ld.global.v4.u32 {%xr_${c}_0, %xr_${c}_1, %xr_${c}_2, %xr_${c}_3}, [%addr_tmp];")
-                p.indent("ld.global.v4.u32 {%xr_${c}_4, %xr_${c}_5, %xr_${c}_6, %xr_${c}_7}, [%addr_tmp+16];")
-            }
             for r in 0..rpw {
                 for c in 0..clen {
                     p.indent("mov.f32 %dr0_${r}_${c}, 0f00000000;")
-                    p.indent("mov.f32 %dr1_${r}_${c}, 0f00000000;")
+                    if use_dr1 {
+                        p.indent("mov.f32 %dr1_${r}_${c}, 0f00000000;")
+                    }
                 }
             }
-            for ww in 0..4u32 {
-                let j0: u32 = ww * 2
-                let j1: u32 = j0 + 1
+            for h in 0..2u32 {
+                let h_off: u64 = h.to_u64() * 16
                 for c in 0..clen {
-                    p.indent("shl.b32 %u_tmp, %xr_${c}_${j0}, 16;")
-                    p.indent("mov.b32 %xt_${c}_0, %u_tmp;")
-                    p.indent("and.b32 %u_tmp, %xr_${c}_${j0}, 0xFFFF0000;")
-                    p.indent("mov.b32 %xt_${c}_1, %u_tmp;")
-                    p.indent("shl.b32 %u_tmp, %xr_${c}_${j1}, 16;")
-                    p.indent("mov.b32 %xt_${c}_2, %u_tmp;")
-                    p.indent("and.b32 %u_tmp, %xr_${c}_${j1}, 0xFFFF0000;")
-                    p.indent("mov.b32 %xt_${c}_3, %u_tmp;")
-                }
-                for r in 0..rpw {
-                    emit_e2m3_unpack4(mut p, "%loA_${slot}_${r}", "%loB_${slot}_${r}", "%hi_${slot}_${r}", ww)
-                    p.indent("mov.b32 {%h_lo, %h_hi}, %wdec;")
-                    p.indent("cvt.rn.f16x2.e2m3x2 %wf0, %h_lo;")
-                    p.indent("cvt.rn.f16x2.e2m3x2 %wf1, %h_hi;")
-                    p.indent("mov.b32 {%h_a, %h_b}, %wf0;")
-                    p.indent("cvt.f32.f16 %f_lo, %h_a;")
-                    p.indent("cvt.f32.f16 %f_hi, %h_b;")
-                    for c in 0..clen {
-                        p.indent("fma.rn.f32 %dr0_${r}_${c}, %xt_${c}_0, %f_lo, %dr0_${r}_${c};")
-                        p.indent("fma.rn.f32 %dr1_${r}_${c}, %xt_${c}_1, %f_hi, %dr1_${r}_${c};")
+                    let t: u32 = t0 + c
+                    let tok_off: u64 = t.to_u64() * k_stride_bytes + x_byte_add + h_off
+                    if tok_off == 0 {
+                        p.indent("mov.u64 %addr_tmp, %xbase;")
+                    } else {
+                        p.indent("add.u64 %addr_tmp, %xbase, $tok_off;")
                     }
-                    p.indent("mov.b32 {%h_a, %h_b}, %wf1;")
-                    p.indent("cvt.f32.f16 %f_lo, %h_a;")
-                    p.indent("cvt.f32.f16 %f_hi, %h_b;")
-                    for c in 0..clen {
-                        p.indent("fma.rn.f32 %dr0_${r}_${c}, %xt_${c}_2, %f_lo, %dr0_${r}_${c};")
-                        p.indent("fma.rn.f32 %dr1_${r}_${c}, %xt_${c}_3, %f_hi, %dr1_${r}_${c};")
+                    p.indent("ld.global.v4.u32 {%xr_${c}_0, %xr_${c}_1, %xr_${c}_2, %xr_${c}_3}, [%addr_tmp];")
+                }
+                for hw in 0..2u32 {
+                    let ww: u32 = h * 2 + hw
+                    let j0: u32 = hw * 2
+                    let j1: u32 = j0 + 1
+                    for r in 0..rpw {
+                        emit_e2m3_unpack4(mut p, "%loA_${slot}_${r}", "%loB_${slot}_${r}", "%hi_${slot}_${r}", ww)
+                        p.indent("mov.b32 {%h_lo, %h_hi}, %wdec;")
+                        p.indent("cvt.rn.f16x2.e2m3x2 %wf0, %h_lo;")
+                        p.indent("cvt.rn.f16x2.e2m3x2 %wf1, %h_hi;")
+                        p.indent("mov.b32 {%h_a, %h_b}, %wf0;")
+                        p.indent("cvt.f32.f16 %f_lo, %h_a;")
+                        p.indent("cvt.f32.f16 %f_hi, %h_b;")
+                        for c in 0..clen {
+                            p.indent("shl.b32 %u_tmp, %xr_${c}_${j0}, 16;")
+                            p.indent("mov.b32 %x_lo, %u_tmp;")
+                            p.indent("and.b32 %u_tmp, %xr_${c}_${j0}, 0xFFFF0000;")
+                            p.indent("mov.b32 %x_hi, %u_tmp;")
+                            p.indent("fma.rn.f32 %dr0_${r}_${c}, %x_lo, %f_lo, %dr0_${r}_${c};")
+                            if use_dr1 {
+                                p.indent("fma.rn.f32 %dr1_${r}_${c}, %x_hi, %f_hi, %dr1_${r}_${c};")
+                            } else {
+                                p.indent("fma.rn.f32 %dr0_${r}_${c}, %x_hi, %f_hi, %dr0_${r}_${c};")
+                            }
+                        }
+                        p.indent("mov.b32 {%h_a, %h_b}, %wf1;")
+                        p.indent("cvt.f32.f16 %f_lo, %h_a;")
+                        p.indent("cvt.f32.f16 %f_hi, %h_b;")
+                        for c in 0..clen {
+                            p.indent("shl.b32 %u_tmp, %xr_${c}_${j1}, 16;")
+                            p.indent("mov.b32 %x_lo, %u_tmp;")
+                            p.indent("and.b32 %u_tmp, %xr_${c}_${j1}, 0xFFFF0000;")
+                            p.indent("mov.b32 %x_hi, %u_tmp;")
+                            p.indent("fma.rn.f32 %dr0_${r}_${c}, %x_lo, %f_lo, %dr0_${r}_${c};")
+                            if use_dr1 {
+                                p.indent("fma.rn.f32 %dr1_${r}_${c}, %x_hi, %f_hi, %dr1_${r}_${c};")
+                            } else {
+                                p.indent("fma.rn.f32 %dr0_${r}_${c}, %x_hi, %f_hi, %dr0_${r}_${c};")
+                            }
+                        }
                     }
                 }
             }
             for r in 0..rpw {
                 for c in 0..clen {
                     let t: u32 = t0 + c
-                    p.indent("add.f32 %f_lo, %dr0_${r}_${c}, %dr1_${r}_${c};")
-                    p.indent("fma.rn.f32 %acc_${r}_${t}, %f_lo, %sc_${slot}_${r}, %acc_${r}_${t};")
+                    if use_dr1 {
+                        p.indent("add.f32 %f_lo, %dr0_${r}_${c}, %dr1_${r}_${c};")
+                        p.indent("fma.rn.f32 %acc_${r}_${t}, %f_lo, %sc_${slot}_${r}, %acc_${r}_${t};")
+                    } else {
+                        p.indent("fma.rn.f32 %acc_${r}_${t}, %dr0_${r}_${c}, %sc_${slot}_${r}, %acc_${r}_${t};")
+                    }
                 }
             }
         }
@@ -296,7 +314,7 @@ pub fn emit_e2m3_gemv_ptx(cfg: E2m3Config) -> str {
     p.indent(".reg .u64 %xbase, %k_off0, %lo_off0, %hi_off0, %kb0_64, %n64, %r64;")
     p.indent(".reg .b16 %h_lo, %h_hi, %h_a, %h_b, %bf16_out;")
     p.indent(".reg .b32 %wf0, %wf1;")
-    p.indent(".reg .f32 %f_lo, %f_hi, %shfl_tmp, %tot;")
+    p.indent(".reg .f32 %f_lo, %f_hi, %x_lo, %x_hi, %shfl_tmp, %tot;")
     p.indent(".reg .pred %pkb, %pe, %pgo, %plane0, %pks0, %pl_rpw;")
 
     for r in 0..rpw {
@@ -314,23 +332,25 @@ pub fn emit_e2m3_gemv_ptx(cfg: E2m3Config) -> str {
         }
     }
     let reg_toks: u32 = if toks > 4 { 4 } else { toks }
-    for c in 0..reg_toks {
-        for j in 0..8u32 {
-            p.indent(".reg .u32 %xr_${c}_${j};")
-        }
-    }
     if toks == 1 {
+        for j in 0..8u32 {
+            p.indent(".reg .u32 %xr_0_${j};")
+        }
         p.indent(".reg .f32 %d0_0, %d1_0;")
         for j in 0..8u32 {
             p.indent(".reg .f32 %xf_0_${j}_0, %xf_0_${j}_1;")
         }
     } else {
+        let use_dr1: bool = toks <= 2
         for c in 0..reg_toks {
-            p.indent(".reg .f32 %xt_${c}_0, %xt_${c}_1, %xt_${c}_2, %xt_${c}_3;")
+            p.indent(".reg .u32 %xr_${c}_0, %xr_${c}_1, %xr_${c}_2, %xr_${c}_3;")
         }
         for r in 0..rpw {
             for c in 0..reg_toks {
-                p.indent(".reg .f32 %dr0_${r}_${c}, %dr1_${r}_${c};")
+                p.indent(".reg .f32 %dr0_${r}_${c};")
+                if use_dr1 {
+                    p.indent(".reg .f32 %dr1_${r}_${c};")
+                }
             }
         }
     }
@@ -574,7 +594,7 @@ pub fn emit_e2m3_plus_lbf12_ptx(cfg: FusedE2m3LbfConfig) -> str {
     p.indent(".reg .u64 %lane16, %lane8, %lane4, %lane_blk;")
     p.indent(".reg .b16 %h_lo, %h_hi, %h_a, %h_b, %bf16_out;")
     p.indent(".reg .b32 %wf0, %wf1;")
-    p.indent(".reg .f32 %f_lo, %f_hi, %shfl_tmp;")
+    p.indent(".reg .f32 %f_lo, %f_hi, %x_lo, %x_hi, %shfl_tmp;")
     p.indent(".reg .pred %pkb, %pe, %pgo, %plane0, %pbf_ok, %pfb;")
 
     for r in 0..rpw {
@@ -594,23 +614,25 @@ pub fn emit_e2m3_plus_lbf12_ptx(cfg: FusedE2m3LbfConfig) -> str {
     }
     let use_chunked: bool = toks > 4
     let reg_toks: u32 = if use_chunked { 4 } else { toks }
-    for c in 0..reg_toks {
-        for j in 0..8u32 {
-            p.indent(".reg .u32 %xr_${c}_${j};")
-        }
-    }
     if toks == 1 {
+        for j in 0..8u32 {
+            p.indent(".reg .u32 %xr_0_${j};")
+        }
         p.indent(".reg .f32 %d0_0, %d1_0;")
         for j in 0..8u32 {
             p.indent(".reg .f32 %xf_0_${j}_0, %xf_0_${j}_1;")
         }
     } else {
+        let use_dr1: bool = toks <= 2
         for c in 0..reg_toks {
-            p.indent(".reg .f32 %xt_${c}_0, %xt_${c}_1, %xt_${c}_2, %xt_${c}_3;")
+            p.indent(".reg .u32 %xr_${c}_0, %xr_${c}_1, %xr_${c}_2, %xr_${c}_3;")
         }
         for r in 0..rpw {
             for c in 0..reg_toks {
-                p.indent(".reg .f32 %dr0_${r}_${c}, %dr1_${r}_${c};")
+                p.indent(".reg .f32 %dr0_${r}_${c};")
+                if use_dr1 {
+                    p.indent(".reg .f32 %dr1_${r}_${c};")
+                }
             }
         }
     }

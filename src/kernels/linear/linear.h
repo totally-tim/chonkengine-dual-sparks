@@ -31,7 +31,13 @@ struct Bf16Weight {
     const std::uint8_t* lbf12_sm    = nullptr;  // optional bit-exact LBF12 (sign<<7|mant7) [n][k]
     const std::uint8_t* lbf12_ec    = nullptr;  // optional bit-exact LBF12 4-bit exp delta [n][k/2]
     const std::uint8_t* lbf12_ebase = nullptr;  // optional bit-exact LBF12 blk-32 exp [n][k/32]
+    const std::int8_t* q8_codes     = nullptr;  // optional block-32 symmetric INT8 [-127..127] [n][k]
+    const std::uint8_t* q8_scales   = nullptr;  // optional block-32 FP8 E4M3FN scales [n][k/32]
+    const float* q8_row_scales      = nullptr;  // optional FP32 per-row global scale [n]
     [[nodiscard]] bool has_lbf12() const noexcept { return lbf12_sm != nullptr; }
+    [[nodiscard]] bool has_q8() const noexcept {
+        return q8_codes != nullptr && q8_scales != nullptr && q8_row_scales != nullptr;
+    }
 };
 
 enum class LinearEpilogue : std::uint8_t {
@@ -166,6 +172,11 @@ void linear_mxfp8_prequantized(const std::uint8_t* a_codes, const std::uint8_t* 
 void quantize_bf16_to_mxfp8_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                                  std::uint8_t* codes_out, std::uint8_t* scales_out,
                                  cudaStream_t stream);
+
+// Quantize unscaled BF16 weight [n][k] into block-32 symmetric INT8 + FP8 E4M3FN scales + FP32 row_scales (8.25 bpw).
+void quantize_bf16_to_q8(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                         std::int8_t* codes_out, std::uint8_t* scales_out,
+                         float* row_scales_out, cudaStream_t stream);
 
 // Byte size and load-time permutation of MXFP8 weight scales [n][k/32] -> [k/64][align8(n)][2]
 // so prefill MXFP8 GEMMs stream B scales with 100% coalesced 16B cp.async bursts (16x fewer sectors).

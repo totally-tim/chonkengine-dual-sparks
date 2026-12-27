@@ -843,6 +843,304 @@ void test_part_a_blood_q5_q6_and_gdp_and_moe() {
     CUDA_CHECK(cudaStreamDestroy(s));
 }
 
+void test_gate_bf16_down_q8() {
+    std::mt19937 rng(777);
+    std::normal_distribution<float> dist(0.0f, 0.15f);
+    cudaStream_t s = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&s));
+    CublasLtContext cublas;
+
+    const int n_gate = 512, n_down = 768, K = 3072;
+    std::vector<Bf16> h_wg(static_cast<std::size_t>(n_gate) * K);
+    std::vector<Bf16> h_wd(static_cast<std::size_t>(n_down) * K);
+    for (auto& v : h_wg) v = f2bf(dist(rng));
+    for (auto& v : h_wd) v = f2bf(dist(rng));
+
+    // Inject ebase == 255 raw BF16 fallback blocks in gate rows 0..3!
+    for (int r = 0; r < 4; ++r) {
+        h_wg[static_cast<std::size_t>(r) * K + 0] = f2bf(1e-8f);
+        h_wg[static_cast<std::size_t>(r) * K + 1] = f2bf(1.5f);
+    }
+    // Inject zero row + outlier row in down_proj!
+    for (int c = 0; c < K; ++c) h_wd[c] = f2bf(0.0f);
+    h_wd[K + 0] = f2bf(7.6f);
+    for (int c = 1; c < 32; ++c) h_wd[K + c] = f2bf(0.375f * ((c & 1) ? 1.0f : -1.0f));
+
+    DeviceBuffer wg_d = upload(h_wg);
+    DeviceBuffer wd_d = upload(h_wd);
+    DeviceBuffer gsm_d(static_cast<std::size_t>(n_gate) * K);
+    DeviceBuffer gec_d(static_cast<std::size_t>(n_gate) * (K >> 1));
+    DeviceBuffer geb_d(static_cast<std::size_t>(n_gate) * (K >> 5));
+    pack_bf16_to_lbf12(static_cast<const Bf16*>(wg_d.p), n_gate, K,
+                       static_cast<std::uint8_t*>(gsm_d.p), static_cast<std::uint8_t*>(gec_d.p),
+                       static_cast<std::uint8_t*>(geb_d.p), s);
+
+    DeviceBuffer dq8_d(static_cast<std::size_t>(n_down) * K);
+    DeviceBuffer dsc_d(static_cast<std::size_t>(n_down) * (K >> 5));
+    DeviceBuffer drsc_d(static_cast<std::size_t>(n_down) * sizeof(float));
+    quantize_bf16_to_q8(static_cast<const Bf16*>(wd_d.p), n_down, K,
+                        static_cast<std::int8_t*>(dq8_d.p), static_cast<std::uint8_t*>(dsc_d.p),
+                        static_cast<float*>(drsc_d.p), s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    const auto geb_h = download<std::uint8_t>(geb_d.p, static_cast<std::size_t>(n_gate) * (K >> 5));
+    check(geb_h[0] == 255u, "gate LBF12 must produce eb==255 fallback on row 0");
+
+    // Verify Q8 dequant accuracy (rel_l2 < 0.007, 36x lower MSE than E2M3!)
+    const auto qh = download<std::int8_t>(dq8_d.p, static_cast<std::size_t>(n_down) * K);
+    const auto sh = download<std::uint8_t>(dsc_d.p, static_cast<std::size_t>(n_down) * (K >> 5));
+    const auto rh = download<float>(drsc_d.p, static_cast<std::size_t>(n_down));
+    std::vector<float> dq_down(static_cast<std::size_t>(n_down) * K);
+    std::vector<float> orig_down(static_cast<std::size_t>(n_down) * K);
+    for (int r = 0; r < n_down; ++r) {
+        const float rsc = rh[r];
+        for (int c = 0; c < K; ++c) {
+            const std::uint8_t sb = sh[static_cast<std::size_t>(r) * (K >> 5) + (c >> 5)];
+            const int e = (sb >> 3) & 15, m = sb & 7;
+            const float sm = (e == 0) ? std::ldexp(float(m), -9)
+                                      : std::ldexp(1.0f + float(m) * 0.125f, e - 7);
+            const float sc = ((sb & 0x80u) ? -sm : sm) * rsc;
+            const std::size_t idx = static_cast<std::size_t>(r) * K + c;
+            dq_down[idx]   = static_cast<float>(qh[idx]) * sc;
+            orig_down[idx] = bf2f(h_wd[idx]);
+        }
+    }
+    const double q8_err = rel_l2(dq_down, orig_down);
+    check(q8_err < 0.007, "Q8 down_proj quantization rel_l2 too high: " + std::to_string(q8_err));
+
+    Bf16Weight w_gate{};
+    w_gate.data        = static_cast<const Bf16*>(wg_d.p);
+    w_gate.n           = n_gate;
+    w_gate.k           = K;
+    w_gate.lbf12_sm    = static_cast<const std::uint8_t*>(gsm_d.p);
+    w_gate.lbf12_ec    = static_cast<const std::uint8_t*>(gec_d.p);
+    w_gate.lbf12_ebase = static_cast<const std::uint8_t*>(geb_d.p);
+
+    Bf16Weight w_gate_raw{};
+    w_gate_raw.data = static_cast<const Bf16*>(wg_d.p);
+    w_gate_raw.n    = n_gate;
+    w_gate_raw.k    = K;
+
+    Bf16Weight w_down_q8{};
+    w_down_q8.data          = static_cast<const Bf16*>(wd_d.p);
+    w_down_q8.n             = n_down;
+    w_down_q8.k             = K;
+    w_down_q8.q8_codes      = static_cast<const std::int8_t*>(dq8_d.p);
+    w_down_q8.q8_scales     = static_cast<const std::uint8_t*>(dsc_d.p);
+    w_down_q8.q8_row_scales = static_cast<const float*>(drsc_d.p);
+
+    std::vector<Bf16> h_x(static_cast<std::size_t>(32) * K);
+    for (auto& v : h_x) v = f2bf(dist(rng));
+    DeviceBuffer x_d = upload(h_x);
+    DeviceBuffer router_d(static_cast<std::size_t>(32) * n_gate * sizeof(float));
+    DeviceBuffer hlat_d(static_cast<std::size_t>(32) * n_down * sizeof(Bf16));
+
+    const int chk_g = 32, chk_d = 32;
+    std::vector<float> ref_g(static_cast<std::size_t>(32) * chk_g, 0.0f);
+    std::vector<float> ref_d(static_cast<std::size_t>(32) * chk_d, 0.0f);
+    for (int t = 0; t < 32; ++t) {
+        for (int r = 0; r < chk_g; ++r) {
+            double acc = 0.0;
+            for (int c = 0; c < K; ++c) {
+                acc += static_cast<double>(bf2f(h_x[static_cast<std::size_t>(t) * K + c])) *
+                       static_cast<double>(bf2f(h_wg[static_cast<std::size_t>(r) * K + c]));
+            }
+            ref_g[static_cast<std::size_t>(t) * chk_g + r] = static_cast<float>(acc);
+        }
+        for (int r = 0; r < chk_d; ++r) {
+            double acc = 0.0;
+            for (int c = 0; c < K; ++c) {
+                acc += static_cast<double>(bf2f(h_x[static_cast<std::size_t>(t) * K + c])) *
+                       static_cast<double>(dq_down[static_cast<std::size_t>(r) * K + c]);
+            }
+            ref_d[static_cast<std::size_t>(t) * chk_d + r] = static_cast<float>(acc);
+        }
+    }
+
+    for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32}) {
+        if (T >= 9) {
+            linear_bf16_gate_down_coalesced_mma(static_cast<const Bf16*>(x_d.p), T, w_gate,
+                                                w_down_q8, static_cast<float*>(router_d.p),
+                                                static_cast<Bf16*>(hlat_d.p), s);
+        } else {
+            linear_bf16_gate_down(static_cast<const Bf16*>(x_d.p), T, w_gate, w_down_q8,
+                                  static_cast<float*>(router_d.p), static_cast<Bf16*>(hlat_d.p),
+                                  &cublas, nullptr, 0, s);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        const auto got_g = download<float>(router_d.p, static_cast<std::size_t>(T) * n_gate);
+        const auto got_d = download<Bf16>(hlat_d.p, static_cast<std::size_t>(T) * n_down);
+
+        std::vector<float> gg(static_cast<std::size_t>(T) * chk_g);
+        std::vector<float> rg(static_cast<std::size_t>(T) * chk_g);
+        std::vector<float> gd(static_cast<std::size_t>(T) * chk_d);
+        std::vector<float> rd(static_cast<std::size_t>(T) * chk_d);
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < chk_g; ++r) {
+                gg[static_cast<std::size_t>(t) * chk_g + r] =
+                    got_g[static_cast<std::size_t>(t) * n_gate + r];
+                rg[static_cast<std::size_t>(t) * chk_g + r] =
+                    ref_g[static_cast<std::size_t>(t) * chk_g + r];
+            }
+            for (int r = 0; r < chk_d; ++r) {
+                gd[static_cast<std::size_t>(t) * chk_d + r] =
+                    bf2f(got_d[static_cast<std::size_t>(t) * n_down + r]);
+                rd[static_cast<std::size_t>(t) * chk_d + r] =
+                    ref_d[static_cast<std::size_t>(t) * chk_d + r];
+            }
+        }
+        const double err_g = rel_l2(gg, rg);
+        const double err_d = rel_l2(gd, rd);
+        check(err_g < 1e-4, "gate_bf16_down_q8 router mismatch T=" + std::to_string(T) +
+                                " err=" + std::to_string(err_g));
+        check(err_d < 3.5e-3, "gate_bf16_down_q8 down mismatch T=" + std::to_string(T) +
+                                  " err=" + std::to_string(err_d));
+    }
+
+    // Also test non-LBF12 raw BF16 gate path at T=16 & T=32!
+    for (int T : {16, 32}) {
+        linear_bf16_gate_down(static_cast<const Bf16*>(x_d.p), T, w_gate_raw, w_down_q8,
+                              static_cast<float*>(router_d.p), static_cast<Bf16*>(hlat_d.p),
+                              &cublas, nullptr, 0, s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        const auto got_g = download<float>(router_d.p, static_cast<std::size_t>(T) * n_gate);
+        const auto got_d = download<Bf16>(hlat_d.p, static_cast<std::size_t>(T) * n_down);
+        std::vector<float> gg(static_cast<std::size_t>(T) * chk_g);
+        std::vector<float> rg(static_cast<std::size_t>(T) * chk_g);
+        std::vector<float> gd(static_cast<std::size_t>(T) * chk_d);
+        std::vector<float> rd(static_cast<std::size_t>(T) * chk_d);
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < chk_g; ++r) {
+                gg[static_cast<std::size_t>(t) * chk_g + r] =
+                    got_g[static_cast<std::size_t>(t) * n_gate + r];
+                rg[static_cast<std::size_t>(t) * chk_g + r] =
+                    ref_g[static_cast<std::size_t>(t) * chk_g + r];
+            }
+            for (int r = 0; r < chk_d; ++r) {
+                gd[static_cast<std::size_t>(t) * chk_d + r] =
+                    bf2f(got_d[static_cast<std::size_t>(t) * n_down + r]);
+                rd[static_cast<std::size_t>(t) * chk_d + r] =
+                    ref_d[static_cast<std::size_t>(t) * chk_d + r];
+            }
+        }
+        check(rel_l2(gg, rg) < 1e-4, "raw gate_bf16_down_q8 router mismatch T=" + std::to_string(T));
+        check(rel_l2(gd, rd) < 3.5e-3, "raw gate_bf16_down_q8 down mismatch T=" + std::to_string(T));
+    }
+
+    CUDA_CHECK(cudaStreamDestroy(s));
+    std::printf("[PASS] gate_bf16_down_q8 (q8 rel_l2=%.5f, Blood PTX T=1..8 + Coalesced MMA T=9..32, eb=255 + raw)\n",
+                q8_err);
+}
+
+void test_nvfp4_blood_and_coalesced_mma() {
+    std::mt19937 rng(999);
+    std::normal_distribution<float> dist(0.0f, 0.15f);
+    cudaStream_t s = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&s));
+
+    const int N = 512, K = 3072;
+    std::vector<Bf16> h_w(static_cast<std::size_t>(N) * K);
+    for (auto& v : h_w) v = f2bf(dist(rng));
+    for (int c = 0; c < K; ++c) h_w[c] = f2bf(0.0f);  // all-zero row 0
+    h_w[K + 0] = f2bf(3.5f);                          // outlier in row 1
+
+    DeviceBuffer w_d = upload(h_w);
+    DeviceBuffer c_std(static_cast<std::size_t>(N) * (K >> 1));
+    DeviceBuffer s_std(static_cast<std::size_t>(N) * (K >> 4));
+    DeviceBuffer r_std(static_cast<std::size_t>(N) * sizeof(float));
+    DeviceBuffer c_46(static_cast<std::size_t>(N) * (K >> 1));
+    DeviceBuffer s_46(static_cast<std::size_t>(N) * (K >> 4));
+    DeviceBuffer r_46(static_cast<std::size_t>(N) * sizeof(float));
+
+    quantize_bf16_to_nvfp4_auto(static_cast<const Bf16*>(w_d.p), N, K,
+                                static_cast<std::uint8_t*>(c_std.p),
+                                static_cast<std::uint8_t*>(s_std.p),
+                                static_cast<float*>(r_std.p), s, /*use_four_over_six=*/false);
+    quantize_bf16_to_nvfp4_auto(static_cast<const Bf16*>(w_d.p), N, K,
+                                static_cast<std::uint8_t*>(c_46.p),
+                                static_cast<std::uint8_t*>(s_46.p),
+                                static_cast<float*>(r_46.p), s, /*use_four_over_six=*/true);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    auto dequant_nvfp4 = [&](const void* cp, const void* sp, const void* rp) {
+        static constexpr float kE2M1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        const auto ch = download<std::uint8_t>(cp, static_cast<std::size_t>(N) * (K >> 1));
+        const auto sh = download<std::uint8_t>(sp, static_cast<std::size_t>(N) * (K >> 4));
+        const auto rh = download<float>(rp, static_cast<std::size_t>(N));
+        std::vector<float> out(static_cast<std::size_t>(N) * K);
+        for (int r = 0; r < N; ++r) {
+            const float rsc = rh[r];
+            for (int c = 0; c < K; ++c) {
+                const std::uint8_t sb = sh[static_cast<std::size_t>(r) * (K >> 4) + (c >> 4)];
+                const int e = (sb >> 3) & 15, m = sb & 7;
+                const float sm = (e == 0) ? std::ldexp(float(m), -9)
+                                          : std::ldexp(1.0f + float(m) * 0.125f, e - 7);
+                const float sc = ((sb & 0x80u) ? -sm : sm) * rsc;
+                const std::uint8_t byte = ch[static_cast<std::size_t>(r) * (K >> 1) + (c >> 1)];
+                const std::uint8_t nib  = (c & 1) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+                const float qv          = (nib & 8u) ? -kE2M1[nib & 7u] : kE2M1[nib & 7u];
+                out[static_cast<std::size_t>(r) * K + c] = qv * sc;
+            }
+        }
+        return out;
+    };
+
+    const auto dq_std = dequant_nvfp4(c_std.p, s_std.p, r_std.p);
+    const auto dq_46  = dequant_nvfp4(c_46.p, s_46.p, r_46.p);
+    std::vector<float> orig_f(h_w.size());
+    for (std::size_t i = 0; i < h_w.size(); ++i) orig_f[i] = bf2f(h_w[i]);
+    const double q_std = rel_l2(dq_std, orig_f);
+    const double q_46  = rel_l2(dq_46, orig_f);
+    check(q_46 < q_std && q_46 < 0.085,
+          "Exact-E4M3 NVFP4 4/6 must beat standard NVFP4 MSE (46=" + std::to_string(q_46) +
+              " std=" + std::to_string(q_std) + ")");
+
+    Nvfp4Weight w4{static_cast<const std::uint8_t*>(c_46.p),
+                   static_cast<const std::uint8_t*>(s_46.p),
+                   static_cast<const float*>(r_46.p), N, K};
+    std::vector<Bf16> h_x(static_cast<std::size_t>(32) * K);
+    for (auto& v : h_x) v = f2bf(dist(rng));
+    DeviceBuffer x_d = upload(h_x);
+    DeviceBuffer out_d(static_cast<std::size_t>(32) * N * sizeof(Bf16));
+
+    const int chk = 32;
+    std::vector<float> ref(static_cast<std::size_t>(32) * chk, 0.0f);
+    for (int t = 0; t < 32; ++t) {
+        for (int r = 0; r < chk; ++r) {
+            double acc = 0.0;
+            for (int c = 0; c < K; ++c) {
+                acc += static_cast<double>(bf2f(h_x[static_cast<std::size_t>(t) * K + c])) *
+                       static_cast<double>(dq_46[static_cast<std::size_t>(r) * K + c]);
+            }
+            ref[static_cast<std::size_t>(t) * chk + r] = static_cast<float>(acc);
+        }
+    }
+
+    for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32}) {
+        linear_nvfp4(static_cast<const Bf16*>(x_d.p), T, w4,
+                     linear_store_bf16(static_cast<Bf16*>(out_d.p)), s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        const auto got = download<Bf16>(out_d.p, static_cast<std::size_t>(T) * N);
+        std::vector<float> g(static_cast<std::size_t>(T) * chk);
+        std::vector<float> w(static_cast<std::size_t>(T) * chk);
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < chk; ++r) {
+                g[static_cast<std::size_t>(t) * chk + r] =
+                    bf2f(got[static_cast<std::size_t>(t) * N + r]);
+                w[static_cast<std::size_t>(t) * chk + r] =
+                    ref[static_cast<std::size_t>(t) * chk + r];
+            }
+        }
+        const double err = rel_l2(g, w);
+        check(err < 3.5e-3, "linear_nvfp4 mismatch T=" + std::to_string(T) +
+                                " err=" + std::to_string(err));
+    }
+
+    CUDA_CHECK(cudaStreamDestroy(s));
+    std::printf("[PASS] nvfp4_blood_and_coalesced_mma (exact-E4M3 4/6 rel_l2=%.4f vs std=%.4f, T=1..32)\n",
+                q_46, q_std);
+}
+
 template <class Fn>
 double bench_us(Fn&& fn, int warmup, int iters, cudaStream_t s) {
     for (int i = 0; i < warmup; ++i) fn();
@@ -1042,6 +1340,144 @@ void run_benchmarks() {
         }
     }
 
+    // 05a_moe_gate_down (N_gate=512, N_down=768, K=3072): LBF12+LBF12 vs LBF12+Q8
+    {
+        const int ng = 512, nd = 768, K = 3072, copies = 20;
+        const std::size_t eg = static_cast<std::size_t>(ng) * K;
+        const std::size_t ed = static_cast<std::size_t>(nd) * K;
+        DeviceBuffer gr(eg * 2 * copies), gsm(eg * copies), gec((eg >> 1) * copies),
+            geb((eg >> 5) * copies);
+        DeviceBuffer dr(ed * 2 * copies), dsm(ed * copies), dec((ed >> 1) * copies),
+            deb((ed >> 5) * copies);
+        DeviceBuffer dq8(ed * copies), dsc((ed >> 5) * copies),
+            drsc(static_cast<std::size_t>(nd) * sizeof(float) * copies);
+        DeviceBuffer router_d(static_cast<std::size_t>(32) * ng * sizeof(float));
+        DeviceBuffer hlat_d(static_cast<std::size_t>(32) * nd * sizeof(Bf16));
+        CUDA_CHECK(cudaMemset(gr.p, 0x3C, gr.bytes));
+        CUDA_CHECK(cudaMemset(gsm.p, 0x10, gsm.bytes));
+        CUDA_CHECK(cudaMemset(gec.p, 0x11, gec.bytes));
+        CUDA_CHECK(cudaMemset(geb.p, 125, geb.bytes));
+        CUDA_CHECK(cudaMemset(dr.p, 0x3C, dr.bytes));
+        CUDA_CHECK(cudaMemset(dsm.p, 0x10, dsm.bytes));
+        CUDA_CHECK(cudaMemset(dec.p, 0x11, dec.bytes));
+        CUDA_CHECK(cudaMemset(deb.p, 125, deb.bytes));
+        CUDA_CHECK(cudaMemset(dq8.p, 0x22, dq8.bytes));
+        CUDA_CHECK(cudaMemset(dsc.p, 0x38, dsc.bytes));
+        CUDA_CHECK(cudaMemset(drsc.p, 0x3F, drsc.bytes));
+
+        const std::size_t b_lbf = (eg + ed) + ((eg + ed) >> 1) + ((eg + ed) >> 5);
+        const std::size_t b_q8  = eg + (eg >> 1) + (eg >> 5) + ed + (ed >> 5);
+        std::printf("\n=== 05a_moe_gate_down (512+768 x 3072): LBF12+LBF12 vs LBF12+Q8 ===\n");
+        std::printf("  T | lbf_us (GB/s) |  q8_us (GB/s, %%pk) | 28-layer save\n");
+        for (int T : {1, 2, 3, 4, 8, 16, 32}) {
+            int ci = 0;
+            const double us_lbf = bench_us(
+                [&]() {
+                    const int c = ci++ % copies;
+                    Bf16Weight wg{static_cast<const Bf16*>(gr.p) + eg * c, ng, K,
+                                  static_cast<const std::uint8_t*>(gsm.p) + eg * c,
+                                  static_cast<const std::uint8_t*>(gec.p) + (eg >> 1) * c,
+                                  static_cast<const std::uint8_t*>(geb.p) + (eg >> 5) * c};
+                    Bf16Weight wd{static_cast<const Bf16*>(dr.p) + ed * c, nd, K,
+                                  static_cast<const std::uint8_t*>(dsm.p) + ed * c,
+                                  static_cast<const std::uint8_t*>(dec.p) + (ed >> 1) * c,
+                                  static_cast<const std::uint8_t*>(deb.p) + (ed >> 5) * c};
+                    if (T >= 9) {
+                        linear_bf16_gate_down_coalesced_mma(static_cast<const Bf16*>(x_d.p), T, wg,
+                                                            wd, static_cast<float*>(router_d.p),
+                                                            static_cast<Bf16*>(hlat_d.p), s);
+                    } else {
+                        linear_bf16_gate_down(static_cast<const Bf16*>(x_d.p), T, wg, wd,
+                                              static_cast<float*>(router_d.p),
+                                              static_cast<Bf16*>(hlat_d.p), &cublas, ws.p, ws.bytes,
+                                              s);
+                    }
+                },
+                copies, copies * 4, s);
+            ci = 0;
+            const double us_q8 = bench_us(
+                [&]() {
+                    const int c = ci++ % copies;
+                    Bf16Weight wg{static_cast<const Bf16*>(gr.p) + eg * c, ng, K,
+                                  static_cast<const std::uint8_t*>(gsm.p) + eg * c,
+                                  static_cast<const std::uint8_t*>(gec.p) + (eg >> 1) * c,
+                                  static_cast<const std::uint8_t*>(geb.p) + (eg >> 5) * c};
+                    Bf16Weight wd{};
+                    wd.data          = static_cast<const Bf16*>(dr.p) + ed * c;
+                    wd.n             = nd;
+                    wd.k             = K;
+                    wd.q8_codes      = static_cast<const std::int8_t*>(dq8.p) + ed * c;
+                    wd.q8_scales     = static_cast<const std::uint8_t*>(dsc.p) + (ed >> 5) * c;
+                    wd.q8_row_scales = static_cast<const float*>(drsc.p) +
+                                       static_cast<std::size_t>(nd) * c;
+                    if (T >= 9) {
+                        linear_bf16_gate_down_coalesced_mma(static_cast<const Bf16*>(x_d.p), T, wg,
+                                                            wd, static_cast<float*>(router_d.p),
+                                                            static_cast<Bf16*>(hlat_d.p), s);
+                    } else {
+                        linear_bf16_gate_down(static_cast<const Bf16*>(x_d.p), T, wg, wd,
+                                              static_cast<float*>(router_d.p),
+                                              static_cast<Bf16*>(hlat_d.p), &cublas, ws.p, ws.bytes,
+                                              s);
+                    }
+                },
+                copies, copies * 4, s);
+            const double g_lbf = static_cast<double>(b_lbf) / (us_lbf * 1e3);
+            const double g_q8  = static_cast<double>(b_q8) / (us_q8 * 1e3);
+            std::printf("%3d | %6.2f (%5.1f) | %6.2f (%5.1f, %4.1f%%) | %+.3f ms\n", T, us_lbf,
+                        g_lbf, us_q8, g_q8, (g_q8 / 273.0) * 100.0, (us_q8 - us_lbf) * 28.0 / 1e3);
+        }
+    }
+
+    // 02a_gdp_qkvg (N=9216, K=3072): Q5Aligned8x16 vs Blood/Coalesced NVFP4
+    {
+        const int N = 9216, K = 3072, copies = 6;
+        const std::size_t q5_b = q5_aligned8x16_bytes(N, K);
+        const std::size_t nv_e = static_cast<std::size_t>(N) * K;
+        const std::size_t nv_b = (nv_e >> 1) + (nv_e >> 4);
+        DeviceBuffer a8_d(q5_b * copies);
+        DeviceBuffer c4_d((nv_e >> 1) * copies);
+        DeviceBuffer s4_d((nv_e >> 4) * copies);
+        DeviceBuffer rs_d(static_cast<std::size_t>(N) * sizeof(float) * copies);
+        DeviceBuffer qkv_out(static_cast<std::size_t>(32) * N * sizeof(Bf16));
+        CUDA_CHECK(cudaMemset(a8_d.p, 0x22, a8_d.bytes));
+        CUDA_CHECK(cudaMemset(c4_d.p, 0x22, c4_d.bytes));
+        CUDA_CHECK(cudaMemset(s4_d.p, 0x38, s4_d.bytes));
+        CUDA_CHECK(cudaMemset(rs_d.p, 0x3F, rs_d.bytes));
+        std::printf("\n=== 02a_gdp_qkvg (9216 x 3072): Q5Aligned8x16 vs Blood/Coalesced NVFP4 ===\n");
+        std::printf("  T |  q5_us (GB/s) | nv4_us (GB/s, %%pk) | per-layer | 16L save\n");
+        for (int T : {1, 2, 3, 4, 8, 16, 32}) {
+            int ci = 0;
+            const double us_q5 = bench_us(
+                [&]() {
+                    const int c = ci++ % copies;
+                    Q5Aligned8x16Weight w8{
+                        static_cast<const std::uint8_t*>(a8_d.p) + q5_b * c,
+                        static_cast<const float*>(rs_d.p) + static_cast<std::size_t>(N) * c, N, K};
+                    linear_q5_aligned8x16(static_cast<const Bf16*>(x_d.p), T, w8,
+                                          linear_store_bf16(static_cast<Bf16*>(qkv_out.p)), s);
+                },
+                copies, copies * 4, s);
+            ci = 0;
+            const double us_nv4 = bench_us(
+                [&]() {
+                    const int c = ci++ % copies;
+                    Nvfp4Weight w4{
+                        static_cast<const std::uint8_t*>(c4_d.p) + (nv_e >> 1) * c,
+                        static_cast<const std::uint8_t*>(s4_d.p) + (nv_e >> 4) * c,
+                        static_cast<const float*>(rs_d.p) + static_cast<std::size_t>(N) * c, N, K};
+                    linear_nvfp4(static_cast<const Bf16*>(x_d.p), T, w4,
+                                 linear_store_bf16(static_cast<Bf16*>(qkv_out.p)), s);
+                },
+                copies, copies * 4, s);
+            const double g_q5  = static_cast<double>(q5_b) / (us_q5 * 1e3);
+            const double g_nv4 = static_cast<double>(nv_b) / (us_nv4 * 1e3);
+            std::printf("%3d | %6.2f (%5.1f) | %6.2f (%5.1f, %4.1f%%) | %+6.2f us | %+.3f ms\n", T,
+                        us_q5, g_q5, us_nv4, g_nv4, (g_nv4 / 273.0) * 100.0, us_nv4 - us_q5,
+                        (us_nv4 - us_q5) * 16.0 / 1e3);
+        }
+    }
+
     CUDA_CHECK(cudaStreamDestroy(s));
 }
 
@@ -1055,6 +1491,8 @@ int main(int argc, char** argv) {
     try {
         test_e2m3_hardware_isa();
         test_e2m3_quantizer_and_linear();
+        test_gate_bf16_down_q8();
+        test_nvfp4_blood_and_coalesced_mma();
         test_part_a_blood_q5_q6_and_gdp_and_moe();
         if (do_bench) run_benchmarks();
         std::printf("ALL TESTS PASSED\n");

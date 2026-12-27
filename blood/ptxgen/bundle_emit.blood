@@ -13,7 +13,7 @@ namespace blood_ptxgen
 //       T=1..4 (rw=2, g=1, ks=6, 1-iter zero-loop, 40-60 regs, 244.8-248.3 GB/s, exact FP32 + meta init)
 
 priv struct BundleSpec {
-    kind: u32          // 0=mxfp8, 1=mxfp8_relu2, 2=fused_lbf12, 3=q5_8x16_f32, 4=q5_8x16_h2, 5=lbf12_gd, 6=q6_hi3, 7=e2m3, 8=e2m3_relu2, 9=e2m3_lbf12
+    kind: u32          // 0=mxfp8, 1=mxfp8_relu2, 2=fused_lbf12, 3=q5_8x16_f32, 4=q5_8x16_h2, 5=lbf12_gd, 6=q6_hi3, 7=e2m3, 8=e2m3_relu2, 9=e2m3_lbf12, 10=lbf12_g_q8_d, 11=nvfp4
     tokens: u32
     k_dim: u32
     rcta: u32
@@ -85,7 +85,9 @@ priv fn build_bundle_header() -> str {
     h.push_str("bool can_dispatch_lbf12_gate_down(int tokens, int n_gate, int n_down, int k) noexcept;\n")
     h.push_str("bool can_dispatch_q6_hi3_sb8x16(int tokens, int n, int k) noexcept;\n")
     h.push_str("bool can_dispatch_e2m3(int tokens, int n, int k, bool relu2) noexcept;\n")
-    h.push_str("bool can_dispatch_e2m3_plus_lbf12(int tokens, int n, int k_e2m3, int k_bf) noexcept;\n\n")
+    h.push_str("bool can_dispatch_e2m3_plus_lbf12(int tokens, int n, int k_e2m3, int k_bf) noexcept;\n")
+    h.push_str("bool can_dispatch_lbf12_gate_q8_down(int tokens, int n_gate, int n_down, int k) noexcept;\n")
+    h.push_str("bool can_dispatch_nvfp4(int tokens, int n, int k) noexcept;\n\n")
     h.push_str("// MXFP8 GEMV (StoreBf16 or ClampedRelu2): x[T][K] BF16, codes[N][K] E4M3, scales[N][K/32] UE8M0 -> out[T][N] BF16.\n")
     h.push_str("// Captures cleanly in cudaStreamBeginCapture with hardware PDL (CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION).\n")
     h.push_str("cudaError_t launch_mxfp8(\n")
@@ -132,6 +134,19 @@ priv fn build_bundle_header() -> str {
     h.push_str("    const void* lbf_sm, const void* lbf_ec, const void* lbf_eb,\n")
     h.push_str("    void* out, int tokens, int n, int k_e2m3, int k_bf,\n")
     h.push_str("    cudaStream_t stream, bool pdl = true) noexcept;\n\n")
+    h.push_str("// Fused LBF12 gate (FP32 router) + Q8 down_proj (8.25 bpw INT8 + E4M3 -> BF16 h_lat) GEMV (K=3072, T=1..8).\n")
+    h.push_str("// IMPORTANT: g_raw MUST be non-null (gate.data) for ebase == 255 raw BF16 fallback!\n")
+    h.push_str("cudaError_t launch_lbf12_gate_q8_down(\n")
+    h.push_str("    const void* x,\n")
+    h.push_str("    const void* g_raw, const void* g_sm, const void* g_ec, const void* g_eb,\n")
+    h.push_str("    const void* d_q8, const void* d_scales, const float* d_row_scales,\n")
+    h.push_str("    float* router_out, void* h_lat_out,\n")
+    h.push_str("    int tokens, int n_gate, int n_down, int k,\n")
+    h.push_str("    cudaStream_t stream, bool pdl = true) noexcept;\n\n")
+    h.push_str("// NVFP4 GEMV (StoreBf16, K=3072, T=1..8): x[T][K] BF16, codes[N][K/2], scales[N][K/16] E4M3, row_scales[N] -> out[T][N] BF16.\n")
+    h.push_str("cudaError_t launch_nvfp4(\n")
+    h.push_str("    const void* x, const void* codes, const void* scales, const float* row_scales, void* out,\n")
+    h.push_str("    int tokens, int n, int k, cudaStream_t stream, bool pdl = true) noexcept;\n\n")
     h.push_str("// Byte size and host repacker for Q5Aligned8x16 ([N/8][K/512][2688B], bit-identical to GPU packer).\n")
     h.push_str("std::size_t q5_aligned8x16_bytes(int n, int k) noexcept;\n")
     h.push_str("void pack_q5_aligned8x16_host(\n")
@@ -419,6 +434,84 @@ priv fn add_e2m3_lbf_spec(
     })
 }
 
+priv fn add_lbf12_g_q8_d_spec(
+    cfg: Lbf12GateQ8DownConfig,
+    out_dir: str,
+    ptxas_bin: str,
+    mut specs: Vec<BundleSpec>,
+    mut manifest: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Process } fails { GenError } {
+    let ptx: str = emit_lbf12_gate_q8_down_ptx(cfg)
+    let kname: str = lbf12_g_q8_d_kernel_name(cfg)
+    let threads: u32 = cfg.row_warps * cfg.k_split * 32
+    let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+    let meta: str = "lbf12_g_q8_d\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
+    let ptx_path: str = std.path.join(out_dir, "${kname}.ptx")
+    let cubin_path: str = std.path.join(out_dir, "${kname}.cubin")
+    std.sys.write_text(ptx_path, ptx) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "write $path failed: $msg" }
+        },
+    }
+    let reg_info: str = if !ptxas_bin.is_empty() {
+        let stderr: str = assemble_ptx(ptxas_bin, ptx_path, cubin_path, 0)?
+        extract_regs(stderr)
+    } else {
+        "ptx-only"
+    }
+    manifest.push_str("$meta\t$kname\t$cubin_path\t0\t$reg_info\n")
+    specs.push(BundleSpec {
+        kind: 10,
+        tokens: cfg.tokens,
+        k_dim: cfg.k_dim,
+        rcta: rcta,
+        threads: threads,
+        name: kname,
+        cubin_path: cubin_path,
+        regs: reg_info,
+    })
+}
+
+priv fn add_nvfp4_spec(
+    cfg: Nvfp4Config,
+    out_dir: str,
+    ptxas_bin: str,
+    mut specs: Vec<BundleSpec>,
+    mut manifest: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Process } fails { GenError } {
+    let ptx: str = emit_nvfp4_gemv_ptx(cfg)
+    let kname: str = nvfp4_kernel_name(cfg)
+    let threads: u32 = cfg.row_warps * cfg.k_split * 32
+    let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+    let meta: str = "nvfp4\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
+    let ptx_path: str = std.path.join(out_dir, "${kname}.ptx")
+    let cubin_path: str = std.path.join(out_dir, "${kname}.cubin")
+    std.sys.write_text(ptx_path, ptx) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "write $path failed: $msg" }
+        },
+    }
+    let reg_info: str = if !ptxas_bin.is_empty() {
+        let stderr: str = assemble_ptx(ptxas_bin, ptx_path, cubin_path, 0)?
+        extract_regs(stderr)
+    } else {
+        "ptx-only"
+    }
+    manifest.push_str("$meta\t$kname\t$cubin_path\t0\t$reg_info\n")
+    specs.push(BundleSpec {
+        kind: 11,
+        tokens: cfg.tokens,
+        k_dim: cfg.k_dim,
+        rcta: rcta,
+        threads: threads,
+        name: kname,
+        cubin_path: cubin_path,
+        regs: reg_info,
+    })
+}
+
 pub fn run_bundle(out_dir: str, ptxas_bin: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { GenError } {
@@ -508,6 +601,18 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
     for t in 1u32..9u32 {
         let rw: u32 = if t == 2 || t == 8 { 2 } else if t == 3 { 8 } else { 4 }
         add_e2m3_lbf_spec(FusedE2m3LbfConfig { tokens: t, rows_per_warp: 1, row_warps: rw, k_e2m3: 2048, k_bf: 384 }, out_dir, ptxas_bin, mut specs, mut manifest)?
+    }
+
+    // 11. Fused LBF12 gate (FP32 router) + Q8 down_proj (8.25 bpw INT8 + E4M3 -> BF16 h_lat) (05a_moe_gate_down_x28, K=3072, T=1..8):
+    //     1-iter ZERO-LOOP (ks=6, slots=1, rpw=2 -> 640 CTAs, 2x x reuse, ~265 GB/s, 0 spills)!
+    for t in 1u32..9u32 {
+        add_lbf12_g_q8_d_spec(Lbf12GateQ8DownConfig { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 6, k_dim: 3072 }, out_dir, ptxas_bin, mut specs, mut manifest)?
+    }
+
+    // 12. NVFP4 (4.5 bpw, K=3072, T=1..8, 02a_gdp_qkvg selective 4/5-bit):
+    //     1-iter ZERO-LOOP (ks=3, slots=1, rpw=2 -> 2x x reuse, 0 L2::cache_hint, exact FP32)!
+    for t in 1u32..9u32 {
+        add_nvfp4_spec(Nvfp4Config { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 3, k_dim: 3072, prefetch_depth: 1 }, out_dir, ptxas_bin, mut specs, mut manifest)?
     }
 
     let manifest_path: str = std.path.join(out_dir, "manifest.tsv")
@@ -630,6 +735,22 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
     cpp.push_str("    return -1;\n")
     cpp.push_str("}\n\n")
 
+    cpp.push_str("static inline int lookup_lbf12_g_q8_d(int tokens, int k) noexcept {\n")
+    cpp.push_str("    if (tokens < 1 || tokens > 8 || k != 3072) return -1;\n")
+    cpp.push_str("    for (int i = 0; i < kNumKernels; ++i) {\n")
+    cpp.push_str("        if (kDescs[i].kind == 10u && kDescs[i].tokens == tokens && kDescs[i].k_dim == 3072) return i;\n")
+    cpp.push_str("    }\n")
+    cpp.push_str("    return -1;\n")
+    cpp.push_str("}\n\n")
+
+    cpp.push_str("static inline int lookup_nvfp4(int tokens, int k) noexcept {\n")
+    cpp.push_str("    if (tokens < 1 || tokens > 8 || k != 3072) return -1;\n")
+    cpp.push_str("    for (int i = 0; i < kNumKernels; ++i) {\n")
+    cpp.push_str("        if (kDescs[i].kind == 11u && kDescs[i].tokens == tokens && kDescs[i].k_dim == 3072) return i;\n")
+    cpp.push_str("    }\n")
+    cpp.push_str("    return -1;\n")
+    cpp.push_str("}\n\n")
+
     cpp.push_str("static bool is_sm_121() noexcept {\n")
     cpp.push_str("    static const bool ok = []() {\n")
     cpp.push_str("        int dev = 0, maj = 0, min = 0;\n")
@@ -747,6 +868,15 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
     cpp.push_str("}\n\n")
     cpp.push_str("bool can_dispatch_e2m3_plus_lbf12(int tokens, int n, int k_e2m3, int k_bf) noexcept {\n")
     cpp.push_str("    return is_sm_121() && n > 0 && lookup_e2m3_lbf12(tokens, k_e2m3, k_bf) >= 0;\n")
+    cpp.push_str("}\n\n")
+    cpp.push_str("bool can_dispatch_lbf12_gate_q8_down(int tokens, int n_gate, int n_down, int k) noexcept {\n")
+    cpp.push_str("    const int idx = lookup_lbf12_g_q8_d(tokens, k);\n")
+    cpp.push_str("    if (!is_sm_121() || idx < 0 || n_gate <= 0 || n_down <= 0) return false;\n")
+    cpp.push_str("    const int rcta = kDescs[idx].rcta;\n")
+    cpp.push_str("    return (n_gate % rcta) == 0 && (n_down % rcta) == 0;\n")
+    cpp.push_str("}\n\n")
+    cpp.push_str("bool can_dispatch_nvfp4(int tokens, int n, int k) noexcept {\n")
+    cpp.push_str("    return is_sm_121() && n > 0 && lookup_nvfp4(tokens, k) >= 0;\n")
     cpp.push_str("}\n\n")
 
     cpp.push_str("cudaError_t launch_mxfp8(\n")
@@ -914,6 +1044,63 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
     cpp.push_str("    std::uint64_t po  = reinterpret_cast<std::uint64_t>(out);\n")
     cpp.push_str("    std::uint32_t nu  = static_cast<std::uint32_t>(n);\n")
     cpp.push_str("    void* params[] = { &pxm, &plo, &phi, &ps, &pxb, &pbf, &psm, &pec, &peb, &po, &nu };\n")
+    cpp.push_str("    const int grid = (n + kDescs[idx].rcta - 1) / kDescs[idx].rcta;\n")
+    cpp.push_str("    return launch_drv(fn, grid, kDescs[idx].threads, stream, pdl, params);\n")
+    cpp.push_str("}\n\n")
+
+    cpp.push_str("cudaError_t launch_lbf12_gate_q8_down(\n")
+    cpp.push_str("    const void* x,\n")
+    cpp.push_str("    const void* g_raw, const void* g_sm, const void* g_ec, const void* g_eb,\n")
+    cpp.push_str("    const void* d_q8, const void* d_scales, const float* d_row_scales,\n")
+    cpp.push_str("    float* router_out, void* h_lat_out,\n")
+    cpp.push_str("    int tokens, int n_gate, int n_down, int k,\n")
+    cpp.push_str("    cudaStream_t stream, bool pdl) noexcept {\n")
+    cpp.push_str("    const int idx = lookup_lbf12_g_q8_d(tokens, k);\n")
+    cpp.push_str("    if (idx < 0 || n_gate <= 0 || n_down <= 0 ||\n")
+    cpp.push_str("        (n_gate % kDescs[idx].rcta) != 0 || (n_down % kDescs[idx].rcta) != 0 ||\n")
+    cpp.push_str("        x == nullptr || g_raw == nullptr || g_sm == nullptr || g_ec == nullptr || g_eb == nullptr ||\n")
+    cpp.push_str("        d_q8 == nullptr || d_scales == nullptr || d_row_scales == nullptr ||\n")
+    cpp.push_str("        router_out == nullptr || h_lat_out == nullptr) {\n")
+    cpp.push_str("        return cudaErrorInvalidValue;\n")
+    cpp.push_str("    }\n")
+    cpp.push_str("    CUfunction fn = nullptr;\n")
+    cpp.push_str("    const cudaError_t st = get_fn(idx, fn);\n")
+    cpp.push_str("    if (st != cudaSuccess) return st;\n")
+    cpp.push_str("    std::uint64_t px  = reinterpret_cast<std::uint64_t>(x);\n")
+    cpp.push_str("    std::uint64_t gr  = reinterpret_cast<std::uint64_t>(g_raw);\n")
+    cpp.push_str("    std::uint64_t gs  = reinterpret_cast<std::uint64_t>(g_sm);\n")
+    cpp.push_str("    std::uint64_t gc  = reinterpret_cast<std::uint64_t>(g_ec);\n")
+    cpp.push_str("    std::uint64_t gb  = reinterpret_cast<std::uint64_t>(g_eb);\n")
+    cpp.push_str("    std::uint64_t dq8 = reinterpret_cast<std::uint64_t>(d_q8);\n")
+    cpp.push_str("    std::uint64_t dsc = reinterpret_cast<std::uint64_t>(d_scales);\n")
+    cpp.push_str("    std::uint64_t drs = reinterpret_cast<std::uint64_t>(d_row_scales);\n")
+    cpp.push_str("    std::uint64_t pr  = reinterpret_cast<std::uint64_t>(router_out);\n")
+    cpp.push_str("    std::uint64_t ph  = reinterpret_cast<std::uint64_t>(h_lat_out);\n")
+    cpp.push_str("    std::uint32_t ng  = static_cast<std::uint32_t>(n_gate);\n")
+    cpp.push_str("    std::uint32_t nd  = static_cast<std::uint32_t>(n_down);\n")
+    cpp.push_str("    void* params[] = { &px, &gr, &gs, &gc, &gb, &dq8, &dsc, &drs, &pr, &ph, &ng, &nd };\n")
+    cpp.push_str("    const int grid = (n_gate + n_down) / kDescs[idx].rcta;\n")
+    cpp.push_str("    return launch_drv(fn, grid, kDescs[idx].threads, stream, pdl, params);\n")
+    cpp.push_str("}\n\n")
+
+    cpp.push_str("cudaError_t launch_nvfp4(\n")
+    cpp.push_str("    const void* x, const void* codes, const void* scales, const float* row_scales, void* out,\n")
+    cpp.push_str("    int tokens, int n, int k, cudaStream_t stream, bool pdl) noexcept {\n")
+    cpp.push_str("    const int idx = lookup_nvfp4(tokens, k);\n")
+    cpp.push_str("    if (idx < 0 || n <= 0 || x == nullptr || codes == nullptr || scales == nullptr ||\n")
+    cpp.push_str("        row_scales == nullptr || out == nullptr) {\n")
+    cpp.push_str("        return cudaErrorInvalidValue;\n")
+    cpp.push_str("    }\n")
+    cpp.push_str("    CUfunction fn = nullptr;\n")
+    cpp.push_str("    const cudaError_t st = get_fn(idx, fn);\n")
+    cpp.push_str("    if (st != cudaSuccess) return st;\n")
+    cpp.push_str("    std::uint64_t px = reinterpret_cast<std::uint64_t>(x);\n")
+    cpp.push_str("    std::uint64_t pc = reinterpret_cast<std::uint64_t>(codes);\n")
+    cpp.push_str("    std::uint64_t ps = reinterpret_cast<std::uint64_t>(scales);\n")
+    cpp.push_str("    std::uint64_t pr = reinterpret_cast<std::uint64_t>(row_scales);\n")
+    cpp.push_str("    std::uint64_t po = reinterpret_cast<std::uint64_t>(out);\n")
+    cpp.push_str("    std::uint32_t nu = static_cast<std::uint32_t>(n);\n")
+    cpp.push_str("    void* params[] = { &px, &pc, &ps, &pr, &po, &nu };\n")
     cpp.push_str("    const int grid = (n + kDescs[idx].rcta - 1) / kDescs[idx].rcta;\n")
     cpp.push_str("    return launch_drv(fn, grid, kDescs[idx].threads, stream, pdl, params);\n")
     cpp.push_str("}\n\n")

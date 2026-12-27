@@ -132,6 +132,19 @@ struct Bump {
         return w;
     }
 
+    k::Bf16Weight alloc_bf16_q8(std::int32_t n, std::int32_t col) {
+        k::Bf16Weight w{};
+        w.data = alloc<__nv_bfloat16>(static_cast<std::size_t>(n) * col);
+        w.n    = n;
+        w.k    = col;
+        if ((col & 31) == 0) {
+            w.q8_codes      = alloc<std::int8_t>(static_cast<std::size_t>(n) * col);
+            w.q8_scales     = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (col >> 5));
+            w.q8_row_scales = alloc<float>(static_cast<std::size_t>(n));
+        }
+        return w;
+    }
+
     void alloc_bf16_hot(k::Bf16Weight& w, std::int32_t n, std::int32_t col, bool lbf12) {
         w.n = n;
         w.k = col;
@@ -358,6 +371,11 @@ void upload_bf16_mat(const std::uint16_t* host, const k::Bf16Weight& dst, cudaSt
         k::pack_bf16_to_lbf12(dst.data, dst.n, dst.k, const_cast<std::uint8_t*>(dst.lbf12_sm),
                               const_cast<std::uint8_t*>(dst.lbf12_ec),
                               const_cast<std::uint8_t*>(dst.lbf12_ebase), stream);
+    }
+    if (dst.has_q8()) {
+        k::quantize_bf16_to_q8(dst.data, dst.n, dst.k, const_cast<std::int8_t*>(dst.q8_codes),
+                               const_cast<std::uint8_t*>(dst.q8_scales),
+                               const_cast<float*>(dst.q8_row_scales), stream);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     stats.bytes_read += bytes;
@@ -965,14 +983,19 @@ WeightSwitches WeightSwitches::from_env() {
     if (max_t < 1 || max_t > 32) {
         throw std::invalid_argument("CHONKENGINE_TRUNK_LOWBIT_MAX_T must be in [1, 32]");
     }
+    const std::int32_t mtp_shortlist = std::max(0, value("CHONKENGINE_MTP_SHORTLIST", 65536));
     std::uint64_t id_map_hash = 0u;
     if (const char* id_map_env = std::getenv("CHONKENGINE_MTP_ID_MAP");
         id_map_env != nullptr && *id_map_env != '\0') {
-        id_map_hash = fnv1a_i32_vec(load_mtp_id_map_file(id_map_env));
+        auto ids = load_mtp_id_map_file(id_map_env);
+        if (mtp_shortlist > 0 && static_cast<std::size_t>(mtp_shortlist) < ids.size()) {
+            ids.resize(static_cast<std::size_t>(mtp_shortlist));
+        }
+        id_map_hash = fnv1a_i32_vec(ids);
     }
     return {.nvfp4_draft_head   = on("CHONKENGINE_NVFP4_DRAFT_HEAD"),
             .nvfp4_mtp_layer    = on("CHONKENGINE_NVFP4_MTP_LAYER"),
-            .mtp_shortlist      = std::max(0, value("CHONKENGINE_MTP_SHORTLIST", 65536)),
+            .mtp_shortlist      = mtp_shortlist,
             .lbf12              = on("CHONKENGINE_LBF12"),
             .sparse_w2          = on("CHONKENGINE_SPARSE_W2"),
             .w1_scale_s2        = on("CHONKENGINE_W1_SCALE_S2"),
@@ -992,6 +1015,7 @@ WeightSwitches WeightSwitches::from_env() {
             .trunk_lowbit_max_t = max_t,
             .nvfp4_46           = static_cast<std::int32_t>(value("CHONKENGINE_NVFP4_46", 0) != 0),
             .gdp_qkv_nvfp4_mask = parse_gdp_layer_mask(std::getenv("CHONKENGINE_GDP_QKV_LAYERS")),
+            .q8_moe_down        = on("CHONKENGINE_Q8_MOE_DOWN"),
             .moe_v5             = static_cast<std::uint32_t>(on("CHONKENGINE_MOE_V5")),
             .mtp_id_map_hash    = id_map_hash};
 }
@@ -1013,7 +1037,7 @@ std::string WeightSwitches::describe() const {
         format(" TRUNK_DENSE", trunk_dense) + format(" TRUNK_DSA", trunk_dsa) +
         format(" TRUNK_HEAD", trunk_head) + item(" SCREENED_HEAD", screened_head) +
         item(" TRUNK_LOWBIT_MAX_T", trunk_lowbit_max_t) + item(" NVFP4_46", nvfp4_46) +
-        item(" MOE_V5", static_cast<std::int32_t>(moe_v5));
+        item(" Q8_MOE_DOWN", q8_moe_down) + item(" MOE_V5", static_cast<std::int32_t>(moe_v5));
     if (gdp_qkv_nvfp4_mask != 0u) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), " GDP_QKV_LAYERS=0x%08x", gdp_qkv_nvfp4_mask);
@@ -1058,9 +1082,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     const bool use_sparse_w2    = sw.sparse_w2;
     const bool use_w1_scale_s2  = sw.w1_scale_s2;
     const bool use_w2_scale_s2  = sw.w2_scale_s2;
-    const bool use_moe_v5       = (sw.moe_v5 != 0u);
-    const bool use_nvfp4_46     = (sw.nvfp4_46 != 0);
-    const bool has_mtp          = options.load_mtp && model.contains("mtp_linear.weight");
+    const bool use_moe_v5        = (sw.moe_v5 != 0u);
+    const bool use_nvfp4_46    = (sw.nvfp4_46 != 0);
+    const bool use_q8_moe_down = !options.dense_bf16 && (sw.q8_moe_down != 0);
+    const bool has_mtp         = options.load_mtp && model.contains("mtp_linear.weight");
 
     const bool has_eagle3_fc = model.contains("eagle3_fc_fuse.weight");
     const bool has_eagle3_t0 = model.contains("eagle3_tap_norms.0.weight");
@@ -1087,6 +1112,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             full_map = load_mtp_id_map_from_model(model);
         }
         if (!full_map.empty()) {
+            // Allow CHONKENGINE_MTP_SHORTLIST (e.g. 16384 or 24576) to dynamically slice the
+            // frequency-ranked prefix of the FR-Spec map (default 65536 keeps full 32K intact).
+            if (sw.mtp_shortlist > 0 && static_cast<std::size_t>(sw.mtp_shortlist) < full_map.size()) {
+                full_map.resize(static_cast<std::size_t>(sw.mtp_shortlist));
+            }
             const std::int32_t align_g = tp * 32;
             const std::int32_t usable =
                 (static_cast<std::int32_t>(full_map.size()) / align_g) * align_g;
@@ -1127,9 +1157,9 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     auto layout = [&](Bump& bd, Bump& be) {
         const auto trunk = [&](std::int32_t n, std::int32_t k, bool mxfp8, WeightFormat f,
                                bool split_q6 = false) {
-            // NVFP4 and unaligned Q5 use SIMT GEMV (capped at 8); Q5Aligned8x16 and Q6/Q6Split
-            // support Tensor Core MMA through T=32.
-            const bool q5_aligned = (f == WeightFormat::Q5 && (n & 7) == 0 && (k & 511) == 0);
+            // Q5Aligned8x16, E2M3, and Q6/Q6Split beat MXFP8 through T=32; NVFP4 beats/ties
+            // through T=16 (kDraftLowbitMaxT) while MXFP8 native MMA wins at T > 16.
+            const bool q5_aligned    = (f == WeightFormat::Q5 && (n & 7) == 0 && (k & 511) == 0);
             const std::int32_t max_t =
                 (f == WeightFormat::Nvfp4 || (f == WeightFormat::Q5 && !q5_aligned))
                     ? std::min(sw.trunk_lowbit_max_t, kDraftLowbitMaxT)
@@ -1252,7 +1282,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                     L.dense_ffn.w2 = trunk(kHidden, kDenseFfnInter / tp, use_mxfp8_scaled, sw.trunk_dense);
                 } else {
                     L.moe.gate      = bd.alloc_bf16(kExperts, kHidden, use_lbf12);
-                    L.moe.down_proj = bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
+                    L.moe.down_proj = use_q8_moe_down ? bd.alloc_bf16_q8(kExpertLatent, kHidden)
+                                                      : bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
                     L.moe.up_proj   = bd.alloc_bf16(kHidden, kExpertLatent / tp, use_lbf12);
                     L.moe.shared_w1 = trunk(kSharedInter / tp, kHidden, use_mxfp8_scaled, sw.trunk_shared);
                     L.moe.shared_w2 = trunk(kHidden, kSharedInter / tp, use_mxfp8_scaled, sw.trunk_shared);
@@ -1269,8 +1300,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_.dsa.wo       = bd.alloc_dense(kHidden, kDsaAttnOut / tp, use_mxfp8_scaled, mtp_format);
             w.mtp_.dsa.idx_wq_b = bd.alloc_dense(kIndexerQRows, kHidden, use_mxfp8_scaled, mtp_format);
             w.mtp_.dsa.idx_kw   = bd.alloc_bf16(kIndexerKwRows, kHidden, use_lbf12);
-            w.mtp_.moe.gate     = bd.alloc_bf16(kExperts, kHidden, use_lbf12);
-            w.mtp_.moe.down_proj = bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
+            w.mtp_.moe.gate      = bd.alloc_bf16(kExperts, kHidden, use_lbf12);
+            w.mtp_.moe.down_proj = use_q8_moe_down
+                                       ? bd.alloc_bf16_q8(kExpertLatent, kHidden)
+                                       : bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
             w.mtp_.moe.up_proj  = bd.alloc_bf16(kHidden, kExpertLatent / tp, use_lbf12);
             w.mtp_.moe.shared_w1 = bd.alloc_dense(kSharedInter / tp, kHidden, use_mxfp8_scaled, mtp_format);
             w.mtp_.moe.shared_w2 = bd.alloc_dense(kHidden, kSharedInter / tp, use_mxfp8_scaled, mtp_format);
