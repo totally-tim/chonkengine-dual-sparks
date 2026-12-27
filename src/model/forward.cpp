@@ -900,6 +900,14 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
     const std::int32_t tp = ctx_.tp_size;
     if (T <= 0) return;
 
+    const std::int32_t b_begin = io.block_begin;
+    const std::int32_t b_end   = io.block_end;
+    if (b_begin < 0 || b_begin >= b_end || b_end > kLayers) {
+        throw std::invalid_argument("Forward::run_trunk: invalid block range [" +
+                                    std::to_string(b_begin) + ", " + std::to_string(b_end) + ")");
+    }
+    __nv_bfloat16* const X_buf = io.slice_X ? io.slice_X : ws.X;
+
     if (tp > 1) {
         // Validate the largest trunk collective (packed hidden + expert latent) up front so
         // an oversized chunk fails before mutating KV or GDP state.
@@ -908,10 +916,14 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                                    sizeof(__nv_bfloat16)));
     }
 
-    // 1. Token embeddings -> 3-stream BF16 X[T][3][3072] (+ Pixtral vision scatter).
-    k::wide_res_embed_gather(ctx_.weights->embedding().device, io.tokens, T, ws.X, nullptr, s);
-    if (io.vision_count > 0 && io.vision_embeds && io.vision_chunk_pos) {
-        k::wide_res_vision_scatter(io.vision_embeds, io.vision_chunk_pos, io.vision_count, ws.X, s);
+    // 1. On block 0 entry: token embeddings -> 3-stream BF16 X[T][3][3072] (+ Pixtral vision scatter).
+    // On resumed slices (b_begin > 0): X_buf already holds the exact post-(b_begin-1) BF16 residual.
+    if (b_begin == 0) {
+        k::wide_res_embed_gather(ctx_.weights->embedding().device, io.tokens, T, X_buf, nullptr, s);
+        if (io.vision_count > 0 && io.vision_embeds && io.vision_chunk_pos) {
+            k::wide_res_vision_scatter(io.vision_embeds, io.vision_chunk_pos, io.vision_count,
+                                       X_buf, s);
+        }
     }
 
     // Pre-quantize norm_a inside WideRes when T > 8 (A8 Tensor Core GEMM path), saving ~76
@@ -943,23 +955,35 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                                      rp.out_mx_codes, rp.out_mx_scales, rp.rms_eps};
     };
 
-    // Initial read for block 0.
+    // Initial read for slice entry block `b_begin` (bit-identical to fused post-(b_begin-1) read).
     k::WideResReadParams r1{}, r2{};
-    block_entry_reads(0, r1, r2);
-    k::wide_res_read_norm(ws.X, T, r1, r2, s);
+    block_entry_reads(b_begin, r1, r2);
+    k::wide_res_read_norm(X_buf, T, r1, r2, s);
 
-    // 2. All 40 decoder blocks.
-    const bool eagle3 = ctx_.weights->has_eagle3_fusion();
-    for (std::int32_t b = 0; b < kLayers; ++b) {
+    // 2. Decoder blocks [b_begin, b_end).
+    const bool eagle3         = ctx_.weights->has_eagle3_fusion();
+    const bool capture_taps   = eagle3 || (io.slice_eagle_taps != nullptr);
+    auto eagle_tap_ptr        = [&](int ti) noexcept -> __nv_bfloat16* {
+        if (io.slice_eagle_taps != nullptr && io.slice_eagle_taps[ti] != nullptr) {
+            return io.slice_eagle_taps[ti];
+        }
+        return ws.eagle_taps[static_cast<std::size_t>(ti)];
+    };
+
+    for (std::int32_t b = b_begin; b < b_end; ++b) {
         const auto& L = ctx_.weights->layer(b);
+        const bool is_slice_pause = (b + 1 == b_end && b_end < kLayers);
 
-        if (eagle3) {
+        if (capture_taps) {
             for (int ti = 0; ti < kEagle3Taps; ++ti) {
                 if (b == kEagle3TapLayers[static_cast<std::size_t>(ti)]) {
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        ws.eagle_taps[static_cast<std::size_t>(ti)], ws.norm_a,
-                        static_cast<std::size_t>(T) * kHidden * sizeof(__nv_bfloat16),
-                        cudaMemcpyDeviceToDevice, s));
+                    __nv_bfloat16* dst = eagle_tap_ptr(ti);
+                    if (dst != nullptr) {
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            dst, ws.norm_a,
+                            static_cast<std::size_t>(T) * kHidden * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, s));
+                    }
                 }
             }
         }
@@ -980,7 +1004,11 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
         // Determine post-mixer WideRes read params before launching fused AllReduce+WideRes.
         k::WideResReadParams post_mixer_r1{}, post_mixer_r2{};
         if (L.spec.ffn_kind == FfnKind::None) {
-            if (b + 1 < kLayers) {
+            if (is_slice_pause) {
+                // Pausing at block boundary: update X_buf only; resume will recompute block b_end reads.
+                post_mixer_r1 = {};
+                post_mixer_r2 = {};
+            } else if (b + 1 < kLayers) {
                 block_entry_reads(b + 1, post_mixer_r1, post_mixer_r2);
             } else {
                 post_mixer_r1 = k::WideResReadParams{ctx_.weights->readout_logit().data,
@@ -1026,7 +1054,7 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                     run_gdp(b, io, s, tx, prequant_a);
                 }
                 CUDA_CHECK(cudaStreamWaitEvent(s, join_ev_, 0));
-                comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
+                comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, X_buf, T, attn_ws,
                                                     to_comm_read(post_mixer_r1),
                                                     to_comm_read(post_mixer_r2), ws.y_lat_norm,
                                                     L.moe.latent_norm.data);
@@ -1064,7 +1092,7 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                                                           lat_bytes, lat_bytes, tr_lat);
                     comm::launch_tp2_wait_stripe(s, handle, tr_mix, 1u, mixer_bytes);
                     comm::launch_tp2_wait_stripe(s, handle, tr_lat, 0u, lat_bytes);
-                    comm::launch_tp2_wide_res_reduce_ready(s, handle, mixer_slot, ws.X, T, attn_ws,
+                    comm::launch_tp2_wide_res_reduce_ready(s, handle, mixer_slot, X_buf, T, attn_ws,
                                                            to_comm_read(post_mixer_r1),
                                                            to_comm_read(post_mixer_r2),
                                                            ws.y_lat_norm, L.moe.latent_norm.data);
@@ -1072,7 +1100,7 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                     if (is_moe) {
                         run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s);
                     }
-                    comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, ws.X, T, attn_ws,
+                    comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, X_buf, T, attn_ws,
                                                         to_comm_read(post_mixer_r1),
                                                         to_comm_read(post_mixer_r2),
                                                         is_moe ? ws.y_lat_norm : nullptr,
@@ -1103,13 +1131,16 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
             }
             k::WideResWriteParams attn_w{ws.out_a, nullptr, L.attn_conn.write_logit.data,
                                          L.attn_conn.retention_logit.data, kWideResMaxForget};
-            k::wide_res_write_read_norm(ws.X, T, attn_w, post_mixer_r1, post_mixer_r2, s);
+            k::wide_res_write_read_norm(X_buf, T, attn_w, post_mixer_r1, post_mixer_r2, s);
         }
 
         if (L.spec.ffn_kind == FfnKind::None) continue;
 
         // Prepare next block's entry reads (or final readout on b=39) for post-FFN WideRes!
-        if (b + 1 < kLayers) {
+        if (is_slice_pause) {
+            r1 = {};
+            r2 = {};
+        } else if (b + 1 < kLayers) {
             block_entry_reads(b + 1, r1, r2);
         } else {
             r1 = k::WideResReadParams{ctx_.weights->readout_logit().data,
@@ -1167,7 +1198,7 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                                                 L.ffn_conn.retention_logit.data,
                                                 kWideResMaxForget};
             comm::launch_tp2_allreduce_wide_res(s, ctx_.comm->device_handle(), ffn_slot, tx,
-                                                ws.X, T, ffn_ws, to_comm_read(r1),
+                                                X_buf, T, ffn_ws, to_comm_read(r1),
                                                 to_comm_read(r2));
         } else {
             if (L.spec.ffn_kind == FfnKind::Dense) {
@@ -1178,15 +1209,18 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
             }
             k::WideResWriteParams ffn_w{ws.out_a, nullptr, L.ffn_conn.write_logit.data,
                                         L.ffn_conn.retention_logit.data, kWideResMaxForget};
-            k::wide_res_write_read_norm(ws.X, T, ffn_w, r1, r2, s);
+            k::wide_res_write_read_norm(X_buf, T, ffn_w, r1, r2, s);
         }
     }
+
+    // Intermediate slice ends here; final readout, EAGLE-3 fusion, and lm_head run on b_end == kLayers.
+    if (b_end < kLayers) return;
 
     // 2B. Optional EAGLE-3 3-layer trunk feature fusion for MTP (leaves ws.hidden untouched).
     if (eagle3) {
         const auto& mw = ctx_.weights->mtp();
         k::mtp_eagle3_concat_rms_norm(
-            ws.eagle_taps[0], ws.eagle_taps[1], ws.eagle_taps[2],
+            eagle_tap_ptr(0), eagle_tap_ptr(1), eagle_tap_ptr(2),
             mw.eagle3_tap_norms[0].data, mw.eagle3_tap_norms[1].data, mw.eagle3_tap_norms[2].data,
             T, ws.eagle_cat, s);
         dense(ws.eagle_cat, T, mw.eagle3_fc_fuse, k::linear_store_bf16(ws.mtp_fused_hidden), s);

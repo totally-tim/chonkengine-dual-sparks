@@ -64,6 +64,17 @@ struct StepIo {
     const std::int32_t* force_exact_head_dev = nullptr;  // device flag inside captured graphs
     const std::uint32_t* exact_row_mask_dev  = nullptr;  // device bitmask: bit t == 1 => exact lm_head for row t
     bool gdp_anchor0_in_place                = false;    // verify: commit token 0 / tree root 0 in-place
+
+    // Resumable block-boundary prefill slicing (`[block_begin, block_end)` within `[0, kLayers)`):
+    // Default `[0, kLayers)` with null `slice_X` runs the un-sliced fast path directly on `ws.X`.
+    // When `slice_X != nullptr`, trunk reads/writes the 3-stream WideRes state in `slice_X` so
+    // interleaved decode steps on `ws.X` never disturb paused prefill activations.
+    // When `slice_eagle_taps != nullptr`, copies `ws.norm_a` into `slice_eagle_taps[0..2]` at
+    // `kEagle3TapLayers` (used both for sliced EAGLE-3 prefill and `--dump-eagle-features`).
+    std::int32_t block_begin               = 0;
+    std::int32_t block_end                 = dims::kLayers;
+    __nv_bfloat16* slice_X                 = nullptr;
+    __nv_bfloat16* const* slice_eagle_taps = nullptr;
 };
 
 struct ForwardContext {

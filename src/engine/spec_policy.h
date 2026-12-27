@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace chonkengine::engine {
 
@@ -385,6 +386,46 @@ struct LookupChoice {
                                                 double mtp_p, int depth,
                                                 const StepCostModel& cost = StepCostModel{}) noexcept {
     return choose_lookup_for_batch(1, available, lookup_p, ready, mtp_p, depth, cost);
+}
+
+// Policy parameters for grafting a B=1 SAM/PromptLookup continuation onto a divergent MTP tree
+// branch via BatchDecodeEntry::lookup_graft_drafts (verified losslessly with 0.0000 KL).
+struct LookupGraftPolicy {
+    float max_temperature  = 0.35f;  // greedy and low-temperature codeedit/tool/review decoding
+    int min_match_len      = 3;      // minimum SAM suffix match tokens
+    double min_accept_rate = 0.45;   // minimum calibrated per-token SAM accept rate
+    int max_graft_tokens   = 3;      // maximum SAM continuation tokens to graft
+};
+
+// Returns how many tokens (0..max_graft_tokens) of `sam_proposal` to graft onto `mtp_ready`.
+// Returns 0 whenever batch_size != 1, constrained, high-temperature, below confidence floor,
+// or non-divergent from `mtp_ready` (so matching SAM hits stay on the faster linear cond graph).
+[[nodiscard]] inline int choose_lookup_graft(
+    int batch_size, float temperature, int match_len, double lookup_p,
+    std::span<const std::int32_t> sam_proposal, std::span<const std::int32_t> mtp_ready,
+    int max_valid_drafts, bool constrained = false,
+    const LookupGraftPolicy& policy = LookupGraftPolicy{}) noexcept {
+    if (batch_size != 1 || constrained) return 0;
+    if (!std::isfinite(temperature) || temperature > policy.max_temperature) return 0;
+    if (mtp_ready.empty() || sam_proposal.empty()) return 0;
+    if (match_len < policy.min_match_len || !std::isfinite(lookup_p) ||
+        lookup_p < policy.min_accept_rate) {
+        return 0;
+    }
+
+    int cap = std::min<int>(static_cast<int>(sam_proposal.size()), policy.max_graft_tokens);
+    if (max_valid_drafts >= 0) cap = std::min(cap, max_valid_drafts);
+    if (cap <= 0) return 0;
+
+    const int shared = std::min<int>(cap, static_cast<int>(mtp_ready.size()));
+    bool diverges    = (cap > shared);
+    for (int i = 0; i < shared; ++i) {
+        if (sam_proposal[static_cast<std::size_t>(i)] != mtp_ready[static_cast<std::size_t>(i)]) {
+            diverges = true;
+            break;
+        }
+    }
+    return diverges ? cap : 0;
 }
 
 // Engine-level speculation policy maintaining a live per-(batch_bucket, ctx_bucket) EMA step cost

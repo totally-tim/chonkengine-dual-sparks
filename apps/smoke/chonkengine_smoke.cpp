@@ -54,6 +54,10 @@ int main(int argc, char** argv) {
     std::string eval_logits_path;
     std::string ref_logits_path;
     score::Options score_opt;
+    int verify_sliced_blocks = 0;
+    std::string dump_eagle_manifest;
+    std::string dump_eagle_out;
+    int dump_eagle_topk = 64;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -82,7 +86,14 @@ int main(int argc, char** argv) {
         else if (a == "--eval-logits") eval_logits_path = next();
         else if (a == "--ref-logits") ref_logits_path = next();
         else if (a == "--score-text") score_opt.texts.push_back(next());
+        else if (a == "--score-dir") score_opt.dirs.push_back(next());
         else if (a == "--score-out") score_opt.out = next();
+        else if (a == "--dump-full-logprobs") score_opt.dump_full_path = next();
+        else if (a == "--full-dtype") score_opt.full_dtype = next();
+        else if (a == "--compare-full-ref") score_opt.compare_full_ref = next();
+        else if (a == "--compare-full-out") score_opt.compare_full_out = next();
+        else if (a == "--score-ref-width") score_opt.ref_width = std::stoi(next());
+        else if (a == "--score-tp2") score_opt.require_tp2 = true;
         else if (a == "--score-prefill") score_opt.prefill = std::stoi(next());
         else if (a == "--score-tokens") score_opt.max_tokens = std::stoi(next());
         else if (a == "--score-widths") {
@@ -91,13 +102,22 @@ int main(int argc, char** argv) {
         }
         else if (a == "--score-require") score_opt.require = score::split_commas(next());
         else if (a == "--perturb") score_opt.perturb = next();
+        else if (a == "--verify-sliced-prefill") verify_sliced_blocks = std::stoi(next());
+        else if (a == "--dump-eagle-features") dump_eagle_manifest = next();
+        else if (a == "--dump-eagle-out") dump_eagle_out = next();
+        else if (a == "--dump-eagle-topk") dump_eagle_topk = std::stoi(next());
         else throw std::invalid_argument("unknown argument " + a);
         score_opt.command += (score_opt.command.empty() ? "" : " ") + a;
         if (a != argv[i]) score_opt.command += std::string(" ") + argv[i];
     }
-    if (score_opt.texts.empty() && (!score_opt.out.empty() || !score_opt.perturb.empty() ||
-                                    !score_opt.require.empty())) {
-        throw std::invalid_argument("--score-out, --score-require and --perturb need --score-text");
+    const bool has_score_inputs = !score_opt.texts.empty() || !score_opt.dirs.empty();
+    if (!has_score_inputs &&
+        (!score_opt.out.empty() || !score_opt.dump_full_path.empty() ||
+         !score_opt.compare_full_ref.empty() || !score_opt.compare_full_out.empty() ||
+         !score_opt.perturb.empty() || !score_opt.require.empty() || score_opt.require_tp2)) {
+        throw std::invalid_argument(
+            "--score-out, --dump-full-logprobs, --compare-full-ref, --score-require, --score-tp2 "
+            "and --perturb need --score-text or --score-dir");
     }
 
     if (model_dir.empty()) {
@@ -172,7 +192,10 @@ int main(int argc, char** argv) {
 
     model::WorkspaceOptions wsopt{};
     wsopt.max_tokens        = 2048;
-    wsopt.logit_rows        = (!eval_logits_path.empty() || !ref_logits_path.empty()) ? 512 : 8;
+    wsopt.logit_rows        = (!eval_logits_path.empty() || !ref_logits_path.empty() ||
+                               !dump_eagle_manifest.empty())
+                                  ? 512
+                                  : 8;
     wsopt.max_context       = max_ctx;
     wsopt.tp_size           = tp_size;
     wsopt.max_running       = 1;
@@ -191,8 +214,36 @@ int main(int argc, char** argv) {
     fctx.tp_rank = tp_rank;
     model::Forward fwd(fctx);
 
-    if (!score_opt.texts.empty()) {
-        const int rc = score::run(score_opt, weights, state, ws_buf.get(), fwd, frontend, stream);
+    if (verify_sliced_blocks > 0) {
+        std::vector<std::int32_t> toks = {dims::kTokBos};
+        const std::string body =
+            "In computer science, dynamic programming solves complex optimization problems by breaking "
+            "them down into overlapping subproblems and memoizing intermediate states. Consider:\n"
+            "def fib(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n): a, b = b, a + b\n"
+            "    return a\n" + prompt_text;
+        const auto enc = frontend.tokenize_text(body);
+        toks.insert(toks.end(), enc.begin(), enc.end());
+        while (static_cast<int>(toks.size()) < 256) {
+            toks.insert(toks.end(), enc.begin(), enc.end());
+        }
+        toks.resize(256);
+        const int rc = score::verify_sliced_prefill(verify_sliced_blocks, toks, weights, state,
+                                                    ws_buf.get(), fwd, stream, comm_ptr.get());
+        CUDA_CHECK(cudaStreamDestroy(stream));
+        return rc;
+    }
+
+    if (!dump_eagle_manifest.empty()) {
+        const int rc = score::dump_eagle_features(dump_eagle_manifest, dump_eagle_out,
+                                                  dump_eagle_topk, weights, state, ws_buf.get(),
+                                                  fwd, stream);
+        CUDA_CHECK(cudaStreamDestroy(stream));
+        return rc;
+    }
+
+    if (has_score_inputs) {
+        const int rc = score::run(score_opt, weights, state, ws_buf.get(), fwd, frontend, stream,
+                                  comm_ptr.get());
         CUDA_CHECK(cudaStreamDestroy(stream));
         return rc;
     }
