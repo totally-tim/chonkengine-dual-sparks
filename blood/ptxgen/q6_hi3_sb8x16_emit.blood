@@ -2,9 +2,10 @@ namespace blood_ptxgen
 
 // Blood-native Blackwell sm_121a PTX 8.8 Q6Split V3 Stage 1 GEMV emitter (`07_lm_head`, T=1..4):
 //   Targets unified `hi3_sb8x16` ([N/8][K/512][1664 B] = 13 x 128B, 4 LDGs/tile, exact 3.25 bpw)!
-//   Bit-exact match to `q6_v3_s1_gemv_sb8x16_kernel<Tokens, ..., HasTiles=false>` in q5_q6_v5.cu:
+//   Bit-exact match to `q6_v3_s1_gemv_sb8x16_kernel<Tokens, ..., HasTiles=true/false>` in q5_q6_v5.cu:
 //     - Preloads tile 0 (all 4 LDGs = 1664 B) BEFORE griddepcontrol.wait!
-//     - Coherent resolve_masks (force_exact_dev / exact_row_mask_dev) + meta init + hist1/hist2 v4 zeroing!
+//     - Tile-aware coherent resolve_masks (nullable HeadTiles* + force_exact_dev + exact_row_mask_dev)
+//       with CTA-wide active-tile verification + per-CTA tile early-exit + meta init!
 //     - Zero inner-loop screen_mask branches (gates only final FP32 logits stores -> 100% straight-line FMA!).
 //     - Exact BF16x2 hi3 decode (0x43004300 + (-177.0) = 0xC331C331) + e4m3 * 0.5f scale + FP32 FMA!
 
@@ -171,9 +172,11 @@ priv fn emit_q6_hi3_compute_tile(
     }
 }
 
-/// Emit Blood-native Blackwell PTX 8.8 Q6Split V3 Stage 1 GEMV on unified `hi3_sb8x16` (`tiles == nullptr`).
+/// Emit Blood-native Blackwell PTX 8.8 Q6Split V3 Stage 1 GEMV on unified `hi3_sb8x16` (nullable HeadTiles*).
 /// Signature: (u64 x, u64 hi3_sb8x16, u64 row_scales, u64 logits,
-///             u64 force_exact_dev, u64 exact_row_mask_dev, u64 meta, u64 hist1, u64 hist2, u32 n)
+///             u64 tiles, u64 force_exact_dev, u64 exact_row_mask_dev, u64 meta, u32 n)
+/// HeadTiles layout (verified by static_assert in q5_q6_v5.cu):
+///   bits[128] @ 0 (1 bit per 32-row tile, 4096 tiles), force_exact @ 512, exact_row_mask @ 516.
 pub fn emit_q6_hi3_sb8x16_ptx(cfg: Q6Hi3Config) -> str {
     let kname: str = q6_hi3_kernel_name(cfg)
     let threads: u32 = cfg.row_warps * cfg.k_split * 32
@@ -184,8 +187,8 @@ pub fn emit_q6_hi3_sb8x16_ptx(cfg: Q6Hi3Config) -> str {
     let toks: u32 = cfg.tokens
     let use_fd1: bool = toks <= 2
     let n8_per_cta: u32 = cfg.row_warps * n8_pw
+    let rcta: u32 = n8_per_cta * 8
     let all_mask: u32 = (1u32 << toks) - 1u32
-    let total_hist_v4: u32 = toks * 512   // toks * 2048 u32s / 4 = toks * 512 uint4s
 
     let p: PtxBuf = PtxBuf.new(32768)
     p.header()
@@ -194,11 +197,10 @@ pub fn emit_q6_hi3_sb8x16_ptx(cfg: Q6Hi3Config) -> str {
     p.line("    .param .u64 p_hi3,")
     p.line("    .param .u64 p_rscales,")
     p.line("    .param .u64 p_logits,")
+    p.line("    .param .u64 p_tiles,")
     p.line("    .param .u64 p_force_exact,")
     p.line("    .param .u64 p_exact_mask,")
     p.line("    .param .u64 p_meta,")
-    p.line("    .param .u64 p_hist1,")
-    p.line("    .param .u64 p_hist2,")
     p.line("    .param .u32 p_n")
     p.line(")")
     p.line(".maxntid $threads, 1, 1")
@@ -212,15 +214,16 @@ pub fn emit_q6_hi3_sb8x16_ptx(cfg: Q6Hi3Config) -> str {
         p.indent(".shared .align 16 .f32 smem[$smem_cnt];")
     }
 
-    p.indent(".reg .u32 %tid_x, %bid, %nctaid_x, %warp, %lane, %row_warp, %k_slice, %n8_base, %r8, %kb4, %n;")
+    p.indent(".reg .u32 %tid_x, %bid, %warp, %lane, %row_warp, %k_slice, %n8_base, %r8, %kb4, %n;")
     p.indent(".reg .u32 %u_tmp, %lw, %bw, %u_lo, %u_hi, %sbase, %soff, %saddr;")
-    p.indent(".reg .u32 %exact_mask, %screen_mask, %init_ctas, %hidx, %hstride, %z0;")
+    p.indent(".reg .u32 %exact_mask, %screen_mask, %num_tiles, %num_words, %wi, %exp_mask, %tile_idx, %tile_bit, %z0;")
     p.indent(".reg .b32 %wf0, %c_4300, %c_c331;")
-    p.indent(".reg .u64 %x_ptr, %hi3_ptr, %rscales_ptr, %logits_ptr, %fe_ptr, %em_ptr, %meta_ptr, %h1_ptr, %h2_ptr;")
-    p.indent(".reg .u64 %addr_tmp, %xbase, %n64, %r64, %lane16, %lane4, %tid_t, %hoff;")
+    p.indent(".reg .u64 %x_ptr, %hi3_ptr, %rscales_ptr, %logits_ptr, %tiles_ptr, %fe_ptr, %em_ptr, %meta_ptr;")
+    p.indent(".reg .u64 %addr_tmp, %xbase, %n64, %r64, %lane16, %lane4, %tid_t;")
     p.indent(".reg .b16 %h_lo, %h_a, %h_b;")
     p.indent(".reg .f32 %f_lo, %f_hi, %x_lo, %x_hi, %shfl_tmp, %rsc, %tot;")
-    p.indent(".reg .pred %pkb0, %pks0, %pl_out, %pgo, %prow_tmp, %p_nn, %p_fe, %p_b0, %p_t0, %p_m0, %p_scr, %p_hi, %p_lp, %pt_en;")
+    p.indent(".reg .pred %pkb0, %pks0, %pl_out, %pgo, %prow_tmp, %p_nn, %p_tnn, %p_fe, %p_b0, %p_t0, %p_m0, %p_scr, %pt_en;")
+    p.indent(".reg .pred %p_all_tiles, %p_my_all, %p_wlp, %p_full, %p_w_ok, %p_em0, %p_tchk, %p_t_off;")
 
     for g8 in 0..n8_pw {
         p.indent(".reg .u32 %n8_${g8}, %row_${g8};")
@@ -248,16 +251,14 @@ pub fn emit_q6_hi3_sb8x16_ptx(cfg: Q6Hi3Config) -> str {
     p.indent("ld.param.u64 %hi3_ptr, [p_hi3];")
     p.indent("ld.param.u64 %rscales_ptr, [p_rscales];")
     p.indent("ld.param.u64 %logits_ptr, [p_logits];")
+    p.indent("ld.param.u64 %tiles_ptr, [p_tiles];")
     p.indent("ld.param.u64 %fe_ptr, [p_force_exact];")
     p.indent("ld.param.u64 %em_ptr, [p_exact_mask];")
     p.indent("ld.param.u64 %meta_ptr, [p_meta];")
-    p.indent("ld.param.u64 %h1_ptr, [p_hist1];")
-    p.indent("ld.param.u64 %h2_ptr, [p_hist2];")
     p.indent("ld.param.u32 %n, [p_n];")
 
     p.indent("mov.u32 %tid_x, %tid.x;")
     p.indent("mov.u32 %bid, %ctaid.x;")
-    p.indent("mov.u32 %nctaid_x, %nctaid.x;")
     p.indent("shr.u32 %warp, %tid_x, 5;")
     p.indent("and.b32 %lane, %tid_x, 31;")
     p.indent("shr.u32 %r8, %lane, 2;")
@@ -304,7 +305,7 @@ pub fn emit_q6_hi3_sb8x16_ptx(cfg: Q6Hi3Config) -> str {
 
     p.indent("griddepcontrol.wait;")
 
-    // Coherent resolve_masks (exact match to q6_v3_resolve_masks<HasTiles=false>):
+    // Coherent tile-aware resolve_masks (exact match to q6_v3_resolve_masks<HasTiles=true>):
     p.indent("mov.u32 %exact_mask, 0;")
     p.indent("setp.ne.u64 %p_nn, %fe_ptr, 0;")
     p.indent("@!%p_nn bra SKIP_FE;")
@@ -312,12 +313,55 @@ pub fn emit_q6_hi3_sb8x16_ptx(cfg: Q6Hi3Config) -> str {
     p.indent("setp.ne.u32 %p_fe, %u_tmp, 0;")
     p.indent("selp.u32 %exact_mask, $all_mask, 0, %p_fe;")
     p.line("SKIP_FE:")
+
+    p.indent("setp.eq.u32 %p_all_tiles, 0, 0;")
+    p.indent("setp.ne.u64 %p_tnn, %tiles_ptr, 0;")
+    p.indent("@!%p_tnn bra SKIP_TILES;")
+    p.indent("ld.global.u32 %u_tmp, [%tiles_ptr+512];")
+    p.indent("setp.ne.u32 %p_fe, %u_tmp, 0;")
+    p.indent("selp.u32 %exact_mask, $all_mask, %exact_mask, %p_fe;")
+    p.indent("ld.global.u32 %u_tmp, [%tiles_ptr+516];")
+    p.indent("and.b32 %u_tmp, %u_tmp, $all_mask;")
+    p.indent("or.b32 %exact_mask, %exact_mask, %u_tmp;")
+    p.indent("add.u32 %num_tiles, %n, 31;")
+    p.indent("shr.u32 %num_tiles, %num_tiles, 5;")
+    p.indent("add.u32 %num_words, %num_tiles, 31;")
+    p.indent("shr.u32 %num_words, %num_words, 5;")
+    p.indent("min.u32 %num_words, %num_words, 128;")
+    p.indent("setp.eq.u32 %p_my_all, 0, 0;")
+    p.indent("mov.u32 %wi, %tid_x;")
+    p.line("TILE_SCAN_LP:")
+    p.indent("setp.ge.u32 %p_wlp, %wi, %num_words;")
+    p.indent("@%p_wlp bra TILE_SCAN_DONE;")
+    p.indent("shl.b32 %u_tmp, %wi, 5;")
+    p.indent("sub.u32 %u_tmp, %num_tiles, %u_tmp;")
+    p.indent("setp.ge.u32 %p_full, %u_tmp, 32;")
+    p.indent("mov.u32 %exp_mask, 0xFFFFFFFF;")
+    p.indent("@%p_full bra TILE_EXP_OK;")
+    p.indent("shl.b32 %exp_mask, 1, %u_tmp;")
+    p.indent("sub.u32 %exp_mask, %exp_mask, 1;")
+    p.line("TILE_EXP_OK:")
+    p.indent("cvt.u64.u32 %addr_tmp, %wi;")
+    p.indent("shl.b64 %addr_tmp, %addr_tmp, 2;")
+    p.indent("add.u64 %addr_tmp, %tiles_ptr, %addr_tmp;")
+    p.indent("ld.global.u32 %u_tmp, [%addr_tmp];")
+    p.indent("and.b32 %u_tmp, %u_tmp, %exp_mask;")
+    p.indent("setp.eq.u32 %p_w_ok, %u_tmp, %exp_mask;")
+    p.indent("and.pred %p_my_all, %p_my_all, %p_w_ok;")
+    p.indent("add.u32 %wi, %wi, $threads;")
+    p.indent("bra TILE_SCAN_LP;")
+    p.line("TILE_SCAN_DONE:")
+    p.indent("bar.red.and.pred %p_all_tiles, 0, %p_my_all;")
+    p.line("SKIP_TILES:")
+
     p.indent("setp.ne.u64 %p_nn, %em_ptr, 0;")
     p.indent("@!%p_nn bra SKIP_EM;")
     p.indent("ld.global.u32 %u_tmp, [%em_ptr];")
     p.indent("and.b32 %u_tmp, %u_tmp, $all_mask;")
     p.indent("or.b32 %exact_mask, %exact_mask, %u_tmp;")
     p.line("SKIP_EM:")
+    p.indent("setp.eq.u32 %p_em0, %exact_mask, 0;")
+    p.indent("@!%p_all_tiles selp.u32 %exact_mask, $all_mask, %exact_mask, %p_em0;")
     p.indent("not.b32 %u_tmp, %exact_mask;")
     p.indent("and.b32 %screen_mask, %u_tmp, $all_mask;")
 
@@ -339,25 +383,25 @@ pub fn emit_q6_hi3_sb8x16_ptx(cfg: Q6Hi3Config) -> str {
     p.indent("setp.eq.u32 %p_scr, %screen_mask, 0;")
     p.indent("@%p_scr bra DONE;")
 
-    // First min(gridDim.x, 32) CTAs zero hist1 & hist2 (16B-aligned v4.u32 stores!)
-    p.indent("min.u32 %init_ctas, %nctaid_x, 32;")
-    p.indent("setp.lt.u32 %p_hi, %bid, %init_ctas;")
-    p.indent("@!%p_hi bra SKIP_HIST;")
-    p.indent("mov.u32 %z0, 0;")
-    p.indent("mad.lo.u32 %hidx, %bid, $threads, %tid_x;")
-    p.indent("mul.lo.u32 %hstride, %init_ctas, $threads;")
-    p.line("HIST_LP:")
-    p.indent("setp.ge.u32 %p_lp, %hidx, $total_hist_v4;")
-    p.indent("@%p_lp bra SKIP_HIST;")
-    p.indent("cvt.u64.u32 %hoff, %hidx;")
-    p.indent("shl.b64 %hoff, %hoff, 4;")
-    p.indent("add.u64 %addr_tmp, %h1_ptr, %hoff;")
-    p.indent("st.global.v4.u32 [%addr_tmp], {%z0, %z0, %z0, %z0};")
-    p.indent("add.u64 %addr_tmp, %h2_ptr, %hoff;")
-    p.indent("st.global.v4.u32 [%addr_tmp], {%z0, %z0, %z0, %z0};")
-    p.indent("add.u32 %hidx, %hidx, %hstride;")
-    p.indent("bra HIST_LP;")
-    p.line("SKIP_HIST:")
+    // Per-CTA active-tile early exit (4-instruction check when HeadTiles* is non-null and rcta <= 32).
+    if rcta <= 32 {
+        p.indent("@!%p_tnn bra TILE_ACTIVE;")
+        p.indent("mul.lo.u32 %u_tmp, %bid, $rcta;")
+        p.indent("shr.u32 %tile_idx, %u_tmp, 5;")
+        p.indent("setp.lt.u32 %p_tchk, %tile_idx, 4096;")
+        p.indent("@!%p_tchk bra TILE_ACTIVE;")
+        p.indent("shr.u32 %u_tmp, %tile_idx, 5;")
+        p.indent("cvt.u64.u32 %addr_tmp, %u_tmp;")
+        p.indent("shl.b64 %addr_tmp, %addr_tmp, 2;")
+        p.indent("add.u64 %addr_tmp, %tiles_ptr, %addr_tmp;")
+        p.indent("ld.global.u32 %u_tmp, [%addr_tmp];")
+        p.indent("and.b32 %tile_bit, %tile_idx, 31;")
+        p.indent("shr.u32 %u_tmp, %u_tmp, %tile_bit;")
+        p.indent("and.b32 %u_tmp, %u_tmp, 1;")
+        p.indent("setp.eq.u32 %p_t_off, %u_tmp, 0;")
+        p.indent("@%p_t_off bra DONE;")
+        p.line("TILE_ACTIVE:")
+    }
 
     // Base activation pointer for this lane's first block
     p.indent("mad.lo.u32 %u_tmp, %k_slice, 16, %kb4;")

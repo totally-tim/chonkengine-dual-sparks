@@ -85,6 +85,19 @@ if(NOT CHONKENGINE_CPU_ONLY)
     add_test(NAME lowbit COMMAND test_lowbit)
   endif()
 
+  if(TARGET chonkengine_kernels_linear AND TARGET chonkengine_kernels_gdp AND TARGET chonkengine_kernels_moe)
+    add_executable(test_e2m3 test_e2m3.cu)
+    chonkengine_internal_includes(test_e2m3)
+    target_link_libraries(test_e2m3 PRIVATE
+      chonkengine_kernels_linear
+      chonkengine_kernels_gdp
+      chonkengine_kernels_moe
+      chonkengine_kernels_head
+      chonkengine_core
+      CUDA::cudart)
+    add_test(NAME e2m3 COMMAND test_e2m3)
+  endif()
+
   if(TARGET chonkengine_model)
     add_executable(test_block_verify test_block_verify.cu)
     chonkengine_internal_includes(test_block_verify)

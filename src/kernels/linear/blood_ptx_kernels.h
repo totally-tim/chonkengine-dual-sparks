@@ -18,6 +18,8 @@ bool can_dispatch_mxfp8_plus_lbf12(int tokens, int n, int k_mx, int k_bf) noexce
 bool can_dispatch_q5_aligned8x16(int tokens, int n, int k) noexcept;
 bool can_dispatch_lbf12_gate_down(int tokens, int n_gate, int n_down, int k) noexcept;
 bool can_dispatch_q6_hi3_sb8x16(int tokens, int n, int k) noexcept;
+bool can_dispatch_e2m3(int tokens, int n, int k, bool relu2) noexcept;
+bool can_dispatch_e2m3_plus_lbf12(int tokens, int n, int k_e2m3, int k_bf) noexcept;
 
 // MXFP8 GEMV (StoreBf16 or ClampedRelu2): x[T][K] BF16, codes[N][K] E4M3, scales[N][K/32] UE8M0 -> out[T][N] BF16.
 // Captures cleanly in cudaStreamBeginCapture with hardware PDL (CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION).
@@ -52,13 +54,25 @@ cudaError_t launch_lbf12_gate_down(
     int tokens, int n_gate, int n_down, int k,
     cudaStream_t stream, bool pdl = true) noexcept;
 
-// Q6Split V3 Stage 1 hi3_sb8x16 GEMV (07_lm_head, [N/8][K/512][1664 B], K=3072, T=1..4, tiles == nullptr).
-// Bit-exact FP32 logits + meta (screen_mask@0, exact_mask@4, cand_count@8, refine_b1[0..31]@400) + hist1/hist2 zeroing.
+// Q6Split V3 Stage 1 hi3_sb8x16 GEMV (07_lm_head, [N/8][K/512][1664 B], K=3072, T=1..4, nullable HeadTiles*).
+// Tile-aware bit-exact FP32 logits + meta (screen_mask@0, exact_mask@4, cand_count@8, refine_b1[0..31]@400).
 cudaError_t launch_q6_hi3_sb8x16(
     const void* x, const void* hi3_sb8x16, const float* row_scales, float* logits,
-    const std::int32_t* force_exact_dev, const std::uint32_t* exact_row_mask_dev,
-    void* meta, std::uint32_t* hist1, std::uint32_t* hist2,
-    int tokens, int n, int k, cudaStream_t stream, bool pdl = true) noexcept;
+    const void* tiles, const std::int32_t* force_exact_dev, const std::uint32_t* exact_row_mask_dev,
+    void* meta, int tokens, int n, int k, cudaStream_t stream, bool pdl = true) noexcept;
+
+// OCP MXFP6 E2M3 GEMV (StoreBf16 or ClampedRelu2): x[T][K] BF16, lo4[N][K/2], hi2[N][K/4], scales[N][K/32] UE8M0 -> out[T][N] BF16.
+cudaError_t launch_e2m3(
+    const void* x, const void* lo4, const void* hi2, const void* scales, void* out,
+    int tokens, int n, int k, bool relu2, cudaStream_t stream, bool pdl = true) noexcept;
+
+// Fused OCP MXFP6 E2M3 (K_e2m3=2048) + LBF12 (K_bf=384) -> out[T][N] BF16 (0 barriers, exact FP32, mandatory bf_raw fallback).
+cudaError_t launch_e2m3_plus_lbf12(
+    const void* x_e2m3, const void* lo4, const void* hi2, const void* scales,
+    const void* x_bf, const void* bf_raw,
+    const void* lbf_sm, const void* lbf_ec, const void* lbf_eb,
+    void* out, int tokens, int n, int k_e2m3, int k_bf,
+    cudaStream_t stream, bool pdl = true) noexcept;
 
 // Byte size and host repacker for Q5Aligned8x16 ([N/8][K/512][2688B], bit-identical to GPU packer).
 std::size_t q5_aligned8x16_bytes(int n, int k) noexcept;

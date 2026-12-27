@@ -221,6 +221,25 @@ void test_tp_config_defaults_and_validation() {
         [&] { TpConfig bad = tp2; bad.dual_rail_threshold_bytes = -1; validate_tp_config(bad); },
         "negative threshold rejected");
 
+    require(parse_dual_rail_threshold_bytes("0") == 0, "parse threshold 0");
+    require(parse_dual_rail_threshold_bytes("16384") == 16384, "parse threshold 16384");
+    require(parse_dual_rail_threshold_bytes("32768") == 32768, "parse threshold 32768");
+    require(parse_dual_rail_threshold_bytes("65536") == 65536, "parse threshold 65536");
+    require_throws([] { (void)parse_dual_rail_threshold_bytes(""); }, "empty threshold rejected");
+    require_throws([] { (void)parse_dual_rail_threshold_bytes("-1"); }, "neg threshold rejected");
+    require_throws([] { (void)parse_dual_rail_threshold_bytes("32k"); }, "suffix threshold rejected");
+    require_throws([] { (void)parse_dual_rail_threshold_bytes("abc"); }, "alpha threshold rejected");
+    {
+        ::unsetenv("CHONKENGINE_DUAL_RAIL_THRESHOLD");
+        require(resolve_dual_rail_threshold_bytes(24576) == 24576, "unset env keeps configured");
+        ::setenv("CHONKENGINE_DUAL_RAIL_THRESHOLD", "32768", 1);
+        require(resolve_dual_rail_threshold_bytes(16384) == 32768, "env overrides threshold");
+        ::setenv("CHONKENGINE_DUAL_RAIL_THRESHOLD", "bad", 1);
+        require_throws([] { (void)resolve_dual_rail_threshold_bytes(16384); },
+                       "invalid env threshold rejected");
+        ::unsetenv("CHONKENGINE_DUAL_RAIL_THRESHOLD");
+    }
+
     std::cout << "  tp_config defaults & validation ok\n";
 }
 

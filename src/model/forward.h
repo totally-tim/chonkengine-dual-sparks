@@ -82,6 +82,7 @@ struct ForwardContext {
 struct PathCounts {
     std::uint64_t dense_nvfp4 = 0;
     std::uint64_t dense_q5    = 0;
+    std::uint64_t dense_e2m3  = 0;
     std::uint64_t dense_q6    = 0;
     std::uint64_t dense_mxfp8 = 0;
     std::uint64_t dense_bf16    = 0;

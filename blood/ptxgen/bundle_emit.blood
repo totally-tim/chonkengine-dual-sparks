@@ -5,15 +5,15 @@ namespace blood_ptxgen
 //   - MXFP8 StoreBf16: K=768 (T=5..8), K=2048 (T=5..8), K=3072 (T=1..7), K=6144 (T=1..8)
 //   - MXFP8 ClampedRelu2: K=3072 (T=1..7)
 //   - Fused MXFP8 (K=2048) + LBF12 (K=384): T=1..8 (0-barrier, exact FP32, mandatory bf_raw fallback)
-//   - Q5Aligned8x16 (K=3072, [N/8][K/512][2688B], exact 5.25 bpw, 0% extra VRAM shared with T=5..32 MMA):
-//       T=1..4, 4-deep rolling sub-pipelined exact FP32 (default, 99.99-100.00% bit-exact BF16) + optional half2
+//   - Q5Aligned8x16 (K=3072, [N/8][K/512][2688B], exact 5.25 bpw, 0% extra VRAM shared with T=9..32 MMA):
+//       T=1..8, 4-deep rolling sub-pipelined exact FP32 (default, 99.99-100.00% bit-exact BF16) + optional half2
 //   - Fused LBF12 gate (FP32 router) + down_proj (BF16 h_lat) (05a_moe_gate_down_x28, K=3072):
 //       T=1..8 (rw=1, rpw=2, ks=3, half-j single-decode, 255.6-274.0 GB/s, mandatory g_raw/d_raw fallback)
-//   - Q6Split V3 Stage 1 hi3_sb8x16 (07_lm_head, [N/8][K/512][1664 B], K=3072, tiles==nullptr):
-//       T=1..4 (rw=2, g=1, ks=6, 1-iter zero-loop, 40-60 regs, 244.8-248.3 GB/s, exact FP32 + meta/hist init)
+//   - Q6Split V3 Stage 1 hi3_sb8x16 (07_lm_head, [N/8][K/512][1664 B], K=3072, tile-aware HeadTiles*):
+//       T=1..4 (rw=2, g=1, ks=6, 1-iter zero-loop, 40-60 regs, 244.8-248.3 GB/s, exact FP32 + meta init)
 
 priv struct BundleSpec {
-    kind: u32          // 0=mxfp8, 1=mxfp8_relu2, 2=fused_lbf12, 3=q5_8x16_f32, 4=q5_8x16_h2, 5=lbf12_gd, 6=q6_hi3
+    kind: u32          // 0=mxfp8, 1=mxfp8_relu2, 2=fused_lbf12, 3=q5_8x16_f32, 4=q5_8x16_h2, 5=lbf12_gd, 6=q6_hi3, 7=e2m3, 8=e2m3_relu2, 9=e2m3_lbf12
     tokens: u32
     k_dim: u32
     rcta: u32
@@ -83,7 +83,9 @@ priv fn build_bundle_header() -> str {
     h.push_str("bool can_dispatch_mxfp8_plus_lbf12(int tokens, int n, int k_mx, int k_bf) noexcept;\n")
     h.push_str("bool can_dispatch_q5_aligned8x16(int tokens, int n, int k) noexcept;\n")
     h.push_str("bool can_dispatch_lbf12_gate_down(int tokens, int n_gate, int n_down, int k) noexcept;\n")
-    h.push_str("bool can_dispatch_q6_hi3_sb8x16(int tokens, int n, int k) noexcept;\n\n")
+    h.push_str("bool can_dispatch_q6_hi3_sb8x16(int tokens, int n, int k) noexcept;\n")
+    h.push_str("bool can_dispatch_e2m3(int tokens, int n, int k, bool relu2) noexcept;\n")
+    h.push_str("bool can_dispatch_e2m3_plus_lbf12(int tokens, int n, int k_e2m3, int k_bf) noexcept;\n\n")
     h.push_str("// MXFP8 GEMV (StoreBf16 or ClampedRelu2): x[T][K] BF16, codes[N][K] E4M3, scales[N][K/32] UE8M0 -> out[T][N] BF16.\n")
     h.push_str("// Captures cleanly in cudaStreamBeginCapture with hardware PDL (CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION).\n")
     h.push_str("cudaError_t launch_mxfp8(\n")
@@ -113,13 +115,23 @@ priv fn build_bundle_header() -> str {
     h.push_str("    float* router_out, void* h_lat_out,\n")
     h.push_str("    int tokens, int n_gate, int n_down, int k,\n")
     h.push_str("    cudaStream_t stream, bool pdl = true) noexcept;\n\n")
-    h.push_str("// Q6Split V3 Stage 1 hi3_sb8x16 GEMV (07_lm_head, [N/8][K/512][1664 B], K=3072, T=1..4, tiles == nullptr).\n")
-    h.push_str("// Bit-exact FP32 logits + meta (screen_mask@0, exact_mask@4, cand_count@8, refine_b1[0..31]@400) + hist1/hist2 zeroing.\n")
+    h.push_str("// Q6Split V3 Stage 1 hi3_sb8x16 GEMV (07_lm_head, [N/8][K/512][1664 B], K=3072, T=1..4, nullable HeadTiles*).\n")
+    h.push_str("// Tile-aware bit-exact FP32 logits + meta (screen_mask@0, exact_mask@4, cand_count@8, refine_b1[0..31]@400).\n")
     h.push_str("cudaError_t launch_q6_hi3_sb8x16(\n")
     h.push_str("    const void* x, const void* hi3_sb8x16, const float* row_scales, float* logits,\n")
-    h.push_str("    const std::int32_t* force_exact_dev, const std::uint32_t* exact_row_mask_dev,\n")
-    h.push_str("    void* meta, std::uint32_t* hist1, std::uint32_t* hist2,\n")
-    h.push_str("    int tokens, int n, int k, cudaStream_t stream, bool pdl = true) noexcept;\n\n")
+    h.push_str("    const void* tiles, const std::int32_t* force_exact_dev, const std::uint32_t* exact_row_mask_dev,\n")
+    h.push_str("    void* meta, int tokens, int n, int k, cudaStream_t stream, bool pdl = true) noexcept;\n\n")
+    h.push_str("// OCP MXFP6 E2M3 GEMV (StoreBf16 or ClampedRelu2): x[T][K] BF16, lo4[N][K/2], hi2[N][K/4], scales[N][K/32] UE8M0 -> out[T][N] BF16.\n")
+    h.push_str("cudaError_t launch_e2m3(\n")
+    h.push_str("    const void* x, const void* lo4, const void* hi2, const void* scales, void* out,\n")
+    h.push_str("    int tokens, int n, int k, bool relu2, cudaStream_t stream, bool pdl = true) noexcept;\n\n")
+    h.push_str("// Fused OCP MXFP6 E2M3 (K_e2m3=2048) + LBF12 (K_bf=384) -> out[T][N] BF16 (0 barriers, exact FP32, mandatory bf_raw fallback).\n")
+    h.push_str("cudaError_t launch_e2m3_plus_lbf12(\n")
+    h.push_str("    const void* x_e2m3, const void* lo4, const void* hi2, const void* scales,\n")
+    h.push_str("    const void* x_bf, const void* bf_raw,\n")
+    h.push_str("    const void* lbf_sm, const void* lbf_ec, const void* lbf_eb,\n")
+    h.push_str("    void* out, int tokens, int n, int k_e2m3, int k_bf,\n")
+    h.push_str("    cudaStream_t stream, bool pdl = true) noexcept;\n\n")
     h.push_str("// Byte size and host repacker for Q5Aligned8x16 ([N/8][K/512][2688B], bit-identical to GPU packer).\n")
     h.push_str("std::size_t q5_aligned8x16_bytes(int n, int k) noexcept;\n")
     h.push_str("void pack_q5_aligned8x16_host(\n")
@@ -327,6 +339,86 @@ priv fn add_q6_hi3_spec(
     })
 }
 
+priv fn add_e2m3_spec(
+    cfg: E2m3Config,
+    out_dir: str,
+    ptxas_bin: str,
+    mut specs: Vec<BundleSpec>,
+    mut manifest: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Process } fails { GenError } {
+    let ptx: str = emit_e2m3_gemv_ptx(cfg)
+    let kname: str = e2m3_kernel_name(cfg)
+    let threads: u32 = cfg.row_warps * cfg.k_split * 32
+    let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+    let kind_s: str = if cfg.epilogue_relu2 { "e2m3_relu2" } else { "e2m3" }
+    let kind_id: u32 = if cfg.epilogue_relu2 { 8 } else { 7 }
+    let meta: str = "$kind_s\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
+    let ptx_path: str = std.path.join(out_dir, "${kname}.ptx")
+    let cubin_path: str = std.path.join(out_dir, "${kname}.cubin")
+    std.sys.write_text(ptx_path, ptx) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "write $path failed: $msg" }
+        },
+    }
+    let reg_info: str = if !ptxas_bin.is_empty() {
+        let stderr: str = assemble_ptx(ptxas_bin, ptx_path, cubin_path, 0)?
+        extract_regs(stderr)
+    } else {
+        "ptx-only"
+    }
+    manifest.push_str("$meta\t$kname\t$cubin_path\t0\t$reg_info\n")
+    specs.push(BundleSpec {
+        kind: kind_id,
+        tokens: cfg.tokens,
+        k_dim: cfg.k_dim,
+        rcta: rcta,
+        threads: threads,
+        name: kname,
+        cubin_path: cubin_path,
+        regs: reg_info,
+    })
+}
+
+priv fn add_e2m3_lbf_spec(
+    cfg: FusedE2m3LbfConfig,
+    out_dir: str,
+    ptxas_bin: str,
+    mut specs: Vec<BundleSpec>,
+    mut manifest: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Process } fails { GenError } {
+    let ptx: str = emit_e2m3_plus_lbf12_ptx(cfg)
+    let kname: str = fused_e2m3_lbf_kernel_name(cfg)
+    let threads: u32 = cfg.row_warps * 32
+    let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+    let meta: str = "e2m3_lbf12\t${cfg.tokens}\t${cfg.k_bf}\t$rcta\t$threads"
+    let ptx_path: str = std.path.join(out_dir, "${kname}.ptx")
+    let cubin_path: str = std.path.join(out_dir, "${kname}.cubin")
+    std.sys.write_text(ptx_path, ptx) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "write $path failed: $msg" }
+        },
+    }
+    let reg_info: str = if !ptxas_bin.is_empty() {
+        let stderr: str = assemble_ptx(ptxas_bin, ptx_path, cubin_path, 0)?
+        extract_regs(stderr)
+    } else {
+        "ptx-only"
+    }
+    manifest.push_str("$meta\t$kname\t$cubin_path\t0\t$reg_info\n")
+    specs.push(BundleSpec {
+        kind: 9,
+        tokens: cfg.tokens,
+        k_dim: cfg.k_bf,
+        rcta: rcta,
+        threads: threads,
+        name: kname,
+        cubin_path: cubin_path,
+        regs: reg_info,
+    })
+}
+
 pub fn run_bundle(out_dir: str, ptxas_bin: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { GenError } {
@@ -374,13 +466,13 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
         add_lbf_spec(FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: rw, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true, fast_lbf12: is_fast }, out_dir, ptxas_bin, mut specs, mut manifest)?
     }
 
-    // 6. Unified Q5Aligned8x16 (K=3072, [N/8][K/512][2688B], 0% extra VRAM shared with T=5..32 MMA!):
-    //    Phase 4: exact FP32 upgraded to 4-deep rolling sub-pipeline (T=1 rw1_ks6_rp 100.00% exact; T=2..4 rw2_ks3_rp 99.99-100.00% exact, -0.13..-0.17 ms!)
-    for t in 1u32..5u32 {
+    // 6. Unified Q5Aligned8x16 (K=3072, [N/8][K/512][2688B], 0% extra VRAM shared with T=9..32 MMA!):
+    //    T=1..8 exact FP32 4-deep rolling sub-pipeline (T=1 rw1_ks6_rp; T=2..8 rw2_ks3_rp) + optional half2
+    for t in 1u32..9u32 {
         let f32_rw: u32 = if t == 1 { 1 } else { 2 }
         let f32_ks: u32 = if t == 1 { 6 } else { 3 }
-        let h2_rw: u32 = if t == 2 || t == 3 { 4 } else { 1 }
-        let h2_ks: u32 = if t == 2 || t == 3 { 1 } else { 6 }
+        let h2_rw: u32 = if t == 2 || t == 3 { 4 } else if t >= 5 { 2 } else { 1 }
+        let h2_ks: u32 = if t == 2 || t == 3 { 1 } else if t >= 5 { 3 } else { 6 }
         add_q5_8x16_spec(Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: f32_rw, k_split: f32_ks, k_dim: 3072, use_half2: false, rolling_pf: true }, out_dir, ptxas_bin, mut specs, mut manifest)?
         add_q5_8x16_spec(Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: h2_rw,  k_split: h2_ks,  k_dim: 3072, use_half2: true,  rolling_pf: false }, out_dir, ptxas_bin, mut specs, mut manifest)?
     }
@@ -391,10 +483,31 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
         add_lbf12_gd_spec(Lbf12GateDownConfig { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 3, k_dim: 3072 }, out_dir, ptxas_bin, mut specs, mut manifest)?
     }
 
-    // 8. Q6Split V3 Stage 1 hi3_sb8x16 (07_lm_head, [N/8][K/512][1664 B], K=3072, T=1..4, tiles == nullptr):
-    //    Verified +1.9%..+8.6% vs nvcc (rw=2, g=1, ks=6, 1-iter zero-loop, 40-60 regs, 244.8-248.3 GB/s, exact FP32 + meta/hist init)!
+    // 8. Q6Split V3 Stage 1 hi3_sb8x16 (07_lm_head, [N/8][K/512][1664 B], K=3072, T=1..4, tile-aware HeadTiles*):
+    //    Verified +1.9%..+8.6% vs nvcc (rw=2, g=1, ks=6, 1-iter zero-loop, 40-60 regs, 244.8-248.3 GB/s, exact FP32 + meta init)!
     for t in 1u32..5u32 {
         add_q6_hi3_spec(Q6Hi3Config { tokens: t, n8_per_warp: 1, row_warps: 2, k_split: 6, k_dim: 3072 }, out_dir, ptxas_bin, mut specs, mut manifest)?
+    }
+
+    // 9. OCP MXFP6 E2M3 (6.25 bpw, planar lo4 + hi2 + UE8M0) across all 4 trunk K shapes (T=1..8):
+    //    K=768 (gdp.wo), K=2048 (dsa.wo), K=3072 (dsa.qkv, dsa.idx_wq_b, shared.w1/dense.w1 relu2), K=6144 (dense.w2)
+    for t in 1u32..9u32 {
+        add_e2m3_spec(E2m3Config { tokens: t, rows_per_warp: 1, row_warps: 4, k_split: 1, k_dim: 768, prefetch_depth: 2 }, out_dir, ptxas_bin, mut specs, mut manifest)?
+        add_e2m3_spec(E2m3Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 4, k_dim: 2048, prefetch_depth: 1 }, out_dir, ptxas_bin, mut specs, mut manifest)?
+        add_e2m3_spec(E2m3Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072, prefetch_depth: 1 }, out_dir, ptxas_bin, mut specs, mut manifest)?
+        if t <= 4 {
+            add_e2m3_spec(E2m3Config { tokens: t, rows_per_warp: 1, row_warps: 2, k_split: 3, k_dim: 3072, prefetch_depth: 2, epilogue_relu2: true }, out_dir, ptxas_bin, mut specs, mut manifest)?
+        } else {
+            add_e2m3_spec(E2m3Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072, prefetch_depth: 1, epilogue_relu2: true }, out_dir, ptxas_bin, mut specs, mut manifest)?
+        }
+        let ks6: u32 = if t == 8 { 4 } else { 6 }
+        add_e2m3_spec(E2m3Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: ks6, k_dim: 6144, prefetch_depth: 2 }, out_dir, ptxas_bin, mut specs, mut manifest)?
+    }
+
+    // 10. Fused OCP MXFP6 E2M3 (K_e2m3=2048) + LBF12 (K_bf=384) for shared_w2 + up_proj (T=1..8, 0-barrier, exact FP32):
+    for t in 1u32..9u32 {
+        let rw: u32 = if t == 2 || t == 8 { 2 } else if t == 3 { 8 } else { 4 }
+        add_e2m3_lbf_spec(FusedE2m3LbfConfig { tokens: t, rows_per_warp: 1, row_warps: rw, k_e2m3: 2048, k_bf: 384 }, out_dir, ptxas_bin, mut specs, mut manifest)?
     }
 
     let manifest_path: str = std.path.join(out_dir, "manifest.tsv")
@@ -476,7 +589,7 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
     cpp.push_str("}\n\n")
 
     cpp.push_str("static inline int lookup_q5_8x16(int tokens, int k, bool use_half2) noexcept {\n")
-    cpp.push_str("    if (tokens < 1 || tokens > 4 || k != 3072) return -1;\n")
+    cpp.push_str("    if (tokens < 1 || tokens > 8 || k != 3072) return -1;\n")
     cpp.push_str("    const std::uint8_t want_kind = use_half2 ? 4u : 3u;\n")
     cpp.push_str("    for (int i = 0; i < kNumKernels; ++i) {\n")
     cpp.push_str("        if (kDescs[i].kind == want_kind && kDescs[i].tokens == tokens && kDescs[i].k_dim == 3072) return i;\n")
@@ -496,6 +609,23 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
     cpp.push_str("    if (tokens < 1 || tokens > 4 || k != 3072) return -1;\n")
     cpp.push_str("    for (int i = 0; i < kNumKernels; ++i) {\n")
     cpp.push_str("        if (kDescs[i].kind == 6u && kDescs[i].tokens == tokens && kDescs[i].k_dim == 3072) return i;\n")
+    cpp.push_str("    }\n")
+    cpp.push_str("    return -1;\n")
+    cpp.push_str("}\n\n")
+
+    cpp.push_str("static inline int lookup_e2m3(int tokens, int k, bool relu2) noexcept {\n")
+    cpp.push_str("    if (tokens < 1 || tokens > 8) return -1;\n")
+    cpp.push_str("    const std::uint8_t want_kind = relu2 ? 8u : 7u;\n")
+    cpp.push_str("    for (int i = 0; i < kNumKernels; ++i) {\n")
+    cpp.push_str("        if (kDescs[i].kind == want_kind && kDescs[i].tokens == tokens && kDescs[i].k_dim == k) return i;\n")
+    cpp.push_str("    }\n")
+    cpp.push_str("    return -1;\n")
+    cpp.push_str("}\n\n")
+
+    cpp.push_str("static inline int lookup_e2m3_lbf12(int tokens, int k_e2m3, int k_bf) noexcept {\n")
+    cpp.push_str("    if (tokens < 1 || tokens > 8 || k_e2m3 != 2048 || k_bf != 384) return -1;\n")
+    cpp.push_str("    for (int i = 0; i < kNumKernels; ++i) {\n")
+    cpp.push_str("        if (kDescs[i].kind == 9u && kDescs[i].tokens == tokens && kDescs[i].k_dim == 384) return i;\n")
     cpp.push_str("    }\n")
     cpp.push_str("    return -1;\n")
     cpp.push_str("}\n\n")
@@ -612,6 +742,12 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
     cpp.push_str("bool can_dispatch_q6_hi3_sb8x16(int tokens, int n, int k) noexcept {\n")
     cpp.push_str("    return is_sm_121() && n > 0 && (n & 7) == 0 && lookup_q6_hi3(tokens, k) >= 0;\n")
     cpp.push_str("}\n\n")
+    cpp.push_str("bool can_dispatch_e2m3(int tokens, int n, int k, bool relu2) noexcept {\n")
+    cpp.push_str("    return is_sm_121() && n > 0 && lookup_e2m3(tokens, k, relu2) >= 0;\n")
+    cpp.push_str("}\n\n")
+    cpp.push_str("bool can_dispatch_e2m3_plus_lbf12(int tokens, int n, int k_e2m3, int k_bf) noexcept {\n")
+    cpp.push_str("    return is_sm_121() && n > 0 && lookup_e2m3_lbf12(tokens, k_e2m3, k_bf) >= 0;\n")
+    cpp.push_str("}\n\n")
 
     cpp.push_str("cudaError_t launch_mxfp8(\n")
     cpp.push_str("    const void* x, const void* codes, const void* scales, void* out,\n")
@@ -712,13 +848,11 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
 
     cpp.push_str("cudaError_t launch_q6_hi3_sb8x16(\n")
     cpp.push_str("    const void* x, const void* hi3_sb8x16, const float* row_scales, float* logits,\n")
-    cpp.push_str("    const std::int32_t* force_exact_dev, const std::uint32_t* exact_row_mask_dev,\n")
-    cpp.push_str("    void* meta, std::uint32_t* hist1, std::uint32_t* hist2,\n")
-    cpp.push_str("    int tokens, int n, int k, cudaStream_t stream, bool pdl) noexcept {\n")
+    cpp.push_str("    const void* tiles, const std::int32_t* force_exact_dev, const std::uint32_t* exact_row_mask_dev,\n")
+    cpp.push_str("    void* meta, int tokens, int n, int k, cudaStream_t stream, bool pdl) noexcept {\n")
     cpp.push_str("    const int idx = lookup_q6_hi3(tokens, k);\n")
     cpp.push_str("    if (idx < 0 || n <= 0 || (n & 7) != 0 || x == nullptr || hi3_sb8x16 == nullptr ||\n")
-    cpp.push_str("        row_scales == nullptr || logits == nullptr || meta == nullptr ||\n")
-    cpp.push_str("        hist1 == nullptr || hist2 == nullptr) {\n")
+    cpp.push_str("        row_scales == nullptr || logits == nullptr || meta == nullptr) {\n")
     cpp.push_str("        return cudaErrorInvalidValue;\n")
     cpp.push_str("    }\n")
     cpp.push_str("    CUfunction fn = nullptr;\n")
@@ -728,13 +862,58 @@ pub fn run_bundle(out_dir: str, ptxas_bin: str)
     cpp.push_str("    std::uint64_t ph  = reinterpret_cast<std::uint64_t>(hi3_sb8x16);\n")
     cpp.push_str("    std::uint64_t rs  = reinterpret_cast<std::uint64_t>(row_scales);\n")
     cpp.push_str("    std::uint64_t pl  = reinterpret_cast<std::uint64_t>(logits);\n")
+    cpp.push_str("    std::uint64_t pt  = reinterpret_cast<std::uint64_t>(tiles);\n")
     cpp.push_str("    std::uint64_t pfe = reinterpret_cast<std::uint64_t>(force_exact_dev);\n")
     cpp.push_str("    std::uint64_t pem = reinterpret_cast<std::uint64_t>(exact_row_mask_dev);\n")
     cpp.push_str("    std::uint64_t pm  = reinterpret_cast<std::uint64_t>(meta);\n")
-    cpp.push_str("    std::uint64_t ph1 = reinterpret_cast<std::uint64_t>(hist1);\n")
-    cpp.push_str("    std::uint64_t ph2 = reinterpret_cast<std::uint64_t>(hist2);\n")
     cpp.push_str("    std::uint32_t nu  = static_cast<std::uint32_t>(n);\n")
-    cpp.push_str("    void* params[] = { &px, &ph, &rs, &pl, &pfe, &pem, &pm, &ph1, &ph2, &nu };\n")
+    cpp.push_str("    void* params[] = { &px, &ph, &rs, &pl, &pt, &pfe, &pem, &pm, &nu };\n")
+    cpp.push_str("    const int grid = (n + kDescs[idx].rcta - 1) / kDescs[idx].rcta;\n")
+    cpp.push_str("    return launch_drv(fn, grid, kDescs[idx].threads, stream, pdl, params);\n")
+    cpp.push_str("}\n\n")
+
+    cpp.push_str("cudaError_t launch_e2m3(\n")
+    cpp.push_str("    const void* x, const void* lo4, const void* hi2, const void* scales, void* out,\n")
+    cpp.push_str("    int tokens, int n, int k, bool relu2, cudaStream_t stream, bool pdl) noexcept {\n")
+    cpp.push_str("    const int idx = lookup_e2m3(tokens, k, relu2);\n")
+    cpp.push_str("    if (idx < 0 || n <= 0) return cudaErrorInvalidValue;\n")
+    cpp.push_str("    CUfunction fn = nullptr;\n")
+    cpp.push_str("    const cudaError_t st = get_fn(idx, fn);\n")
+    cpp.push_str("    if (st != cudaSuccess) return st;\n")
+    cpp.push_str("    std::uint64_t px  = reinterpret_cast<std::uint64_t>(x);\n")
+    cpp.push_str("    std::uint64_t plo = reinterpret_cast<std::uint64_t>(lo4);\n")
+    cpp.push_str("    std::uint64_t phi = reinterpret_cast<std::uint64_t>(hi2);\n")
+    cpp.push_str("    std::uint64_t ps  = reinterpret_cast<std::uint64_t>(scales);\n")
+    cpp.push_str("    std::uint64_t po  = reinterpret_cast<std::uint64_t>(out);\n")
+    cpp.push_str("    std::uint32_t nu  = static_cast<std::uint32_t>(n);\n")
+    cpp.push_str("    void* params[] = { &px, &plo, &phi, &ps, &po, &nu };\n")
+    cpp.push_str("    const int grid = (n + kDescs[idx].rcta - 1) / kDescs[idx].rcta;\n")
+    cpp.push_str("    return launch_drv(fn, grid, kDescs[idx].threads, stream, pdl, params);\n")
+    cpp.push_str("}\n\n")
+
+    cpp.push_str("cudaError_t launch_e2m3_plus_lbf12(\n")
+    cpp.push_str("    const void* x_e2m3, const void* lo4, const void* hi2, const void* scales,\n")
+    cpp.push_str("    const void* x_bf, const void* bf_raw,\n")
+    cpp.push_str("    const void* lbf_sm, const void* lbf_ec, const void* lbf_eb,\n")
+    cpp.push_str("    void* out, int tokens, int n, int k_e2m3, int k_bf,\n")
+    cpp.push_str("    cudaStream_t stream, bool pdl) noexcept {\n")
+    cpp.push_str("    const int idx = lookup_e2m3_lbf12(tokens, k_e2m3, k_bf);\n")
+    cpp.push_str("    if (idx < 0 || n <= 0 || bf_raw == nullptr) return cudaErrorInvalidValue;\n")
+    cpp.push_str("    CUfunction fn = nullptr;\n")
+    cpp.push_str("    const cudaError_t st = get_fn(idx, fn);\n")
+    cpp.push_str("    if (st != cudaSuccess) return st;\n")
+    cpp.push_str("    std::uint64_t pxm = reinterpret_cast<std::uint64_t>(x_e2m3);\n")
+    cpp.push_str("    std::uint64_t plo = reinterpret_cast<std::uint64_t>(lo4);\n")
+    cpp.push_str("    std::uint64_t phi = reinterpret_cast<std::uint64_t>(hi2);\n")
+    cpp.push_str("    std::uint64_t ps  = reinterpret_cast<std::uint64_t>(scales);\n")
+    cpp.push_str("    std::uint64_t pxb = reinterpret_cast<std::uint64_t>(x_bf);\n")
+    cpp.push_str("    std::uint64_t pbf = reinterpret_cast<std::uint64_t>(bf_raw);\n")
+    cpp.push_str("    std::uint64_t psm = reinterpret_cast<std::uint64_t>(lbf_sm);\n")
+    cpp.push_str("    std::uint64_t pec = reinterpret_cast<std::uint64_t>(lbf_ec);\n")
+    cpp.push_str("    std::uint64_t peb = reinterpret_cast<std::uint64_t>(lbf_eb);\n")
+    cpp.push_str("    std::uint64_t po  = reinterpret_cast<std::uint64_t>(out);\n")
+    cpp.push_str("    std::uint32_t nu  = static_cast<std::uint32_t>(n);\n")
+    cpp.push_str("    void* params[] = { &pxm, &plo, &phi, &ps, &pxb, &pbf, &psm, &pec, &peb, &po, &nu };\n")
     cpp.push_str("    const int grid = (n + kDescs[idx].rcta - 1) / kDescs[idx].rcta;\n")
     cpp.push_str("    return launch_drv(fn, grid, kDescs[idx].threads, stream, pdl, params);\n")
     cpp.push_str("}\n\n")

@@ -2288,7 +2288,11 @@ struct RdmaTransport::Impl {
             throw std::runtime_error("RDMA slab_bytes mismatch with peer");
         }
         if (remote_msg.dual_rail_threshold_bytes != local_msg.dual_rail_threshold_bytes) {
-            throw std::runtime_error("dual_rail_threshold_bytes mismatch between rank 0 and rank 1");
+            throw std::runtime_error(
+                "dual_rail_threshold_bytes mismatch between rank 0 and rank 1 (local=" +
+                std::to_string(local_msg.dual_rail_threshold_bytes) + ", peer=" +
+                std::to_string(remote_msg.dual_rail_threshold_bytes) +
+                "); set identical CHONKENGINE_DUAL_RAIL_THRESHOLD on both ranks");
         }
         if (remote_msg.rail_a.active == 0u) {
             throw std::runtime_error("Peer Rail A is not active");
@@ -2539,15 +2543,18 @@ struct RdmaTransport::Impl {
 };
 
 RdmaTransport::RdmaTransport(const TpConfig& config) : impl_(std::make_unique<Impl>()) {
-    validate_tp_config(config);
-    impl_->config             = config;
-    impl_->handle.rank        = config.rank;
-    impl_->handle.world_size  = config.world_size;
+    TpConfig effective = config;
+    effective.dual_rail_threshold_bytes =
+        resolve_dual_rail_threshold_bytes(config.dual_rail_threshold_bytes);
+    validate_tp_config(effective);
+    impl_->config             = effective;
+    impl_->handle.rank        = effective.rank;
+    impl_->handle.world_size  = effective.world_size;
     impl_->handle.layout      = impl_->layout;
     impl_->handle.dual_rail_threshold_bytes =
-        static_cast<std::uint32_t>(config.dual_rail_threshold_bytes);
+        static_cast<std::uint32_t>(effective.dual_rail_threshold_bytes);
 
-    if (config.world_size == 1) { return; }
+    if (effective.world_size == 1) { return; }
 
     try {
         impl_->init_distributed();

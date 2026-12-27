@@ -151,6 +151,8 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 }
             } else if (w.is_q5()) {
                 k::linear_q5(x, rows, w.q5, ep, s);
+            } else if (w.is_e2m3()) {
+                k::linear_e2m3(x, rows, w.e2m3, ep, ws.linear_ws, ws.linear_ws_bytes, s);
             } else {
                 k::linear_nvfp4(x, rows, w.nvfp4, ep, s);
             }
@@ -377,7 +379,28 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                         align256(static_cast<std::size_t>(T) * static_cast<std::size_t>(L.moe.shared_w1.n));
                     const std::size_t hs_bytes =
                         align256(static_cast<std::size_t>(T) * static_cast<std::size_t>(L.moe.shared_w1.n >> 5));
-                    if (T > 8 && L.moe.shared_w1.is_mxfp8() && !L.moe.shared_w1.reads_lowbit(T) &&
+                    if (T > 8 && L.moe.shared_w1.is_e2m3() && L.moe.shared_w1.reads_lowbit(T) &&
+                        L.moe.shared_w2.is_e2m3() && L.moe.shared_w2.reads_lowbit(T) &&
+                        hc_bytes + hs_bytes <= ws.linear_ws_bytes &&
+                        k::can_dispatch_e2m3_prequantized(
+                            T, L.moe.shared_w1.e2m3,
+                            k::linear_clamped_relu2_mxfp8(nullptr, nullptr, kClampedRelu2Max))) {
+                        auto* h_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
+                        auto* h_scales = h_codes + hc_bytes;
+                        const auto ep1 = k::linear_clamped_relu2_mxfp8(h_codes, h_scales, kClampedRelu2Max);
+                        k::linear_e2m3_prequantized(ws.norm_a_q, ws.norm_a_s, T,
+                                                    L.moe.shared_w1.e2m3, ep1, s);
+                        if (k::can_dispatch_e2m3_plus_bf16_prequantized(T, L.moe.shared_w2.e2m3,
+                                                                        L.moe.up_proj)) {
+                            k::linear_e2m3_plus_bf16_prequantized(
+                                h_codes, h_scales, L.moe.shared_w2.e2m3, ws.y_lat_norm,
+                                L.moe.up_proj, T, ftx, s);
+                        } else {
+                            k::linear_e2m3_prequantized(h_codes, h_scales, T, L.moe.shared_w2.e2m3,
+                                                        k::linear_store_bf16(ftx), s);
+                            dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_add_bf16(ftx));
+                        }
+                    } else if (T > 8 && L.moe.shared_w1.is_mxfp8() && !L.moe.shared_w1.reads_lowbit(T) &&
                         L.moe.shared_w2.is_mxfp8() && !L.moe.shared_w2.reads_lowbit(T) &&
                         hc_bytes + hs_bytes <= ws.linear_ws_bytes) {
                         auto* h_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
@@ -402,7 +425,11 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                     } else {
                         dense(ws.norm_a, T, L.moe.shared_w1,
                               k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
-                        if (T <= 8 && L.moe.shared_w2.is_mxfp8() && !L.moe.shared_w2.reads_lowbit(T)) {
+                        if (T <= 8 && L.moe.shared_w2.is_e2m3() && L.moe.shared_w2.reads_lowbit(T)) {
+                            k::linear_e2m3_plus_bf16(ws.ffn_h, L.moe.shared_w2.e2m3, ws.y_lat_norm,
+                                                     L.moe.up_proj, T, ftx, &cublas_ctx, ws.linear_ws,
+                                                     ws.linear_ws_bytes, s);
+                        } else if (T <= 8 && L.moe.shared_w2.is_mxfp8() && !L.moe.shared_w2.reads_lowbit(T)) {
                             k::linear_mxfp8_plus_bf16(ws.ffn_h, L.moe.shared_w2.mxfp8, ws.y_lat_norm,
                                                       L.moe.up_proj, T, ftx, &cublas_ctx, ws.linear_ws,
                                                       ws.linear_ws_bytes, s);
@@ -497,6 +524,8 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
                 k::linear_q5_aligned8x16(x, rows, w.q5_aligned8x16, ep, s);
             } else if (w.is_q5()) {
                 k::linear_q5(x, rows, w.q5, ep, s);
+            } else if (w.is_e2m3()) {
+                k::linear_e2m3(x, rows, w.e2m3, ep, ws.linear_ws, ws.linear_ws_bytes, s);
             } else if (rows <= 8 &&
                        (ep.kind == k::LinearEpilogue::StoreBf16 ||
                         ep.kind == k::LinearEpilogue::ClampedRelu2)) {

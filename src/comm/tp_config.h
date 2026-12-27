@@ -2,14 +2,16 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace chonkengine::comm {
 
-inline constexpr int kAutoGidIndex = -1;
-inline constexpr int kMaxGidIndex  = 255;
+inline constexpr int kAutoGidIndex                  = -1;
+inline constexpr int kMaxGidIndex                   = 255;
+inline constexpr int kDefaultDualRailThresholdBytes = 16384;
 
 inline int parse_gid_index(std::string_view text) {
     if (text == "auto" || text == "AUTO") { return kAutoGidIndex; }
@@ -27,6 +29,28 @@ inline int parse_gid_index(std::string_view text) {
     return static_cast<int>(value);
 }
 
+inline int parse_dual_rail_threshold_bytes(std::string_view text) {
+    if (text.empty()) {
+        throw std::invalid_argument("invalid CHONKENGINE_DUAL_RAIL_THRESHOLD (expected >= 0 bytes): empty");
+    }
+    const std::string copy(text);
+    char* end             = nullptr;
+    errno                 = 0;
+    const long long value = std::strtoll(copy.c_str(), &end, 10);
+    if (errno == ERANGE || end == copy.c_str() || *end != '\0' || value < 0 ||
+        value > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument(
+            "invalid CHONKENGINE_DUAL_RAIL_THRESHOLD (expected >= 0 bytes): " + copy);
+    }
+    return static_cast<int>(value);
+}
+
+inline int resolve_dual_rail_threshold_bytes(int configured) {
+    const char* env = std::getenv("CHONKENGINE_DUAL_RAIL_THRESHOLD");
+    if (env == nullptr || *env == '\0') { return configured; }
+    return parse_dual_rail_threshold_bytes(env);
+}
+
 struct TpConfig {
     int rank                        = 0;
     int world_size                  = 1;
@@ -36,7 +60,7 @@ struct TpConfig {
     std::string rail_b_dev          = "roceP2p1s0f0";
     int gid_index                   = kAutoGidIndex;
     int proxy_cpu                   = 5;
-    int dual_rail_threshold_bytes   = 16384;
+    int dual_rail_threshold_bytes   = kDefaultDualRailThresholdBytes;
     bool allow_single_rail_fallback = true;
 
     [[nodiscard]] bool is_distributed() const noexcept { return world_size > 1; }
