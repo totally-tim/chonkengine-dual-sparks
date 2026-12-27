@@ -113,19 +113,24 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
             std::int32_t prefill_chunk;
             std::uint8_t has_overlay;
             std::uint8_t has_eagle3;
-            std::uint8_t pad[2];
+            std::uint8_t layer_sliced_prefill;
+            std::uint8_t pad;
         };
         const OverlayFlags local{
             sf.overlay_digest(),
             options_.prefill_chunk,
             sf.has_overlay() ? std::uint8_t{1} : std::uint8_t{0},
             weights_.has_eagle3_fusion() ? std::uint8_t{1} : std::uint8_t{0},
-            {},
+            options_.layer_sliced_prefill ? std::uint8_t{1} : std::uint8_t{0},
+            0u,
         };
         OverlayFlags peer = local;
         if (options_.tp_rank == 0) comm_->send_control(&local, sizeof(local));
         comm_->recv_control(&peer, sizeof(peer));
         if (options_.tp_rank != 0) comm_->send_control(&local, sizeof(local));
+        if (options_.tp_rank != 0) {
+            options_.layer_sliced_prefill = (peer.layer_sliced_prefill != 0u);
+        }
         if (peer.has_overlay != local.has_overlay || peer.has_eagle3 != local.has_eagle3 ||
             peer.overlay_digest != local.overlay_digest) {
             throw std::runtime_error(
@@ -163,6 +168,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
     wsopt.max_decode_tokens = kMaxBatchTokens;
     wsopt.has_eagle3_fusion = weights_.has_eagle3_fusion();
     workspace_              = std::make_unique<WorkspaceBuffer>(wsopt);
+
+    if (options_.layer_sliced_prefill) {
+        PrefillSliceOptions psopt{};
+        psopt.max_tokens        = wsopt.max_tokens;
+        psopt.has_eagle3_fusion = weights_.has_eagle3_fusion();
+        prefill_slice_          = std::make_unique<PrefillSliceBuffer>(psopt);
+    }
 
     cublas_ = std::make_unique<k::CublasLtContext>();
 
@@ -236,6 +248,7 @@ ModelRuntime::~ModelRuntime() {
     if (aux_stream_) cudaStreamSynchronize(aux_stream_);
     forward_.reset();
     cublas_.reset();
+    prefill_slice_.reset();
     workspace_.reset();
     state_.reset();
     vision_encoder_.reset();
@@ -392,11 +405,18 @@ void ModelRuntime::restore_checkpoint(int32_t ckpt_slot, int32_t active_slot) {
 
 void ModelRuntime::clear_active_slot(int32_t active_slot) {
     state_->clear_active_slot(active_slot, stream_);
+    if (active_slice_.valid && active_slice_.active_slot == active_slot) {
+        active_slice_ = {};
+    }
     if (active_slot >= 0 && active_slot < static_cast<int32_t>(slot_has_last_hidden_.size())) {
         slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] = 0u;
         slot_needs_mtp_cow_[static_cast<std::size_t>(active_slot)]   = 0u;
         slot_bt_shadow_[static_cast<std::size_t>(active_slot)].clear();
     }
+}
+
+void ModelRuntime::discard_prefill_slice() noexcept {
+    active_slice_ = {};
 }
 
 uint32_t ModelRuntime::next_seq() {
@@ -536,43 +556,95 @@ void ModelRuntime::prefill_paged_chunk(
     const VisionChunkInput* vision, bool cold_start,
     const std::function<void(int32_t)>& on_first_token, int32_t block_table_offset,
     const uint32_t* local_logit_mask, int32_t known_token, int32_t in_pass_ckpt_offset,
-    int32_t in_pass_ckpt_slot) {
-    const int32_t T = static_cast<int32_t>(tokens.size());
+    int32_t in_pass_ckpt_slot, int32_t block_begin, int32_t block_end) {
+    if (block_begin < 0 || block_begin >= block_end || block_end > kLayers) {
+        throw std::invalid_argument("ModelRuntime::prefill_paged_chunk: invalid block slice [" +
+                                    std::to_string(block_begin) + ", " +
+                                    std::to_string(block_end) + ")");
+    }
+    const bool is_first  = (block_begin == 0);
+    const bool is_last   = (block_end == kLayers);
+    const bool is_sliced = !is_first || !is_last;
+
+    int32_t T = static_cast<int32_t>(tokens.size());
+    if (!is_first) {
+        if (!active_slice_.valid || active_slice_.active_slot != active_slot ||
+            active_slice_.start_pos != start_pos || active_slice_.next_block != block_begin ||
+            (T > 0 && T != active_slice_.chunk_len)) {
+            throw std::logic_error(
+                "ModelRuntime::prefill_paged_chunk: slice cursor mismatch on resume");
+        }
+        T = active_slice_.chunk_len;
+    }
     if (T <= 0) return;
 
-    if (!block_table.empty()) {
-        upload_block_table(active_slot, block_table, block_table_offset);
-    }
-    if (cold_start) {
-        slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] = 0u;
-        slot_needs_mtp_cow_[static_cast<std::size_t>(active_slot)]   = 0u;
-    }
-
     auto& ws = workspace_->get();
-    stage_slot_ ^= 1;
-    auto* stage = static_cast<int32_t*>(input_staging_[stage_slot_]->data());
-    std::memcpy(stage, tokens.data(), static_cast<std::size_t>(T) * sizeof(int32_t));
-    int32_t* pos_stage = stage + T;
-    for (int32_t i = 0; i < T; ++i) pos_stage[i] = start_pos + i;
+    if (is_sliced && !prefill_slice_) {
+        PrefillSliceOptions psopt{};
+        psopt.max_tokens        = ws.options.max_tokens;
+        psopt.has_eagle3_fusion = weights_.has_eagle3_fusion();
+        prefill_slice_          = std::make_unique<PrefillSliceBuffer>(psopt);
+    }
 
-    CUDA_CHECK(cudaMemcpyAsync(ws.tokens, stage, static_cast<std::size_t>(T) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(ws.positions, pos_stage,
-                               static_cast<std::size_t>(T) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream_));
+    int32_t* tok_dev             = is_sliced ? prefill_slice_->get().tokens : ws.tokens;
+    int32_t* pos_dev             = is_sliced ? prefill_slice_->get().positions : ws.positions;
+    __nv_bfloat16* slice_X_ptr   = is_sliced ? prefill_slice_->get().X : nullptr;
+    __nv_bfloat16* const* slice_taps_ptr =
+        (is_sliced && weights_.has_eagle3_fusion()) ? prefill_slice_->get().eagle_taps.data()
+                                                    : nullptr;
 
     int32_t vis_count = 0;
-    if (vision && vision->vision_count > 0 && vision->vision_embeds && vision->vision_chunk_pos) {
-        vis_count = vision->vision_count;
-        int32_t* vpos_stage = pos_stage + T;
-        std::memcpy(vpos_stage, vision->vision_chunk_pos,
-                    static_cast<std::size_t>(vis_count) * sizeof(int32_t));
-        CUDA_CHECK(cudaMemcpyAsync(ws.vision_chunk_pos, vpos_stage,
-                                   static_cast<std::size_t>(vis_count) * sizeof(int32_t),
+    if (is_first) {
+        if (!block_table.empty()) {
+            upload_block_table(active_slot, block_table, block_table_offset);
+        }
+        if (cold_start) {
+            slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] = 0u;
+            slot_needs_mtp_cow_[static_cast<std::size_t>(active_slot)]   = 0u;
+        }
+        stage_slot_ ^= 1;
+        auto* stage = static_cast<int32_t*>(input_staging_[stage_slot_]->data());
+        std::memcpy(stage, tokens.data(), static_cast<std::size_t>(T) * sizeof(int32_t));
+        int32_t* pos_stage = stage + T;
+        for (int32_t i = 0; i < T; ++i) pos_stage[i] = start_pos + i;
+
+        CUDA_CHECK(cudaMemcpyAsync(tok_dev, stage, static_cast<std::size_t>(T) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(pos_dev, pos_stage,
+                                   static_cast<std::size_t>(T) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_));
+
+        if (vision && vision->vision_count > 0 && vision->vision_embeds &&
+            vision->vision_chunk_pos) {
+            vis_count           = vision->vision_count;
+            int32_t* vpos_stage = pos_stage + T;
+            std::memcpy(vpos_stage, vision->vision_chunk_pos,
+                        static_cast<std::size_t>(vis_count) * sizeof(int32_t));
+            CUDA_CHECK(cudaMemcpyAsync(ws.vision_chunk_pos, vpos_stage,
+                                       static_cast<std::size_t>(vis_count) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream_));
+        }
+
+        if (is_sliced) {
+            active_slice_ = ActiveSliceCursor{
+                .valid       = !is_last,
+                .active_slot = active_slot,
+                .start_pos   = start_pos,
+                .chunk_len   = T,
+                .next_block  = block_end,
+            };
+        } else {
+            active_slice_ = {};
+        }
+    } else {
+        active_slice_.next_block = block_end;
+        if (is_last) {
+            active_slice_.valid = false;
+        }
     }
 
-    const bool need_logits = compute_last_logits && (known_token < 0) && (first_token_out != nullptr);
+    const bool need_logits =
+        is_last && compute_last_logits && (known_token < 0) && (first_token_out != nullptr);
     auto* sdev = static_cast<PrefillSampleDevLayout*>(prefill_sample_dev_.p);
     const k::HeadTiles* tiles_ptr = nullptr;
     const uint32_t* mask_dev_ptr  = nullptr;
@@ -594,25 +666,34 @@ void ModelRuntime::prefill_paged_chunk(
     }
 
     StepIo io{};
-    io.pass             = Pass::Prefill;
-    io.T                = T;
-    io.tokens           = ws.tokens;
-    io.positions        = ws.positions;
-    io.active_slot      = active_slot;
-    io.cold_start       = cold_start;
-    io.block_table      = state_->block_table_slot(active_slot);
-    io.last_position    = start_pos + T - 1;
+    io.pass                = Pass::Prefill;
+    io.T                   = T;
+    io.tokens              = tok_dev;
+    io.positions           = pos_dev;
+    io.active_slot         = active_slot;
+    io.cold_start          = cold_start;
+    io.block_table         = state_->block_table_slot(active_slot);
+    io.last_position       = start_pos + T - 1;
     io.compute_logits      = need_logits;
     io.last_row_only       = true;
     io.allow_screened_head =
         (local_logit_mask == nullptr) && (!sample_cfg || !prefill_needs_exact_logits(*sample_cfg));
-    io.vision_embeds        = vis_count > 0 ? vision->vision_embeds : nullptr;
-    io.vision_chunk_pos     = vis_count > 0 ? ws.vision_chunk_pos : nullptr;
-    io.vision_count         = vis_count;
+    io.vision_embeds        = (is_first && vis_count > 0) ? vision->vision_embeds : nullptr;
+    io.vision_chunk_pos     = (is_first && vis_count > 0) ? ws.vision_chunk_pos : nullptr;
+    io.vision_count         = is_first ? vis_count : 0;
     io.gdp_ckpt_save_offset = in_pass_ckpt_offset;
     io.gdp_ckpt_save_slot   = in_pass_ckpt_slot;
+    io.block_begin          = block_begin;
+    io.block_end            = block_end;
+    io.slice_X              = slice_X_ptr;
+    io.slice_eagle_taps     = slice_taps_ptr;
 
-    forward_->run_trunk(io, stream_, tiles_ptr);
+    forward_->run_trunk(io, stream_, is_last ? tiles_ptr : nullptr);
+
+    if (!is_last) {
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        return;
+    }
 
     if (in_pass_ckpt_offset > 0 && in_pass_ckpt_offset <= T && in_pass_ckpt_slot >= 0 &&
         in_pass_ckpt_slot < static_cast<int32_t>(ckpt_has_last_hidden_.size())) {
@@ -663,7 +744,7 @@ void ModelRuntime::prefill_paged_chunk(
 
     // Warm up MTP KV cache for this prompt chunk (and save last trunk hidden state).
     const bool had_prev = (slot_has_last_hidden_[static_cast<std::size_t>(active_slot)] != 0u);
-    warmup_mtp_for_chunk(active_slot, ws.tokens, ws.positions, ws.mtp_trunk_hidden(), start_pos, T,
+    warmup_mtp_for_chunk(active_slot, tok_dev, pos_dev, ws.mtp_trunk_hidden(), start_pos, T,
                          state_->block_table_slot(active_slot), had_prev);
 
     CUDA_CHECK(cudaStreamSynchronize(stream_));

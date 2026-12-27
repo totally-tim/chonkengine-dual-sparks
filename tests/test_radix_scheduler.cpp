@@ -4250,6 +4250,468 @@ void test_17_in_pass_gdp_checkpoint() {
                  "reuse, serialization, cancel 0 leaks)\n";
 }
 
+// ---- Test 18: Block-boundary interruptible / layer-sliced prefill ----
+void test_18_layer_sliced_prefill() {
+    // 17A: Full lifecycle — zero overhead [0,40) when idle; sliced [b_begin,b_end) interleaved
+    // with active decode; Restore only on slice 0; Save only on final slice b_end == 40;
+    // StepPlan serialization round-trip; immediate completion [b_begin,40) when decoder exits.
+    {
+        KvBlockAllocator kv(1024);
+        ActiveSlotPool active(4);
+        GdnCheckpointPool gdn(32);
+        DFlashTipCache tips(8);
+        RadixTree tree(kv, gdn, &tips, 1024);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 4;
+        cfg.prefill_chunk_size = 2048;
+        cfg.cold_prefill_chunk_size = 4096;
+        cfg.mixed_prefill_chunk_size = 512;
+        cfg.sliced_mixed_prefill_chunk_size = 1024;
+        cfg.layer_sliced_prefill_blocks = 8;  // fixed 8-block slices (5 slices per chunk)
+        cfg.layer_slice_budget_ms = 0.0f;
+        cfg.checkpoint_interval = 1024;
+        cfg.decode_priority_ratio = 2;
+        cfg.max_decode_priority_ratio = 6;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        // Seed a 1024-tok prefix while decoding_ is EMPTY -> MUST run un-sliced [0, 40)!
+        const auto shared_prefix = make_tokens(17000, 1024);
+        RequestSpec seed;
+        seed.prompt_tokens = shared_prefix;
+        seed.max_new_tokens = 1;
+        (void)sched.submit_request(std::move(seed));
+        int seed_prefill_steps = 0;
+        while (true) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::Idle) break;
+            require(p.kind == StepPlan::Kind::PrefillChunk, "17A seed prefill chunk");
+            require(p.prefill.block_begin == 0 && p.prefill.block_end == dims::kLayers,
+                    "17A idle prefill must run full un-sliced [0, kLayers)");
+            ++seed_prefill_steps;
+            sched.finish_prefill_chunk({p.prefill.request_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(701)
+                                                                 : std::nullopt});
+        }
+        require(seed_prefill_steps >= 1, "17A seed ran");
+        (void)sched.take_completed();
+
+        // Start an active decoder (max_new_tokens = 14 so it finishes mid-chunk!).
+        RequestSpec dec;
+        dec.prompt_tokens = make_tokens(17010, 128);
+        dec.max_new_tokens = 14;
+        const std::uint64_t dec_id = sched.submit_request(std::move(dec));
+        while (sched.decoding_count() == 0) {
+            StepPlan p = sched.next_step();
+            require(p.kind == StepPlan::Kind::PrefillChunk, "17A dec prefill");
+            require(p.prefill.block_begin == 0 && p.prefill.block_end == dims::kLayers,
+                    "17A solo dec prefill is un-sliced");
+            sched.finish_prefill_chunk({p.prefill.request_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(702)
+                                                                 : std::nullopt});
+        }
+
+        // Submit a 2048-tok request sharing the first 1024-tok cached prefix + 1024 uncached tokens.
+        RequestSpec sliced;
+        sliced.prompt_tokens = shared_prefix;
+        auto ext = make_tokens(17020, 1024);
+        sliced.prompt_tokens.insert(sliced.prompt_tokens.end(), ext.begin(), ext.end());
+        sliced.max_new_tokens = 2;
+        const std::uint64_t sl_id = sched.submit_request(std::move(sliced));
+
+        std::int32_t expected_b = 0;
+        int restore_ops = 0;
+        int save_ops = 0;
+        int interleaved_decodes = 0;
+        int slice_count = 0;
+        bool saw_non_final_slice = false;
+        bool saw_mid_chunk_fast_finish = false;
+
+        while (true) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::Idle) break;
+
+            // Verify binary serialization round-trip on every sliced plan!
+            const auto wire = p.serialize();
+            const StepPlan round = StepPlan::deserialize(wire);
+            require(round == p, "17A StepPlan round-trip");
+
+            if (p.kind == StepPlan::Kind::DecodeBatch) {
+                ++interleaved_decodes;
+                std::vector<DecodeStepResult> dr;
+                for (const auto& e : p.decode_entries) {
+                    dr.push_back({e.request_id, {710}, false});
+                }
+                (void)sched.finish_decode_step(dr);
+            } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                require(p.prefill.request_id == sl_id, "17A slice belongs to sl_id");
+                // Chunk size must be kept at 1024 (not shrunk to 512/128)!
+                if (expected_b == 0 && p.prefill.start_pos == 1024u) {
+                    require(p.prefill.tokens.size() == 960u || p.prefill.tokens.size() == 1024u,
+                            "17A sliced mixed chunk kept efficient size, got " +
+                                std::to_string(p.prefill.tokens.size()));
+                }
+                require(p.prefill.block_begin == expected_b,
+                        "17A block_begin continuity: expected " + std::to_string(expected_b) +
+                            " got " + std::to_string(p.prefill.block_begin));
+                if (p.prefill.block_begin == 0) {
+                    if (!p.pre_ops.empty()) ++restore_ops;
+                } else {
+                    require(p.pre_ops.empty(), "17A resumed slice must NOT re-run Restore pre_ops");
+                    require(!p.prefill.reset_active_slot,
+                            "17A resumed slice must NOT reset_active_slot");
+                    require(p.prefill.block_table_delta.empty(),
+                            "17A resumed slice must NOT re-upload block_table_delta");
+                }
+                if (p.prefill.block_end < dims::kLayers) {
+                    saw_non_final_slice = true;
+                    require(p.post_ops.empty(),
+                            "17A intermediate slice must NOT emit CheckpointOp::Save post_ops");
+                    expected_b = p.prefill.block_end;
+                } else {
+                    if (p.prefill.block_begin > 0 &&
+                        p.prefill.block_end - p.prefill.block_begin > cfg.layer_sliced_prefill_blocks) {
+                        saw_mid_chunk_fast_finish = true;
+                    }
+                    if (!p.post_ops.empty()) ++save_ops;
+                    expected_b = 0;
+                }
+                ++slice_count;
+                const bool emit_tok = p.prefill.is_final_chunk && p.prefill.is_last_slice();
+                sched.finish_prefill_chunk(
+                    {p.prefill.request_id, emit_tok ? std::optional<TokenId>(720) : std::nullopt});
+                sched.validate_invariants();
+            }
+        }
+        require(saw_non_final_slice, "17A must have executed partial block slices while decoding");
+        require(saw_mid_chunk_fast_finish,
+                "17A once decoder exited mid-chunk, resumed slice should finish directly to kLayers");
+        require(restore_ops == 1, "17A Restore must fire exactly once on slice 0");
+        require(save_ops >= 1, "17A Save must fire on final slice");
+        require(interleaved_decodes >= 6, "17A decode interleaved between slices");
+        (void)dec_id;
+        (void)slice_count;
+        auto done = sched.take_completed();
+        require(done.size() == 2, "17A both requests completed");
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "17A zero leaks");
+    }
+
+    // 17B: Cancellation mid-chunk (both while paused between slices AND during in-flight slice)
+    // must cleanly discard slice cursor without corrupting KV, GDP, or RadixTree.
+    {
+        KvBlockAllocator kv(512);
+        ActiveSlotPool active(4);
+        GdnCheckpointPool gdn(16);
+        DFlashTipCache tips(4);
+        RadixTree tree(kv, gdn, &tips, 1024);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 4;
+        cfg.prefill_chunk_size = 1024;
+        cfg.sliced_mixed_prefill_chunk_size = 1024;
+        cfg.layer_sliced_prefill_blocks = 4;
+        cfg.checkpoint_interval = 1024;
+        cfg.decode_priority_ratio = 2;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        // Start an active decoder.
+        RequestSpec dec;
+        dec.prompt_tokens = make_tokens(17100, 128);
+        dec.max_new_tokens = 100;
+        const std::uint64_t dec_id = sched.submit_request(std::move(dec));
+        while (sched.decoding_count() == 0) {
+            StepPlan p = sched.next_step();
+            sched.finish_prefill_chunk({p.prefill.request_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(730)
+                                                                 : std::nullopt});
+        }
+
+        // Case 1: Cancel while PAUSED at block 4 (during interleaved decode).
+        RequestSpec c1;
+        c1.prompt_tokens = make_tokens(17110, 1024);
+        c1.max_new_tokens = 8;
+        const std::uint64_t c1_id = sched.submit_request(std::move(c1));
+        while (true) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::DecodeBatch) {
+                (void)sched.finish_decode_step(std::vector<DecodeStepResult>{{dec_id, {731}, false}});
+            } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                require(p.prefill.request_id == c1_id && p.prefill.block_begin == 0 &&
+                            p.prefill.block_end == 4,
+                        "17B case1 slice 0 [0,4)");
+                sched.finish_prefill_chunk({c1_id, std::nullopt});
+                break;
+            }
+        }
+        require(sched.cancel_request(c1_id), "17B cancel paused slice owner");
+        // Next step reaps c1 cleanly and runs DecodeBatch!
+        {
+            StepPlan p = sched.next_step();
+            require(p.kind == StepPlan::Kind::DecodeBatch, "17B reaped paused slice owner");
+            (void)sched.finish_decode_step(std::vector<DecodeStepResult>{{dec_id, {732}, false}});
+            sched.validate_invariants();
+        }
+        // RadixTree must NOT contain any uncommitted c1 tokens!
+        require(tree.match_prefix(make_tokens(17110, 1024)).matched_tokens == 0,
+                "17B cancelled uncommitted chunk must not pollute RadixTree");
+
+        // Case 2: Cancel WHILE an intermediate slice is IN FLIGHT.
+        RequestSpec c2;
+        c2.prompt_tokens = make_tokens(17120, 1024);
+        c2.max_new_tokens = 8;
+        const std::uint64_t c2_id = sched.submit_request(std::move(c2));
+        while (true) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::DecodeBatch) {
+                (void)sched.finish_decode_step(std::vector<DecodeStepResult>{{dec_id, {733}, false}});
+            } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                require(p.prefill.request_id == c2_id && p.prefill.block_begin == 0 &&
+                            p.prefill.block_end == 4,
+                        "17B case2 in-flight slice [0,4)");
+                require(sched.cancel_request(c2_id), "17B cancel in-flight slice");
+                sched.finish_prefill_chunk({c2_id, std::nullopt});
+                break;
+            }
+        }
+        sched.validate_invariants();
+        require(sched.prefilling_count() == 0, "17B in-flight cancelled slice immediately released");
+        require(tree.match_prefix(make_tokens(17120, 1024)).matched_tokens == 0,
+                "17B in-flight cancelled chunk must not pollute RadixTree");
+
+        (void)sched.cancel_request(dec_id);
+        require(sched.next_step().kind == StepPlan::Kind::Idle, "17B drain");
+        (void)sched.take_completed();
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0 && active.used_slots() == 0,
+                "17B zero leaks");
+    }
+
+    // 17C: Preemption mid-chunk under KV pressure.
+    {
+        // Exact tight KV pool: 18 pages = 1152 tokens.
+        // Decoder starts at 110 tokens (2 pages = 128 cap, plenty of room for first 2 decode steps),
+        // then sliced prefill runs slice 0 and allocates all 16 remaining pages (1024 toks -> 0 free).
+        // When decoder grows past pos 120 (pos + spec_width > 128), it needs page 3 and MUST preempt
+        // the paused mid-chunk prefill cleanly without leaking pages/slots or corrupting slice_owner_.
+        KvBlockAllocator kv(18);
+        ActiveSlotPool active(4);
+        GdnCheckpointPool gdn(16);
+        DFlashTipCache tips(4);
+        RadixTree tree(kv, gdn, &tips, 512);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 4;
+        cfg.prefill_chunk_size = 1024;
+        cfg.sliced_mixed_prefill_chunk_size = 1024;
+        cfg.layer_sliced_prefill_blocks = 8;
+        cfg.checkpoint_interval = 1024;
+        cfg.decode_priority_ratio = 2;
+        cfg.reserve_pages_per_running = 0;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        RequestSpec dec;
+        dec.prompt_tokens = make_tokens(17200, 110);  // 2 pages (128 tok capacity)
+        dec.max_new_tokens = 32;
+        const std::uint64_t dec_id = sched.submit_request(std::move(dec));
+        while (sched.decoding_count() == 0) {
+            StepPlan p = sched.next_step();
+            sched.finish_prefill_chunk({p.prefill.request_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(740)
+                                                                 : std::nullopt});
+        }
+
+        RequestSpec pre;
+        pre.prompt_tokens = make_tokens(17210, 1024);  // 16 pages -> 2 + 16 = 18 pages (0 free!)
+        pre.allow_prefix_reuse = false;                // no A-64 split -> full 16-page chunk
+        pre.max_new_tokens = 2;
+        const std::uint64_t pre_id = sched.submit_request(std::move(pre));
+
+        bool saw_slice_start = false;
+        bool saw_preemption = false;
+        while (true) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::Idle) break;
+            if (p.kind == StepPlan::Kind::PrefillChunk) {
+                if (p.prefill.request_id == pre_id && p.prefill.block_end < dims::kLayers) {
+                    saw_slice_start = true;
+                }
+                const bool emit_tok = p.prefill.is_final_chunk && p.prefill.is_last_slice();
+                sched.finish_prefill_chunk(
+                    {p.prefill.request_id, emit_tok ? std::optional<TokenId>(741) : std::nullopt});
+            } else if (p.kind == StepPlan::Kind::DecodeBatch) {
+                if (sched.metrics().preemptions_total > 0) saw_preemption = true;
+                std::vector<DecodeStepResult> dr;
+                for (const auto& e : p.decode_entries) {
+                    dr.push_back({e.request_id, {742, 743}, false});
+                }
+                (void)sched.finish_decode_step(dr);
+            }
+            sched.validate_invariants();
+        }
+        require(saw_slice_start, "17C prefill entered mid-chunk slice");
+        require(saw_preemption, "17C paused sliced prefill was cleanly preempted under KV pressure");
+        auto done = sched.take_completed();
+        require(done.size() == 2, "17C both decoder and resumed prefill completed cleanly");
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "17C zero leaks");
+        (void)dec_id;
+    }
+
+    // 17D: Prefix sharing across two concurrent requests during sliced prefill.
+    {
+        KvBlockAllocator kv(512);
+        ActiveSlotPool active(4);
+        GdnCheckpointPool gdn(16);
+        DFlashTipCache tips(4);
+        RadixTree tree(kv, gdn, &tips, 1024);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 4;
+        cfg.prefill_chunk_size = 1024;
+        cfg.sliced_mixed_prefill_chunk_size = 1024;
+        cfg.layer_sliced_prefill_blocks = 10;
+        cfg.checkpoint_interval = 1024;
+        cfg.decode_priority_ratio = 1;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        RequestSpec dec;
+        dec.prompt_tokens = make_tokens(17300, 128);
+        dec.max_new_tokens = 40;
+        const std::uint64_t dec_id = sched.submit_request(std::move(dec));
+        while (sched.decoding_count() == 0) {
+            StepPlan p = sched.next_step();
+            sched.finish_prefill_chunk({p.prefill.request_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(750)
+                                                                 : std::nullopt});
+        }
+
+        const auto common = make_tokens(17310, 1024);
+        RequestSpec r1, r2;
+        r1.prompt_tokens = common;
+        auto t1 = make_tokens(17311, 128);
+        r1.prompt_tokens.insert(r1.prompt_tokens.end(), t1.begin(), t1.end());
+        r1.max_new_tokens = 2;
+
+        r2.prompt_tokens = common;
+        auto t2 = make_tokens(17312, 128);
+        r2.prompt_tokens.insert(r2.prompt_tokens.end(), t2.begin(), t2.end());
+        r2.max_new_tokens = 2;
+
+        const std::uint64_t r1_id = sched.submit_request(std::move(r1));
+        const std::uint64_t r2_id = sched.submit_request(std::move(r2));
+
+        std::uint32_t r2_first_start_pos = 999999u;
+        while (true) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::Idle) break;
+            if (p.kind == StepPlan::Kind::DecodeBatch) {
+                std::vector<DecodeStepResult> dr;
+                for (const auto& e : p.decode_entries) dr.push_back({e.request_id, {751}, false});
+                (void)sched.finish_decode_step(dr);
+            } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                if (p.prefill.request_id == r2_id && r2_first_start_pos == 999999u) {
+                    r2_first_start_pos = p.prefill.start_pos;
+                }
+                const bool emit_tok = p.prefill.is_final_chunk && p.prefill.is_last_slice();
+                sched.finish_prefill_chunk(
+                    {p.prefill.request_id, emit_tok ? std::optional<TokenId>(752) : std::nullopt});
+            }
+            sched.validate_invariants();
+        }
+        require(r2_first_start_pos == 1024u,
+                "17D sibling r2 must share r1's sliced checkpoint at pos 1024, got " +
+                    std::to_string(r2_first_start_pos));
+        (void)r1_id;
+        (void)dec_id;
+        (void)sched.take_completed();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "17D zero leaks");
+    }
+
+    // 17E: Online block-type-aware ms/block budgeting adapts to measured slice times and isolates
+    // heavy deep-context DSA blocks.
+    {
+        KvBlockAllocator kv(4096);
+        ActiveSlotPool active(4);
+        GdnCheckpointPool gdn(32);
+        DFlashTipCache tips(4);
+        RadixTree tree(kv, gdn, &tips, 4096);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 4;
+        cfg.prefill_chunk_size = 2048;
+        cfg.sliced_mixed_prefill_chunk_size = 1024;
+        cfg.layer_sliced_prefill_blocks = 3;
+        cfg.layer_slice_budget_ms = 16.0f;
+        cfg.checkpoint_interval = 4096;
+        cfg.decode_priority_ratio = 2;
+        cfg.max_decode_priority_ratio = 6;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        // Start a decoder that stays active across both prefill chunks.
+        RequestSpec dec;
+        dec.prompt_tokens = make_tokens(17400, 128);
+        dec.max_new_tokens = 1000;
+        const std::uint64_t dec_id = sched.submit_request(std::move(dec));
+        while (sched.decoding_count() == 0) {
+            StepPlan p = sched.next_step();
+            sched.finish_prefill_chunk({p.prefill.request_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(760)
+                                                                 : std::nullopt});
+        }
+
+        // Submit a 2048-tok prefill: report fast (2.0 ms/block) on chunk 1, then slow (12.0 ms/block)
+        // on chunk 2 -> online EMA must widen on chunk 1 and tighten slice size on chunk 2!
+        RequestSpec r;
+        r.prompt_tokens = make_tokens(17410, 2048);
+        r.max_new_tokens = 2;
+        const std::uint64_t rid = sched.submit_request(std::move(r));
+
+        int chunk1_slices = 0;
+        int chunk2_slices = 0;
+        while (true) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::Idle) break;
+            if (p.kind == StepPlan::Kind::DecodeBatch) {
+                std::vector<DecodeStepResult> dr;
+                for (const auto& e : p.decode_entries) dr.push_back({e.request_id, {761}, false});
+                (void)sched.finish_decode_step(dr);
+            } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                const int n_blocks = p.prefill.block_end - p.prefill.block_begin;
+                if (p.prefill.start_pos == 0) {
+                    ++chunk1_slices;
+                    sched.finish_prefill_chunk({rid, std::nullopt, false, FinishReason::None, 0,
+                                                false, static_cast<double>(n_blocks) * 2.0});
+                } else {
+                    ++chunk2_slices;
+                    const bool emit = p.prefill.is_final_chunk && p.prefill.is_last_slice();
+                    sched.finish_prefill_chunk({rid, emit ? std::optional<TokenId>(762)
+                                                          : std::nullopt,
+                                                false, FinishReason::None, 0, false,
+                                                static_cast<double>(n_blocks) * 12.0});
+                    if (emit) break;
+                }
+            }
+        }
+        require(chunk2_slices > chunk1_slices * 2,
+                "17E slow measured ms/block must tighten slice size on chunk 2 (" +
+                    std::to_string(chunk1_slices) + " -> " + std::to_string(chunk2_slices) + ")");
+        (void)sched.cancel_request(rid);
+        (void)sched.cancel_request(dec_id);
+        require(sched.next_step().kind == StepPlan::Kind::Idle, "17E drain");
+        (void)sched.take_completed();
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "17E zero leaks");
+    }
+
+    std::cout << "  [PASS] Test 18: Block-boundary interruptible/layer-sliced prefill "
+                 "(interleave, Restore/Save gating, cancel, preemption, prefix sharing, online budget)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -4289,6 +4751,7 @@ int main() {
     test_15_branch_checkpoint_and_fork_eviction();
     test_16_non_clamping_decode_and_priority_lanes();
     test_17_in_pass_gdp_checkpoint();
+    test_18_layer_sliced_prefill();
     std::cout << "ALL RADIX & SCHEDULER TESTS PASSED!\n";
     return 0;
 }

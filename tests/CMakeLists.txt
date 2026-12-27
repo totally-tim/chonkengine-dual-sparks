@@ -36,6 +36,14 @@ add_executable(test_dsa_plan test_dsa_plan.cpp)
 chonkengine_internal_includes(test_dsa_plan)
 add_test(NAME dsa_plan COMMAND test_dsa_plan)
 
+find_program(CHONKENGINE_PYTHON3 python3)
+if(CHONKENGINE_PYTHON3)
+  add_test(
+    NAME compare_decode_score_self_test
+    COMMAND "${CHONKENGINE_PYTHON3}" "${PROJECT_SOURCE_DIR}/scripts/compare_decode_score.py" --self-test
+  )
+endif()
+
 if(TARGET chonkengine_constrained_round)
   add_executable(test_constrained_round test_constrained_round.cpp)
   chonkengine_internal_includes(test_constrained_round)

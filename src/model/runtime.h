@@ -62,6 +62,8 @@ struct RuntimeOptions {
 
     // Multimodal Pixtral 30-layer ViT vision encoder.
     bool enable_vision               = true;
+    // Dedicated PrefillSliceBuffer for block-boundary interruptible/layer-sliced prefill.
+    bool layer_sliced_prefill        = true;
 };
 
 struct VisionChunkInput {
@@ -117,6 +119,9 @@ public:
     [[nodiscard]] const ModelState& state() const noexcept { return *state_; }
     [[nodiscard]] Workspace& ws() noexcept { return workspace_->get(); }
     [[nodiscard]] const WorkspaceBuffer& workspace_buffer() const noexcept { return *workspace_; }
+    [[nodiscard]] std::size_t prefill_slice_bytes() const noexcept {
+        return prefill_slice_ ? prefill_slice_->bytes() : 0u;
+    }
     [[nodiscard]] Forward& forward() noexcept { return *forward_; }
     [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
     [[nodiscard]] cudaStream_t aux_stream() const noexcept { return aux_stream_; }
@@ -138,6 +143,7 @@ public:
     void save_checkpoint(int32_t active_slot, int32_t ckpt_slot);
     void restore_checkpoint(int32_t ckpt_slot, int32_t active_slot);
     void clear_active_slot(int32_t active_slot);
+    void discard_prefill_slice() noexcept;
 
     void discard_vision(int32_t active_slot = -1);
     void encode_vision_slice(const VisionImageInput& image, VisionSlice slice, int32_t active_slot = 0);
@@ -145,9 +151,11 @@ public:
                        EncodedVisionBatch& batch, VisionSlice slice = {}, int32_t active_slot = 0);
 
     // Multi-slot paged chunked prefill for continuous batching.
-    // Uploads block_table (when non-empty), runs trunk Pass::Prefill, warms up MTP KV cache
-    // (when has_mtp), saves last hidden row for the slot, and optionally computes logits + samples
-    // first_token_out (invoking on_first_token immediately when available).
+    // Uploads block_table (when non-empty), runs trunk Pass::Prefill on blocks
+    // `[block_begin, block_end)` (default `[0, kLayers)` = un-sliced fast path), warms up MTP KV
+    // cache and saves last hidden row on `block_end == kLayers`, and optionally computes logits +
+    // samples first_token_out (invoking on_first_token immediately when available).
+    // On resumed slices (`block_begin > 0`), `tokens` may be empty (reuses slice buffer).
     void prefill_paged_chunk(
         int32_t active_slot, std::span<const int32_t> tokens, int32_t start_pos,
         std::span<const int32_t> block_table, bool compute_last_logits,
@@ -155,7 +163,8 @@ public:
         const VisionChunkInput* vision = nullptr, bool cold_start = false,
         const std::function<void(int32_t)>& on_first_token = {}, int32_t block_table_offset = 0,
         const uint32_t* local_logit_mask = nullptr, int32_t known_token = -1,
-        int32_t in_pass_ckpt_offset = 0, int32_t in_pass_ckpt_slot = -1);
+        int32_t in_pass_ckpt_offset = 0, int32_t in_pass_ckpt_slot = -1,
+        int32_t block_begin = 0, int32_t block_end = dims::kLayers);
 
     // Packed multi-request short prefill (1 <= K <= 32 text-only requests, sum(T_k) <= prefill_chunk).
     void prefill_packed_batch(
@@ -184,6 +193,15 @@ private:
     std::vector<DeviceBuffer> vision_embed_bufs_;
     std::unique_ptr<ModelState> state_;
     std::unique_ptr<WorkspaceBuffer> workspace_;
+    std::unique_ptr<PrefillSliceBuffer> prefill_slice_;
+    struct ActiveSliceCursor {
+        bool valid            = false;
+        int32_t active_slot   = -1;
+        int32_t start_pos     = 0;
+        int32_t chunk_len     = 0;
+        int32_t next_block    = 0;
+    };
+    ActiveSliceCursor active_slice_{};
     std::unique_ptr<kernels::CublasLtContext> cublas_;
     std::unique_ptr<PinnedHostBuffer> input_staging_[2];
     int32_t stage_slot_ = 0;

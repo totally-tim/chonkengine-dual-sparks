@@ -183,4 +183,39 @@ WorkspaceBuffer::~WorkspaceBuffer() {
     if (moe_hot_stream_) cudaStreamDestroy(moe_hot_stream_);
 }
 
+namespace {
+
+std::size_t bind_prefill_slice(const PrefillSliceOptions& opt, void* memory,
+                               PrefillSliceState& st) {
+    const std::int32_t T = std::max<std::int32_t>(1, opt.max_tokens);
+    st                   = PrefillSliceState{};
+    st.options           = opt;
+    WsBump b{static_cast<std::uint8_t*>(memory), 0};
+
+    st.tokens    = b.alloc<std::int32_t>(static_cast<std::size_t>(T) + 4u);
+    st.positions = b.alloc<std::int32_t>(static_cast<std::size_t>(T) + 4u);
+    st.X         = b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kStreams * kHidden);
+    if (opt.has_eagle3_fusion) {
+        for (int i = 0; i < kEagle3Taps; ++i) {
+            st.eagle_taps[static_cast<std::size_t>(i)] =
+                b.alloc<__nv_bfloat16>(static_cast<std::size_t>(T) * kHidden);
+        }
+    }
+    return align256(b.off);
+}
+
+}  // namespace
+
+std::size_t PrefillSliceBuffer::device_bytes(const PrefillSliceOptions& options) {
+    PrefillSliceState dummy{};
+    return bind_prefill_slice(options, nullptr, dummy);
+}
+
+PrefillSliceBuffer::PrefillSliceBuffer(const PrefillSliceOptions& options) {
+    const std::size_t bytes = device_bytes(options);
+    buffer_                 = DeviceBuffer(bytes);
+    CUDA_CHECK(cudaMemset(buffer_.p, 0, bytes));
+    (void)bind_prefill_slice(options, buffer_.p, state_);
+}
+
 }  // namespace chonkengine::model

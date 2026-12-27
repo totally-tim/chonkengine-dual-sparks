@@ -49,6 +49,14 @@ struct SchedulerConfig {
     // Skipping splits on tiny warm tails (< 2 pages) eliminates double-pass TTFT stalls and enables
     // PrefillBatch packing while preserving multi-turn checkpoints on >= 128-tok continuations.
     int min_uncached_prompt_split_tokens = 128;
+    // Block-boundary interruptible / layer-sliced prefill while decoding_ is active:
+    // 0 = disabled (full 0..kLayers pass). > 0 = initial/fallback blocks per slice.
+    int layer_sliced_prefill_blocks = 0;
+    // Online ms/block target slice budget when layer_sliced_prefill_blocks > 0 (0 = fixed block count).
+    float layer_slice_budget_ms = 0.0f;
+    // Mixed prefill chunk size when layer-sliced prefill is active (0 = fall back to mixed/prefill).
+    // Keeping 1024-2048 tokens preserves MoE expert amortization while block slicing caps decode stalls.
+    int sliced_mixed_prefill_chunk_size = 0;
     std::uint32_t max_context = 0;  // 0 = unbounded in unit tests
 };
 
@@ -112,7 +120,12 @@ struct StepPlan {
         // at start_pos + in_pass_ckpt_offset directly into in_pass_ckpt_slot without splitting!
         std::uint32_t in_pass_ckpt_offset = 0;
         std::int32_t in_pass_ckpt_slot = -1;
+        // Resumable block range [block_begin, block_end) within [0, kLayers).
+        std::int32_t block_begin = 0;
+        std::int32_t block_end = dims::kLayers;
 
+        [[nodiscard]] bool is_first_slice() const noexcept { return block_begin == 0; }
+        [[nodiscard]] bool is_last_slice() const noexcept { return block_end >= dims::kLayers; }
         [[nodiscard]] bool operator==(const PrefillChunkPlan& other) const noexcept;
     };
 
@@ -188,6 +201,8 @@ struct PrefillChunkResult {
     int next_max_spec_width = 0;
     // The encoder still holds a partial image or rows needed by a later chunk.
     bool retains_vision = false;
+    // Measured wall time of this prefill slice/chunk (ms) for online ms/block budgeting.
+    double slice_elapsed_ms = 0.0;
 };
 
 struct DecodeStepResult {
@@ -380,6 +395,16 @@ private:
         std::uint32_t in_flight_mid_save_pos = 0;
         std::int32_t in_flight_save_ckpt = -1;
         std::uint32_t in_flight_save_pos = 0;
+        std::int32_t in_flight_block_begin = 0;
+        std::int32_t in_flight_block_end = dims::kLayers;
+
+        // Resumable mid-chunk slice cursor (valid iff slice_next_block > 0).
+        std::int32_t slice_next_block = 0;
+        std::uint32_t slice_start_pos = 0;
+        std::uint32_t slice_end_pos = 0;
+        bool slice_is_final_chunk = false;
+        bool slice_should_save_ckpt = false;
+        std::uint32_t slice_save_pos = 0;
 
         // Reusable per-active-slot rolling 64-tok page-boundary checkpoint saved mid-decode
         // and committed into RadixTree at gen_end so off-page turns retain floor(pos/64)*64.
@@ -408,6 +433,12 @@ private:
     [[nodiscard]] bool is_stop_token(const RunningRequest& req, TokenId tok) const noexcept;
     [[nodiscard]] std::uint32_t effective_long_prefill_chunk_size() const noexcept;
     [[nodiscard]] int effective_decode_priority_ratio() const noexcept;
+    [[nodiscard]] std::int32_t choose_slice_end(std::int32_t block_begin, std::uint32_t chunk_len,
+                                                std::uint32_t end_pos,
+                                                bool is_final_chunk) const noexcept;
+    void observe_slice_timing(std::int32_t block_begin, std::int32_t block_end,
+                              std::uint32_t chunk_len, std::uint32_t end_pos,
+                              bool is_final_chunk, double elapsed_ms) noexcept;
     [[nodiscard]] std::int32_t alloc_ckpt_slot_with_eviction();
     void erase_from_phase_list(std::uint64_t request_id);
 
@@ -435,6 +466,9 @@ private:
     std::unordered_map<std::uint64_t, RunningRequest> running_;
     std::deque<std::uint64_t> prefilling_;
     std::uint64_t vision_owner_ = 0;
+    std::uint64_t slice_owner_ = 0;
+    double slice_ms_per_unit_ = 4.5;  // calibrated ms per unit block weight at T=1024
+    bool slice_ms_observed_ = false;
     std::vector<std::uint64_t> decoding_;
     std::vector<CompletedRequestInfo> completed_;
 

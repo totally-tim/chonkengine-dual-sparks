@@ -13,8 +13,29 @@ namespace chonkengine::cache {
 namespace {
 
 constexpr std::uint32_t kStepPlanMagic = 0x51575350u;  // "QWSP"
-constexpr std::uint32_t kStepPlanVersion = 6u;
+constexpr std::uint32_t kStepPlanVersion = 7u;
 constexpr std::uint32_t kPackedShortPrefillMaxTokens = 512u;
+
+// Relative block execution weight for online ms/block prefill slice budgeting at T=1024.
+// Isolates heavy deep-context DSA blocks so no slice bundles multiple slow DSA blocks.
+double prefill_block_weight(std::int32_t block_idx, std::uint32_t end_pos) noexcept {
+    const auto& spec = dims::block_spec(block_idx);
+    if (spec.is_dsa) {
+        if (end_pos >= 131072u) return 2.6;
+        if (end_pos >= 32768u) return 1.8;
+        return 1.3;
+    }
+    if (spec.ffn_kind == dims::FfnKind::Moe) {
+        return 1.0;
+    }
+    return 0.55;
+}
+
+double prefill_chunk_time_scale(std::uint32_t chunk_len) noexcept {
+    // MoE expert bandwidth floor (~50% fixed weight load) + linear compute/activation term.
+    const double t = static_cast<double>(std::max<std::uint32_t>(1u, chunk_len));
+    return 0.5 + 0.5 * (t / 1024.0);
+}
 constexpr std::uint32_t kMinBranchCheckpointTokens = 256u;
 constexpr std::uint32_t kMaxWaitingHolSkips = 8u;
 constexpr std::size_t kPackedShortPrefillMaxReqs = 32u;
@@ -218,6 +239,8 @@ public:
         write_bool(pf.has_logit_mask);
         write_u32(pf.in_pass_ckpt_offset);
         write_i32(pf.in_pass_ckpt_slot);
+        write_i32(pf.block_begin);
+        write_i32(pf.block_end);
     }
 
     [[nodiscard]] std::vector<std::uint8_t> take() { return std::move(buf_); }
@@ -338,6 +361,11 @@ public:
         pf.has_logit_mask = read_bool();
         pf.in_pass_ckpt_offset = read_u32();
         pf.in_pass_ckpt_slot = read_i32();
+        pf.block_begin = read_i32();
+        pf.block_end = read_i32();
+        if (pf.block_begin < 0 || pf.block_begin >= pf.block_end || pf.block_end > dims::kLayers) {
+            throw std::runtime_error("StepPlan::deserialize: invalid prefill block slice range");
+        }
         return pf;
     }
 
@@ -378,6 +406,7 @@ bool StepPlan::PrefillChunkPlan::operator==(const PrefillChunkPlan& other) const
            has_logit_mask == other.has_logit_mask &&
            in_pass_ckpt_offset == other.in_pass_ckpt_offset &&
            in_pass_ckpt_slot == other.in_pass_ckpt_slot &&
+           block_begin == other.block_begin && block_end == other.block_end &&
            sampling_equal(sampling, other.sampling);
 }
 
@@ -569,6 +598,19 @@ Scheduler::Scheduler(SchedulerConfig config, KvBlockAllocator& kv_alloc,
         throw std::invalid_argument(
             "Scheduler: min_uncached_prompt_split_tokens must be non-negative");
     }
+    if (config_.layer_sliced_prefill_blocks < 0 ||
+        config_.layer_sliced_prefill_blocks > dims::kLayers) {
+        throw std::invalid_argument(
+            "Scheduler: layer_sliced_prefill_blocks must be in [0, kLayers]");
+    }
+    if (config_.layer_slice_budget_ms < 0.0f) {
+        throw std::invalid_argument("Scheduler: layer_slice_budget_ms must be non-negative");
+    }
+    if (config_.sliced_mixed_prefill_chunk_size < 0 ||
+        (config_.sliced_mixed_prefill_chunk_size % kPageSize) != 0) {
+        throw std::invalid_argument(
+            "Scheduler: sliced_mixed_prefill_chunk_size must be 0 or a multiple of kPageSize (64)");
+    }
     if (config_.checkpoint_interval <= 0 || (config_.checkpoint_interval % kPageSize) != 0) {
         throw std::invalid_argument(
             "Scheduler: checkpoint_interval must be a positive multiple of kPageSize (64)");
@@ -662,6 +704,7 @@ bool Scheduler::cancel_request(std::uint64_t request_id) {
 
 void Scheduler::erase_from_phase_list(std::uint64_t request_id) {
     if (vision_owner_ == request_id) vision_owner_ = 0;
+    if (slice_owner_ == request_id) slice_owner_ = 0;
     prefilling_.erase(std::remove(prefilling_.begin(), prefilling_.end(), request_id),
                       prefilling_.end());
     decoding_.erase(std::remove(decoding_.begin(), decoding_.end(), request_id), decoding_.end());
@@ -912,6 +955,13 @@ std::uint32_t Scheduler::effective_long_prefill_chunk_size() const noexcept {
         return limit;
     }
 
+    // With block-boundary layer-sliced prefill enabled, keep an efficient chunk size (e.g. 1024)
+    // for MoE expert amortization instead of shrinking to 128-512; block slicing bounds decode ITL.
+    if (config_.layer_sliced_prefill_blocks > 0 && config_.sliced_mixed_prefill_chunk_size > 0) {
+        return std::min<std::uint32_t>(
+            limit, static_cast<std::uint32_t>(config_.sliced_mixed_prefill_chunk_size));
+    }
+
     bool interactive_vs_batch = false;
     std::uint32_t head_prefill_pos = 0u;
     if (!prefilling_.empty()) {
@@ -985,10 +1035,71 @@ int Scheduler::effective_decode_priority_ratio() const noexcept {
     } else if (chunk_end >= 4096u || remaining >= 2048u) {
         dpr = std::min(config_.max_decode_priority_ratio, base + 1);
     }
+    if (config_.layer_sliced_prefill_blocks > 0 && !decoding_.empty() &&
+        (chunk_end >= 4096u || remaining >= 1024u)) {
+        dpr = std::max(dpr, std::min(config_.max_decode_priority_ratio, base + 3));
+    }
     if (decoding_.size() >= 4u && remaining > chunk_cap) {
         dpr = std::min(config_.max_decode_priority_ratio, dpr + 1);
     }
     return dpr;
+}
+
+std::int32_t Scheduler::choose_slice_end(std::int32_t block_begin, std::uint32_t chunk_len,
+                                         std::uint32_t end_pos,
+                                         bool is_final_chunk) const noexcept {
+    if (config_.layer_sliced_prefill_blocks <= 0 || decoding_.empty()) {
+        return dims::kLayers;
+    }
+    if (config_.layer_slice_budget_ms <= 0.0f) {
+        return std::min<std::int32_t>(dims::kLayers,
+                                      block_begin + config_.layer_sliced_prefill_blocks);
+    }
+    const double budget_ms = static_cast<double>(config_.layer_slice_budget_ms);
+    const double scale     = prefill_chunk_time_scale(chunk_len);
+    const double ms_unit   = slice_ms_per_unit_ * scale;
+
+    std::int32_t b_end = block_begin;
+    double acc_ms      = 0.0;
+    while (b_end < dims::kLayers) {
+        double w = prefill_block_weight(b_end, end_pos);
+        // Account for MTP warmup / final readout + sampling overhead on the terminal block.
+        if (b_end == dims::kLayers - 1) {
+            w += is_final_chunk ? 1.5 : 1.0;
+        }
+        const double next_ms = w * ms_unit;
+        if (b_end > block_begin && acc_ms + next_ms > budget_ms) {
+            break;
+        }
+        acc_ms += next_ms;
+        ++b_end;
+    }
+    return std::max<std::int32_t>(block_begin + 1, std::min<std::int32_t>(b_end, dims::kLayers));
+}
+
+void Scheduler::observe_slice_timing(std::int32_t block_begin, std::int32_t block_end,
+                                     std::uint32_t chunk_len, std::uint32_t end_pos,
+                                     bool is_final_chunk, double elapsed_ms) noexcept {
+    if (!(elapsed_ms > 0.0) || block_begin < 0 || block_end <= block_begin ||
+        block_end > dims::kLayers) {
+        return;
+    }
+    double total_w = 0.0;
+    for (std::int32_t b = block_begin; b < block_end; ++b) {
+        total_w += prefill_block_weight(b, end_pos);
+    }
+    if (block_end == dims::kLayers) {
+        total_w += is_final_chunk ? 1.5 : 1.0;
+    }
+    const double denom = total_w * prefill_chunk_time_scale(chunk_len);
+    if (!(denom > 0.0)) return;
+    const double obs = std::clamp(elapsed_ms / denom, 0.5, 50.0);
+    if (!slice_ms_observed_) {
+        slice_ms_per_unit_ = obs;
+        slice_ms_observed_ = true;
+    } else {
+        slice_ms_per_unit_ = 0.7 * slice_ms_per_unit_ + 0.3 * obs;
+    }
 }
 
 std::int32_t Scheduler::alloc_ckpt_slot_with_eviction() {
@@ -1379,18 +1490,24 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
 
     auto populate_chunk_plan = [&](RunningRequest& req, const ChunkBounds& b,
                                    std::vector<std::int32_t> delta_pages,
-                                   StepPlan& plan) -> StepPlan::PrefillChunkPlan {
+                                   StepPlan& plan, std::int32_t b_begin = 0,
+                                   std::int32_t b_end = dims::kLayers) -> StepPlan::PrefillChunkPlan {
         StepPlan::PrefillChunkPlan cp;
-        if (req.pending_restore_ckpt >= 0) {
-            plan.pre_ops.push_back(StepPlan::CheckpointOp{
-                StepPlan::CheckpointOp::Restore,
-                req.active_slot,
-                req.pending_restore_ckpt,
-                req.enable_dflash ? dflash_tips_.lookup(req.locked_node_id) : -1,
-            });
-            req.pending_restore_ckpt = -1;
-        } else if (b.start_pos == 0 && !req.has_run_any_step) {
-            cp.reset_active_slot = true;
+        const bool is_first_slice = (b_begin == 0);
+        const bool is_last_slice  = (b_end >= dims::kLayers);
+
+        if (is_first_slice) {
+            if (req.pending_restore_ckpt >= 0) {
+                plan.pre_ops.push_back(StepPlan::CheckpointOp{
+                    StepPlan::CheckpointOp::Restore,
+                    req.active_slot,
+                    req.pending_restore_ckpt,
+                    req.enable_dflash ? dflash_tips_.lookup(req.locked_node_id) : -1,
+                });
+                req.pending_restore_ckpt = -1;
+            } else if (b.start_pos == 0 && !req.has_run_any_step) {
+                cp.reset_active_slot = true;
+            }
         }
 
         if (req.allow_prefix_reuse && b.in_pass_ckpt_pos > b.start_pos &&
@@ -1411,20 +1528,35 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
             (b.pre_prompt_end_ckpt > 0 && b.end_pos == b.pre_prompt_end_ckpt);
         const bool at_branch_ckpt = (b.branch_ckpt > 0 && b.end_pos == b.branch_ckpt);
         const bool at_aligned_prompt_end = (b.end_pos == b.aligned_prompt_end && b.end_pos > 0);
-        if (req.allow_prefix_reuse && at_aligned_boundary && b.end_pos > req.last_ckpt_pos &&
+        const bool want_ckpt =
+            req.allow_prefix_reuse && at_aligned_boundary && b.end_pos > req.last_ckpt_pos &&
             (reached_interval || at_pre_prompt_end || at_branch_ckpt || at_aligned_prompt_end ||
-             b.shared_boundary)) {
-            const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
-            if (ckpt_slot >= 0) {
-                plan.post_ops.push_back(StepPlan::CheckpointOp{
-                    StepPlan::CheckpointOp::Save,
-                    req.active_slot,
-                    ckpt_slot,
-                    -1,
-                });
-                req.in_flight_save_ckpt = ckpt_slot;
-                req.in_flight_save_pos = b.end_pos;
+             b.shared_boundary);
+
+        if (is_last_slice) {
+            if (want_ckpt) {
+                const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
+                if (ckpt_slot >= 0) {
+                    plan.post_ops.push_back(StepPlan::CheckpointOp{
+                        StepPlan::CheckpointOp::Save,
+                        req.active_slot,
+                        ckpt_slot,
+                        -1,
+                    });
+                    req.in_flight_save_ckpt = ckpt_slot;
+                    req.in_flight_save_pos = b.end_pos;
+                }
             }
+            req.slice_should_save_ckpt = false;
+            req.slice_save_pos = 0;
+        } else {
+            // Defer checkpoint slot allocation & Save op until final slice (b_end == kLayers)
+            // so mid-chunk cancellation/preemption never saves half-updated GDP state.
+            req.slice_start_pos = b.start_pos;
+            req.slice_end_pos = b.end_pos;
+            req.slice_is_final_chunk = b.is_final;
+            req.slice_should_save_ckpt = want_ckpt;
+            req.slice_save_pos = want_ckpt ? b.end_pos : 0u;
         }
 
         cp.active_slot = req.active_slot;
@@ -1439,7 +1571,10 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
             req.block_table.begin() + static_cast<std::ptrdiff_t>(chunk_first_page),
             req.block_table.begin() + static_cast<std::ptrdiff_t>(b.target_pages));
 
-        if (req.needs_full_block_table_sync) {
+        if (!is_first_slice) {
+            cp.block_table_offset = static_cast<std::uint32_t>(req.block_table.size());
+            cp.block_table_delta.clear();
+        } else if (req.needs_full_block_table_sync) {
             cp.block_table_offset = 0;
             cp.block_table_delta = req.block_table;
         } else {
@@ -1464,15 +1599,108 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
         cp.rope_delta = req.rope_delta;
         cp.enable_dflash = req.enable_dflash;
         cp.sampling = req.sampling;
+        cp.block_begin = b_begin;
+        cp.block_end = b_end;
 
         req.in_flight_end_pos = b.end_pos;
         req.in_flight_final_chunk = b.is_final;
+        req.in_flight_block_begin = b_begin;
+        req.in_flight_block_end = b_end;
         return cp;
     };
 
+    // Resume an in-progress block-sliced prefill chunk before starting any new chunk or batch.
+    if (slice_owner_ != 0) {
+        auto sit = running_.find(slice_owner_);
+        if (sit != running_.end() && sit->second.slice_next_block > 0) {
+            RunningRequest& req = sit->second;
+            const std::int32_t b_begin = req.slice_next_block;
+            const std::uint32_t chunk_len = req.slice_end_pos - req.slice_start_pos;
+            const std::int32_t b_end =
+                choose_slice_end(b_begin, chunk_len, req.slice_end_pos, req.slice_is_final_chunk);
+
+            StepPlan plan;
+            plan.kind = StepPlan::Kind::PrefillChunk;
+            plan.step_id = ++step_id_;
+
+            StepPlan::PrefillChunkPlan cp;
+            cp.active_slot = req.active_slot;
+            cp.request_id = req.request_id;
+            cp.start_pos = req.slice_start_pos;
+            cp.tokens.assign(
+                req.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(req.slice_start_pos),
+                req.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(req.slice_end_pos));
+            const std::size_t chunk_first_page =
+                req.slice_start_pos / static_cast<std::size_t>(kPageSize);
+            const std::size_t target_pages =
+                (static_cast<std::size_t>(req.slice_end_pos) + static_cast<std::size_t>(kPageSize) -
+                 1u) /
+                static_cast<std::size_t>(kPageSize);
+            cp.kv_pages_for_chunk.assign(
+                req.block_table.begin() + static_cast<std::ptrdiff_t>(chunk_first_page),
+                req.block_table.begin() + static_cast<std::ptrdiff_t>(target_pages));
+            cp.block_table_offset = static_cast<std::uint32_t>(req.block_table.size());
+            cp.is_final_chunk = req.slice_is_final_chunk;
+            cp.resumes_decode = req.slice_is_final_chunk && !req.generated_tokens.empty();
+            if (req.slice_is_final_chunk && req.sampling.repetition_penalty != 1.0F) {
+                cp.repetition_prompt.assign(
+                    req.prompt_tokens.begin(),
+                    req.prompt_tokens.begin() + req.original_prompt_tokens);
+            }
+            if (req.slice_is_final_chunk &&
+                (req.sampling.presence_penalty != 0 || req.sampling.frequency_penalty != 0 ||
+                 req.sampling.repetition_penalty != 1.0F)) {
+                cp.penalty_history = req.generated_tokens;
+            }
+            cp.history_prev1 = (req.slice_start_pos >= 1u)
+                                   ? req.prompt_tokens[req.slice_start_pos - 1u]
+                                   : dims::kEosToken;
+            cp.history_prev2 = (req.slice_start_pos >= 2u)
+                                   ? req.prompt_tokens[req.slice_start_pos - 2u]
+                                   : dims::kEosToken;
+            cp.rope_delta = req.rope_delta;
+            cp.enable_dflash = req.enable_dflash;
+            cp.sampling = req.sampling;
+            if (req.in_flight_mid_save_ckpt >= 0 && req.in_flight_mid_save_pos > req.slice_start_pos) {
+                cp.in_pass_ckpt_offset = req.in_flight_mid_save_pos - req.slice_start_pos;
+                cp.in_pass_ckpt_slot = req.in_flight_mid_save_ckpt;
+            }
+            cp.block_begin = b_begin;
+            cp.block_end = b_end;
+
+            if (b_end >= dims::kLayers && req.slice_should_save_ckpt) {
+                const std::int32_t ckpt_slot = alloc_ckpt_slot_with_eviction();
+                if (ckpt_slot >= 0) {
+                    plan.post_ops.push_back(StepPlan::CheckpointOp{
+                        StepPlan::CheckpointOp::Save,
+                        req.active_slot,
+                        ckpt_slot,
+                        -1,
+                    });
+                    req.in_flight_save_ckpt = ckpt_slot;
+                    req.in_flight_save_pos = req.slice_save_pos;
+                }
+            }
+
+            req.in_flight_end_pos = req.slice_end_pos;
+            req.in_flight_final_chunk = req.slice_is_final_chunk;
+            req.in_flight_block_begin = b_begin;
+            req.in_flight_block_end = b_end;
+
+            plan.prefill = std::move(cp);
+            step_in_flight_ = true;
+            in_flight_kind_ = StepPlan::Kind::PrefillChunk;
+            in_flight_prefill_req_ = req.request_id;
+            ++metrics_.prefill_steps;
+            return plan;
+        }
+        slice_owner_ = 0;
+    }
+
     // Pack short text prompts and warm tails up to the active chunk budget (full 2048 when
-    // idle; mixed_prefill_chunk_size when decoders are active so packed waves never stall ITL).
-    {
+    // idle; skipped when layer-sliced prefill is active with live decoders so packed waves
+    // never cause an un-sliced 40-layer ITL stall).
+    if (config_.layer_sliced_prefill_blocks == 0 || decoding_.empty()) {
         const std::uint32_t batch_token_cap = long_chunk_cap;
         const auto front_it = running_.find(prefilling_.front());
         if (front_it != running_.end()) {
@@ -1599,10 +1827,15 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
                                        delta_pages.end());
         }
 
+        const std::int32_t b_end = choose_slice_end(0, b.chunk_len, b.end_pos, b.is_final);
+
         StepPlan plan;
         plan.kind = StepPlan::Kind::PrefillChunk;
         plan.step_id = ++step_id_;
-        plan.prefill = populate_chunk_plan(req, b, std::move(delta_pages), plan);
+        plan.prefill = populate_chunk_plan(req, b, std::move(delta_pages), plan, 0, b_end);
+        if (b_end < dims::kLayers) {
+            slice_owner_ = req.request_id;
+        }
 
         step_in_flight_ = true;
         in_flight_kind_ = StepPlan::Kind::PrefillChunk;
@@ -1818,6 +2051,24 @@ StepPlan Scheduler::next_step(const NeedsVisionSlice& vision) {
 
     const int dpr = effective_decode_priority_ratio();
 
+    // If a block-sliced prefill chunk is paused in PrefillSliceBuffer, interleave DecodeBatch
+    // freely for `dpr` turns, then resume `slice_owner_` (never letting another prefill clobber
+    // the shared slice buffer).
+    if (slice_owner_ != 0) {
+        if (!decoding_.empty() && consecutive_decode_steps_ < dpr) {
+            ++consecutive_decode_steps_;
+            decode_due_ = false;
+            return build_decode_step();
+        }
+        consecutive_decode_steps_ = 0;
+        decode_due_ = false;
+        auto sit = std::find(prefilling_.begin(), prefilling_.end(), slice_owner_);
+        if (sit != prefilling_.end() && sit != prefilling_.begin()) {
+            std::rotate(prefilling_.begin(), sit, sit + 1);
+        }
+        return build_prefill_step(vision);
+    }
+
     // Let a short burst (including warm hits) jump the queue once. Even a
     // continuous supply must leave a turn for the stream and the skipped head.
     auto next = prefilling_.end();
@@ -1918,6 +2169,41 @@ void Scheduler::commit_single_prefill_result(const PrefillChunkResult& result) {
         return;
     }
     RunningRequest& req = it->second;
+
+    const std::uint32_t slice_start =
+        (req.slice_next_block > 0 || req.in_flight_block_end < dims::kLayers) ? req.slice_start_pos
+                                                                               : req.prefill_pos;
+    const std::uint32_t slice_len =
+        (req.in_flight_end_pos > slice_start) ? (req.in_flight_end_pos - slice_start) : 0u;
+    if (result.slice_elapsed_ms > 0.0 && slice_len > 0u) {
+        observe_slice_timing(req.in_flight_block_begin, req.in_flight_block_end, slice_len,
+                             req.in_flight_end_pos, req.in_flight_final_chunk,
+                             result.slice_elapsed_ms);
+    }
+
+    req.has_run_any_step = true;
+    req.needs_full_block_table_sync = false;
+
+    if (req.in_flight_block_end < dims::kLayers) {
+        // Intermediate block slice completed: preserve slice cursor without advancing prefill_pos
+        // or committing Radix checkpoints. Cancellation mid-chunk cleanly discards everything.
+        if (req.cancelled) {
+            release_running_request(result.request_id, FinishReason::Cancelled);
+            return;
+        }
+        req.slice_next_block = req.in_flight_block_end;
+        slice_owner_ = req.request_id;
+        return;
+    }
+
+    // Final slice (or full un-sliced chunk): clear slice cursor and commit progress.
+    req.slice_next_block = 0;
+    req.slice_should_save_ckpt = false;
+    req.slice_save_pos = 0;
+    if (slice_owner_ == req.request_id) {
+        slice_owner_ = 0;
+    }
+
     req.prefill_pos = req.in_flight_end_pos;
     if (result.retains_vision) {
         vision_owner_ = result.request_id;
@@ -1925,8 +2211,6 @@ void Scheduler::commit_single_prefill_result(const PrefillChunkResult& result) {
         vision_owner_ = 0;
     }
     req.pos = req.in_flight_end_pos;
-    req.has_run_any_step = true;
-    req.needs_full_block_table_sync = false;
 
     // Commit any in-pass mid-chunk checkpoint first, then any post_ops end-of-chunk checkpoint,
     // before checking cancellation so completed chunk work is preserved in the Radix tree.
@@ -2245,6 +2529,18 @@ void Scheduler::validate_invariants() const {
         const auto it = running_.find(id);
         if (it == running_.end() || it->second.is_decoding) {
             throw std::logic_error("Scheduler invariant: corrupt prefilling list");
+        }
+        if (it->second.slice_next_block > 0 && id != slice_owner_) {
+            throw std::logic_error("Scheduler invariant: non-owner has active prefill slice");
+        }
+    }
+    if (slice_owner_ != 0) {
+        const auto sit = running_.find(slice_owner_);
+        if (sit == running_.end() || sit->second.is_decoding ||
+            (!step_in_flight_ &&
+             (sit->second.slice_next_block <= 0 ||
+              sit->second.slice_next_block >= dims::kLayers))) {
+            throw std::logic_error("Scheduler invariant: invalid slice_owner_ state");
         }
     }
     for (std::uint64_t id : decoding_) {

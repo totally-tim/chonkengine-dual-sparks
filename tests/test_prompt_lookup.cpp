@@ -671,6 +671,58 @@ void test_hybrid_sam_mtp_tree_grafting() {
     CHECK(spec_tree_finalize(wide) <= kSpecTreeMaxCheckpoints);
 }
 
+void test_lookup_graft_policy_and_tree_wiring() {
+    using namespace chonkengine::kernels;
+
+    const std::array<TokenId, 3> mtp_ready{90001, 90002, 90003};
+    const std::array<TokenId, 4> sam_div0{7004, 7005, 7006, 7007};
+    const std::array<TokenId, 4> sam_div1{90001, 7005, 7006, 7007};
+    const std::array<TokenId, 4> sam_same{90001, 90002, 90003, 7007};
+
+    // 1. Greedy B=1 divergent SAM with match_len in {3, 4, 5} -> grafts up to 3 tokens!
+    for (int m : {3, 4, 5}) {
+        PromptLookup pl;
+        const auto ctx = make_repeat_context(20, 40, static_cast<std::size_t>(m), 7000);
+        std::array<TokenId, 6> prop{};
+        const auto found = pl.propose(ctx, prop);
+        CHECK(found == 6);
+        CHECK(static_cast<int>(pl.proposal_match_length()) == m);
+        const int g = choose_lookup_graft(
+            /*batch_size=*/1, /*temperature=*/0.0f, static_cast<int>(pl.proposal_match_length()),
+            pl.expected_accept_rate(), std::span<const TokenId>(prop.data(), found), mtp_ready,
+            /*max_valid_drafts=*/3, /*constrained=*/false);
+        CHECK(g == 3);
+
+        // Graft into linear MTP SpecTreeDesc and verify valid finalized tree preserving MTP primary child.
+        SpecTreeDesc tree = spec_tree_make_linear(ctx.back(), mtp_ready.data(), 3, true);
+        spec_tree_graft_lookup(tree, prop.data(), g, /*max_nodes=*/7, true);
+        CHECK(tree.num_nodes == 7);
+        CHECK(tree.tokens[tree.children[0][0]] == mtp_ready[0]);
+        CHECK(tree.tokens[tree.children[0][1]] == prop[0]);
+        CHECK(spec_tree_finalize(tree) <= kSpecTreeMaxCheckpoints);
+    }
+
+    // 2. Low-temperature (<= 0.35) divergent SAM grafts; high-temperature (> 0.35) does NOT.
+    CHECK(choose_lookup_graft(1, 0.20f, 4, 0.60, sam_div0, mtp_ready, 3, false) == 3);
+    CHECK(choose_lookup_graft(1, 0.35f, 4, 0.60, sam_div1, mtp_ready, 3, false) == 3);
+    CHECK(choose_lookup_graft(1, 0.36f, 4, 0.60, sam_div0, mtp_ready, 3, false) == 0);
+    CHECK(choose_lookup_graft(1, 1.00f, 6, 0.85, sam_div0, mtp_ready, 3, false) == 0);
+
+    // 3. Non-divergent SAM (exact match with MTP prefix) returns 0 to stay on fast linear cond graph.
+    CHECK(choose_lookup_graft(1, 0.0f, 5, 0.70, sam_same, mtp_ready, 3, false) == 0);
+    // Extending a shorter MTP chain (depth 2 -> 3) IS divergent and grafts cleanly.
+    CHECK(choose_lookup_graft(1, 0.0f, 5, 0.70, sam_same,
+                              std::span<const TokenId>(mtp_ready.data(), 2), 3, false) == 3);
+
+    // 4. Guards: B > 1, constrained, match_len < 3, low accept rate, max_valid_drafts clamping.
+    CHECK(choose_lookup_graft(2, 0.0f, 5, 0.75, sam_div0, mtp_ready, 3, false) == 0);
+    CHECK(choose_lookup_graft(1, 0.0f, 5, 0.75, sam_div0, mtp_ready, 3, /*constrained=*/true) == 0);
+    CHECK(choose_lookup_graft(1, 0.0f, 2, 0.35, sam_div0, mtp_ready, 3, false) == 0);
+    CHECK(choose_lookup_graft(1, 0.0f, 4, 0.30, sam_div0, mtp_ready, 3, false) == 0);
+    CHECK(choose_lookup_graft(1, 0.0f, 4, 0.60, sam_div0, mtp_ready, /*max_valid_drafts=*/2, false) == 2);
+    CHECK(choose_lookup_graft(1, 0.0f, 4, 0.60, sam_div0, {}, 3, false) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -682,6 +734,7 @@ int main() {
     test_sam_oracle_exactness_and_most_recent_endpos();
     test_sam_200k_build_query_speed_and_memory();
     test_hybrid_sam_mtp_tree_grafting();
-    std::puts("[PASS] Online SAM + PromptLookup (deadlock-free EV, arbitrary longest-match, 200K <50ms build & <5us/step, hybrid SAM+MTP tree grafting) + constrained_round invariants");
+    test_lookup_graft_policy_and_tree_wiring();
+    std::puts("[PASS] Online SAM + PromptLookup (deadlock-free EV, arbitrary longest-match, 200K <50ms build & <5us/step, hybrid SAM+MTP tree grafting + graft policy) + constrained_round invariants");
     return 0;
 }

@@ -127,4 +127,37 @@ private:
     cudaEvent_t moe_ev_join_     = nullptr;
 };
 
+// Dedicated device buffer holding the live residual and inputs of one paused block-sliced
+// prefill chunk, kept strictly separate from decode `Workspace` so interleaved decode steps
+// never overwrite paused prefill activations (~18.9 MiB @ T=1024, ~37.7 MiB @ T=2048).
+struct PrefillSliceOptions {
+    std::int32_t max_tokens = 2048;
+    bool has_eagle3_fusion  = false;
+};
+
+struct PrefillSliceState {
+    PrefillSliceOptions options{};
+    std::int32_t* tokens    = nullptr;  // [max_tokens + 4] I32
+    std::int32_t* positions = nullptr;  // [max_tokens + 4] I32
+    __nv_bfloat16* X        = nullptr;  // [max_tokens][3][3072] BF16 (18.432 KB/tok)
+    std::array<__nv_bfloat16*, dims::kEagle3Taps> eagle_taps{};  // 3 x [max_tokens][3072] BF16
+};
+
+class PrefillSliceBuffer {
+public:
+    static std::size_t device_bytes(const PrefillSliceOptions& options);
+    explicit PrefillSliceBuffer(const PrefillSliceOptions& options);
+    ~PrefillSliceBuffer() = default;
+    PrefillSliceBuffer(const PrefillSliceBuffer&)            = delete;
+    PrefillSliceBuffer& operator=(const PrefillSliceBuffer&) = delete;
+
+    [[nodiscard]] PrefillSliceState& get() noexcept { return state_; }
+    [[nodiscard]] const PrefillSliceState& get() const noexcept { return state_; }
+    [[nodiscard]] std::size_t bytes() const noexcept { return buffer_.bytes; }
+
+private:
+    DeviceBuffer buffer_;
+    PrefillSliceState state_{};
+};
+
 }  // namespace chonkengine::model

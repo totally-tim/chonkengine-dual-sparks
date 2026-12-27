@@ -625,6 +625,8 @@ public:
         ropt.kv_pages       = static_cast<int32_t>(options_.kv_cache_pages);
         ropt.gdp_ckpt_slots = static_cast<int32_t>(options_.gdp_checkpoint_slots);
         ropt.enable_vision  = options_.enable_vision;
+        const bool layer_sliced_prefill = env_on("CHONKENGINE_LAYER_SLICED_PREFILL");
+        ropt.layer_sliced_prefill       = layer_sliced_prefill;
 
         rt_     = std::make_unique<model::ModelRuntime>(ropt, autosize_pools);
         runner_ = std::make_unique<model::BatchStepRunner>(*rt_, options_.use_cuda_graph);
@@ -681,6 +683,38 @@ public:
             scfg.mixed_prefill_chunk_size           = (scfg.prefill_chunk_size > 512) ? 512 : 0;
             scfg.high_load_mixed_prefill_chunk_size = (scfg.prefill_chunk_size > 256) ? 256 : 0;
             scfg.high_load_decode_threshold         = 4;
+            if (layer_sliced_prefill) {
+                int slice_blocks = 2;
+                if (const char* sb = std::getenv("CHONKENGINE_PREFILL_SLICE_BLOCKS");
+                    sb != nullptr && *sb != '\0') {
+                    slice_blocks = std::clamp<int>(std::atoi(sb), 1, dims::kLayers);
+                }
+                float slice_budget_ms = 10.0f;
+                if (const char* bm = std::getenv("CHONKENGINE_PREFILL_SLICE_BUDGET_MS");
+                    bm != nullptr && *bm != '\0') {
+                    const float v = std::strtof(bm, nullptr);
+                    if (std::isfinite(v) && v >= 0.0f) {
+                        slice_budget_ms = std::clamp(v, 0.0f, 100.0f);
+                    }
+                }
+                int sliced_chunk = std::min<int>(scfg.prefill_chunk_size, 1024);
+                if (const char* sc = std::getenv("CHONKENGINE_SLICED_PREFILL_CHUNK");
+                    sc != nullptr && *sc != '\0') {
+                    const int v = std::atoi(sc);
+                    if (v >= static_cast<int>(cache::kPageSize) &&
+                        (v % static_cast<int>(cache::kPageSize)) == 0) {
+                        sliced_chunk = std::min<int>(v, scfg.prefill_chunk_size);
+                    }
+                }
+                scfg.layer_sliced_prefill_blocks     = slice_blocks;
+                scfg.layer_slice_budget_ms           = slice_budget_ms;
+                scfg.sliced_mixed_prefill_chunk_size = sliced_chunk;
+                spdlog::info(
+                    "Layer-sliced prefill ON: chunk={} blocks_init={} budget={:.1f}ms "
+                    "(PrefillSliceBuffer={:.1f} MiB)",
+                    sliced_chunk, slice_blocks, slice_budget_ms,
+                    static_cast<double>(rt_->prefill_slice_bytes()) / (1024.0 * 1024.0));
+            }
             scfg.checkpoint_interval                = static_cast<int>(options_.checkpoint_interval);
             scfg.decode_priority_ratio              = 2;
             scfg.max_decode_priority_ratio          = 6;
@@ -895,7 +929,7 @@ public:
         m.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
         m.vision_weight_bytes  = rt_->vision_vram_bytes();
         m.state_bytes          = rt_->state().bytes();
-        m.workspace_bytes      = rt_->workspace_buffer().bytes();
+        m.workspace_bytes      = rt_->workspace_buffer().bytes() + rt_->prefill_slice_bytes();
         m.host_embed_bytes     = rt_->weights().host_bytes();
         m.host_pinned_bytes    = rt_->host_pinned_bytes();
         m.snapshot_slots       = static_cast<std::uint32_t>(rt_->state().gdp_ckpt_slots());
@@ -1493,37 +1527,42 @@ private:
         if (it == active_.end()) return;
         auto& req = *it->second;
 
-        if (!req.start_emitted) {
-            req.reused_prompt_tokens    = pf.start_pos;
-            req.processed_prompt_tokens = pf.start_pos;
-            req.prefill_start           = Clock::now();
-            req.start_emitted           = true;
-            if (req.consumer_mode == OutputConsumerMode::Streaming) {
-                Event ev{};
-                ev.kind                       = Event::Kind::Start;
-                ev.start.prompt               = req.prompt_summary;
-                ev.start.reused_prompt_tokens = req.reused_prompt_tokens;
-                req.push_event(std::move(ev));
+        const bool is_first_slice = pf.is_first_slice();
+        const bool is_last_slice  = pf.is_last_slice();
+
+        if (is_first_slice) {
+            if (!req.start_emitted) {
+                req.reused_prompt_tokens    = pf.start_pos;
+                req.processed_prompt_tokens = pf.start_pos;
+                req.prefill_start           = Clock::now();
+                req.start_emitted           = true;
+                if (req.consumer_mode == OutputConsumerMode::Streaming) {
+                    Event ev{};
+                    ev.kind                       = Event::Kind::Start;
+                    ev.start.prompt               = req.prompt_summary;
+                    ev.start.reused_prompt_tokens = req.reused_prompt_tokens;
+                    req.push_event(std::move(ev));
+                }
+                reset_slot_for_request(pf.active_slot, req, pf.start_pos == 0);
+                req.last_active_slot = pf.active_slot;
+                std::lock_guard<std::mutex> lk(stats_mu_);
+                stats_.total_prompt_tokens += req.prompt_summary.prompt_tokens;
+                stats_.reused_prompt_tokens += req.reused_prompt_tokens;
+            } else if (pf.block_table_offset == 0 || req.last_active_slot != pf.active_slot) {
+                // Re-admission uploads the whole table, even if a slot was reused.
+                reset_slot_for_request(pf.active_slot, req, pf.start_pos == 0);
+                req.last_active_slot = pf.active_slot;
+                req.vision_encoded   = false;
             }
-            reset_slot_for_request(pf.active_slot, req, pf.start_pos == 0);
-            req.last_active_slot = pf.active_slot;
-            std::lock_guard<std::mutex> lk(stats_mu_);
-            stats_.total_prompt_tokens += req.prompt_summary.prompt_tokens;
-            stats_.reused_prompt_tokens += req.reused_prompt_tokens;
-        } else if (pf.block_table_offset == 0 || req.last_active_slot != pf.active_slot) {
-            // Re-admission uploads the whole table, even if a slot was reused.
-            reset_slot_for_request(pf.active_slot, req, pf.start_pos == 0);
-            req.last_active_slot = pf.active_slot;
-            req.vision_encoded   = false;
+
+            broadcast_upload_block_table(pf.active_slot, pf.block_table_delta,
+                                         static_cast<int32_t>(pf.block_table_offset));
         }
 
-        broadcast_upload_block_table(pf.active_slot, pf.block_table_delta,
-                                     static_cast<int32_t>(pf.block_table_offset));
-
-        // Encode Pixtral images once before the first uncached chunk containing images.
+        // Encode Pixtral images once before the first slice of an uncached chunk containing images.
         model::VisionChunkInput vchunk{};
         std::vector<int32_t> chunk_vpos;
-        if (req.prompt.has_vision() && rt_->has_vision()) {
+        if (is_first_slice && req.prompt.has_vision() && rt_->has_vision()) {
             if (!req.vision_encoded) {
                 std::vector<model::VisionImageInput> imgs;
                 for (const auto& pi : req.prompt.image_sources()) {
@@ -1570,11 +1609,12 @@ private:
         }
 
         const auto t0 = Clock::now();
+        const bool sample_now = is_last_slice && pf.is_final_chunk;
         std::vector<std::uint32_t> full_mask;
         text::CompactBitmask r1_mask;
         const std::uint32_t* local_mask = nullptr;
         int32_t forced_first            = -1;
-        if (pf.is_final_chunk) {
+        if (sample_now) {
             forced_first = req.next_forced_token();
             if (forced_first < 0) {
                 local_mask = build_constraint_mask(req, full_mask, r1_mask);
@@ -1592,15 +1632,21 @@ private:
             BinWriter w;
             w.put(pf.active_slot);
             w.put(static_cast<int32_t>(pf.start_pos));
-            w.put(static_cast<std::uint8_t>(pf.is_final_chunk ? 1 : 0));
+            w.put(pf.block_begin);
+            w.put(pf.block_end);
+            w.put(static_cast<std::uint8_t>(sample_now ? 1 : 0));
             w.put(static_cast<std::uint8_t>(pf.start_pos == 0 ? 1 : 0));
             w.put(forced_first);
             w.put(scfg);
             w.put(req.sampling.seed);
-            const std::uint32_t nt = static_cast<std::uint32_t>(pf.tokens.size());
+            const std::uint32_t nt =
+                is_first_slice ? static_cast<std::uint32_t>(pf.tokens.size()) : 0u;
             w.put(nt);
-            w.put_bytes(pf.tokens.data(), pf.tokens.size() * sizeof(int32_t));
-            const std::uint32_t nv = static_cast<std::uint32_t>(chunk_vpos.size());
+            if (nt > 0) {
+                w.put_bytes(pf.tokens.data(), pf.tokens.size() * sizeof(int32_t));
+            }
+            const std::uint32_t nv =
+                is_first_slice ? static_cast<std::uint32_t>(chunk_vpos.size()) : 0u;
             w.put(nv);
             if (nv > 0) {
                 const std::ptrdiff_t emb_off = vchunk.vision_embeds - req.encoded_vision.embeds;
@@ -1613,22 +1659,34 @@ private:
             send_frame(rt_->comm(), TpCmd::PrefillChunk, w);
         }
 
-        rt_->prefill_paged_chunk(pf.active_slot, pf.tokens, static_cast<int32_t>(pf.start_pos), {},
-                                 pf.is_final_chunk, &scfg, req.sampling.seed,
-                                 pf.is_final_chunk ? &first_tok : nullptr,
-                                 vchunk.vision_count > 0 ? &vchunk : nullptr, pf.start_pos == 0, {},
-                                 0, local_mask, forced_first,
-                                 static_cast<int32_t>(pf.in_pass_ckpt_offset),
-                                 pf.in_pass_ckpt_slot);
+        rt_->prefill_paged_chunk(
+            pf.active_slot,
+            is_first_slice ? std::span<const int32_t>(pf.tokens) : std::span<const int32_t>{},
+            static_cast<int32_t>(pf.start_pos), {}, sample_now, &scfg, req.sampling.seed,
+            sample_now ? &first_tok : nullptr,
+            (is_first_slice && vchunk.vision_count > 0) ? &vchunk : nullptr, pf.start_pos == 0, {},
+            0, local_mask, forced_first, static_cast<int32_t>(pf.in_pass_ckpt_offset),
+            pf.in_pass_ckpt_slot, pf.block_begin, pf.block_end);
 
         const double dt = seconds_between(t0, Clock::now());
         req.prefill_seconds += dt;
-        req.processed_prompt_tokens += static_cast<std::uint32_t>(pf.tokens.size());
         {
             std::lock_guard<std::mutex> lk(stats_mu_);
-            stats_.computed_prefill_tokens += pf.tokens.size();
             stats_.prefill_seconds += dt;
+            if (is_last_slice) {
+                stats_.computed_prefill_tokens += pf.tokens.size();
+            }
         }
+
+        if (!is_last_slice) {
+            cache::PrefillChunkResult res{};
+            res.request_id       = pf.request_id;
+            res.slice_elapsed_ms = dt * 1000.0;
+            scheduler_->finish_prefill_chunk(res);
+            return;
+        }
+
+        req.processed_prompt_tokens += static_cast<std::uint32_t>(pf.tokens.size());
 
         if (req.observation.prompt_progress && req.consumer_mode == OutputConsumerMode::Streaming) {
             Event ev{};
@@ -1642,7 +1700,8 @@ private:
 
         if (!pf.is_final_chunk) {
             cache::PrefillChunkResult res{};
-            res.request_id = pf.request_id;
+            res.request_id       = pf.request_id;
+            res.slice_elapsed_ms = dt * 1000.0;
             scheduler_->finish_prefill_chunk(res);
             return;
         }
@@ -1672,6 +1731,7 @@ private:
         res.first_generated_token = first_tok;
         res.finished              = decision.finished();
         res.finish_reason         = decision.finish_reason;
+        res.slice_elapsed_ms      = dt * 1000.0;
         scheduler_->finish_prefill_chunk(res);
 
         if (decision.finished()) {
@@ -2045,6 +2105,7 @@ private:
                 continue;
             }
 
+            std::size_t lookup_found = 0;
             if (req.lookup && max_sched_drafts > 0) {
                 const auto configured = options_.speculative.max_lookup_drafts;
                 const int32_t limit = configured > 0
@@ -2064,6 +2125,7 @@ private:
                 auto& proposal = lookup_drafts[b];
                 proposal.resize(static_cast<std::size_t>(size));
                 const auto found = ctx.empty() ? 0u : req.lookup->propose(ctx, proposal);
+                lookup_found = found;
                 const bool sampled_req = req.sampling.temperature > 0.0f;
                 if (gate) {
                     int32_t other_drafts = 0;
@@ -2117,6 +2179,24 @@ private:
             // A width-one checkpoint boundary caps only the current verify.
             e.max_valid_drafts = constrain(ready, 0);
             e.next_mtp_drafts  = next_drafts(e.max_valid_drafts);
+            // Graft medium/high-confidence divergent SAM continuations onto B=1 greedy/low-temp
+            // MTP trees at 0.0000 KL when binary SAM override did not displace MTP.
+            static const bool graft_on = env_on("CHONKENGINE_LOOKUP_GRAFT");
+            if (graft_on && B == 1 && e.enable_mtp && req.lookup && lookup_found > 0 &&
+                e.max_valid_drafts > 0 && !e.has_any_logit_mask &&
+                e.sampling.target_filter.size == 0) {
+                const int graft_n = engine::choose_lookup_graft(
+                    static_cast<int>(B), req.sampling.temperature,
+                    static_cast<int>(req.lookup->proposal_match_length()),
+                    req.lookup->expected_accept_rate(),
+                    std::span<const TokenId>(lookup_drafts[b].data(), lookup_found),
+                    ready.first(static_cast<std::size_t>(e.max_valid_drafts)),
+                    e.max_valid_drafts, constraints.active());
+                if (graft_n > 0) {
+                    lookup_drafts[b].resize(static_cast<std::size_t>(graft_n));
+                    e.lookup_graft_drafts = lookup_drafts[b];
+                }
+            }
             match_meta[b].can_expand_verify =
                 e.enable_mtp && de.enable_dflash && may_draft && max_sched_drafts > 0 &&
                 (!use_joint_batch_plan || depth > 0);
@@ -2220,6 +2300,10 @@ private:
                 const std::uint32_t no = static_cast<std::uint32_t>(e.override_drafts.size());
                 w.put(no);
                 w.put_bytes(e.override_drafts.data(), e.override_drafts.size() * sizeof(int32_t));
+                const std::uint32_t ng = static_cast<std::uint32_t>(e.lookup_graft_drafts.size());
+                w.put(ng);
+                w.put_bytes(e.lookup_graft_drafts.data(),
+                            e.lookup_graft_drafts.size() * sizeof(int32_t));
                 std::vector<text::CompactBitmask> r1_masks;
                 for (const auto& mask : rounds[b].masks) r1_masks.push_back(rank1_shard(mask));
                 w.put_masks(r1_masks);
@@ -2418,18 +2502,20 @@ private:
                 break;
             }
             case TpCmd::PrefillChunk: {
-                const auto slot       = rd.get<int32_t>();
-                const auto start_pos  = rd.get<int32_t>();
-                const bool is_final   = rd.get<std::uint8_t>() != 0;
-                const bool cold_start = rd.get<std::uint8_t>() != 0;
-                const auto forced     = rd.get<int32_t>();
-                auto scfg             = rd.get<kernels::SamplingConfig>();
+                const auto slot        = rd.get<int32_t>();
+                const auto start_pos   = rd.get<int32_t>();
+                const auto block_begin = rd.get<int32_t>();
+                const auto block_end   = rd.get<int32_t>();
+                const bool sample_now  = rd.get<std::uint8_t>() != 0;
+                const bool cold_start  = rd.get<std::uint8_t>() != 0;
+                const auto forced      = rd.get<int32_t>();
+                auto scfg              = rd.get<kernels::SamplingConfig>();
                 scfg.token_counts =
                     scfg.uses_token_counts() ? runner_->slot_token_counts_dev(slot) : nullptr;
                 const auto seed       = rd.get<std::uint64_t>();
                 const auto nt         = rd.get<std::uint32_t>();
                 std::vector<int32_t> toks(nt);
-                rd.get_bytes(toks.data(), toks.size() * sizeof(int32_t));
+                if (nt > 0) rd.get_bytes(toks.data(), toks.size() * sizeof(int32_t));
                 const auto nv = rd.get<std::uint32_t>();
                 model::VisionChunkInput vc{};
                 std::vector<int32_t> vpos(nv);
@@ -2451,10 +2537,10 @@ private:
                     mask_ptr = local_mask.data();
                 }
                 int32_t dummy_tok = forced;
-                rt_->prefill_paged_chunk(slot, toks, start_pos, {}, is_final, &scfg, seed,
-                                         is_final ? &dummy_tok : nullptr,
+                rt_->prefill_paged_chunk(slot, toks, start_pos, {}, sample_now, &scfg, seed,
+                                         sample_now ? &dummy_tok : nullptr,
                                          vc.vision_count > 0 ? &vc : nullptr, cold_start, {}, 0,
-                                         mask_ptr, forced, mid_off, mid_slot);
+                                         mask_ptr, forced, mid_off, mid_slot, block_begin, block_end);
                 break;
             }
             case TpCmd::PrefillPacked: {
@@ -2523,6 +2609,7 @@ private:
                 const auto B = rd.get<std::uint32_t>();
                 std::vector<model::BatchDecodeEntry> entries(B);
                 std::vector<std::vector<int32_t>> overrides(B);
+                std::vector<std::vector<int32_t>> grafts(B);
                 std::vector<std::vector<std::vector<std::uint32_t>>> masks(B);
                 std::vector<std::vector<const std::uint32_t*>> mask_ptrs(B);
                 for (std::uint32_t b = 0; b < B; ++b) {
@@ -2544,6 +2631,10 @@ private:
                     overrides[b].resize(no);
                     rd.get_bytes(overrides[b].data(), overrides[b].size() * sizeof(int32_t));
                     e.override_drafts = overrides[b];
+                    const auto ng      = rd.get<std::uint32_t>();
+                    grafts[b].resize(ng);
+                    rd.get_bytes(grafts[b].data(), grafts[b].size() * sizeof(int32_t));
+                    e.lookup_graft_drafts = grafts[b];
                     masks[b].resize(rd.get<std::uint32_t>());
                     for (auto& mask : masks[b]) {
                         const auto cm = rd.get_mask();
