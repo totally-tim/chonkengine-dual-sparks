@@ -1,0 +1,544 @@
+/// Zero-allocation, NEON SIMD-accelerated StructuredOutput vocab bitmask & TP=2 shard engine.
+///
+/// Replaces ChonkEngine's scalar + heap-allocating hot paths in `src/text/structured_output.cpp`,
+/// `src/kernels/head/head_tiles.h`, and `src/engine/constrained_round.cpp`:
+///   - `chonk_blood_count_mask_bits`: 4x-unrolled `std.simd.u32x8.popcount` (32 u32 = 1024 bits/iter)
+///   - `chonk_blood_or_and_popcount`: fused `dst[i] |= src[i]` + NEON popcount in ONE memory pass
+///   - `chonk_blood_encode_shard`: zero-alloc `CompactBitmask::encode_shard` with SIMD skip of
+///     all-zero / all-ones 256-bit blocks (8x u32) during AllowList / DenyList bit extraction
+///   - `chonk_blood_decode_shard`: zero-alloc SIMD `CompactBitmask::decode_into`
+///   - `chonk_blood_head_tiles_select`: zero-alloc SIMD `HeadTiles::select` over up to 32 masks
+///   - `chonk_blood_filter_mask_build`: zero-alloc SIMD forced-tool / disallow-thinking mask builder
+namespace chonk.host
+
+pub const MASK_MODE_UNCONSTRAINED: u8 = 0
+pub const MASK_MODE_ALLOW_LIST: u8 = 1
+pub const MASK_MODE_DENY_LIST: u8 = 2
+pub const MASK_MODE_RAW_BITSET: u8 = 3
+
+/// Vectorized popcount over a `[u32]` vocab bitmask (e.g. 4,096 or 8,192 words).
+/// Uses 4x-unrolled `std.simd.u32x8.popcount` (32 words = 1,024 tokens per loop iteration).
+@overflow(wrap)
+pub fn count_mask_bits_impl(mask: [u32]) -> u64 {
+    let n = mask.len()
+    let i: u64 = 0
+    let acc0 = std.simd.u32x8.splat(0)
+    let acc1 = std.simd.u32x8.splat(0)
+    let acc2 = std.simd.u32x8.splat(0)
+    let acc3 = std.simd.u32x8.splat(0)
+
+    while i + 32 <= n {
+        acc0 = acc0 + std.simd.u32x8.popcount(std.simd.u32x8.load_slice(mask, i))
+        acc1 = acc1 + std.simd.u32x8.popcount(std.simd.u32x8.load_slice(mask, i + 8))
+        acc2 = acc2 + std.simd.u32x8.popcount(std.simd.u32x8.load_slice(mask, i + 16))
+        acc3 = acc3 + std.simd.u32x8.popcount(std.simd.u32x8.load_slice(mask, i + 24))
+        i += 32
+    }
+    while i + 8 <= n {
+        acc0 = acc0 + std.simd.u32x8.popcount(std.simd.u32x8.load_slice(mask, i))
+        i += 8
+    }
+
+    let total_v = (acc0 + acc1) + (acc2 + acc3)
+    let total: u64 = std.simd.u32x8.reduce_add(total_v).to_u64()
+    while i < n {
+        total += mask[i].popcount().to_u64()
+        i += 1
+    }
+    total
+}
+
+@export("chonk_blood_count_mask_bits")
+pub fn export_count_mask_bits(mask: [u32]) -> u64 {
+    count_mask_bits_impl(mask)
+}
+
+/// Fused `dst[i] |= src[i]` + popcount(dst) in ONE pass over L1/L2 memory!
+@overflow(wrap)
+pub fn or_and_popcount_impl(mut dst: [u32], src: [u32]) -> u64 {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let i: u64 = 0
+    let acc0 = std.simd.u32x8.splat(0)
+    let acc1 = std.simd.u32x8.splat(0)
+
+    while i + 16 <= n {
+        let a0 = std.simd.u32x8.load_slice(dst, i) | std.simd.u32x8.load_slice(src, i)
+        let a1 = std.simd.u32x8.load_slice(dst, i + 8) | std.simd.u32x8.load_slice(src, i + 8)
+        std.simd.u32x8.store_slice(a0, mut dst, i)
+        std.simd.u32x8.store_slice(a1, mut dst, i + 8)
+        acc0 = acc0 + std.simd.u32x8.popcount(a0)
+        acc1 = acc1 + std.simd.u32x8.popcount(a1)
+        i += 16
+    }
+    let total: u64 = std.simd.u32x8.reduce_add(acc0 + acc1).to_u64()
+    while i < n {
+        let w = dst[i] | src[i]
+        dst[i] = w
+        total += w.popcount().to_u64()
+        i += 1
+    }
+    total
+}
+
+@export("chonk_blood_or_and_popcount")
+pub fn export_or_and_popcount(mut dst: [u32], src: [u32]) -> u64 {
+    or_and_popcount_impl(mut dst, src)
+}
+
+/// Zero-allocation bit-exact `CompactBitmask::encode_shard`.
+/// Fast path: `(vocab_offset & 31) == 0` (always true for TP=2 where offset = 131,072 = 4096 * 32).
+/// Writes compact payload into `out_data` (must have `len >= (v_local + 31) / 32`), stores word
+/// count into `out_len`, and returns the `CompactBitmask::Mode` byte (0..3).
+@overflow(wrap)
+pub fn encode_shard_impl(
+    full_mask: [u32],
+    vocab_offset: u64,
+    v_local: u64,
+    mut out_data: [u32],
+    mut out_len: u64,
+) -> u8 {
+    if v_local == 0 || full_mask.len() == 0 {
+        out_len = 0
+        return MASK_MODE_UNCONSTRAINED
+    }
+    let local_words: u64 = (v_local + 31) >> 5
+    let tail_bits: u64 = v_local & 31
+    let tail_mask: u32 = if tail_bits != 0 { (1u32 << tail_bits.to_u32()) - 1 } else { 0xFFFFFFFF }
+
+    if (vocab_offset & 31) == 0 {
+        let word_off: u64 = vocab_offset >> 5
+        if word_off + local_words > full_mask.len() || out_data.len() < local_words {
+            out_len = 0
+            return MASK_MODE_UNCONSTRAINED
+        }
+        let shard = full_mask[word_off..word_off + local_words]
+
+        // Pass 1: SIMD 4x-unrolled NEON popcount over `shard[0..local_words-1]` + masked tail word.
+        let main_words = if tail_bits != 0 { local_words - 1 } else { local_words }
+        let allowed: u64 = count_mask_bits_impl(shard[0..main_words])
+        if tail_bits != 0 {
+            allowed += (shard[local_words - 1] & tail_mask).popcount().to_u64()
+        }
+        let disallowed: u64 = v_local - allowed
+
+        // Mode 1: AllowList (strictly fewer than local_words AND <= disallowed)
+        if allowed < local_words && allowed <= disallowed {
+            let pos: u64 = 0
+            let w: u64 = 0
+            let zero8 = std.simd.u32x8.splat(0)
+            while w + 8 <= main_words {
+                let v = std.simd.u32x8.load_slice(shard, w)
+                // Skip 8 words (256 tokens) in ONE SIMD check if all zeros!
+                if std.simd.boolx8.any(v != zero8) {
+                    for lane in 0..8u64 {
+                        let bits = shard[w + lane]
+                        let base_tok: u32 = ((w + lane) << 5).to_u32()
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros()
+                            out_data[pos] = base_tok + tz
+                            pos += 1
+                            bits &= bits - 1
+                        }
+                    }
+                }
+                w += 8
+            }
+            while w < local_words {
+                let bits = if w + 1 == local_words && tail_bits != 0 { shard[w] & tail_mask } else { shard[w] }
+                let base_tok: u32 = (w << 5).to_u32()
+                while bits != 0 {
+                    let tz = bits.trailing_zeros()
+                    out_data[pos] = base_tok + tz
+                    pos += 1
+                    bits &= bits - 1
+                }
+                w += 1
+            }
+            out_len = pos
+            return MASK_MODE_ALLOW_LIST
+        }
+
+        // Mode 2: DenyList (strictly fewer than local_words)
+        if disallowed < local_words {
+            let pos: u64 = 0
+            let w: u64 = 0
+            let ones8 = std.simd.u32x8.splat(0xFFFFFFFF)
+            while w + 8 <= main_words {
+                let v = std.simd.u32x8.load_slice(shard, w)
+                // Skip 8 all-ones words (256 allowed tokens) in ONE SIMD check!
+                if std.simd.boolx8.any(v != ones8) {
+                    for lane in 0..8u64 {
+                        let inv = ~shard[w + lane]
+                        let base_tok: u32 = ((w + lane) << 5).to_u32()
+                        while inv != 0 {
+                            let tz = inv.trailing_zeros()
+                            out_data[pos] = base_tok + tz
+                            pos += 1
+                            inv &= inv - 1
+                        }
+                    }
+                }
+                w += 8
+            }
+            while w < local_words {
+                let inv = ~shard[w]
+                if w + 1 == local_words && tail_bits != 0 {
+                    inv &= tail_mask
+                }
+                let base_tok: u32 = (w << 5).to_u32()
+                while inv != 0 {
+                    let tz = inv.trailing_zeros()
+                    out_data[pos] = base_tok + tz
+                    pos += 1
+                    inv &= inv - 1
+                }
+                w += 1
+            }
+            out_len = pos
+            return MASK_MODE_DENY_LIST
+        }
+
+        // Mode 3: RawBitset — direct 32-byte SIMD vector copy!
+        let w: u64 = 0
+        while w + 16 <= local_words {
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(shard, w), mut out_data, w)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(shard, w + 8), mut out_data, w + 8)
+            w += 16
+        }
+        while w < local_words {
+            out_data[w] = shard[w]
+            w += 1
+        }
+        if tail_bits != 0 {
+            out_data[local_words - 1] &= tail_mask
+        }
+        out_len = local_words
+        return MASK_MODE_RAW_BITSET
+    }
+
+    // General unaligned vocab_offset fallback (zero-alloc using out_data as scratch first)
+    if out_data.len() < local_words {
+        out_len = 0
+        return MASK_MODE_UNCONSTRAINED
+    }
+    let word_base: u64 = vocab_offset >> 5
+    let bit_shift: u32 = (vocab_offset & 31).to_u32()
+    let inv_shift: u32 = 32 - bit_shift
+    let allowed: u64 = 0
+    for w in 0..local_words {
+        let lo = full_mask[word_base + w] >> bit_shift
+        let hi = if word_base + w + 1 < full_mask.len() { full_mask[word_base + w + 1] << inv_shift } else { 0 }
+        let word = lo | hi
+        let masked = if w + 1 == local_words && tail_bits != 0 { word & tail_mask } else { word }
+        out_data[w] = masked
+        allowed += masked.popcount().to_u64()
+    }
+    let disallowed = v_local - allowed
+    if allowed < local_words && allowed <= disallowed {
+        // Note: cannot overwrite out_data in place from front while reading; extract from full_mask
+        let pos: u64 = 0
+        for w in 0..local_words {
+            let lo = full_mask[word_base + w] >> bit_shift
+            let hi = if word_base + w + 1 < full_mask.len() { full_mask[word_base + w + 1] << inv_shift } else { 0 }
+            let bits = if w + 1 == local_words && tail_bits != 0 { (lo | hi) & tail_mask } else { lo | hi }
+            let base_tok: u32 = (w << 5).to_u32()
+            while bits != 0 {
+                let tz = bits.trailing_zeros()
+                out_data[pos] = base_tok + tz
+                pos += 1
+                bits &= bits - 1
+            }
+        }
+        out_len = pos
+        return MASK_MODE_ALLOW_LIST
+    }
+    if disallowed < local_words {
+        let pos: u64 = 0
+        for w in 0..local_words {
+            let lo = full_mask[word_base + w] >> bit_shift
+            let hi = if word_base + w + 1 < full_mask.len() { full_mask[word_base + w + 1] << inv_shift } else { 0 }
+            let inv = ~(lo | hi)
+            if w + 1 == local_words && tail_bits != 0 { inv &= tail_mask }
+            let base_tok: u32 = (w << 5).to_u32()
+            while inv != 0 {
+                let tz = inv.trailing_zeros()
+                out_data[pos] = base_tok + tz
+                pos += 1
+                inv &= inv - 1
+            }
+        }
+        out_len = pos
+        return MASK_MODE_DENY_LIST
+    }
+    out_len = local_words
+    MASK_MODE_RAW_BITSET
+}
+
+@export("chonk_blood_encode_shard")
+pub fn export_encode_shard(
+    full_mask: [u32],
+    vocab_offset: u64,
+    v_local: u64,
+    mut out_data: [u32],
+    mut out_len: u64,
+) -> u8 {
+    encode_shard_impl(full_mask, vocab_offset, v_local, mut out_data, mut out_len)
+}
+
+/// Zero-allocation SIMD `CompactBitmask::decode_into`.
+@overflow(wrap)
+pub fn decode_shard_impl(mode: u8, data: [u32], v_local: u64, mut local_mask_out: [u32]) {
+    let local_words: u64 = (v_local + 31) >> 5
+    if local_words == 0 || local_mask_out.len() < local_words { return }
+
+    if mode == MASK_MODE_UNCONSTRAINED || mode == MASK_MODE_DENY_LIST {
+        let ones = std.simd.u32x8.splat(0xFFFFFFFF)
+        let i: u64 = 0
+        while i + 16 <= local_words {
+            std.simd.u32x8.store_slice(ones, mut local_mask_out, i)
+            std.simd.u32x8.store_slice(ones, mut local_mask_out, i + 8)
+            i += 16
+        }
+        while i < local_words {
+            local_mask_out[i] = 0xFFFFFFFF
+            i += 1
+        }
+        if mode == MASK_MODE_DENY_LIST {
+            for k in 0..data.len() {
+                let idx = data[k].to_u64()
+                let w = idx >> 5
+                if w < local_words {
+                    local_mask_out[w] &= ~(1u32 << (idx & 31).to_u32())
+                }
+            }
+        }
+    } else if mode == MASK_MODE_ALLOW_LIST {
+        let zeros = std.simd.u32x8.splat(0)
+        let i: u64 = 0
+        while i + 16 <= local_words {
+            std.simd.u32x8.store_slice(zeros, mut local_mask_out, i)
+            std.simd.u32x8.store_slice(zeros, mut local_mask_out, i + 8)
+            i += 16
+        }
+        while i < local_words {
+            local_mask_out[i] = 0
+            i += 1
+        }
+        for k in 0..data.len() {
+            let idx = data[k].to_u64()
+            let w = idx >> 5
+            if w < local_words {
+                local_mask_out[w] |= 1u32 << (idx & 31).to_u32()
+            }
+        }
+    } else {
+        // MASK_MODE_RAW_BITSET
+        let n = if local_words < data.len() { local_words } else { data.len() }
+        let i: u64 = 0
+        while i + 16 <= n {
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(data, i), mut local_mask_out, i)
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(data, i + 8), mut local_mask_out, i + 8)
+            i += 16
+        }
+        while i < n {
+            local_mask_out[i] = data[i]
+            i += 1
+        }
+        while i < local_words {
+            local_mask_out[i] = 0
+            i += 1
+        }
+    }
+
+    let tail_bits: u64 = v_local & 31
+    if tail_bits != 0 {
+        local_mask_out[local_words - 1] &= (1u32 << tail_bits.to_u32()) - 1
+    }
+}
+
+@export("chonk_blood_decode_shard")
+pub fn export_decode_shard(mode: u8, data: [u32], v_local: u64, mut local_mask_out: [u32]) {
+    decode_shard_impl(mode, data, v_local, mut local_mask_out)
+}
+
+/// Zero-allocation SIMD `HeadTiles::select` over `num_masks` packed rank-local masks
+/// (each `k_tiles = 4096` words -> writes `k_words = 128` i32 tile words).
+/// Bit `j` of `out_bits[w]` is 1 iff ANY mask `m` has `masks[m * k_tiles + w * 32 + j] != 0`.
+/// Fuses all masks across 8-word NEON chunks (`std.simd.u32x8` OR -> `!= 0` -> `boolx8.bitmask()`!)
+/// with ZERO heap allocations and ZERO intermediate flat copy!
+@overflow(wrap)
+pub fn head_tiles_select_impl(
+    masks_flat: [u32],
+    num_masks: u64,
+    k_tiles: u64,
+    mut out_bits: [i32],
+) {
+    let k_words = (k_tiles + 31) >> 5
+    if out_bits.len() < k_words { return }
+    if num_masks == 0 || masks_flat.len() < num_masks * k_tiles {
+        for w in 0..k_words {
+            out_bits[w] = -1
+        }
+        return
+    }
+
+    let zero8 = std.simd.u32x8.splat(0)
+    // Specialize common num_masks == 4 (B=1 drafts=3): reslice once before the loop so LLVM
+    // proves all 16 vector loads in-bounds (`t0 + 32 <= s.len()`) and eliminates EVERY bounds check!
+    if num_masks == 4 && (k_tiles & 31) == 0 {
+        let m0_s = masks_flat[0..k_tiles]
+        let m1_s = masks_flat[k_tiles..(k_tiles * 2)]
+        let m2_s = masks_flat[(k_tiles * 2)..(k_tiles * 3)]
+        let m3_s = masks_flat[(k_tiles * 3)..(k_tiles * 4)]
+        let t0: u64 = 0
+        let w: u64 = 0
+        while t0 + 32 <= k_tiles && w < out_bits.len() {
+            let o0 = std.simd.u32x8.load_slice(m0_s, t0) |
+                     std.simd.u32x8.load_slice(m1_s, t0) |
+                     std.simd.u32x8.load_slice(m2_s, t0) |
+                     std.simd.u32x8.load_slice(m3_s, t0)
+            let o1 = std.simd.u32x8.load_slice(m0_s, t0 + 8) |
+                     std.simd.u32x8.load_slice(m1_s, t0 + 8) |
+                     std.simd.u32x8.load_slice(m2_s, t0 + 8) |
+                     std.simd.u32x8.load_slice(m3_s, t0 + 8)
+            let o2 = std.simd.u32x8.load_slice(m0_s, t0 + 16) |
+                     std.simd.u32x8.load_slice(m1_s, t0 + 16) |
+                     std.simd.u32x8.load_slice(m2_s, t0 + 16) |
+                     std.simd.u32x8.load_slice(m3_s, t0 + 16)
+            let o3 = std.simd.u32x8.load_slice(m0_s, t0 + 24) |
+                     std.simd.u32x8.load_slice(m1_s, t0 + 24) |
+                     std.simd.u32x8.load_slice(m2_s, t0 + 24) |
+                     std.simd.u32x8.load_slice(m3_s, t0 + 24)
+            let m0: u32 = std.simd.boolx8.bitmask(o0 != zero8)
+            let m1: u32 = std.simd.boolx8.bitmask(o1 != zero8)
+            let m2: u32 = std.simd.boolx8.bitmask(o2 != zero8)
+            let m3: u32 = std.simd.boolx8.bitmask(o3 != zero8)
+            out_bits[w] = (m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)).to_i32()
+            t0 += 32
+            w += 1
+        }
+        return
+    }
+
+    // General num_masks path (1..32 masks)
+    for w in 0..k_words {
+        let t0 = w << 5
+        if t0 + 32 <= k_tiles {
+            let o0 = zero8
+            let o1 = zero8
+            let o2 = zero8
+            let o3 = zero8
+            for m in 0..num_masks {
+                let b = m * k_tiles + t0
+                o0 = o0 | std.simd.u32x8.load_slice(masks_flat, b)
+                o1 = o1 | std.simd.u32x8.load_slice(masks_flat, b + 8)
+                o2 = o2 | std.simd.u32x8.load_slice(masks_flat, b + 16)
+                o3 = o3 | std.simd.u32x8.load_slice(masks_flat, b + 24)
+            }
+            let m0: u32 = std.simd.boolx8.bitmask(o0 != zero8)
+            let m1: u32 = std.simd.boolx8.bitmask(o1 != zero8)
+            let m2: u32 = std.simd.boolx8.bitmask(o2 != zero8)
+            let m3: u32 = std.simd.boolx8.bitmask(o3 != zero8)
+            out_bits[w] = (m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)).to_i32()
+        } else {
+            let active: u32 = 0
+            let rem = k_tiles - t0
+            for j in 0..rem {
+                let any_nz: u32 = 0
+                for m in 0..num_masks {
+                    any_nz |= masks_flat[m * k_tiles + t0 + j]
+                }
+                if any_nz != 0 {
+                    active |= 1u32 << j.to_u32()
+                }
+            }
+            out_bits[w] = active.to_i32()
+        }
+    }
+}
+
+@export("chonk_blood_head_tiles_select")
+pub fn export_head_tiles_select(
+    masks_flat: [u32],
+    num_masks: u64,
+    k_tiles: u64,
+    mut out_bits: [i32],
+) {
+    head_tiles_select_impl(masks_flat, num_masks, k_tiles, mut out_bits)
+}
+
+/// Zero-alloc test wrappers proving ZERO heap allocations (`@budget(max_heap_allocs: 0)`!)
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_bitmask_roundtrip(
+    full_mask: [u32],
+    mut encoded: [u32],
+    mut decoded: [u32],
+    mut tiles: [i32],
+) -> u64 {
+    let out_len: u64 = 0
+    let mode = encode_shard_impl(full_mask, 4096 * 32, 131072, mut encoded, mut out_len)
+    decode_shard_impl(mode, encoded[0..out_len], 131072, mut decoded)
+    head_tiles_select_impl(decoded, 1, 4096, mut tiles)
+    count_mask_bits_impl(decoded)
+}
+
+test "bitmask encode/decode/tiles zero-alloc parity across all 3 modes" {
+    let full: Vec<u32> = Vec.filled<u32>(8192, 0)
+    let enc: Vec<u32> = Vec.filled<u32>(4096, 0)
+    let dec: Vec<u32> = Vec.filled<u32>(4096, 0)
+    let tiles: Vec<i32> = Vec.filled<i32>(128, 0)
+
+    // Case 1: AllowList (5 tokens in upper shard)
+    full[4096] = 0b10101u32
+    full[4100] = 0b11u32
+    let c1 = zero_alloc_bitmask_roundtrip(full, mut enc, mut dec, mut tiles)
+    assert c1 == 5
+    assert dec[0] == 0b10101u32
+    assert dec[4] == 0b11u32
+    assert tiles[0] == (1 | (1 << 4))
+
+    // Case 2: DenyList (all ones except 3 tokens in upper shard)
+    for i in 4096..8192u64 { full[i] = 0xFFFFFFFF }
+    full[4097] &= ~(1u32 << 7)
+    full[5000] &= ~(1u32 << 31)
+    let c2 = zero_alloc_bitmask_roundtrip(full, mut enc, mut dec, mut tiles)
+    assert c2 == 131070
+    assert dec[1] == (0xFFFFFFFFu32 & ~(1u32 << 7))
+
+    // Case 3: RawBitset (50% alternating bits)
+    for i in 4096..8192u64 { full[i] = 0xAAAAAAAA }
+    let c3 = zero_alloc_bitmask_roundtrip(full, mut enc, mut dec, mut tiles)
+    assert c3 == 65536
+    assert dec[0] == 0xAAAAAAAAu32
+    assert tiles[0] == -1
+}
+
+/// `blood bench` entry points for Cortex-X925 microbenchmarking
+pub fn bench_encode_shard_deny(mut b: std.perf.Bencher) -> u64 {
+    let full: Vec<u32> = Vec.filled<u32>(8192, 0xFFFFFFFF)
+    for i in 0..1625u64 {
+        let id = 131072 + i * 79
+        if id < 262144 {
+            full[id >> 5] &= ~(1u32 << (id & 31).to_u32())
+        }
+    }
+    let enc: Vec<u32> = Vec.filled<u32>(4096, 0)
+    let acc: u64 = 0
+    while b.step() {
+        let out_len: u64 = 0
+        let _ = encode_shard_impl(full, 131072, 131072, mut enc, mut out_len)
+        acc = acc.wrapping_add(out_len)
+    }
+    acc
+}
+
+pub fn bench_head_tiles_select_4(mut b: std.perf.Bencher) -> u64 {
+    let masks: Vec<u32> = Vec.filled<u32>(4 * 4096, 0xAAAAAAAA)
+    let tiles: Vec<i32> = Vec.filled<i32>(128, 0)
+    let acc: u64 = 0
+    while b.step() {
+        head_tiles_select_impl(masks, 4, 4096, mut tiles)
+        acc = acc.wrapping_add(tiles[0].to_u64())
+    }
+    acc
+}

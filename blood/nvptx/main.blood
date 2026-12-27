@@ -1,0 +1,275 @@
+namespace blood_nvptx
+
+struct CliConfig {
+    pkg_dir: str
+    entry: str
+    out_cubin: str
+    work_dir: str
+    blood_bin: str
+    opt_bin: str
+    llc_bin: str
+    ptxas_bin: str
+    maxrregcount: u32
+    emit_only_ll: bool
+    verbose: bool
+}
+
+struct CliError {
+    message: str
+}
+
+priv fn run_tool(prog: str, args: Vec<str>, cwd: str) -> std.sys.Output
+    needs { std.sys.Process }
+    fails { CliError } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail CliError { message: "failed to run $prog ($path): $msg" }
+        },
+        std.sys.Nonzero { output } => {
+            fail CliError { message: "$prog failed (${output.status}):\n${output.stdout}\n${output.stderr}" }
+        },
+    }
+    out
+}
+
+priv fn parse_args(args: Vec<str>) -> CliConfig fails { CliError } {
+    let pkg_dir: str = ""
+    let entry: str = ""
+    let out_cubin: str = ""
+    let work_dir: str = ""
+    let blood_bin: str = "blood"
+    let opt_bin: str = "opt-19"
+    let llc_bin: str = "llc-19"
+    let ptxas_bin: str = "/usr/local/cuda/bin/ptxas"
+    let maxrregcount: u32 = 0
+    let emit_only_ll: bool = false
+    let verbose: bool = false
+
+    let n: u64 = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let a: str = args[i].clone()
+        if a == "--pkg" && i + 1 < n {
+            pkg_dir = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--entry" && i + 1 < n {
+            entry = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "-o" && i + 1 < n {
+            out_cubin = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--work-dir" && i + 1 < n {
+            work_dir = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--blood" && i + 1 < n {
+            blood_bin = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--opt" && i + 1 < n {
+            opt_bin = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--llc" && i + 1 < n {
+            llc_bin = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--ptxas" && i + 1 < n {
+            ptxas_bin = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--maxrregcount" && i + 1 < n {
+            let v = (try std.num.parse_u64(args[i + 1])).ok()
+            let .Some(r) = v else {
+                fail CliError { message: "invalid --maxrregcount: ${args[i + 1]}" }
+            }
+            maxrregcount = r.to_u32()
+            continue(i + 2)
+        } else if a == "--emit-ll" {
+            emit_only_ll = true
+            continue(i + 1)
+        } else if a == "-v" || a == "--verbose" {
+            verbose = true
+            continue(i + 1)
+        } else {
+            fail CliError { message: "unknown argument: $a\nusage: blood-nvptx --pkg DIR --entry PKG.main -o OUT.cubin [--work-dir DIR] [--maxrregcount N] [--emit-ll] [-v]" }
+        }
+    }
+
+    if pkg_dir.is_empty() || entry.is_empty() || out_cubin.is_empty() {
+        fail CliError { message: "usage: blood-nvptx --pkg DIR --entry PKG.main -o OUT.cubin [--work-dir DIR] [--maxrregcount N] [--emit-ll] [-v]" }
+    }
+    if work_dir.is_empty() {
+        work_dir = "$out_cubin.work"
+    }
+
+    CliConfig {
+        pkg_dir: move pkg_dir,
+        entry: move entry,
+        out_cubin: move out_cubin,
+        work_dir: move work_dir,
+        blood_bin: move blood_bin,
+        opt_bin: move opt_bin,
+        llc_bin: move llc_bin,
+        ptxas_bin: move ptxas_bin,
+        maxrregcount: maxrregcount,
+        emit_only_ll: emit_only_ll,
+        verbose: verbose,
+    }
+}
+
+priv fn collect_user_shards(ir_dir: str) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { CliError } {
+    let entries = std.sys.Fs.list(ir_dir) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail CliError { message: "failed to list $path: $msg" }
+        },
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".ll") && e.name.contains("-shard_") && !e.name.contains("-shard_std_") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    if names.len() == 0 {
+        fail CliError { message: "no user shard .ll files found in $ir_dir" }
+    }
+    let texts: Vec<str> = []
+    for name in names {
+        let p: str = std.path.join(ir_dir, name)
+        let txt = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { path, kind } => {
+                let msg: str = kind.message()
+                fail CliError { message: "failed to read $path: $msg" }
+            },
+            std.Malformed { .. } => {
+                fail CliError { message: "invalid UTF-8 in $p" }
+            },
+        }
+        texts.push(move txt)
+    }
+    texts
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { CliError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(s) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail CliError { message: "stdout write failed ($path): $msg" }
+        },
+    }
+}
+
+priv fn compile_pipeline(cfg: CliConfig)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { CliError } {
+    std.sys.Fs.make_dir_all(cfg.work_dir) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail CliError { message: "mkdir $path failed: $msg" }
+        },
+    }
+    let abs_work: str = std.path.resolve(cfg.work_dir) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail CliError { message: "resolve $path failed: $msg" }
+        },
+    }
+    let ir_dir: str = std.path.join(abs_work, "blood_ir")
+    let raw_ll: str = std.path.join(abs_work, "nvptx_raw.ll")
+    let opt_ll: str = std.path.join(abs_work, "nvptx_opt.ll")
+    let raw_ptx: str = std.path.join(abs_work, "sm90.ptx")
+    let bw_ptx: str = std.path.join(abs_work, "sm121a.ptx")
+
+    let t0: u64 = std.perf.now_ns()
+    let _ = run_tool(cfg.blood_bin, ["build", cfg.entry.clone(), "--emit", "ir", "-o", ir_dir.clone()], cfg.pkg_dir)?
+    let t1: u64 = std.perf.now_ns()
+
+    let shards: Vec<str> = collect_user_shards(ir_dir)?
+    let lowered = lower_ir_shards(shards, LowerOptions {}) catch {
+        LowerError { message } => fail CliError { message: message.clone() },
+    }
+    std.sys.write_text(raw_ll, lowered.ir) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail CliError { message: "write $path failed: $msg" }
+        },
+    }
+    let t2: u64 = std.perf.now_ns()
+
+    if cfg.emit_only_ll {
+        std.sys.write_text(cfg.out_cubin, lowered.ir) catch {
+            std.sys.IoError { path, kind } => {
+                let msg: str = kind.message()
+                fail CliError { message: "write $path failed: $msg" }
+            },
+        }
+        let msg: str = "blood-nvptx: lowered ${lowered.kernels.len()} kernel(s), ${lowered.helpers.len()} helper(s), ${lowered.intrinsics.len()} intrinsic(s), ${lowered.trap_rewrites} trap(s) -> ${cfg.out_cubin}\n"
+        write_stdout(msg)?
+        return
+    }
+
+    let _ = run_tool(cfg.opt_bin, ["-O3", "-S", raw_ll.clone(), "-o", opt_ll.clone()], "")?
+    let _ = run_tool(cfg.llc_bin, ["-march=nvptx64", "-mcpu=sm_90", "-mattr=+ptx85", "-O3", opt_ll.clone(), "-o", raw_ptx.clone()], "")?
+
+    let ptx_in = std.sys.Fs.read_text(raw_ptx) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail CliError { message: "read $path failed: $msg" }
+        },
+        std.Malformed { .. } => {
+            fail CliError { message: "invalid UTF-8 in $raw_ptx" }
+        },
+    }
+    let ptx_bw: str = patch_ptx_blackwell(ptx_in)
+    std.sys.write_text(bw_ptx, ptx_bw) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail CliError { message: "write $path failed: $msg" }
+        },
+    }
+
+    let ptxas_args: Vec<str> = ["-arch=sm_121a", "-O3", "-v"]
+    if cfg.maxrregcount > 0 {
+        ptxas_args.push("--maxrregcount=${cfg.maxrregcount}")
+    }
+    ptxas_args.push(bw_ptx.clone())
+    ptxas_args.push("-o")
+    ptxas_args.push(cfg.out_cubin.clone())
+
+    let ptxas_out: std.sys.Output = run_tool(cfg.ptxas_bin, ptxas_args, "")?
+    let t3: u64 = std.perf.now_ns()
+
+    let emit_ms: u64 = (t1 - t0) / 1_000_000
+    let lower_ms: u64 = (t2 - t1) / 1_000_000
+    let backend_ms: u64 = (t3 - t2) / 1_000_000
+
+    let summary: str = "blood-nvptx: compiled ${lowered.kernels.len()} kernel(s) -> ${cfg.out_cubin} (blood-ir=${emit_ms}ms lower=${lower_ms}ms opt+llc+ptxas=${backend_ms}ms traps=${lowered.trap_rewrites})\n"
+    write_stdout(summary)?
+    if cfg.verbose && !ptxas_out.stderr.is_empty() {
+        write_stdout(ptxas_out.stderr)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let res = try {
+            let cfg: CliConfig = parse_args(args)?
+            compile_pipeline(cfg)?
+            0u8
+        } catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1u8
+            },
+        }
+        res
+    }
+}

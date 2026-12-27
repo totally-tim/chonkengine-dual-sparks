@@ -1,0 +1,309 @@
+/// Safe ergonomic Pure-Blood CUDA Driver wrapper:
+/// - Checked CUDA error propagation (`CudaError`)
+/// - Zero-alloc pinned `KernelArgs` builder (uses `cuMemAllocHost_v2` directly — ZERO C++)
+/// - `.cubin` module loader, device buffers, mapped host buffers, streams, events, and CUDA Graphs
+namespace chonk.cuda
+
+pub struct CudaError {
+    pub op: str
+    pub code: i32
+}
+
+pub fn check(op: str, code: i32) fails { CudaError } {
+    if code != CUDA_SUCCESS {
+        fail CudaError { op: op.clone(), code: code }
+    }
+}
+
+@derive(Copy)
+pub struct DevicePtr {
+    pub raw: u64
+}
+
+@derive(Copy)
+pub struct CudaCtx {
+    pub dev: i32
+    pub handle: u64
+}
+
+@derive(Copy)
+pub struct CudaModule {
+    pub handle: u64
+}
+
+@derive(Copy)
+pub struct CudaFunc {
+    pub handle: u64
+}
+
+@derive(Copy)
+pub struct CudaStream {
+    pub handle: u64
+}
+
+@derive(Copy)
+pub struct CudaEvent {
+    pub handle: u64
+}
+
+@derive(Copy)
+pub struct CudaGraph {
+    pub handle: u64
+}
+
+@derive(Copy)
+pub struct CudaGraphExec {
+    pub handle: u64
+}
+
+@derive(Copy)
+pub struct MappedBuf {
+    pub host_addr: u64
+    pub dev_addr: u64
+    pub bytes: u64
+}
+
+/// Pinned host slab holding kernel parameter values (slots 0..31 at offset 0)
+/// and the `void* kernelParams[0..31]` pointer table (at offset 256).
+/// Built once, reused across millions of launches with ZERO heap allocations!
+@derive(Copy)
+pub struct KernelArgs {
+    pub base_addr: u64
+    pub count: u64
+}
+
+pub const MAX_KERNEL_ARGS: u64 = 32
+priv const ARG_PTR_TABLE_OFFSET: u64 = 256
+
+pub fn KernelArgs.alloc() -> KernelArgs needs { CudaDriver, std.Unsafe } fails { CudaError } {
+    let raw: u64 = 0
+    check("cuMemAllocHost_v2(KernelArgs)", CudaDriver.cuMemAllocHost_v2(mut raw, std.ffi.CSize.from_u64(512)))?
+    let table_ptr = std.ffi.MutPtr.from_raw<u64>(raw + ARG_PTR_TABLE_OFFSET)
+    for i in 0..MAX_KERNEL_ARGS {
+        table_ptr.write_at(i, raw + i * 8)
+    }
+    KernelArgs { base_addr: raw, count: 0 }
+}
+
+pub fn KernelArgs.free(args: KernelArgs) needs { CudaDriver } fails { CudaError } {
+    if args.base_addr != 0 {
+        check("cuMemFreeHost(KernelArgs)", CudaDriver.cuMemFreeHost(args.base_addr))?
+    }
+}
+
+@inline(always)
+pub fn KernelArgs.reset(mut args: KernelArgs) {
+    args.count = 0
+}
+
+@inline(always)
+pub fn KernelArgs.push_u64(mut args: KernelArgs, val: u64) needs { std.Unsafe } {
+    let slot = std.ffi.MutPtr.from_raw<u64>(args.base_addr + args.count * 8)
+    slot.write(val)
+    args.count += 1
+}
+
+@inline(always)
+pub fn KernelArgs.push_ptr(mut args: KernelArgs, ptr: DevicePtr) needs { std.Unsafe } {
+    args.push_u64(ptr.raw)
+}
+
+@inline(always)
+pub fn KernelArgs.push_u32(mut args: KernelArgs, val: u32) needs { std.Unsafe } {
+    let slot = std.ffi.MutPtr.from_raw<u32>(args.base_addr + args.count * 8)
+    slot.write(val)
+    args.count += 1
+}
+
+@inline(always)
+pub fn KernelArgs.push_i32(mut args: KernelArgs, val: i32) needs { std.Unsafe } {
+    let slot = std.ffi.MutPtr.from_raw<i32>(args.base_addr + args.count * 8)
+    slot.write(val)
+    args.count += 1
+}
+
+@inline(always)
+pub fn KernelArgs.push_f32(mut args: KernelArgs, val: f32) needs { std.Unsafe } {
+    let slot = std.ffi.MutPtr.from_raw<f32>(args.base_addr + args.count * 8)
+    slot.write(val)
+    args.count += 1
+}
+
+@inline(always)
+pub fn KernelArgs.params_ptr(args: KernelArgs) -> Option<std.ffi.Ptr<u64>> needs { std.Unsafe } {
+    if args.count == 0 {
+        .None
+    } else {
+        .Some(std.ffi.Ptr.from_raw<u64>(args.base_addr + ARG_PTR_TABLE_OFFSET))
+    }
+}
+
+pub fn init_device(ordinal: i32, ctx_flags: u32) -> CudaCtx needs { CudaDriver } fails { CudaError } {
+    check("cuInit", CudaDriver.cuInit(0))?
+    let dev: i32 = 0
+    check("cuDeviceGet", CudaDriver.cuDeviceGet(mut dev, ordinal))?
+    let ctx: u64 = 0
+    check("cuCtxCreate_v2", CudaDriver.cuCtxCreate_v2(mut ctx, ctx_flags, dev))?
+    CudaCtx { dev: dev, handle: ctx }
+}
+
+pub fn device_name(dev: i32) -> str needs { CudaDriver } fails { CudaError, std.Malformed } {
+    let buf: [u8; 256] = [0; 256]
+    check("cuDeviceGetName", CudaDriver.cuDeviceGetName(mut buf, 256, dev))?
+    let n: u64 = 0
+    while n < 256 && buf[n] != 0 {
+        n += 1
+    }
+    std.text.from_utf8_slice(buf[0..n])?
+}
+
+pub fn destroy_ctx(ctx: CudaCtx) needs { CudaDriver } fails { CudaError } {
+    check("cuCtxDestroy_v2", CudaDriver.cuCtxDestroy_v2(ctx.handle))?
+}
+
+pub fn load_module(cubin: [u8]) -> CudaModule needs { CudaDriver } fails { CudaError } {
+    let m: u64 = 0
+    check("cuModuleLoadData", CudaDriver.cuModuleLoadData(mut m, cubin))?
+    CudaModule { handle: m }
+}
+
+pub fn unload_module(m: CudaModule) needs { CudaDriver } fails { CudaError } {
+    check("cuModuleUnload", CudaDriver.cuModuleUnload(m.handle))?
+}
+
+pub fn get_function(m: CudaModule, name: str) -> CudaFunc needs { CudaDriver } fails { CudaError, std.Malformed } {
+    let f: u64 = 0
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name)?
+        check("cuModuleGetFunction", CudaDriver.cuModuleGetFunction(mut f, m.handle, cname))?
+    }
+    CudaFunc { handle: f }
+}
+
+pub fn dev_alloc(bytes: u64) -> DevicePtr needs { CudaDriver } fails { CudaError } {
+    let p: u64 = 0
+    check("cuMemAlloc_v2", CudaDriver.cuMemAlloc_v2(mut p, std.ffi.CSize.from_u64(bytes)))?
+    DevicePtr { raw: p }
+}
+
+pub fn dev_free(p: DevicePtr) needs { CudaDriver } fails { CudaError } {
+    check("cuMemFree_v2", CudaDriver.cuMemFree_v2(p.raw))?
+}
+
+pub fn mapped_alloc(bytes: u64) -> MappedBuf needs { CudaDriver } fails { CudaError } {
+    let hp: u64 = 0
+    let dp: u64 = 0
+    check(
+        "cuMemHostAlloc",
+        CudaDriver.cuMemHostAlloc(mut hp, std.ffi.CSize.from_u64(bytes), CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE),
+    )?
+    check("cuMemHostGetDevicePointer_v2", CudaDriver.cuMemHostGetDevicePointer_v2(mut dp, hp, 0))?
+    MappedBuf { host_addr: hp, dev_addr: dp, bytes: bytes }
+}
+
+pub fn mapped_free(b: MappedBuf) needs { CudaDriver } fails { CudaError } {
+    check("cuMemFreeHost", CudaDriver.cuMemFreeHost(b.host_addr))?
+}
+
+pub fn copy_htod(dst: DevicePtr, src: [u8]) needs { CudaDriver } fails { CudaError } {
+    check("cuMemcpyHtoD_v2", CudaDriver.cuMemcpyHtoD_v2(dst.raw, src, std.ffi.CSize.from_u64(src.len())))?
+}
+
+pub fn copy_dtoh(mut dst: [u8], src: DevicePtr) needs { CudaDriver } fails { CudaError } {
+    check("cuMemcpyDtoH_v2", CudaDriver.cuMemcpyDtoH_v2(mut dst, src.raw, std.ffi.CSize.from_u64(dst.len())))?
+}
+
+pub fn stream_create(flags: u32) -> CudaStream needs { CudaDriver } fails { CudaError } {
+    let s: u64 = 0
+    check("cuStreamCreate", CudaDriver.cuStreamCreate(mut s, flags))?
+    CudaStream { handle: s }
+}
+
+pub fn stream_destroy(s: CudaStream) needs { CudaDriver } fails { CudaError } {
+    check("cuStreamDestroy_v2", CudaDriver.cuStreamDestroy_v2(s.handle))?
+}
+
+@inline(always)
+pub fn stream_sync(s: CudaStream) needs { CudaDriver } fails { CudaError } {
+    check("cuStreamSynchronize", CudaDriver.cuStreamSynchronize(s.handle))?
+}
+
+@inline(always)
+pub fn launch_1d(
+    func: CudaFunc,
+    grid_x: u32,
+    block_x: u32,
+    shared_bytes: u32,
+    stream: CudaStream,
+    args: KernelArgs,
+) needs { CudaDriver, std.Unsafe } fails { CudaError } {
+    check(
+        "cuLaunchKernel",
+        CudaDriver.cuLaunchKernel(
+            func.handle,
+            grid_x, 1, 1,
+            block_x, 1, 1,
+            shared_bytes,
+            stream.handle,
+            args.params_ptr(),
+            .None,
+        ),
+    )?
+}
+
+pub fn stream_begin_capture(s: CudaStream, mode: u32) needs { CudaDriver } fails { CudaError } {
+    check("cuStreamBeginCapture_v2", CudaDriver.cuStreamBeginCapture_v2(s.handle, mode))?
+}
+
+pub fn stream_end_capture(s: CudaStream) -> CudaGraph needs { CudaDriver } fails { CudaError } {
+    let g: u64 = 0
+    check("cuStreamEndCapture", CudaDriver.cuStreamEndCapture(s.handle, mut g))?
+    CudaGraph { handle: g }
+}
+
+pub fn graph_instantiate(g: CudaGraph) -> CudaGraphExec needs { CudaDriver } fails { CudaError } {
+    let ge: u64 = 0
+    check("cuGraphInstantiateWithFlags", CudaDriver.cuGraphInstantiateWithFlags(mut ge, g.handle, 0))?
+    CudaGraphExec { handle: ge }
+}
+
+pub fn graph_upload(ge: CudaGraphExec, s: CudaStream) needs { CudaDriver } fails { CudaError } {
+    check("cuGraphUpload", CudaDriver.cuGraphUpload(ge.handle, s.handle))?
+}
+
+@inline(always)
+pub fn graph_launch(ge: CudaGraphExec, s: CudaStream) needs { CudaDriver } fails { CudaError } {
+    check("cuGraphLaunch", CudaDriver.cuGraphLaunch(ge.handle, s.handle))?
+}
+
+pub fn graph_exec_destroy(ge: CudaGraphExec) needs { CudaDriver } fails { CudaError } {
+    check("cuGraphExecDestroy", CudaDriver.cuGraphExecDestroy(ge.handle))?
+}
+
+pub fn graph_destroy(g: CudaGraph) needs { CudaDriver } fails { CudaError } {
+    check("cuGraphDestroy", CudaDriver.cuGraphDestroy(g.handle))?
+}
+
+pub fn event_create(flags: u32) -> CudaEvent needs { CudaDriver } fails { CudaError } {
+    let e: u64 = 0
+    check("cuEventCreate", CudaDriver.cuEventCreate(mut e, flags))?
+    CudaEvent { handle: e }
+}
+
+pub fn event_record(e: CudaEvent, s: CudaStream) needs { CudaDriver } fails { CudaError } {
+    check("cuEventRecord", CudaDriver.cuEventRecord(e.handle, s.handle))?
+}
+
+pub fn event_sync(e: CudaEvent) needs { CudaDriver } fails { CudaError } {
+    check("cuEventSynchronize", CudaDriver.cuEventSynchronize(e.handle))?
+}
+
+pub fn event_elapsed_ms(start: CudaEvent, end: CudaEvent) -> f32 needs { CudaDriver } fails { CudaError } {
+    let ms: f32 = 0.0
+    check("cuEventElapsedTime", CudaDriver.cuEventElapsedTime(mut ms, start.handle, end.handle))?
+    ms
+}
+
+pub fn event_destroy(e: CudaEvent) needs { CudaDriver } fails { CudaError } {
+    check("cuEventDestroy_v2", CudaDriver.cuEventDestroy_v2(e.handle))?
+}

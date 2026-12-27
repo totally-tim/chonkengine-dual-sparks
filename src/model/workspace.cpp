@@ -1,6 +1,7 @@
 #include "model/workspace.h"
 
 #include "core/device.h"
+#include "kernels/gdp/gdp.h"
 #include "kernels/head/sampling_workspace.h"
 
 #include <algorithm>
@@ -127,7 +128,10 @@ std::size_t bind_workspace(const WorkspaceOptions& opt, void* memory, Workspace&
                                                              k::LinearEpilogue::ClampedRelu2, T);
     const std::size_t q6_screen_ws = k::linear_q6_split_screened_workspace_bytes(
         kVocab / tp, std::min<std::int32_t>(l_r, 32));
-    ws.linear_ws_bytes = std::max({mx_ws, bf_ws, q6_screen_ws});
+    const std::size_t gdp_wy16_ws =
+        k::linear_mxfp8_workspace_bytes(kGdpOutDim / tp, std::min<std::int32_t>(T, 32)) +
+        k::gdp_record_wy16_workspace_bytes(tp);
+    ws.linear_ws_bytes = std::max({mx_ws, bf_ws, q6_screen_ws, gdp_wy16_ws});
     ws.linear_ws       = b.take(ws.linear_ws_bytes);
 
     ws.score_ws_bytes = k::dsa_indexer_workspace_bytes(T, opt.max_context);
@@ -158,6 +162,25 @@ WorkspaceBuffer::WorkspaceBuffer(const WorkspaceOptions& options) {
     buffer_                 = DeviceBuffer(bytes);
     CUDA_CHECK(cudaMemset(buffer_.p, 0, bytes));
     (void)bind_workspace(options, buffer_.p, ws_);
+    try {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&moe_hot_stream_, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&moe_ev_fork_, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&moe_ev_join_, cudaEventDisableTiming));
+    } catch (...) {
+        if (moe_ev_join_) { cudaEventDestroy(moe_ev_join_); moe_ev_join_ = nullptr; }
+        if (moe_ev_fork_) { cudaEventDestroy(moe_ev_fork_); moe_ev_fork_ = nullptr; }
+        if (moe_hot_stream_) { cudaStreamDestroy(moe_hot_stream_); moe_hot_stream_ = nullptr; }
+        throw;
+    }
+    ws_.moe_decode.hot_stream = moe_hot_stream_;
+    ws_.moe_decode.ev_fork    = moe_ev_fork_;
+    ws_.moe_decode.ev_join    = moe_ev_join_;
+}
+
+WorkspaceBuffer::~WorkspaceBuffer() {
+    if (moe_ev_join_) cudaEventDestroy(moe_ev_join_);
+    if (moe_ev_fork_) cudaEventDestroy(moe_ev_fork_);
+    if (moe_hot_stream_) cudaStreamDestroy(moe_hot_stream_);
 }
 
 }  // namespace chonkengine::model

@@ -1,0 +1,4 @@
+Package {
+    name: "blood_ptxgen"
+    entry: "blood_ptxgen.main"
+}

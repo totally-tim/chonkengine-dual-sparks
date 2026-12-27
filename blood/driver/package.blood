@@ -1,0 +1,12 @@
+/// `chonk_blood_driver`: Pure-Blood native CUDA Driver API runner & megakernel graph engine.
+/// Zero C++ — calls `libcuda.so` directly via `extern service CudaDriver`.
+Package {
+    name: "chonk_blood_driver"
+    entry: "chonk.cuda.main"
+    ffi: Ffi {
+        symbols: ["cu*"]
+        linux: Link {
+            libs: ["cuda"]
+        }
+    }
+}

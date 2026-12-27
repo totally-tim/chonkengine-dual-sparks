@@ -6,6 +6,8 @@ add_library(chonkengine_unicode STATIC
 chonkengine_internal_includes(chonkengine_unicode)
 target_compile_definitions(chonkengine_unicode PUBLIC UTF8PROC_STATIC)
 
+include(${PROJECT_SOURCE_DIR}/blood/host_accel/blood_host.cmake)
+
 add_library(chonkengine_text STATIC
   tokenizer.cpp
   chat_template.cpp
@@ -21,4 +23,4 @@ add_library(chonkengine_text STATIC
 chonkengine_internal_includes(chonkengine_text)
 target_include_directories(chonkengine_text PUBLIC
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/third_party)
-target_link_libraries(chonkengine_text PUBLIC chonkengine_unicode chonkengine::json ${CMAKE_DL_LIBS})
+target_link_libraries(chonkengine_text PUBLIC chonkengine_unicode chonkengine::json chonkengine_blood_host ${CMAKE_DL_LIBS})

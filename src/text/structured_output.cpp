@@ -1,5 +1,9 @@
 #include "text/structured_output.h"
 
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+#include "chonk_blood_runtime.h"
+#endif
+
 #include "text/reasoning.h"
 #include "text/tokenizer.h"
 
@@ -63,10 +67,26 @@ inline void set_bit(std::uint32_t* mask, std::size_t id) noexcept {
 }
 
 inline void or_masks(std::uint32_t* dst, const std::uint32_t* src, std::size_t words) noexcept {
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+    if (words >= 64 && dst != src && chonkengine::blood_host::ensure_thread_registered()) {
+        (void)chonk_blood_or_and_popcount(dst, words, src, words);
+        if (chonk_host_last_trap_code() == 0) {
+            return;
+        }
+    }
+#endif
     for (std::size_t i = 0; i < words; ++i) { dst[i] |= src[i]; }
 }
 
 inline std::size_t count_mask_bits(const std::uint32_t* mask, std::size_t words) noexcept {
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+    if (words >= 32 && chonkengine::blood_host::ensure_thread_registered()) {
+        const std::uint64_t total = chonk_blood_count_mask_bits(mask, words);
+        if (chonk_host_last_trap_code() == 0) {
+            return static_cast<std::size_t>(total);
+        }
+    }
+#endif
     std::size_t total = 0;
     for (std::size_t i = 0; i < words; ++i) { total += static_cast<std::size_t>(std::popcount(mask[i])); }
     return total;
@@ -3223,6 +3243,24 @@ CompactBitmask CompactBitmask::encode_shard(const std::uint32_t* full_mask,
     }
 
     const std::size_t local_words = (v_local + 31u) / 32u;
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+    if (local_words >= 32 && chonkengine::blood_host::ensure_thread_registered()) {
+        thread_local std::vector<std::uint32_t> blood_scratch;
+        if (blood_scratch.size() < local_words) {
+            blood_scratch.resize(local_words);
+        }
+        const std::size_t full_words = (vocab_offset + v_local + 31u) / 32u;
+        std::uint64_t out_len        = 0;
+        const std::uint8_t mode      = chonk_blood_encode_shard(
+            full_mask, full_words, static_cast<std::uint64_t>(vocab_offset),
+            static_cast<std::uint64_t>(v_local), blood_scratch.data(), local_words, &out_len);
+        if (chonk_host_last_trap_code() == 0 && out_len <= local_words) {
+            cb.mode = static_cast<Mode>(mode);
+            cb.data.assign(blood_scratch.data(), blood_scratch.data() + out_len);
+            return cb;
+        }
+    }
+#endif
     std::vector<std::uint32_t> shard(local_words, 0u);
     if ((vocab_offset & 31u) == 0u) {
         const std::size_t word_off = vocab_offset >> 5;
@@ -3277,6 +3315,16 @@ CompactBitmask CompactBitmask::encode_shard(const std::uint32_t* full_mask,
 
 void CompactBitmask::decode_into(std::uint32_t* local_mask_out, std::size_t v_local) const {
     const std::size_t local_words = (v_local + 31u) / 32u;
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+    if (local_words >= 64 && local_mask_out != nullptr &&
+        chonkengine::blood_host::ensure_thread_registered()) {
+        chonk_blood_decode_shard(static_cast<std::uint8_t>(mode), data.data(), data.size(),
+                                 static_cast<std::uint64_t>(v_local), local_mask_out, local_words);
+        if (chonk_host_last_trap_code() == 0) {
+            return;
+        }
+    }
+#endif
     switch (mode) {
     case Mode::Unconstrained:
         std::memset(local_mask_out, 0xFF, local_words * sizeof(std::uint32_t));

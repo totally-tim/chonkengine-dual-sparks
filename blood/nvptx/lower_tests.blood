@@ -1,0 +1,60 @@
+namespace blood_nvptx
+
+test "lower basic kernel with launch_bounds, smem, and helper" {
+    let sample_ir: str = r#"source_filename = "blood"
+target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+target triple = "aarch64-apple-darwin"
+%S_u32x4 = type { i32, i32, i32, i32 }
+define hidden fastcc i8 @blood$k_k.main$1111() #0 {
+bb_0:
+  ret i8 0
+}
+define internal fastcc float @blood$k_k.warp_sum$2222(float %arg_0) inlinehint align 64 #0 {
+bb_0:
+  %r = call float (float, i32) @gpu_shfl_down_f32(float %arg_0, i32 16)
+  %s = fadd float %arg_0, %r
+  ret float %s
+}
+define internal fastcc i8 @blood$k_k.demo_norm$3333(i64 noundef %arg_0, i64 noundef %arg_1) inlinehint align 64 #0 {
+bb_0:
+  call void (i32) @gpu_launch_bounds(i32 384)
+  call void () @gpu_pdl_wait()
+  %t = call i32 () @gpu_tid_x()
+  %v = call float (i64) @gpu_ld_f32(i64 %arg_0)
+  %s = call fastcc float @blood$k_k.warp_sum$2222(float %v)
+  call void (i32, float) @gpu_smem_st_f32(i32 %t, float %s)
+  call void () @gpu_bar_sync()
+  %o = call float (i32) @gpu_smem_ld_f32(i32 0)
+  call void (i64, float) @gpu_st_f32(i64 %arg_1, float %o)
+  ret i8 0
+}
+define ccc void @demo_norm(i64 %p0, i64 %p1) #0 {
+entry:
+  %r = call fastcc i8 @blood$k_k.demo_norm$3333(i64 %p0, i64 %p1)
+  ret void
+}
+attributes #0 = { nounwind "frame-pointer"="non-leaf" "probe-stack"="inline-asm" }
+"#
+    let res = lower_ir_shards([sample_ir], LowerOptions {})?
+    assert res.kernels.len() == 1
+    assert res.kernels[0].name == "demo_norm"
+    assert res.kernels[0].maxntidx == 384
+    assert res.helpers.len() == 1
+    assert res.trap_rewrites == 0
+    assert res.ir.contains("target triple = \"nvptx64-nvidia-cuda\"")
+    assert res.ir.contains("define ptx_kernel void @demo_norm(")
+    assert res.ir.contains(r#"define internal fastcc float @blood$k_k.warp_sum$2222(float %arg_0) alwaysinline nounwind {"#)
+    assert res.ir.contains("@__blood_smem_f32 = internal addrspace(3) global [256 x float] undef")
+    assert res.ir.contains("!\"maxntidx\", i32 384")
+    assert !res.ir.contains("probe-stack")
+    assert !res.ir.contains("frame-pointer")
+    assert !res.ir.contains(r#"blood$k_k.main$1111"#)
+}
+
+test "patch_ptx_blackwell upgrades version and target" {
+    let ptx: str = ".version 8.5\n.target sm_90\n.address_size 64\n"
+    let patched: str = patch_ptx_blackwell(ptx)
+    assert patched.contains(".version 8.8\n")
+    assert patched.contains(".target sm_121a\n")
+    assert patched.contains(".address_size 64\n")
+}

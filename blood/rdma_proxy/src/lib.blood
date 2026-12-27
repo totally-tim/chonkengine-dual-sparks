@@ -1,0 +1,967 @@
+namespace blood_rdma_proxy
+
+extern service Mlx5Mmio {
+    fn load_acq_u64(addr: u64) -> u64 = "mlx5_load_acq_u64"
+    fn load_acq_u32(addr: u64) -> u32 = "mlx5_load_acq_u32"
+    fn store_rel_u64(addr: u64, val: u64) = "mlx5_store_rel_u64"
+    fn store_rel_u32(addr: u64, val: u32) = "mlx5_store_rel_u32"
+    fn ring_doorbell_u64(dbrec_snd_addr: u64, dbrec_be: u32, bf_addr: u64, bf_val: u64) = "mlx5_ring_doorbell_u64"
+    fn ring_doorbell_dual_u64(dbrec_a: u64, dbrec_a_be: u32, bf_a: u64, bf_val_a: u64, dbrec_b: u64, dbrec_b_be: u32, bf_b: u64, bf_val_b: u64) = "mlx5_ring_doorbell_dual_u64"
+    fn ring_doorbell_bf64(dbrec_snd_addr: u64, dbrec_be: u32, bf_addr: u64, wqe_addr: u64) = "mlx5_ring_doorbell_bf64"
+    fn cpu_yield() = "mlx5_cpu_yield"
+    fn poll_peer_disconnected(fd: i32) -> u32 = "mlx5_poll_peer_disconnected"
+    fn test_sq_addr() -> u64 = "mlx5_test_sq_addr"
+}
+
+// Flat C-ABI descriptor for one ConnectX-7 RC QP + CQ (128 bytes).
+@repr(C)
+@derive(Copy)
+pub struct Mlx5RailDesc {
+    pub sq_buf: u64
+    pub dbrec_snd: u64
+    pub bf_reg: u64
+    pub cq_buf: u64
+    pub cq_dbrec: u64
+    pub local_slab: u64
+    pub remote_slab: u64
+    pub sq_mask: u32
+    pub bf_size: u32
+    pub bf_offset: u32
+    pub sqn: u32
+    pub lkey_be: u32
+    pub rkey_be: u32
+    pub sq_pi: u32
+    pub cq_mask: u32
+    pub cq_log_cnt: u32
+    pub cq_ci: u32
+    pub posted_ops: u64
+    pub completed_ops: u64
+    pub max_inline: u32
+    pub active: u32
+    pub pad0: u64
+}
+
+// Flat C-ABI descriptor for the dual-rail lock-free proxy loop (376 bytes).
+@repr(C)
+@derive(Copy)
+pub struct Mlx5ProxyConfig {
+    pub ring_base: u64
+    pub stop_flag_ptr: u64
+    pub ready_flag_ptr: u64
+    pub posted_seq_ptr: u64
+    pub error_code_ptr: u64
+    pub wait_epoch_ptr: u64
+    pub tx_small_off: u64
+    pub rx_small_off: u64
+    pub tx_large_off: u64
+    pub rx_large_off: u64
+    pub trailer_a_off: u64
+    pub trailer_b_off: u64
+    pub dual_rail_threshold: u32
+    pub dual_rail_active: u32
+    pub signal_mask: u32
+    pub max_inflight: u32
+    pub peer_fd: i32
+    pub pad1: u32
+    pub rail_a: Mlx5RailDesc
+    pub rail_b: Mlx5RailDesc
+}
+
+// Flat C-ABI descriptor for the 64-slot RDMA control channel (168 bytes).
+@repr(C)
+@derive(Copy)
+pub struct Mlx5CtrlRing {
+    pub sq_buf: u64
+    pub dbrec_snd: u64
+    pub bf_reg: u64
+    pub cq_buf: u64
+    pub cq_dbrec: u64
+    pub local_tx_base: u64
+    pub local_rx_base: u64
+    pub local_tail_base: u64
+    pub remote_rx_base: u64
+    pub remote_tail_base: u64
+    pub remote_credit_addr: u64
+    pub sq_mask: u32
+    pub bf_size: u32
+    pub bf_offset: u32
+    pub sqn: u32
+    pub lkey_be: u32
+    pub rkey_be: u32
+    pub sq_pi: u32
+    pub cq_mask: u32
+    pub cq_log_cnt: u32
+    pub cq_ci: u32
+    pub max_inline: u32
+    pub pad0: u32
+    pub posted_ops: u64
+    pub completed_ops: u64
+    pub credit_ops: u64
+    pub stop_flag_ptr: u64
+}
+
+priv const RING_MASK: u64 = 255u64
+priv const SMALL_SLOTS: u32 = 128u32
+priv const TOTAL_SLOTS: u32 = 131u32
+priv const DSA_PREFILL_SLOT: u32 = 130u32
+priv const SMALL_SLOT_BYTES: u64 = 1048576u64
+priv const SMALL_RX_SLOT_STRIDE: u64 = 1052672u64 // 1 MiB payload + 4 KiB dedicated inline-trailer page
+priv const LARGE_SLOT_BYTES: u64 = 33554432u64
+priv const DSA_PREFILL_BYTES: u64 = 16777216u64
+priv const CTRL_SLOT_SHIFT: u64 = 16u64 // 64 KiB per control ring slot
+priv const MLX5_OPCODE_RDMA_WRITE: u32 = 8u32
+priv const MLX5_WQE_CTRL_CQ_UPDATE_LE: u32 = 134217728u32 // 0x08000000
+priv const MLX5_INLINE_8B_BE: u32 = 134217856u32          // htobe32(0x80000008)
+
+@overflow(wrap)
+@inline(always)
+priv fn bswap32(x: u32) -> u32 {
+    std.u32.swap_bytes(x)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn bswap64(x: u64) -> u64 {
+    std.u64.swap_bytes(x)
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn compute_dual_rail_split_a(bytes: u32, threshold: u32, dual_active: bool) -> u32 {
+    if !dual_active || bytes <= threshold {
+        return bytes
+    }
+    let half_raw = bytes >> 1u32
+    let half = (half_raw + 15u32) & 4294967280u32
+    if half == 0u32 || half >= bytes {
+        return bytes
+    }
+    half
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn slot_capacity_bytes(slot: u32) -> u64 {
+    if slot < SMALL_SLOTS {
+        SMALL_SLOT_BYTES
+    } else if slot == DSA_PREFILL_SLOT {
+        DSA_PREFILL_BYTES
+    } else {
+        LARGE_SLOT_BYTES
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn large_slot_off(slot: u32) -> u64 {
+    if slot == DSA_PREFILL_SLOT {
+        2u64 * LARGE_SLOT_BYTES
+    } else {
+        (slot - SMALL_SLOTS).to_u64() * LARGE_SLOT_BYTES
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn slot_tx_off(cfg: Mlx5ProxyConfig, slot: u32) -> u64 {
+    if slot < SMALL_SLOTS {
+        cfg.tx_small_off + (slot.to_u64() * SMALL_SLOT_BYTES)
+    } else {
+        cfg.tx_large_off + large_slot_off(slot)
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn slot_rx_off(cfg: Mlx5ProxyConfig, slot: u32) -> u64 {
+    if slot < SMALL_SLOTS {
+        cfg.rx_small_off + (slot.to_u64() * SMALL_RX_SLOT_STRIDE)
+    } else {
+        cfg.rx_large_off + large_slot_off(slot)
+    }
+}
+
+// Bit-exact ConnectX-7 2-WQE encoder: WQE0 = DMA RDMA_WRITE payload, WQE1 = Inline 8B trailer.
+@overflow(wrap)
+@inline(always)
+pub fn write_wqe_pair(
+    sq_buf: u64,
+    sq_mask: u32,
+    pi0: u32,
+    sqn: u32,
+    lkey_be: u32,
+    rkey_be: u32,
+    laddr: u64,
+    raddr: u64,
+    bytes: u32,
+    rtrailer: u64,
+    tag: u64,
+    signaled: bool,
+) -> u64 needs { std.Unsafe } {
+    let off0 = ((pi0 & sq_mask).to_u64()) << 6u64
+    let w0 = std.ffi.MutPtr.from_raw<u32>(sq_buf + off0)
+    w0.write_at(0u64, bswap32(((pi0 & 65535u32) << 8u32) | MLX5_OPCODE_RDMA_WRITE))
+    w0.write_at(1u64, bswap32((sqn << 8u32) | 3u32))
+    w0.write_at(2u64, 0u32)
+    w0.write_at(3u64, 0u32)
+
+    let ra0_be = bswap64(raddr)
+    w0.write_at(4u64, (ra0_be & 4294967295u64).to_u32())
+    w0.write_at(5u64, (ra0_be >> 32u64).to_u32())
+    w0.write_at(6u64, rkey_be)
+    w0.write_at(7u64, 0u32)
+
+    w0.write_at(8u64, bswap32(bytes))
+    w0.write_at(9u64, lkey_be)
+    let la0_be = bswap64(laddr)
+    w0.write_at(10u64, (la0_be & 4294967295u64).to_u32())
+    w0.write_at(11u64, (la0_be >> 32u64).to_u32())
+
+    let pi1 = pi0 + 1u32
+    let off1 = ((pi1 & sq_mask).to_u64()) << 6u64
+    let w1 = std.ffi.MutPtr.from_raw<u32>(sq_buf + off1)
+    let c1_w0 = bswap32(((pi1 & 65535u32) << 8u32) | MLX5_OPCODE_RDMA_WRITE)
+    let c1_w1 = bswap32((sqn << 8u32) | 3u32)
+    w1.write_at(0u64, c1_w0)
+    w1.write_at(1u64, c1_w1)
+    let fm_ce = if signaled { MLX5_WQE_CTRL_CQ_UPDATE_LE } else { 0u32 }
+    w1.write_at(2u64, fm_ce)
+    w1.write_at(3u64, 0u32)
+
+    let ra1_be = bswap64(rtrailer)
+    w1.write_at(4u64, (ra1_be & 4294967295u64).to_u32())
+    w1.write_at(5u64, (ra1_be >> 32u64).to_u32())
+    w1.write_at(6u64, rkey_be)
+    w1.write_at(7u64, 0u32)
+
+    w1.write_at(8u64, MLX5_INLINE_8B_BE)
+    w1.write_at(9u64, (tag & 4294967295u64).to_u32())
+    w1.write_at(10u64, (tag >> 32u64).to_u32())
+    w1.write_at(11u64, 0u32)
+
+    ((c1_w1.to_u64()) << 32u64) | (c1_w0.to_u64())
+}
+
+// Inline-payload WQE0 + Inline-8B-trailer WQE1 (bytes <= 480: zero sender NIC DMA read!).
+@overflow(wrap)
+@inline(always)
+pub fn write_wqe_inline_pair(
+    sq_buf: u64,
+    sq_mask: u32,
+    pi0: u32,
+    sqn: u32,
+    rkey_be: u32,
+    src_addr: u64,
+    raddr: u64,
+    bytes: u32,
+    rtrailer: u64,
+    tag: u64,
+    signaled: bool,
+) -> (u64, u32) needs { std.Unsafe } {
+    let sq_byte_mask = (((sq_mask + 1u32).to_u64()) << 6u64) - 1u64
+    let base0 = ((pi0 & sq_mask).to_u64()) << 6u64
+    let total_b = 36u32 + bytes
+    let ds = (total_b + 15u32) >> 4u32
+    let bbs0 = (ds + 3u32) >> 2u32
+
+    let w0 = std.ffi.MutPtr.from_raw<u32>(sq_buf + base0)
+    w0.write_at(0u64, bswap32(((pi0 & 65535u32) << 8u32) | MLX5_OPCODE_RDMA_WRITE))
+    w0.write_at(1u64, bswap32((sqn << 8u32) | ds))
+    w0.write_at(2u64, 0u32)
+    w0.write_at(3u64, 0u32)
+
+    let ra0_be = bswap64(raddr)
+    w0.write_at(4u64, (ra0_be & 4294967295u64).to_u32())
+    w0.write_at(5u64, (ra0_be >> 32u64).to_u32())
+    w0.write_at(6u64, rkey_be)
+    w0.write_at(7u64, 0u32)
+
+    w0.write_at(8u64, bswap32(2147483648u32 | bytes))
+    let src_u32 = std.ffi.MutPtr.from_raw<u32>(src_addr)
+    let full_words = bytes >> 2u32
+    let i: u32 = 0u32
+    while i < full_words {
+        let dst_off = (base0 + 36u64 + (i.to_u64() << 2u64)) & sq_byte_mask
+        std.ffi.MutPtr.from_raw<u32>(sq_buf + dst_off).write(src_u32.read_at(i.to_u64()))
+        i += 1u32
+    }
+    let rem_start = full_words << 2u32
+    let src_u8 = std.ffi.MutPtr.from_raw<u8>(src_addr)
+    let j: u32 = rem_start
+    while j < bytes {
+        let dst_off = (base0 + 36u64 + j.to_u64()) & sq_byte_mask
+        std.ffi.MutPtr.from_raw<u8>(sq_buf + dst_off).write(src_u8.read_at(j.to_u64()))
+        j += 1u32
+    }
+
+    let pi1 = pi0 + bbs0
+    let off1 = ((pi1 & sq_mask).to_u64()) << 6u64
+    let w1 = std.ffi.MutPtr.from_raw<u32>(sq_buf + off1)
+    let c1_w0 = bswap32(((pi1 & 65535u32) << 8u32) | MLX5_OPCODE_RDMA_WRITE)
+    let c1_w1 = bswap32((sqn << 8u32) | 3u32)
+    w1.write_at(0u64, c1_w0)
+    w1.write_at(1u64, c1_w1)
+    let fm_ce = if signaled { MLX5_WQE_CTRL_CQ_UPDATE_LE } else { 0u32 }
+    w1.write_at(2u64, fm_ce)
+    w1.write_at(3u64, 0u32)
+
+    let ra1_be = bswap64(rtrailer)
+    w1.write_at(4u64, (ra1_be & 4294967295u64).to_u32())
+    w1.write_at(5u64, (ra1_be >> 32u64).to_u32())
+    w1.write_at(6u64, rkey_be)
+    w1.write_at(7u64, 0u32)
+
+    w1.write_at(8u64, MLX5_INLINE_8B_BE)
+    w1.write_at(9u64, (tag & 4294967295u64).to_u32())
+    w1.write_at(10u64, (tag >> 32u64).to_u32())
+    w1.write_at(11u64, 0u32)
+
+    let bf_val = ((c1_w1.to_u64()) << 32u64) | (c1_w0.to_u64())
+    (bf_val, bbs0 + 1u32)
+}
+
+// Direct CQE drain via ConnectX-7 owner bit; returns (drained_count, error_detected).
+// CQE op_own opcode 13 (0xD) = MLX5_CQE_REQ_ERR, 14 (0xE) = MLX5_CQE_RESP_ERR, 15 (0xF) = INVALID.
+@overflow(wrap)
+@inline(always)
+priv fn drain_cq_raw(
+    cq_buf: u64,
+    cq_dbrec: u64,
+    cq_mask: u32,
+    cq_log_cnt: u32,
+    mut cq_ci: u32,
+) -> (u32, bool) needs { Mlx5Mmio } {
+    let ci = cq_ci
+    let drained: u32 = 0u32
+    let had_err = false
+    loop {
+        let cqe_addr = cq_buf + (((ci & cq_mask).to_u64()) << 6u64)
+        let last_word = Mlx5Mmio.load_acq_u32(cqe_addr + 60u64)
+        let op_own = last_word >> 24u32
+        let opcode = op_own >> 4u32
+        let owner = op_own & 1u32
+        let exp_owner = (ci >> cq_log_cnt) & 1u32
+        if opcode == 15u32 || owner != exp_owner {
+            break
+        }
+        if opcode == 13u32 || opcode == 14u32 {
+            had_err = true
+            break
+        }
+        ci += 1u32
+        drained += 1u32
+    }
+    if drained > 0u32 {
+        cq_ci = ci
+        Mlx5Mmio.store_rel_u32(cq_dbrec, bswap32(ci & 16777215u32))
+    }
+    (drained, had_err)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn drain_rail_cq(mut r: Mlx5RailDesc, ops_per_cqe: u64) -> bool needs { Mlx5Mmio } {
+    let ci = r.cq_ci
+    let (drained, had_err) = drain_cq_raw(r.cq_buf, r.cq_dbrec, r.cq_mask, r.cq_log_cnt, mut ci)
+    if drained > 0u32 {
+        r.cq_ci = ci
+        r.completed_ops = r.completed_ops + (drained.to_u64() * ops_per_cqe)
+    }
+    !had_err
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn check_peer_lost(
+    wait_epoch_ptr: u64,
+    peer_fd: i32,
+    mut last_epoch: u64,
+    mut peer_closed: u32,
+) -> bool needs { Mlx5Mmio } {
+    if wait_epoch_ptr == 0u64 {
+        return false
+    }
+    let epoch = Mlx5Mmio.load_acq_u64(wait_epoch_ptr)
+    if epoch == last_epoch {
+        return false
+    }
+    last_epoch = epoch
+    let lost = Mlx5Mmio.poll_peer_disconnected(peer_fd)
+    let was_closed = peer_closed
+    peer_closed = lost
+    was_closed != 0u32 && lost != 0u32
+}
+
+// Prepare 2-WQE pair in SQ without ringing doorbell yet (for batched dual-rail doorbell).
+@overflow(wrap)
+@inline(always)
+priv fn prepare_rail_2wqe(
+    mut r: Mlx5RailDesc,
+    src_off: u64,
+    dst_off: u64,
+    bytes: u32,
+    trailer_off: u64,
+    tag: u64,
+    signal_mask: u32,
+    max_inflight: u64,
+    stop_flag_ptr: u64,
+    error_code_ptr: u64,
+    wait_epoch_ptr: u64,
+    peer_fd: i32,
+    mut last_epoch: u64,
+    mut peer_closed: u32,
+) -> (bool, u32, u64, u64) needs { Mlx5Mmio, std.Unsafe } {
+    let ops_per_cqe = (signal_mask + 1u32).to_u64()
+    let credit_spins: u32 = 0u32
+    while (r.posted_ops - r.completed_ops) >= max_inflight {
+        if !drain_rail_cq(mut r, ops_per_cqe) {
+            Mlx5Mmio.store_rel_u32(error_code_ptr, 2u32)
+            return (false, 0u32, 0u64, 0u64)
+        }
+        if Mlx5Mmio.load_acq_u32(stop_flag_ptr) != 0u32 {
+            return (false, 0u32, 0u64, 0u64)
+        }
+        credit_spins += 1u32
+        if (credit_spins & 65535u32) == 0u32 {
+            if check_peer_lost(wait_epoch_ptr, peer_fd, mut last_epoch, mut peer_closed) {
+                Mlx5Mmio.store_rel_u32(error_code_ptr, 3u32)
+                return (false, 0u32, 0u64, 0u64)
+            }
+        }
+    }
+
+    let next_op = r.posted_ops + 1u64
+    let sig = ((next_op.to_u32()) & signal_mask) == 0u32
+    let pi0 = r.sq_pi
+
+    let inline_cap = if r.max_inline > 480u32 { 480u32 } else { r.max_inline }
+    let (bf_val, bbs) = if bytes <= inline_cap {
+        write_wqe_inline_pair(
+            r.sq_buf, r.sq_mask, pi0, r.sqn, r.rkey_be,
+            r.local_slab + src_off, r.remote_slab + dst_off,
+            bytes, r.remote_slab + trailer_off, tag, sig,
+        )
+    } else {
+        let bv = write_wqe_pair(
+            r.sq_buf, r.sq_mask, pi0, r.sqn, r.lkey_be, r.rkey_be,
+            r.local_slab + src_off, r.remote_slab + dst_off,
+            bytes, r.remote_slab + trailer_off, tag, sig,
+        )
+        (bv, 2u32)
+    }
+
+    let new_pi = pi0 + bbs
+    let dbrec_be = bswap32(new_pi & 65535u32)
+    let bf_addr = r.bf_reg + r.bf_offset.to_u64()
+    r.bf_offset = r.bf_offset ^ r.bf_size
+    r.sq_pi = new_pi
+    r.posted_ops = next_op
+    (true, dbrec_be, bf_addr, bf_val)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn post_rail_2wqe(
+    mut r: Mlx5RailDesc,
+    src_off: u64,
+    dst_off: u64,
+    bytes: u32,
+    trailer_off: u64,
+    tag: u64,
+    signal_mask: u32,
+    max_inflight: u64,
+    stop_flag_ptr: u64,
+    error_code_ptr: u64,
+    wait_epoch_ptr: u64,
+    peer_fd: i32,
+    mut last_epoch: u64,
+    mut peer_closed: u32,
+) -> bool needs { Mlx5Mmio, std.Unsafe } {
+    let ops_per_cqe = (signal_mask + 1u32).to_u64()
+    let credit_spins: u32 = 0u32
+    while (r.posted_ops - r.completed_ops) >= max_inflight {
+        if !drain_rail_cq(mut r, ops_per_cqe) {
+            Mlx5Mmio.store_rel_u32(error_code_ptr, 2u32)
+            return false
+        }
+        if Mlx5Mmio.load_acq_u32(stop_flag_ptr) != 0u32 {
+            return false
+        }
+        credit_spins += 1u32
+        if (credit_spins & 65535u32) == 0u32 {
+            if check_peer_lost(wait_epoch_ptr, peer_fd, mut last_epoch, mut peer_closed) {
+                Mlx5Mmio.store_rel_u32(error_code_ptr, 3u32)
+                return false
+            }
+        }
+    }
+
+    let next_op = r.posted_ops + 1u64
+    let sig = ((next_op.to_u32()) & signal_mask) == 0u32
+    let pi0 = r.sq_pi
+
+    let inline_cap = if r.max_inline > 480u32 { 480u32 } else { r.max_inline }
+    let (bf_val, bbs) = if bytes <= inline_cap {
+        write_wqe_inline_pair(
+            r.sq_buf, r.sq_mask, pi0, r.sqn, r.rkey_be,
+            r.local_slab + src_off, r.remote_slab + dst_off,
+            bytes, r.remote_slab + trailer_off, tag, sig,
+        )
+    } else {
+        let bv = write_wqe_pair(
+            r.sq_buf, r.sq_mask, pi0, r.sqn, r.lkey_be, r.rkey_be,
+            r.local_slab + src_off, r.remote_slab + dst_off,
+            bytes, r.remote_slab + trailer_off, tag, sig,
+        )
+        (bv, 2u32)
+    }
+
+    let new_pi = pi0 + bbs
+    let dbrec_be = bswap32(new_pi & 65535u32)
+    Mlx5Mmio.ring_doorbell_u64(r.dbrec_snd, dbrec_be, r.bf_reg + r.bf_offset.to_u64(), bf_val)
+
+    r.bf_offset = r.bf_offset ^ r.bf_size
+    r.sq_pi = new_pi
+    r.posted_ops = next_op
+    true
+}
+
+// Single-rail 1-WQE 2-SGE Contiguous Payload+Trailer + 64B BlueFlame Push (Guardrail B: single-rail ONLY!).
+@overflow(wrap)
+@inline(always)
+priv fn post_rail_1wqe_bf64(
+    mut r: Mlx5RailDesc,
+    src_off: u64,
+    dst_off: u64,
+    bytes: u32,
+    tag_local_off: u64,
+    signal_mask: u32,
+    max_inflight: u64,
+    stop_flag_ptr: u64,
+    error_code_ptr: u64,
+    wait_epoch_ptr: u64,
+    peer_fd: i32,
+    mut last_epoch: u64,
+    mut peer_closed: u32,
+) -> bool needs { Mlx5Mmio, std.Unsafe } {
+    let ops_per_cqe = (signal_mask + 1u32).to_u64()
+    let credit_spins: u32 = 0u32
+    while (r.posted_ops - r.completed_ops) >= max_inflight {
+        if !drain_rail_cq(mut r, ops_per_cqe) {
+            Mlx5Mmio.store_rel_u32(error_code_ptr, 2u32)
+            return false
+        }
+        if Mlx5Mmio.load_acq_u32(stop_flag_ptr) != 0u32 {
+            return false
+        }
+        credit_spins += 1u32
+        if (credit_spins & 65535u32) == 0u32 {
+            if check_peer_lost(wait_epoch_ptr, peer_fd, mut last_epoch, mut peer_closed) {
+                Mlx5Mmio.store_rel_u32(error_code_ptr, 3u32)
+                return false
+            }
+        }
+    }
+
+    let next_op = r.posted_ops + 1u64
+    let sig = ((next_op.to_u32()) & signal_mask) == 0u32
+    let pi0 = r.sq_pi
+    let wqe_addr = r.sq_buf + (((pi0 & r.sq_mask).to_u64()) << 6u64)
+    let w0 = std.ffi.MutPtr.from_raw<u32>(wqe_addr)
+    w0.write_at(0u64, bswap32(((pi0 & 65535u32) << 8u32) | MLX5_OPCODE_RDMA_WRITE))
+    w0.write_at(1u64, bswap32((r.sqn << 8u32) | 4u32))
+    let fm_ce = if sig { MLX5_WQE_CTRL_CQ_UPDATE_LE } else { 0u32 }
+    w0.write_at(2u64, fm_ce)
+    w0.write_at(3u64, 0u32)
+
+    let ra0_be = bswap64(r.remote_slab + dst_off)
+    w0.write_at(4u64, (ra0_be & 4294967295u64).to_u32())
+    w0.write_at(5u64, (ra0_be >> 32u64).to_u32())
+    w0.write_at(6u64, r.rkey_be)
+    w0.write_at(7u64, 0u32)
+
+    w0.write_at(8u64, bswap32(bytes))
+    w0.write_at(9u64, r.lkey_be)
+    let la0_be = bswap64(r.local_slab + src_off)
+    w0.write_at(10u64, (la0_be & 4294967295u64).to_u32())
+    w0.write_at(11u64, (la0_be >> 32u64).to_u32())
+
+    w0.write_at(12u64, bswap32(8u32))
+    w0.write_at(13u64, r.lkey_be)
+    let la1_be = bswap64(r.local_slab + tag_local_off)
+    w0.write_at(14u64, (la1_be & 4294967295u64).to_u32())
+    w0.write_at(15u64, (la1_be >> 32u64).to_u32())
+
+    let new_pi = pi0 + 1u32
+    let dbrec_be = bswap32(new_pi & 65535u32)
+    if r.bf_size >= 64u32 {
+        Mlx5Mmio.ring_doorbell_bf64(r.dbrec_snd, dbrec_be, r.bf_reg + r.bf_offset.to_u64(), wqe_addr)
+    } else {
+        let bf_val = ((w0.read_at(1u64).to_u64()) << 32u64) | (w0.read_at(0u64).to_u64())
+        Mlx5Mmio.ring_doorbell_u64(r.dbrec_snd, dbrec_be, r.bf_reg + r.bf_offset.to_u64(), bf_val)
+    }
+
+    r.bf_offset = r.bf_offset ^ r.bf_size
+    r.sq_pi = new_pi
+    r.posted_ops = next_op
+    true
+}
+
+// Export 1: Dual-Rail Direct-WQE mlx5dv Lock-Free Proxy (ZERO ibv_post_send, ZERO ibv_poll_cq).
+@export("blood_mlx5_direct_proxy_run")
+@overflow(wrap)
+pub fn blood_mlx5_direct_proxy_run(cfg_addr: u64) -> u64 {
+    provide { Mlx5Mmio, std.Unsafe } {
+        let cfg_ptr = std.ffi.MutPtr.from_raw<Mlx5ProxyConfig>(cfg_addr)
+        let cfg = cfg_ptr.read()
+        let rail_a = cfg.rail_a
+        let rail_b = cfg.rail_b
+        let dual_active = cfg.dual_rail_active != 0u32
+        let threshold = cfg.dual_rail_threshold
+        let sig_mask = cfg.signal_mask
+        let ops_per_cqe = (sig_mask + 1u32).to_u64()
+        let max_inflight = cfg.max_inflight.to_u64()
+
+        Mlx5Mmio.store_rel_u32(cfg.ready_flag_ptr, 1u32)
+
+        let expected_seq: u64 = 1u64
+        let idle_spins: u64 = 0u64
+        let last_epoch: u64 = 0u64
+        let peer_closed: u32 = 0u32
+
+        loop {
+            let idx = expected_seq & RING_MASK
+            let cmd_addr = cfg.ring_base + (idx << 6u64)
+            let observed = Mlx5Mmio.load_acq_u64(cmd_addr)
+
+            if observed == expected_seq {
+                idle_spins = 0u64
+                let cmd_u32 = std.ffi.MutPtr.from_raw<u32>(cmd_addr)
+                let slot = cmd_u32.read_at(2u64)
+                let bytes = cmd_u32.read_at(3u64)
+                let flags = cmd_u32.read_at(4u64)
+                let sub_stripe = (flags & 2u32) != 0u32
+                let byte_off = if sub_stripe { cmd_u32.read_at(5u64).to_u64() } else { 0u64 }
+                let t_slot = if sub_stripe { cmd_u32.read_at(6u64) } else { slot }
+                let tag_lo = cmd_u32.read_at(8u64).to_u64()
+                let tag_hi = cmd_u32.read_at(9u64).to_u64()
+                let tag = (tag_hi << 32u64) | tag_lo
+
+                if slot >= TOTAL_SLOTS || t_slot >= TOTAL_SLOTS || bytes == 0u32 ||
+                    (byte_off + bytes.to_u64()) > slot_capacity_bytes(slot) {
+                    Mlx5Mmio.store_rel_u32(cfg.error_code_ptr, 1u32)
+                    break
+                }
+
+                let tx_off = slot_tx_off(cfg, slot) + byte_off
+                let rx_off = slot_rx_off(cfg, slot) + byte_off
+                let tr_a_off = cfg.trailer_a_off + (t_slot.to_u64() << 6u64)
+                let use_dual = ((flags & 1u32) != 0u32) && dual_active
+                let exp_tag = ((expected_seq & 137438953471u64) << 27u64) |
+                    (if use_dual { 67108864u64 } else { 0u64 }) |
+                    (bytes.to_u64() & 67108863u64)
+                if tag != exp_tag {
+                    Mlx5Mmio.store_rel_u32(cfg.error_code_ptr, 4u32)
+                    break
+                }
+                // Guardrail B: 1-WQE right-aligned contiguous payload+trailer ONLY on single-rail
+                // non-sub-stripe small slots (>512 B, 16B aligned). Payload lands at
+                // [rx_off + SMALL_SLOT_BYTES - bytes, rx_off + SMALL_SLOT_BYTES) and trailer lands
+                // at the dedicated never-payload-touched guard page rx_off + SMALL_SLOT_BYTES.
+                let one_wqe = ((flags & 4u32) != 0u32) && !use_dual && !sub_stripe &&
+                    slot < SMALL_SLOTS && bytes > 512u32 && ((bytes & 15u32) == 0u32) &&
+                    (bytes.to_u64() <= SMALL_SLOT_BYTES)
+
+                if !use_dual {
+                    if one_wqe {
+                        let tag_local_off = (cmd_addr + 32u64) - rail_a.local_slab
+                        let rx_right_off = rx_off + (SMALL_SLOT_BYTES - bytes.to_u64())
+                        if !post_rail_1wqe_bf64(
+                            mut rail_a, tx_off, rx_right_off, bytes, tag_local_off,
+                            sig_mask, max_inflight, cfg.stop_flag_ptr, cfg.error_code_ptr,
+                            cfg.wait_epoch_ptr, cfg.peer_fd, mut last_epoch, mut peer_closed,
+                        ) {
+                            break
+                        }
+                    } else {
+                        if !post_rail_2wqe(
+                            mut rail_a, tx_off, rx_off, bytes, tr_a_off, tag,
+                            sig_mask, max_inflight, cfg.stop_flag_ptr, cfg.error_code_ptr,
+                            cfg.wait_epoch_ptr, cfg.peer_fd, mut last_epoch, mut peer_closed,
+                        ) {
+                            break
+                        }
+                    }
+                } else {
+                    let a_bytes = compute_dual_rail_split_a(bytes, threshold, true)
+                    let b_off = a_bytes.to_u64()
+                    let b_bytes = bytes - a_bytes
+                    let tr_b_off = cfg.trailer_b_off + (t_slot.to_u64() << 6u64)
+                    let (ok_a, db_a, bf_a, val_a) = prepare_rail_2wqe(
+                        mut rail_a, tx_off, rx_off, a_bytes, tr_a_off, tag,
+                        sig_mask, max_inflight, cfg.stop_flag_ptr, cfg.error_code_ptr,
+                        cfg.wait_epoch_ptr, cfg.peer_fd, mut last_epoch, mut peer_closed,
+                    )
+                    if !ok_a {
+                        break
+                    }
+                    let (ok_b, db_b, bf_b, val_b) = prepare_rail_2wqe(
+                        mut rail_b, tx_off + b_off, rx_off + b_off, b_bytes, tr_b_off, tag,
+                        sig_mask, max_inflight, cfg.stop_flag_ptr, cfg.error_code_ptr,
+                        cfg.wait_epoch_ptr, cfg.peer_fd, mut last_epoch, mut peer_closed,
+                    )
+                    if !ok_b {
+                        break
+                    }
+                    Mlx5Mmio.ring_doorbell_dual_u64(
+                        rail_a.dbrec_snd, db_a, bf_a, val_a,
+                        rail_b.dbrec_snd, db_b, bf_b, val_b,
+                    )
+                }
+
+                Mlx5Mmio.store_rel_u64(cfg.posted_seq_ptr, expected_seq)
+                expected_seq += 1u64
+                continue
+            }
+
+            idle_spins += 1u64
+            if (idle_spins & 255u64) == 0u64 {
+                if (rail_a.posted_ops - rail_a.completed_ops) >= ops_per_cqe {
+                    if !drain_rail_cq(mut rail_a, ops_per_cqe) {
+                        Mlx5Mmio.store_rel_u32(cfg.error_code_ptr, 2u32)
+                        break
+                    }
+                }
+                if dual_active && (rail_b.posted_ops - rail_b.completed_ops) >= ops_per_cqe {
+                    if !drain_rail_cq(mut rail_b, ops_per_cqe) {
+                        Mlx5Mmio.store_rel_u32(cfg.error_code_ptr, 2u32)
+                        break
+                    }
+                }
+                if Mlx5Mmio.load_acq_u32(cfg.stop_flag_ptr) != 0u32 {
+                    break
+                }
+                if (idle_spins & 65535u64) == 0u64 {
+                    if check_peer_lost(cfg.wait_epoch_ptr, cfg.peer_fd, mut last_epoch, mut peer_closed) {
+                        Mlx5Mmio.store_rel_u32(cfg.error_code_ptr, 3u32)
+                        break
+                    }
+                }
+                // Yield Cortex-X925 TDP only during true request-idle gaps (~100-200 ms; 1M spins
+                // is only ~0.36 ms on Cortex-X925 and would fire mid-step during MoE/prefill layers).
+                if idle_spins > 200000000u64 &&
+                    (rail_a.posted_ops - rail_a.completed_ops) < ops_per_cqe &&
+                    (!dual_active || (rail_b.posted_ops - rail_b.completed_ops) < ops_per_cqe) {
+                    Mlx5Mmio.cpu_yield()
+                }
+            }
+        }
+
+        cfg.rail_a = rail_a
+        cfg.rail_b = rail_b
+        cfg_ptr.write(cfg)
+        expected_seq - 1u64
+    }
+}
+
+// Export 2: Send one control frame in slot `slot` (`0..63`) over dedicated Control QP.
+// Returns 0 on success, 1 on CQE error.
+@export("blood_rdma_ctrl_ring_send")
+@overflow(wrap)
+pub fn blood_rdma_ctrl_ring_send(ch_addr: u64, slot: u32, frame_bytes: u32, seq: u64) -> u32 {
+    provide { Mlx5Mmio, std.Unsafe } {
+        let ch_ptr = std.ffi.MutPtr.from_raw<Mlx5CtrlRing>(ch_addr)
+        let ch = ch_ptr.read()
+
+        if (ch.posted_ops - ch.completed_ops) >= 16u64 {
+            let ci = ch.cq_ci
+            let (drained, had_err) = drain_cq_raw(ch.cq_buf, ch.cq_dbrec, ch.cq_mask, ch.cq_log_cnt, mut ci)
+            if had_err {
+                ch_ptr.write(ch)
+                return 1u32
+            }
+            if drained > 0u32 {
+                ch.cq_ci = ci
+                ch.completed_ops = ch.completed_ops + (drained.to_u64() * 16u64)
+            }
+        }
+        let cq_spins: u64 = 0u64
+        while (ch.posted_ops - ch.completed_ops) >= 48u64 {
+            if ch.stop_flag_ptr != 0u64 && Mlx5Mmio.load_acq_u32(ch.stop_flag_ptr) != 0u32 {
+                ch_ptr.write(ch)
+                return 1u32
+            }
+            let ci = ch.cq_ci
+            let (drained, had_err) = drain_cq_raw(ch.cq_buf, ch.cq_dbrec, ch.cq_mask, ch.cq_log_cnt, mut ci)
+            if had_err {
+                ch_ptr.write(ch)
+                return 1u32
+            }
+            if drained > 0u32 {
+                ch.cq_ci = ci
+                ch.completed_ops = ch.completed_ops + (drained.to_u64() * 16u64)
+                cq_spins = 0u64
+            } else {
+                cq_spins += 1u64
+                if cq_spins > 200000000u64 {
+                    ch_ptr.write(ch)
+                    return 1u32
+                }
+            }
+        }
+
+        let next_op = ch.posted_ops + 1u64
+        let sig = ((next_op.to_u32()) & 15u32) == 0u32
+        let tag = (seq << 24u64) | frame_bytes.to_u64()
+        let slot_off = slot.to_u64() << CTRL_SLOT_SHIFT
+        let tail_off = slot.to_u64() << 6u64
+        let pi0 = ch.sq_pi
+
+        let inline_cap = if ch.max_inline > 480u32 { 480u32 } else { ch.max_inline }
+        let (bf_val, bbs) = if frame_bytes <= inline_cap {
+            write_wqe_inline_pair(
+                ch.sq_buf, ch.sq_mask, pi0, ch.sqn, ch.rkey_be,
+                ch.local_tx_base + slot_off, ch.remote_rx_base + slot_off,
+                frame_bytes, ch.remote_tail_base + tail_off, tag, sig,
+            )
+        } else {
+            let bv = write_wqe_pair(
+                ch.sq_buf, ch.sq_mask, pi0, ch.sqn, ch.lkey_be, ch.rkey_be,
+                ch.local_tx_base + slot_off, ch.remote_rx_base + slot_off,
+                frame_bytes, ch.remote_tail_base + tail_off, tag, sig,
+            )
+            (bv, 2u32)
+        }
+
+        let new_pi = pi0 + bbs
+        let dbrec_be = bswap32(new_pi & 65535u32)
+        Mlx5Mmio.ring_doorbell_u64(ch.dbrec_snd, dbrec_be, ch.bf_reg + ch.bf_offset.to_u64(), bf_val)
+
+        ch.bf_offset = ch.bf_offset ^ ch.bf_size
+        ch.sq_pi = new_pi
+        ch.posted_ops = next_op
+        ch_ptr.write(ch)
+        0u32
+    }
+}
+
+// Export 3: Guardrail C adaptive receive on slot `slot` (`0..63`) waiting for `expected_seq`.
+// Returns:
+//   frame_bytes (> 0) when frame arrived
+//   0                 when hot_spin_iters elapsed without arrival (caller checks peer_fd & yields)
+//   0xFFFFFFFFu       when stop_flag_ptr tripped
+@export("blood_rdma_ctrl_ring_recv")
+@overflow(wrap)
+pub fn blood_rdma_ctrl_ring_recv(
+    ch_addr: u64,
+    slot: u32,
+    expected_seq: u64,
+    stop_flag_ptr: u64,
+    hot_spin_iters: u32,
+) -> u32 {
+    provide { Mlx5Mmio, std.Unsafe } {
+        let ch_ptr = std.ffi.MutPtr.from_raw<Mlx5CtrlRing>(ch_addr)
+        let ch = ch_ptr.read()
+        let tail_addr = ch.local_tail_base + (slot.to_u64() << 6u64)
+        let spins: u32 = 0u32
+        loop {
+            let obs = Mlx5Mmio.load_acq_u64(tail_addr)
+            if (obs >> 24u64) == expected_seq {
+                return (obs & 16777215u64).to_u32()
+            }
+            if spins >= hot_spin_iters {
+                return 0u32
+            }
+            spins += 1u32
+            if (spins & 1023u32) == 0u32 {
+                if stop_flag_ptr != 0u64 && Mlx5Mmio.load_acq_u32(stop_flag_ptr) != 0u32 {
+                    return 4294967295u32
+                }
+            }
+        }
+        0u32
+    }
+}
+
+// Export 4: Send 8-byte inline credit update (`rx_seq`) back to peer so 64-slot ring never overflows.
+@export("blood_rdma_ctrl_send_credit")
+@overflow(wrap)
+pub fn blood_rdma_ctrl_send_credit(ch_addr: u64, rx_seq: u64) -> u32 {
+    provide { Mlx5Mmio, std.Unsafe } {
+        let ch_ptr = std.ffi.MutPtr.from_raw<Mlx5CtrlRing>(ch_addr)
+        let ch = ch_ptr.read()
+
+        if (ch.posted_ops - ch.completed_ops) >= 16u64 {
+            let ci = ch.cq_ci
+            let (drained, had_err) = drain_cq_raw(ch.cq_buf, ch.cq_dbrec, ch.cq_mask, ch.cq_log_cnt, mut ci)
+            if had_err {
+                ch_ptr.write(ch)
+                return 1u32
+            }
+            if drained > 0u32 {
+                ch.cq_ci = ci
+                ch.completed_ops = ch.completed_ops + (drained.to_u64() * 16u64)
+            }
+        }
+        let cq_spins: u64 = 0u64
+        while (ch.posted_ops - ch.completed_ops) >= 48u64 {
+            if ch.stop_flag_ptr != 0u64 && Mlx5Mmio.load_acq_u32(ch.stop_flag_ptr) != 0u32 {
+                ch_ptr.write(ch)
+                return 1u32
+            }
+            let ci = ch.cq_ci
+            let (drained, had_err) = drain_cq_raw(ch.cq_buf, ch.cq_dbrec, ch.cq_mask, ch.cq_log_cnt, mut ci)
+            if had_err {
+                ch_ptr.write(ch)
+                return 1u32
+            }
+            if drained > 0u32 {
+                ch.cq_ci = ci
+                ch.completed_ops = ch.completed_ops + (drained.to_u64() * 16u64)
+                cq_spins = 0u64
+            } else {
+                cq_spins += 1u64
+                if cq_spins > 200000000u64 {
+                    ch_ptr.write(ch)
+                    return 1u32
+                }
+            }
+        }
+
+        let next_op = ch.posted_ops + 1u64
+        let sig = ((next_op.to_u32()) & 15u32) == 0u32
+        let pi0 = ch.sq_pi
+        let wqe_addr = ch.sq_buf + (((pi0 & ch.sq_mask).to_u64()) << 6u64)
+        let w0 = std.ffi.MutPtr.from_raw<u32>(wqe_addr)
+        let c0_w0 = bswap32(((pi0 & 65535u32) << 8u32) | MLX5_OPCODE_RDMA_WRITE)
+        let c0_w1 = bswap32((ch.sqn << 8u32) | 3u32)
+        w0.write_at(0u64, c0_w0)
+        w0.write_at(1u64, c0_w1)
+        let fm_ce = if sig { MLX5_WQE_CTRL_CQ_UPDATE_LE } else { 0u32 }
+        w0.write_at(2u64, fm_ce)
+        w0.write_at(3u64, 0u32)
+
+        let ra_be = bswap64(ch.remote_credit_addr)
+        w0.write_at(4u64, (ra_be & 4294967295u64).to_u32())
+        w0.write_at(5u64, (ra_be >> 32u64).to_u32())
+        w0.write_at(6u64, ch.rkey_be)
+        w0.write_at(7u64, 0u32)
+
+        w0.write_at(8u64, MLX5_INLINE_8B_BE)
+        w0.write_at(9u64, (rx_seq & 4294967295u64).to_u32())
+        w0.write_at(10u64, (rx_seq >> 32u64).to_u32())
+        w0.write_at(11u64, 0u32)
+
+        let new_pi = pi0 + 1u32
+        let dbrec_be = bswap32(new_pi & 65535u32)
+        let bf_val = ((c0_w1.to_u64()) << 32u64) | (c0_w0.to_u64())
+        Mlx5Mmio.ring_doorbell_u64(ch.dbrec_snd, dbrec_be, ch.bf_reg + ch.bf_offset.to_u64(), bf_val)
+
+        ch.bf_offset = ch.bf_offset ^ ch.bf_size
+        ch.sq_pi = new_pi
+        ch.posted_ops = next_op
+        ch.credit_ops = ch.credit_ops + 1u64
+        ch_ptr.write(ch)
+        0u32
+    }
+}

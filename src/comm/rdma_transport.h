@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace chonkengine::comm {
 
@@ -20,8 +21,9 @@ struct DeviceCommHandle {
     SlotTrailer* d_rx_trailer_b             = nullptr;
     DeviceSeqState* d_seq                   = nullptr;
     SlabLayout layout{};
-    std::uint32_t dual_rail_threshold_bytes = 32768;
+    std::uint32_t dual_rail_threshold_bytes = 16384;
     std::uint32_t dual_rail_active          = 0;
+    std::uint32_t one_wqe_bf_active         = 0;
     int rank                                = 0;
     int world_size                          = 1;
 
@@ -79,6 +81,8 @@ public:
     [[nodiscard]] int world_size() const noexcept;
     [[nodiscard]] bool is_distributed() const noexcept;
     [[nodiscard]] bool dual_rail_active() const noexcept;
+    [[nodiscard]] bool direct_wqe_active() const noexcept;
+    [[nodiscard]] bool fast_control_active() const noexcept;
     [[nodiscard]] const SlabLayout& layout() const noexcept;
 
     [[nodiscard]] DeviceCommHandle device_handle() const noexcept;
@@ -100,9 +104,11 @@ public:
     [[nodiscard]] bool has_fatal_error() const noexcept;
     [[nodiscard]] std::string fatal_error_message() const;
 
-    // Out-of-band TCP control plane.
+    // Out-of-band TCP control plane and framed fast RDMA control channel.
     void send_control(const void* data, std::size_t bytes);
     void recv_control(void* data, std::size_t bytes);
+    void send_control_frame(std::uint32_t cmd, const void* payload, std::size_t bytes);
+    [[nodiscard]] std::uint32_t recv_control_frame(std::vector<std::uint8_t>& out);
     bool poll_worker_stop();
     bool tick_idle_heartbeat();
     void request_peer_stop();

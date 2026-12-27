@@ -1,0 +1,267 @@
+namespace blood_ptxgen
+
+// Production T=1..8 sweep across all trunk dense MXFP8/Fused-LBF12/Q5 shapes
+// AND C++20/CUDA drop-in bundle emitter (blood_ptx_kernels.{h,cpp} with embedded sm_121a cubins!).
+
+pub fn run_prod_sweep(out_dir: str, ptxas_bin: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { GenError } {
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "mkdir $path failed: $msg" }
+        },
+    }
+    let manifest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384)
+    let count: u64 = 0
+
+    // 1. MXFP8 K in {768, 2048, 3072, 6144}, T in {1, 2, 4, 6, 8} (representative sweep to pick winners for T=1..8!)
+    let toks_sweep: Vec<u32> = [1, 2, 4, 6, 8]
+    for t in toks_sweep {
+        let cfgs: Vec<Mxfp8Config> = [
+            // K=768 (gdp.wo TP=2, 24 blocks)
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 4, k_split: 1, k_dim: 768,  prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 4, k_split: 1, k_dim: 768,  prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 8, k_split: 1, k_dim: 768,  prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            // K=2048 (dsa.wo TP=2, 64 blocks)
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 4, k_dim: 2048, prefetch_depth: 1, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 4, k_dim: 2048, prefetch_depth: 1, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 2, k_split: 2, k_dim: 2048, prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            // K=3072 (shared_w1, dense_w1, dsa_qkv, dsa_idx_wq_b, 96 blocks)
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072, prefetch_depth: 1, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 6, k_dim: 3072, prefetch_depth: 1, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072, prefetch_depth: 1, use_half2: false, use_l2_hint: false, epilogue_relu2: true },
+            // K=6144 (dense_w2 TP=2, 192 blocks)
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 6,  k_dim: 6144, prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 12, k_dim: 6144, prefetch_depth: 1, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 4,  k_dim: 6144, prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+        ]
+        for cfg in cfgs {
+            let ptx: str = emit_mxfp8_gemv_ptx(cfg)
+            let kname: str = mxfp8_kernel_name(cfg)
+            let threads: u32 = cfg.row_warps * cfg.k_split * 32
+            let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+            let kind: str = if cfg.epilogue_relu2 { "mxfp8_relu2" } else { "mxfp8" }
+            let meta: str = "$kind\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            count += 1
+        }
+    }
+
+    // 2. Fused MXFP8 (K=2048) + LBF12 (K=384) for T in {1, 2, 4, 6, 8}
+    for t in toks_sweep {
+        let lcfgs: Vec<FusedMxBfConfig> = [
+            FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: 4, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: 2, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true },
+        ]
+        for cfg in lcfgs {
+            let ptx: str = emit_mxfp8_plus_bf16_ptx(cfg)
+            let kname: str = fused_mx_bf_kernel_name(cfg)
+            let threads: u32 = cfg.row_warps * 32
+            let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+            let meta: str = "fused_lbf12\t${cfg.tokens}\t${cfg.k_bf}\t$rcta\t$threads"
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            count += 1
+        }
+    }
+
+    // 3. Q5 Packed (K=3072) for T in {1, 2, 4, 6, 8}, BOTH exact f32 AND half2!
+    for t in toks_sweep {
+        let qcfgs: Vec<Q5Config> = [
+            Q5Config { tokens: t, rows_per_warp: 1, row_warps: 2, k_split: 3, k_dim: 3072, prefetch_depth: 1, packed_layout: true, use_half2: false, use_l2_hint: false },
+            Q5Config { tokens: t, rows_per_warp: 1, row_warps: 2, k_split: 3, k_dim: 3072, prefetch_depth: 1, packed_layout: true, use_half2: true,  use_l2_hint: false },
+            Q5Config { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 3, k_dim: 3072, prefetch_depth: 1, packed_layout: true, use_half2: false, use_l2_hint: false },
+            Q5Config { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 3, k_dim: 3072, prefetch_depth: 1, packed_layout: true, use_half2: true,  use_l2_hint: false },
+            Q5Config { tokens: t, rows_per_warp: 4, row_warps: 1, k_split: 3, k_dim: 3072, prefetch_depth: 1, packed_layout: true, use_half2: false, use_l2_hint: false },
+            Q5Config { tokens: t, rows_per_warp: 4, row_warps: 1, k_split: 3, k_dim: 3072, prefetch_depth: 1, packed_layout: true, use_half2: true,  use_l2_hint: false },
+        ]
+        for cfg in qcfgs {
+            let ptx: str = emit_q5_gemv_ptx(cfg)
+            let kname: str = q5_kernel_name(cfg)
+            let threads: u32 = cfg.row_warps * cfg.k_split * 32
+            let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+            let meta: str = "q5_pk\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            count += 1
+        }
+    }
+
+    let manifest_path: str = std.path.join(out_dir, "manifest.tsv")
+    let mstr: str = (try manifest.to_str()).ok() ?? ""
+    std.sys.write_text(manifest_path, mstr) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "write $path failed: $msg" }
+        },
+    }
+    write_stdout("blood-ptxgen: emitted & assembled $count prod-sweep sm_121a cubins -> $out_dir/manifest.tsv\n")?
+}
+
+pub fn run_phase3_audit_sweep(out_dir: str, ptxas_bin: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { GenError } {
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "mkdir $path failed: $msg" }
+        },
+    }
+    let manifest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384)
+    let count: u64 = 0
+    let toks: Vec<u32> = [1, 2, 3, 4]
+    for t in toks {
+        let cfgs: Vec<Mxfp8Config> = [
+            // K=768 (02d_gdp_wo, N=3072, 24 blocks)
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 2, k_split: 1, k_dim: 768,  prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 4, k_split: 1, k_dim: 768,  prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 8, k_split: 1, k_dim: 768,  prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 4, k_split: 1, k_dim: 768,  prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 8, k_split: 1, k_dim: 768,  prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 4, k_split: 1, k_dim: 768,  prefetch_depth: 1, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 8, k_split: 1, k_dim: 768,  prefetch_depth: 1, use_half2: false, use_l2_hint: false },
+            // K=2048 (03c_dsa_wo, N=3072, 64 blocks)
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 4, k_dim: 2048, prefetch_depth: 1, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 2, k_split: 4, k_dim: 2048, prefetch_depth: 1, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 4, k_dim: 2048, prefetch_depth: 1, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 2, k_split: 2, k_dim: 2048, prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 4, k_split: 2, k_dim: 2048, prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 2, k_split: 2, k_dim: 2048, prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 4, k_split: 1, k_dim: 2048, prefetch_depth: 2, use_half2: false, use_l2_hint: false },
+        ]
+        for cfg in cfgs {
+            let ptx: str = emit_mxfp8_gemv_ptx(cfg)
+            let kname: str = mxfp8_kernel_name(cfg)
+            let threads: u32 = cfg.row_warps * cfg.k_split * 32
+            let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+            let meta: str = "mxfp8\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            count += 1
+        }
+        let lcfgs: Vec<FusedMxBfConfig> = [
+            FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: 2, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: 4, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: 8, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 2, row_warps: 2, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 2, row_warps: 4, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true },
+        ]
+        for cfg in lcfgs {
+            let ptx: str = emit_mxfp8_plus_bf16_ptx(cfg)
+            let kname: str = fused_mx_bf_kernel_name(cfg)
+            let threads: u32 = cfg.row_warps * 32
+            let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+            let meta: str = "fused_lbf12\t${cfg.tokens}\t${cfg.k_bf}\t$rcta\t$threads"
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            count += 1
+        }
+    }
+    let manifest_path: str = std.path.join(out_dir, "manifest.tsv")
+    let mstr: str = (try manifest.to_str()).ok() ?? ""
+    std.sys.write_text(manifest_path, mstr) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "write $path failed: $msg" }
+        },
+    }
+    write_stdout("blood-ptxgen: emitted & assembled $count phase3-audit sm_121a cubins -> $out_dir/manifest.tsv\n")?
+}
+
+pub fn run_phase4_sweep(out_dir: str, ptxas_bin: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { GenError } {
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "mkdir $path failed: $msg" }
+        },
+    }
+    let manifest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32768)
+    let count: u64 = 0
+    let toks: Vec<u32> = [1, 2, 3, 4]
+
+    // 1A: Q5Aligned8x16 Phase 4 winners (rolling_pf=true, exact FP32)
+    for t in toks {
+        let q5_cfgs: Vec<Q5AlignedConfig> = [
+            Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072, use_half2: false, rolling_pf: true },
+            Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: 2, k_split: 3, k_dim: 3072, use_half2: false, rolling_pf: true },
+            Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: 2, k_split: 2, k_dim: 3072, use_half2: false, rolling_pf: true },
+        ]
+        for cfg in q5_cfgs {
+            let ptx: str = if cfg.rolling_pf { emit_q5_8x16_rolling_ptx(cfg) } else { emit_q5_8x16_ptx(cfg) }
+            let kname: str = q5_8x16_kernel_name(cfg)
+            let threads: u32 = cfg.row_warps * cfg.k_split * 32
+            let rcta: u32 = cfg.row_warps * cfg.n8_per_warp * 8
+            let meta: str = "q5_8x16\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            count += 1
+        }
+    }
+
+    // 1B: Q6Split V3 Stage 1 `hi3_sb8x16` Phase 4 winners
+    for t in toks {
+        let q6_cfgs: Vec<Q6Hi3Config> = [
+            Q6Hi3Config { tokens: t, n8_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072 },
+            Q6Hi3Config { tokens: t, n8_per_warp: 1, row_warps: 2, k_split: 6, k_dim: 3072 },
+            Q6Hi3Config { tokens: t, n8_per_warp: 1, row_warps: 2, k_split: 3, k_dim: 3072 },
+        ]
+        for cfg in q6_cfgs {
+            let ptx: str = emit_q6_hi3_sb8x16_ptx(cfg)
+            let kname: str = q6_hi3_kernel_name(cfg)
+            let threads: u32 = cfg.row_warps * cfg.k_split * 32
+            let rcta: u32 = cfg.row_warps * cfg.n8_per_warp * 8
+            let meta: str = "q6_hi3\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            count += 1
+        }
+    }
+
+    // 1C: 05e_moe_shared (shared_w1 MXFP8 ClampedRelu2 N=2048 K=3072 + shared_w2+up_proj Fused LBF12 N=3072 K=2048+384)
+    for t in toks {
+        let mx_cfgs: Vec<Mxfp8Config> = [
+            // Current shipped vs rpw=2, ks=3, pf=2 candidates
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072, prefetch_depth: 1, use_half2: false, use_l2_hint: false, epilogue_relu2: true },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 6, k_dim: 3072, prefetch_depth: 1, use_half2: false, use_l2_hint: false, epilogue_relu2: true },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 3, k_dim: 3072, prefetch_depth: 2, use_half2: false, use_l2_hint: false, epilogue_relu2: true },
+            Mxfp8Config { tokens: t, rows_per_warp: 1, row_warps: 2, k_split: 3, k_dim: 3072, prefetch_depth: 2, use_half2: false, use_l2_hint: false, epilogue_relu2: true },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 3, k_dim: 3072, prefetch_depth: 2, use_half2: false, use_l2_hint: false, epilogue_relu2: true },
+            Mxfp8Config { tokens: t, rows_per_warp: 2, row_warps: 2, k_split: 2, k_dim: 3072, prefetch_depth: 2, use_half2: false, use_l2_hint: false, epilogue_relu2: true },
+        ]
+        for cfg in mx_cfgs {
+            let ptx: str = emit_mxfp8_gemv_ptx(cfg)
+            let kname: str = mxfp8_kernel_name(cfg)
+            let threads: u32 = cfg.row_warps * cfg.k_split * 32
+            let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+            let meta: str = "mxfp8_relu2\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            count += 1
+        }
+        let lcfgs: Vec<FusedMxBfConfig> = [
+            // Current shipped vs NEW fast_lbf12 (1-iter 16-elem/lane + overlapped Phase 1->2 preload!)
+            FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: 4, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true, fast_lbf12: false },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: 2, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true, fast_lbf12: false },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: 2, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true, fast_lbf12: true },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: 4, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true, fast_lbf12: true },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 1, row_warps: 8, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true, fast_lbf12: true },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 2, row_warps: 2, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true, fast_lbf12: true },
+            FusedMxBfConfig { tokens: t, rows_per_warp: 2, row_warps: 4, k_mx: 2048, k_bf: 384, use_half2: false, use_l2_hint: false, use_lbf12: true, fast_lbf12: true },
+        ]
+        for cfg in lcfgs {
+            let ptx: str = emit_mxfp8_plus_bf16_ptx(cfg)
+            let kname: str = fused_mx_bf_kernel_name(cfg)
+            let threads: u32 = cfg.row_warps * 32
+            let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
+            let meta: str = "fused_lbf12\t${cfg.tokens}\t${cfg.k_bf}\t$rcta\t$threads"
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            count += 1
+        }
+    }
+
+    let manifest_path: str = std.path.join(out_dir, "manifest.tsv")
+    let mstr: str = (try manifest.to_str()).ok() ?? ""
+    std.sys.write_text(manifest_path, mstr) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "write $path failed: $msg" }
+        },
+    }
+    write_stdout("blood-ptxgen: emitted & assembled $count phase4 sm_121a cubins -> $out_dir/manifest.tsv\n")?
+}

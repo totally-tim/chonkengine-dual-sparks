@@ -1,0 +1,931 @@
+namespace blood_ptxgen
+
+// Blood-native Blackwell sm_121a PTX 8.8 Q5 GEMV emitter targeting the unified 128B-aligned
+// Q5Aligned8x16 layout ([N/8][K/512][2688B] = 21 x 128B = exact 5.25 bpw, 0% extra VRAM!):
+//   Shared with @moe-q5-roofline's T=9..32 MMA kernel so ONE Q5 buffer serves ALL T=1..32!
+//
+// Key optimization: `n8_per_warp` (1, 2, or 4 consecutive 8-row tile groups per warp = 8, 16, or 32 rows/warp!):
+//   - Every lane shares (r8 = lane>>2, kb4 = lane&3) across all `n8_per_warp` groups ->
+//     loads & unpacks x ONCE per (sub, g) and reuses it across ALL `n8_per_warp` rows (up to 4x fewer x loads/unpacks!)
+//   - Pipelines `lo4[sub+1]` (2-stage double buffer!) across `sub = 0..3`, keeping register count low & 0 spills!
+//   - Only 2 shuffles (xor 2, xor 1) per row/token, 100% 128B-aligned 2688B tiles!
+
+@derive(Copy)
+pub struct Q5AlignedConfig {
+    pub tokens: u32
+    pub n8_per_warp: u32   // 1, 2, or 4 (each n8 = 8 rows -> 8, 16, or 32 rows/warp!)
+    pub row_warps: u32     // number of warps per CTA along N
+    pub k_split: u32       // divides K/512 (= 6 for K=3072): 1, 2, 3, or 6
+    pub k_dim: u32         // 3072
+    pub use_half2: bool
+    pub maxnreg: u32 = 0
+    pub rolling_pf: bool = false
+}
+
+pub fn q5_8x16_kernel_name(cfg: Q5AlignedConfig) -> str {
+    let mode: str = if cfg.use_half2 { "h2" } else { "f32" }
+    let rp_s: str = if cfg.rolling_pf { "_rp" } else { "" }
+    let reg_s: str = if cfg.maxnreg > 0 { "_mr${cfg.maxnreg}" } else { "" }
+    "q5_8x16_t${cfg.tokens}_k${cfg.k_dim}_rw${cfg.row_warps}_g${cfg.n8_per_warp}_ks${cfg.k_split}_${mode}${rp_s}${reg_s}"
+}
+
+priv fn emit_8x16_load_meta_and_sub(
+    mut p: PtxBuf,
+    n8_pw: u32,
+    tile_add: u64,
+    sub: u32,
+    lo_slot: u32,
+    load_meta: bool,
+) {
+    if load_meta {
+        let hi_off: u64 = tile_add + 2048
+        let sc_off: u64 = tile_add + 2560
+        for g8 in 0..n8_pw {
+            p.indent("add.u64 %addr_tmp, %tile_lo_${g8}, $hi_off;")
+            p.indent("@%prow_${g8} ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%hi_${g8}_0, %hi_${g8}_1, %hi_${g8}_2, %hi_${g8}_3}, [%addr_tmp];")
+            p.indent("add.u64 %addr_tmp, %tile_sc_${g8}, $sc_off;")
+            p.indent("mov.u32 %sc_${g8}, 0;")
+            p.indent("@%prow_${g8} ld.global.nc.L1::no_allocate.L2::256B.u32 %sc_${g8}, [%addr_tmp];")
+        }
+    }
+    let lo_off: u64 = tile_add + sub.to_u64() * 512
+    for g8 in 0..n8_pw {
+        if lo_off == 0 {
+            p.indent("mov.u64 %addr_tmp, %tile_lo_${g8};")
+        } else {
+            p.indent("add.u64 %addr_tmp, %tile_lo_${g8}, $lo_off;")
+        }
+        p.indent("@%prow_${g8} ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%lo_${lo_slot}_${g8}_0, %lo_${lo_slot}_${g8}_1, %lo_${lo_slot}_${g8}_2, %lo_${lo_slot}_${g8}_3}, [%addr_tmp];")
+    }
+}
+
+priv fn emit_8x16_compute_sub(
+    mut p: PtxBuf,
+    cfg: Q5AlignedConfig,
+    iter_idx: u32,
+    sub: u32,
+    lo_slot: u32,
+) {
+    let toks: u32 = cfg.tokens
+    let n8_pw: u32 = cfg.n8_per_warp
+    let k_stride_bytes: u64 = cfg.k_dim.to_u64() * 2
+    let sub_x_off: u64 = (iter_idx * cfg.k_split).to_u64() * 1024 + sub.to_u64() * 256
+
+    // Unpack scale for this `sub` across all g8 in 0..n8_pw
+    for g8 in 0..n8_pw {
+        let sc_sh: u32 = sub * 8
+        if sc_sh == 0 {
+            p.indent("and.b32 %u_tmp, %sc_${g8}, 0xFF;")
+        } else {
+            p.indent("bfe.u32 %u_tmp, %sc_${g8}, $sc_sh, 8;")
+        }
+        p.indent("cvt.u16.u32 %h_lo, %u_tmp;")
+        p.indent("cvt.rn.f16x2.e4m3x2 %wf0, %h_lo;")
+        p.indent("mov.b32 {%h_a, %h_b}, %wf0;")
+        p.indent("cvt.f32.f16 %scf_${g8}, %h_a;")
+    }
+
+    let chunk_sz: u32 = if toks <= 4 { toks } else if cfg.use_half2 { 4 } else { 2 }
+    let num_chunks: u32 = (toks + chunk_sz - 1) / chunk_sz
+
+    for ch in 0..num_chunks {
+        let t0: u32 = ch * chunk_sz
+        let clen: u32 = if t0 + chunk_sz <= toks { chunk_sz } else { toks - t0 }
+
+        if cfg.use_half2 {
+            for g8 in 0..n8_pw {
+                for c in 0..clen {
+                    p.indent("mov.b32 %hd0_${g8}_${c}, 0;")
+                    p.indent("mov.b32 %hd1_${g8}_${c}, 0;")
+                }
+            }
+            for g in 0..4u32 {
+                let g_off: u64 = sub_x_off + g.to_u64() * 16
+                // Load & convert x ONCE across all `n8_pw` groups!
+                for c in 0..clen {
+                    let t: u32 = t0 + c
+                    let toff: u64 = t.to_u64() * k_stride_bytes + g_off
+                    if toff == 0 {
+                        p.indent("mov.u64 %addr_tmp, %xbase;")
+                    } else {
+                        p.indent("add.u64 %addr_tmp, %xbase, $toff;")
+                    }
+                    p.indent("ld.global.v4.u32 {%xr0, %xr1, %xr2, %xr3}, [%addr_tmp];")
+                    for j in 0..4u32 {
+                        p.indent("shl.b32 %u_tmp, %xr$j, 16;")
+                        p.indent("mov.b32 %f_lo, %u_tmp;")
+                        p.indent("and.b32 %u_tmp, %xr$j, 0xFFFF0000;")
+                        p.indent("mov.b32 %f_hi, %u_tmp;")
+                        p.indent("cvt.rn.f16x2.f32 %xh_${c}_${j}, %f_hi, %f_lo;")
+                    }
+                }
+                for g8 in 0..n8_pw {
+                    let lreg: str = "%lo_${lo_slot}_${g8}_${g}"
+                    let hreg: str = "%hi_${g8}_${sub}"
+                    if g == 0 {
+                        p.indent("shl.b32 %hi_g, $hreg, 4;")
+                    } else if g == 1 {
+                        p.indent("mov.b32 %hi_g, $hreg;")
+                    } else {
+                        let sh: u32 = (g - 1) * 4
+                        p.indent("shr.u32 %hi_g, $hreg, $sh;")
+                    }
+                    p.indent("mov.b32 %lo_g, $lreg;")
+                    for k in 0..4u32 {
+                        if k > 0 {
+                            p.indent("shr.u32 %lo_g, %lo_g, 4;")
+                            p.indent("shr.u32 %hi_g, %hi_g, 1;")
+                        }
+                        p.indent("and.b32 %u_lo, %lo_g, 0x000F000F;")
+                        p.indent("and.b32 %u_hi, %hi_g, 0x00100010;")
+                        p.indent("lop3.b32 %wf0, %u_lo, %u_hi, %c_6400, 0xFE;")
+                        p.indent("add.rn.f16x2 %wf0, %wf0, %c_e410;")
+                        let acc_sel: u32 = k & 1
+                        for c in 0..clen {
+                            p.indent("fma.rn.f16x2 %hd${acc_sel}_${g8}_${c}, %xh_${c}_${k}, %wf0, %hd${acc_sel}_${g8}_${c};")
+                        }
+                    }
+                }
+            }
+            for g8 in 0..n8_pw {
+                for c in 0..clen {
+                    let t: u32 = t0 + c
+                    p.indent("add.rn.f16x2 %hd0_${g8}_${c}, %hd0_${g8}_${c}, %hd1_${g8}_${c};")
+                    p.indent("mov.b32 {%h_lo, %h_hi}, %hd0_${g8}_${c};")
+                    p.indent("cvt.f32.f16 %f_lo, %h_lo;")
+                    p.indent("cvt.f32.f16 %f_hi, %h_hi;")
+                    p.indent("add.f32 %f_lo, %f_lo, %f_hi;")
+                    p.indent("fma.rn.f32 %acc_${g8}_${t}, %f_lo, %scf_${g8}, %acc_${g8}_${t};")
+                }
+            }
+        } else {
+            for g8 in 0..n8_pw {
+                for c in 0..clen {
+                    p.indent("mov.f32 %fd0_${g8}_${c}, 0f00000000;")
+                    p.indent("mov.f32 %fd1_${g8}_${c}, 0f00000000;")
+                }
+            }
+            for g in 0..4u32 {
+                let g_off: u64 = sub_x_off + g.to_u64() * 16
+                for c in 0..clen {
+                    let t: u32 = t0 + c
+                    let toff: u64 = t.to_u64() * k_stride_bytes + g_off
+                    if toff == 0 {
+                        p.indent("mov.u64 %addr_tmp, %xbase;")
+                    } else {
+                        p.indent("add.u64 %addr_tmp, %xbase, $toff;")
+                    }
+                    p.indent("ld.global.v4.u32 {%xr0, %xr1, %xr2, %xr3}, [%addr_tmp];")
+                    for j in 0..4u32 {
+                        p.indent("shl.b32 %u_tmp, %xr$j, 16;")
+                        p.indent("mov.b32 %xf_${c}_${j}_0, %u_tmp;")
+                        p.indent("and.b32 %u_tmp, %xr$j, 0xFFFF0000;")
+                        p.indent("mov.b32 %xf_${c}_${j}_1, %u_tmp;")
+                    }
+                }
+                for g8 in 0..n8_pw {
+                    let lreg: str = "%lo_${lo_slot}_${g8}_${g}"
+                    let hreg: str = "%hi_${g8}_${sub}"
+                    if g == 0 {
+                        p.indent("shl.b32 %hi_g, $hreg, 4;")
+                    } else if g == 1 {
+                        p.indent("mov.b32 %hi_g, $hreg;")
+                    } else {
+                        let sh: u32 = (g - 1) * 4
+                        p.indent("shr.u32 %hi_g, $hreg, $sh;")
+                    }
+                    p.indent("mov.b32 %lo_g, $lreg;")
+                    for k in 0..4u32 {
+                        if k > 0 {
+                            p.indent("shr.u32 %lo_g, %lo_g, 4;")
+                            p.indent("shr.u32 %hi_g, %hi_g, 1;")
+                        }
+                        p.indent("and.b32 %u_lo, %lo_g, 0x000F000F;")
+                        p.indent("and.b32 %u_hi, %hi_g, 0x00100010;")
+                        p.indent("lop3.b32 %wf0, %u_lo, %u_hi, %c_4300, 0xFE;")
+                        p.indent("add.rn.bf16x2 %wf0, %wf0, %c_c310;")
+                        p.indent("shl.b32 %u_tmp, %wf0, 16;")
+                        p.indent("mov.b32 %f_lo, %u_tmp;")
+                        p.indent("and.b32 %u_tmp, %wf0, 0xFFFF0000;")
+                        p.indent("mov.b32 %f_hi, %u_tmp;")
+                        for c in 0..clen {
+                            p.indent("fma.rn.f32 %fd0_${g8}_${c}, %xf_${c}_${k}_0, %f_lo, %fd0_${g8}_${c};")
+                            p.indent("fma.rn.f32 %fd1_${g8}_${c}, %xf_${c}_${k}_1, %f_hi, %fd1_${g8}_${c};")
+                        }
+                    }
+                }
+            }
+            for g8 in 0..n8_pw {
+                for c in 0..clen {
+                    let t: u32 = t0 + c
+                    p.indent("add.f32 %f_lo, %fd0_${g8}_${c}, %fd1_${g8}_${c};")
+                    p.indent("fma.rn.f32 %acc_${g8}_${t}, %f_lo, %scf_${g8}, %acc_${g8}_${t};")
+                }
+            }
+        }
+    }
+}
+
+/// Emit Blood-native Blackwell PTX 8.8 Q5 GEMV directly on unified Q5Aligned8x16 ([N/8][K/512][2688B]).
+/// Signature: (u64 x_ptr, u64 aligned8x16_ptr, u64 row_scales_ptr, u64 out_ptr, u32 n)
+pub fn emit_q5_8x16_ptx(cfg: Q5AlignedConfig) -> str {
+    let kname: str = q5_8x16_kernel_name(cfg)
+    let threads: u32 = cfg.row_warps * cfg.k_split * 32
+    let n8_pw: u32 = cfg.n8_per_warp
+    let k16_tot: u32 = cfg.k_dim >> 9
+    let num_iters: u32 = k16_tot / cfg.k_split
+    let toks: u32 = cfg.tokens
+    let reg_toks: u32 = if toks <= 4 { toks } else if cfg.use_half2 { 4 } else { 2 }
+    let n8_per_cta: u32 = cfg.row_warps * n8_pw
+
+    let p: PtxBuf = PtxBuf.new(32768)
+    p.header()
+    p.line(".visible .entry $kname(")
+    p.line("    .param .u64 p_x,")
+    p.line("    .param .u64 p_data,")
+    p.line("    .param .u64 p_rscales,")
+    p.line("    .param .u64 p_out,")
+    p.line("    .param .u32 p_n")
+    p.line(")")
+    p.line(".maxntid $threads, 1, 1")
+    if cfg.maxnreg > 0 {
+        p.line(".maxnreg ${cfg.maxnreg}")
+    }
+    p.line("{")
+
+    if cfg.k_split > 1 {
+        let smem_cnt: u32 = cfg.row_warps * cfg.k_split * n8_pw * 8 * toks
+        p.indent(".shared .align 16 .f32 smem[$smem_cnt];")
+    }
+
+    p.indent(".reg .u32 %tid_x, %bid, %warp, %lane, %row_warp, %k_slice, %n8_base, %r8, %kb4, %n;")
+    p.indent(".reg .u32 %u_tmp, %lo_g, %hi_g, %u_lo, %u_hi, %sbase, %soff, %saddr;")
+    p.indent(".reg .u32 %xr0, %xr1, %xr2, %xr3;")
+    p.indent(".reg .b32 %wf0, %c_6400, %c_e410, %c_4300, %c_c310;")
+    p.indent(".reg .u64 %x_ptr, %data_ptr, %rscales_ptr, %out_ptr, %addr_tmp, %xbase, %n64, %r64;")
+    p.indent(".reg .u64 %lane16, %lane4, %tid_t;")
+    p.indent(".reg .b16 %h_lo, %h_hi, %h_a, %h_b, %bf16_out;")
+    p.indent(".reg .f32 %f_lo, %f_hi, %shfl_tmp, %rsc, %tot;")
+    p.indent(".reg .pred %pkb0, %pks0, %pl_out, %pgo, %prow_tmp;")
+
+    for g8 in 0..n8_pw {
+        p.indent(".reg .u32 %n8_${g8}, %row_${g8}, %sc_${g8};")
+        p.indent(".reg .u32 %hi_${g8}_0, %hi_${g8}_1, %hi_${g8}_2, %hi_${g8}_3;")
+        p.indent(".reg .u64 %tile_lo_${g8}, %tile_sc_${g8};")
+        p.indent(".reg .f32 %scf_${g8};")
+        p.indent(".reg .pred %prow_${g8};")
+        for s in 0..2u32 {
+            p.indent(".reg .u32 %lo_${s}_${g8}_0, %lo_${s}_${g8}_1, %lo_${s}_${g8}_2, %lo_${s}_${g8}_3;")
+        }
+        for t in 0..toks {
+            p.indent(".reg .f32 %acc_${g8}_${t};")
+        }
+    }
+    if cfg.use_half2 {
+        for c in 0..reg_toks {
+            for j in 0..4u32 {
+                p.indent(".reg .b32 %xh_${c}_${j};")
+            }
+        }
+        for g8 in 0..n8_pw {
+            for c in 0..reg_toks {
+                p.indent(".reg .b32 %hd0_${g8}_${c}, %hd1_${g8}_${c};")
+            }
+        }
+    } else {
+        for c in 0..reg_toks {
+            for j in 0..4u32 {
+                p.indent(".reg .f32 %xf_${c}_${j}_0, %xf_${c}_${j}_1;")
+            }
+        }
+        for g8 in 0..n8_pw {
+            for c in 0..reg_toks {
+                p.indent(".reg .f32 %fd0_${g8}_${c}, %fd1_${g8}_${c};")
+            }
+        }
+    }
+
+    p.indent("ld.param.u64 %x_ptr, [p_x];")
+    p.indent("ld.param.u64 %data_ptr, [p_data];")
+    p.indent("ld.param.u64 %rscales_ptr, [p_rscales];")
+    p.indent("ld.param.u64 %out_ptr, [p_out];")
+    p.indent("ld.param.u32 %n, [p_n];")
+
+    p.indent("mov.u32 %tid_x, %tid.x;")
+    p.indent("mov.u32 %bid, %ctaid.x;")
+    p.indent("shr.u32 %warp, %tid_x, 5;")
+    p.indent("and.b32 %lane, %tid_x, 31;")
+    p.indent("shr.u32 %r8, %lane, 2;")
+    p.indent("and.b32 %kb4, %lane, 3;")
+
+    if cfg.k_split == 1 {
+        p.indent("mov.u32 %row_warp, %warp;")
+        p.indent("mov.u32 %k_slice, 0;")
+    } else if cfg.k_split == 2 {
+        p.indent("shr.u32 %row_warp, %warp, 1;")
+        p.indent("and.b32 %k_slice, %warp, 1;")
+    } else {
+        p.indent("div.u32 %row_warp, %warp, ${cfg.k_split};")
+        p.indent("rem.u32 %k_slice, %warp, ${cfg.k_split};")
+    }
+    p.indent("mad.lo.u32 %n8_base, %bid, $n8_per_cta, 0;")
+    p.indent("mad.lo.u32 %n8_base, %row_warp, $n8_pw, %n8_base;")
+    p.indent("griddepcontrol.launch_dependents;")
+
+    p.indent("mov.b32 %c_6400, 0x64006400;")
+    p.indent("mov.b32 %c_e410, 0xE410E410;")
+    p.indent("mov.b32 %c_4300, 0x43004300;")
+    p.indent("mov.b32 %c_c310, 0xC310C310;")
+
+    p.indent("cvt.u64.u32 %lane4, %lane;")
+    p.indent("shl.b64 %lane16, %lane4, 4;")
+    p.indent("shl.b64 %lane4, %lane4, 2;")
+
+    for g8 in 0..n8_pw {
+        if g8 == 0 {
+            p.indent("mov.u32 %n8_0, %n8_base;")
+        } else {
+            p.indent("add.u32 %n8_${g8}, %n8_base, $g8;")
+        }
+        p.indent("shl.b32 %u_tmp, %n8_${g8}, 3;")
+        p.indent("add.u32 %row_${g8}, %u_tmp, %r8;")
+        p.indent("setp.lt.u32 %prow_${g8}, %row_${g8}, %n;")
+        p.indent("mad.lo.u32 %u_tmp, %n8_${g8}, $k16_tot, %k_slice;")
+        p.indent("mul.wide.u32 %tid_t, %u_tmp, 2688;")
+        p.indent("add.u64 %addr_tmp, %data_ptr, %tid_t;")
+        p.indent("add.u64 %tile_lo_${g8}, %addr_tmp, %lane16;")
+        p.indent("add.u64 %tile_sc_${g8}, %addr_tmp, %lane4;")
+    }
+
+    // Prologue: prefetch tile 0 meta (hi4+sc4) + sub 0 lo4 BEFORE griddepcontrol.wait!
+    emit_8x16_load_meta_and_sub(mut p, n8_pw, 0, 0, 0, true)
+
+    p.indent("griddepcontrol.wait;")
+    p.indent("mad.lo.u32 %u_tmp, %k_slice, 16, %kb4;")
+    p.indent("cvt.u64.u32 %addr_tmp, %u_tmp;")
+    p.indent("shl.b64 %addr_tmp, %addr_tmp, 6;")
+    p.indent("add.u64 %xbase, %x_ptr, %addr_tmp;")
+
+    for g8 in 0..n8_pw {
+        for t in 0..toks {
+            p.indent("mov.f32 %acc_${g8}_${t}, 0f00000000;")
+        }
+    }
+
+    // 2-stage sub-pipelined unrolled loop across iters and sub=0..3!
+    for it in 0..num_iters {
+        let tile_add: u64 = (it * cfg.k_split).to_u64() * 2688
+        for sub in 0..4u32 {
+            let cur_s: u32 = (it * 4 + sub) & 1
+            let nxt_s: u32 = 1 - cur_s
+            if sub + 1 < 4 {
+                // Issue next sub's lo4 BEFORE computing cur sub -> hides DRAM latency completely!
+                emit_8x16_load_meta_and_sub(mut p, n8_pw, tile_add, sub + 1, nxt_s, false)
+            } else if it + 1 < num_iters {
+                // On sub == 3, prefetch next iter's sub 0 lo4 into nxt_s! (meta loaded right after sub 3 compute)
+                let nxt_tile_add: u64 = ((it + 1) * cfg.k_split).to_u64() * 2688
+                emit_8x16_load_meta_and_sub(mut p, n8_pw, nxt_tile_add, 0, nxt_s, false)
+            }
+            emit_8x16_compute_sub(mut p, cfg, it, sub, cur_s)
+            if sub == 3 && it + 1 < num_iters {
+                // Now hi4/sc4 of iter `it` are dead -> load next iter's hi4/sc4!
+                let nxt_tile_add: u64 = ((it + 1) * cfg.k_split).to_u64() * 2688
+                let hi_off: u64 = nxt_tile_add + 2048
+                let sc_off: u64 = nxt_tile_add + 2560
+                for g8 in 0..n8_pw {
+                    p.indent("add.u64 %addr_tmp, %tile_lo_${g8}, $hi_off;")
+                    p.indent("@%prow_${g8} ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%hi_${g8}_0, %hi_${g8}_1, %hi_${g8}_2, %hi_${g8}_3}, [%addr_tmp];")
+                    p.indent("add.u64 %addr_tmp, %tile_sc_${g8}, $sc_off;")
+                    p.indent("mov.u32 %sc_${g8}, 0;")
+                    p.indent("@%prow_${g8} ld.global.nc.L1::no_allocate.L2::256B.u32 %sc_${g8}, [%addr_tmp];")
+                }
+            }
+        }
+    }
+
+    // 2-shuffle 4-lane reduction (kb4 = 0..3 -> lane & 3 == 0 holds each row!)
+    for g8 in 0..n8_pw {
+        for t in 0..toks {
+            p.indent("shfl.sync.bfly.b32 %shfl_tmp, %acc_${g8}_${t}, 2, 0x1f, 0xffffffff;")
+            p.indent("add.f32 %acc_${g8}_${t}, %acc_${g8}_${t}, %shfl_tmp;")
+            p.indent("shfl.sync.bfly.b32 %shfl_tmp, %acc_${g8}_${t}, 1, 0x1f, 0xffffffff;")
+            p.indent("add.f32 %acc_${g8}_${t}, %acc_${g8}_${t}, %shfl_tmp;")
+        }
+    }
+
+    p.indent("cvt.u64.u32 %n64, %n;")
+    p.indent("setp.eq.u32 %pkb0, %kb4, 0;")
+    if cfg.k_split == 1 {
+        for g8 in 0..n8_pw {
+            p.indent("and.pred %pgo, %pkb0, %prow_${g8};")
+            p.indent("cvt.u64.u32 %r64, %row_${g8};")
+            p.indent("shl.b64 %addr_tmp, %r64, 2;")
+            p.indent("add.u64 %addr_tmp, %addr_tmp, %rscales_ptr;")
+            p.indent("mov.f32 %rsc, 0f00000000;")
+            p.indent("@%pgo ld.global.nc.f32 %rsc, [%addr_tmp];")
+            for t in 0..toks {
+                p.indent("mul.f32 %acc_${g8}_${t}, %acc_${g8}_${t}, %rsc;")
+                p.indent("cvt.rn.bf16.f32 %bf16_out, %acc_${g8}_${t};")
+                if t == 0 {
+                    p.indent("shl.b64 %addr_tmp, %r64, 1;")
+                } else {
+                    p.indent("mad.lo.u64 %addr_tmp, %n64, $t, %r64;")
+                    p.indent("shl.b64 %addr_tmp, %addr_tmp, 1;")
+                }
+                p.indent("add.u64 %addr_tmp, %addr_tmp, %out_ptr;")
+                p.indent("@%pgo st.global.u16 [%addr_tmp], %bf16_out;")
+            }
+        }
+    } else {
+        // smem[((row_warp * k_split + k_slice) * (n8_pw * 8) + g8 * 8 + r8) * toks + t]
+        let rows_w: u32 = n8_pw * 8
+        let slice_stride: u32 = rows_w * toks
+        let rw_stride: u32 = cfg.k_split * slice_stride
+        p.indent("mov.u32 %sbase, smem;")
+        p.indent("mad.lo.u32 %soff, %row_warp, $rw_stride, 0;")
+        p.indent("mad.lo.u32 %soff, %k_slice, $slice_stride, %soff;")
+        p.indent("mad.lo.u32 %soff, %r8, $toks, %soff;")
+        p.indent("shl.b32 %soff, %soff, 2;")
+        p.indent("add.u32 %saddr, %sbase, %soff;")
+        for g8 in 0..n8_pw {
+            let g8_b: u32 = g8 * 8 * toks * 4
+            for t in 0..toks {
+                let off_b: u32 = g8_b + t * 4
+                p.indent("@%pkb0 st.shared.f32 [%saddr+$off_b], %acc_${g8}_${t};")
+            }
+        }
+        p.indent("bar.sync 0;")
+
+        // k_slice == 0, lanes 0..(rows_w-1) (<= 32!) each finalize 1 output row in parallel!
+        p.indent("setp.eq.u32 %pks0, %k_slice, 0;")
+        p.indent("setp.lt.u32 %pl_out, %lane, $rows_w;")
+        p.indent("and.pred %pgo, %pks0, %pl_out;")
+        p.indent("shl.b32 %u_tmp, %n8_base, 3;")
+        p.indent("add.u32 %u_tmp, %u_tmp, %lane;")
+        p.indent("setp.lt.u32 %prow_tmp, %u_tmp, %n;")
+        p.indent("and.pred %pgo, %pgo, %prow_tmp;")
+        p.indent("@!%pgo bra DONE;")
+
+        p.indent("mad.lo.u32 %soff, %row_warp, $rw_stride, 0;")
+        p.indent("mad.lo.u32 %soff, %lane, $toks, %soff;")
+        p.indent("shl.b32 %soff, %soff, 2;")
+        p.indent("add.u32 %saddr, %sbase, %soff;")
+        p.indent("cvt.u64.u32 %r64, %u_tmp;")
+        p.indent("shl.b64 %addr_tmp, %r64, 2;")
+        p.indent("add.u64 %addr_tmp, %addr_tmp, %rscales_ptr;")
+        p.indent("ld.global.nc.f32 %rsc, [%addr_tmp];")
+
+        let slice_bytes: u32 = slice_stride * 4
+        for t in 0..toks {
+            let tb: u32 = t * 4
+            p.indent("ld.shared.f32 %tot, [%saddr+$tb];")
+            for ks in 1..cfg.k_split {
+                let off_b: u32 = ks * slice_bytes + tb
+                p.indent("ld.shared.f32 %f_lo, [%saddr+$off_b];")
+                p.indent("add.f32 %tot, %tot, %f_lo;")
+            }
+            p.indent("mul.f32 %tot, %tot, %rsc;")
+            p.indent("cvt.rn.bf16.f32 %bf16_out, %tot;")
+            if t == 0 {
+                p.indent("shl.b64 %addr_tmp, %r64, 1;")
+            } else {
+                p.indent("mad.lo.u64 %addr_tmp, %n64, $t, %r64;")
+                p.indent("shl.b64 %addr_tmp, %addr_tmp, 1;")
+            }
+            p.indent("add.u64 %addr_tmp, %addr_tmp, %out_ptr;")
+            p.indent("st.global.u16 [%addr_tmp], %bf16_out;")
+        }
+        p.line("DONE:")
+    }
+
+    p.indent("ret;")
+    p.line("}")
+    p.to_str()
+}
+
+priv fn emit_8x16_rp_load_meta(
+    mut p: PtxBuf,
+    n8_pw: u32,
+    tile_add: u64,
+    m_slot: u32,
+) {
+    let hi_off: u64 = tile_add + 2048
+    let sc_off: u64 = tile_add + 2560
+    for g8 in 0..n8_pw {
+        p.indent("add.u64 %addr_tmp, %tile_lo_${g8}, $hi_off;")
+        p.indent("@%prow_${g8} ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%hi_${m_slot}_${g8}_0, %hi_${m_slot}_${g8}_1, %hi_${m_slot}_${g8}_2, %hi_${m_slot}_${g8}_3}, [%addr_tmp];")
+        p.indent("add.u64 %addr_tmp, %tile_sc_${g8}, $sc_off;")
+        p.indent("mov.u32 %sc_${m_slot}_${g8}, 0;")
+        p.indent("@%prow_${g8} ld.global.nc.L1::no_allocate.L2::256B.u32 %sc_${m_slot}_${g8}, [%addr_tmp];")
+    }
+}
+
+priv fn emit_8x16_rp_load_lo(
+    mut p: PtxBuf,
+    n8_pw: u32,
+    tile_add: u64,
+    sub: u32,
+) {
+    let lo_off: u64 = tile_add + sub.to_u64() * 512
+    for g8 in 0..n8_pw {
+        if lo_off == 0 {
+            p.indent("mov.u64 %addr_tmp, %tile_lo_${g8};")
+        } else {
+            p.indent("add.u64 %addr_tmp, %tile_lo_${g8}, $lo_off;")
+        }
+        p.indent("@%prow_${g8} ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%lo_${sub}_${g8}_0, %lo_${sub}_${g8}_1, %lo_${sub}_${g8}_2, %lo_${sub}_${g8}_3}, [%addr_tmp];")
+    }
+}
+
+priv fn emit_8x16_rp_compute_sub(
+    mut p: PtxBuf,
+    cfg: Q5AlignedConfig,
+    iter_idx: u32,
+    sub: u32,
+    m_slot: u32,
+) {
+    let toks: u32 = cfg.tokens
+    let n8_pw: u32 = cfg.n8_per_warp
+    let use_fd1: bool = toks <= 2
+    let k_stride_bytes: u64 = cfg.k_dim.to_u64() * 2
+    let sub_x_off: u64 = (iter_idx * cfg.k_split).to_u64() * 1024 + sub.to_u64() * 256
+
+    for g8 in 0..n8_pw {
+        let sc_sh: u32 = sub * 8
+        if sc_sh == 0 {
+            p.indent("and.b32 %u_tmp, %sc_${m_slot}_${g8}, 0xFF;")
+        } else {
+            p.indent("bfe.u32 %u_tmp, %sc_${m_slot}_${g8}, $sc_sh, 8;")
+        }
+        p.indent("cvt.u16.u32 %h_lo, %u_tmp;")
+        p.indent("cvt.rn.f16x2.e4m3x2 %wf0, %h_lo;")
+        p.indent("mov.b32 {%h_a, %h_b}, %wf0;")
+        p.indent("cvt.f32.f16 %scf_${g8}, %h_a;")
+        for t in 0..toks {
+            p.indent("mov.f32 %fd0_${g8}_${t}, 0f00000000;")
+            if use_fd1 {
+                p.indent("mov.f32 %fd1_${g8}_${t}, 0f00000000;")
+            }
+        }
+    }
+
+    for g in 0..4u32 {
+        let g_off: u64 = sub_x_off + g.to_u64() * 16
+        // Register-lean coherent x load: only 4*T u32 regs (16 at T=4 instead of 32 f32 regs!)
+        for t in 0..toks {
+            let toff: u64 = t.to_u64() * k_stride_bytes + g_off
+            if toff == 0 {
+                p.indent("mov.u64 %addr_tmp, %xbase;")
+            } else {
+                p.indent("add.u64 %addr_tmp, %xbase, $toff;")
+            }
+            p.indent("ld.global.v4.u32 {%xr_${t}_0, %xr_${t}_1, %xr_${t}_2, %xr_${t}_3}, [%addr_tmp];")
+        }
+        for g8 in 0..n8_pw {
+            let lreg: str = "%lo_${sub}_${g8}_${g}"
+            let hreg: str = "%hi_${m_slot}_${g8}_${sub}"
+            if g == 0 {
+                p.indent("shl.b32 %hi_g, $hreg, 4;")
+            } else if g == 1 {
+                p.indent("mov.b32 %hi_g, $hreg;")
+            } else {
+                let sh: u32 = (g - 1) * 4
+                p.indent("shr.u32 %hi_g, $hreg, $sh;")
+            }
+            p.indent("mov.b32 %lo_g, $lreg;")
+            for k in 0..4u32 {
+                if k > 0 {
+                    p.indent("shr.u32 %lo_g, %lo_g, 4;")
+                    p.indent("shr.u32 %hi_g, %hi_g, 1;")
+                }
+                p.indent("and.b32 %u_lo, %lo_g, 0x000F000F;")
+                p.indent("and.b32 %u_hi, %hi_g, 0x00100010;")
+                p.indent("lop3.b32 %wf0, %u_lo, %u_hi, %c_4300, 0xFE;")
+                p.indent("add.rn.bf16x2 %wf0, %wf0, %c_c310;")
+                p.indent("shl.b32 %u_tmp, %wf0, 16;")
+                p.indent("mov.b32 %f_lo, %u_tmp;")
+                p.indent("and.b32 %u_tmp, %wf0, 0xFFFF0000;")
+                p.indent("mov.b32 %f_hi, %u_tmp;")
+                for t in 0..toks {
+                    p.indent("shl.b32 %u_tmp, %xr_${t}_${k}, 16;")
+                    p.indent("mov.b32 %x_lo, %u_tmp;")
+                    p.indent("and.b32 %u_tmp, %xr_${t}_${k}, 0xFFFF0000;")
+                    p.indent("mov.b32 %x_hi, %u_tmp;")
+                    p.indent("fma.rn.f32 %fd0_${g8}_${t}, %x_lo, %f_lo, %fd0_${g8}_${t};")
+                    if use_fd1 {
+                        p.indent("fma.rn.f32 %fd1_${g8}_${t}, %x_hi, %f_hi, %fd1_${g8}_${t};")
+                    } else {
+                        p.indent("fma.rn.f32 %fd0_${g8}_${t}, %x_hi, %f_hi, %fd0_${g8}_${t};")
+                    }
+                }
+            }
+        }
+    }
+
+    for g8 in 0..n8_pw {
+        for t in 0..toks {
+            if use_fd1 {
+                p.indent("add.f32 %f_lo, %fd0_${g8}_${t}, %fd1_${g8}_${t};")
+                p.indent("fma.rn.f32 %acc_${g8}_${t}, %f_lo, %scf_${g8}, %acc_${g8}_${t};")
+            } else {
+                p.indent("fma.rn.f32 %acc_${g8}_${t}, %fd0_${g8}_${t}, %scf_${g8}, %acc_${g8}_${t};")
+            }
+        }
+    }
+}
+
+/// Emit 4-deep rolling sub-pipelined exact-FP32 Q5Aligned8x16 GEMV kernel:
+///   - Issues ALL 6 LDGs of Tile 0 (hi4 + sc4 + lo4[0..3] = 2688B) BEFORE griddepcontrol.wait!
+///   - For num_iters == 1 (KSplit=6): ZERO mid-kernel DRAM stalls!
+///   - For num_iters > 1 (KSplit=1,2,3): double-buffers hi4/sc4 (4 subs ahead!) + rolls lo4[sub] 3 subs ahead!
+///   - Register-lean on-the-fly x unpack (4*T u32 regs) keeps 0 spills and high SM occupancy!
+pub fn emit_q5_8x16_rolling_ptx(cfg: Q5AlignedConfig) -> str {
+    let kname: str = q5_8x16_kernel_name(cfg)
+    let threads: u32 = cfg.row_warps * cfg.k_split * 32
+    let n8_pw: u32 = cfg.n8_per_warp
+    let k16_tot: u32 = cfg.k_dim >> 9
+    let num_iters: u32 = k16_tot / cfg.k_split
+    let m_slots: u32 = if num_iters >= 2 { 2 } else { 1 }
+    let toks: u32 = cfg.tokens
+    let use_fd1: bool = toks <= 2
+    let n8_per_cta: u32 = cfg.row_warps * n8_pw
+
+    let p: PtxBuf = PtxBuf.new(32768)
+    p.header()
+    p.line(".visible .entry $kname(")
+    p.line("    .param .u64 p_x,")
+    p.line("    .param .u64 p_data,")
+    p.line("    .param .u64 p_rscales,")
+    p.line("    .param .u64 p_out,")
+    p.line("    .param .u32 p_n")
+    p.line(")")
+    p.line(".maxntid $threads, 1, 1")
+    if cfg.maxnreg > 0 {
+        p.line(".maxnreg ${cfg.maxnreg}")
+    }
+    p.line("{")
+
+    if cfg.k_split > 1 {
+        let smem_cnt: u32 = cfg.row_warps * cfg.k_split * n8_pw * 8 * toks
+        p.indent(".shared .align 16 .f32 smem[$smem_cnt];")
+    }
+
+    p.indent(".reg .u32 %tid_x, %bid, %warp, %lane, %row_warp, %k_slice, %n8_base, %r8, %kb4, %n;")
+    p.indent(".reg .u32 %u_tmp, %lo_g, %hi_g, %u_lo, %u_hi, %sbase, %soff, %saddr;")
+    p.indent(".reg .b32 %wf0, %c_4300, %c_c310;")
+    p.indent(".reg .u64 %x_ptr, %data_ptr, %rscales_ptr, %out_ptr, %addr_tmp, %xbase, %n64, %r64;")
+    p.indent(".reg .u64 %lane16, %lane4, %tid_t;")
+    p.indent(".reg .b16 %h_lo, %h_a, %h_b, %bf16_out;")
+    p.indent(".reg .f32 %f_lo, %f_hi, %x_lo, %x_hi, %shfl_tmp, %rsc, %tot;")
+    p.indent(".reg .pred %pkb0, %pks0, %pl_out, %pgo, %prow_tmp;")
+
+    for g8 in 0..n8_pw {
+        p.indent(".reg .u32 %n8_${g8}, %row_${g8};")
+        p.indent(".reg .u64 %tile_lo_${g8}, %tile_sc_${g8};")
+        p.indent(".reg .f32 %scf_${g8};")
+        p.indent(".reg .pred %prow_${g8};")
+        for ms in 0..m_slots {
+            p.indent(".reg .u32 %sc_${ms}_${g8}, %hi_${ms}_${g8}_0, %hi_${ms}_${g8}_1, %hi_${ms}_${g8}_2, %hi_${ms}_${g8}_3;")
+        }
+        for sub in 0..4u32 {
+            p.indent(".reg .u32 %lo_${sub}_${g8}_0, %lo_${sub}_${g8}_1, %lo_${sub}_${g8}_2, %lo_${sub}_${g8}_3;")
+        }
+        for t in 0..toks {
+            p.indent(".reg .f32 %acc_${g8}_${t}, %fd0_${g8}_${t};")
+            if use_fd1 {
+                p.indent(".reg .f32 %fd1_${g8}_${t};")
+            }
+        }
+    }
+    for t in 0..toks {
+        p.indent(".reg .u32 %xr_${t}_0, %xr_${t}_1, %xr_${t}_2, %xr_${t}_3;")
+    }
+
+    p.indent("ld.param.u64 %x_ptr, [p_x];")
+    p.indent("ld.param.u64 %data_ptr, [p_data];")
+    p.indent("ld.param.u64 %rscales_ptr, [p_rscales];")
+    p.indent("ld.param.u64 %out_ptr, [p_out];")
+    p.indent("ld.param.u32 %n, [p_n];")
+
+    p.indent("mov.u32 %tid_x, %tid.x;")
+    p.indent("mov.u32 %bid, %ctaid.x;")
+    p.indent("shr.u32 %warp, %tid_x, 5;")
+    p.indent("and.b32 %lane, %tid_x, 31;")
+    p.indent("shr.u32 %r8, %lane, 2;")
+    p.indent("and.b32 %kb4, %lane, 3;")
+
+    if cfg.k_split == 1 {
+        p.indent("mov.u32 %row_warp, %warp;")
+        p.indent("mov.u32 %k_slice, 0;")
+    } else if cfg.k_split == 2 {
+        p.indent("shr.u32 %row_warp, %warp, 1;")
+        p.indent("and.b32 %k_slice, %warp, 1;")
+    } else {
+        p.indent("div.u32 %row_warp, %warp, ${cfg.k_split};")
+        p.indent("rem.u32 %k_slice, %warp, ${cfg.k_split};")
+    }
+    p.indent("mad.lo.u32 %n8_base, %bid, $n8_per_cta, 0;")
+    p.indent("mad.lo.u32 %n8_base, %row_warp, $n8_pw, %n8_base;")
+    p.indent("griddepcontrol.launch_dependents;")
+
+    p.indent("mov.b32 %c_4300, 0x43004300;")
+    p.indent("mov.b32 %c_c310, 0xC310C310;")
+
+    p.indent("cvt.u64.u32 %lane4, %lane;")
+    p.indent("shl.b64 %lane16, %lane4, 4;")
+    p.indent("shl.b64 %lane4, %lane4, 2;")
+
+    for g8 in 0..n8_pw {
+        if g8 == 0 {
+            p.indent("mov.u32 %n8_0, %n8_base;")
+        } else {
+            p.indent("add.u32 %n8_${g8}, %n8_base, $g8;")
+        }
+        p.indent("shl.b32 %u_tmp, %n8_${g8}, 3;")
+        p.indent("add.u32 %row_${g8}, %u_tmp, %r8;")
+        p.indent("setp.lt.u32 %prow_${g8}, %row_${g8}, %n;")
+        p.indent("mad.lo.u32 %u_tmp, %n8_${g8}, $k16_tot, %k_slice;")
+        p.indent("mul.wide.u32 %tid_t, %u_tmp, 2688;")
+        p.indent("add.u64 %addr_tmp, %data_ptr, %tid_t;")
+        p.indent("add.u64 %tile_lo_${g8}, %addr_tmp, %lane16;")
+        p.indent("add.u64 %tile_sc_${g8}, %addr_tmp, %lane4;")
+    }
+
+    // Prologue: fire ALL 6 LDGs of Tile 0 (hi4 + sc4 + lo4[0..3] = full 2688B!) BEFORE griddepcontrol.wait!
+    emit_8x16_rp_load_meta(mut p, n8_pw, 0, 0)
+    for sub in 0..4u32 {
+        emit_8x16_rp_load_lo(mut p, n8_pw, 0, sub)
+    }
+
+    p.indent("griddepcontrol.wait;")
+    p.indent("mad.lo.u32 %u_tmp, %k_slice, 16, %kb4;")
+    p.indent("cvt.u64.u32 %addr_tmp, %u_tmp;")
+    p.indent("shl.b64 %addr_tmp, %addr_tmp, 6;")
+    p.indent("add.u64 %xbase, %x_ptr, %addr_tmp;")
+
+    for g8 in 0..n8_pw {
+        for t in 0..toks {
+            p.indent("mov.f32 %acc_${g8}_${t}, 0f00000000;")
+        }
+    }
+
+    for it in 0..num_iters {
+        let cur_m: u32 = it % m_slots
+        let nxt_m: u32 = (it + 1) % m_slots
+        let has_nxt: bool = it + 1 < num_iters
+        let nxt_tile_add: u64 = ((it + 1) * cfg.k_split).to_u64() * 2688
+        for sub in 0..4u32 {
+            if sub == 0 && has_nxt {
+                // Issue next tile's hi4 + sc4 4 full subs ahead!
+                emit_8x16_rp_load_meta(mut p, n8_pw, nxt_tile_add, nxt_m)
+            }
+            emit_8x16_rp_compute_sub(mut p, cfg, it, sub, cur_m)
+            if has_nxt {
+                // %lo_${sub} is now dead -> immediately issue next tile's lo4[sub] (3 full subs ahead!)
+                emit_8x16_rp_load_lo(mut p, n8_pw, nxt_tile_add, sub)
+            }
+        }
+    }
+
+    // 2-shuffle 4-lane reduction + optional KSplit combine + BF16 store
+    for g8 in 0..n8_pw {
+        for t in 0..toks {
+            p.indent("shfl.sync.bfly.b32 %shfl_tmp, %acc_${g8}_${t}, 2, 0x1f, 0xffffffff;")
+            p.indent("add.f32 %acc_${g8}_${t}, %acc_${g8}_${t}, %shfl_tmp;")
+            p.indent("shfl.sync.bfly.b32 %shfl_tmp, %acc_${g8}_${t}, 1, 0x1f, 0xffffffff;")
+            p.indent("add.f32 %acc_${g8}_${t}, %acc_${g8}_${t}, %shfl_tmp;")
+        }
+    }
+
+    p.indent("cvt.u64.u32 %n64, %n;")
+    p.indent("setp.eq.u32 %pkb0, %kb4, 0;")
+    if cfg.k_split == 1 {
+        for g8 in 0..n8_pw {
+            p.indent("and.pred %pgo, %pkb0, %prow_${g8};")
+            p.indent("cvt.u64.u32 %r64, %row_${g8};")
+            p.indent("shl.b64 %addr_tmp, %r64, 2;")
+            p.indent("add.u64 %addr_tmp, %addr_tmp, %rscales_ptr;")
+            p.indent("mov.f32 %rsc, 0f00000000;")
+            p.indent("@%pgo ld.global.nc.f32 %rsc, [%addr_tmp];")
+            for t in 0..toks {
+                p.indent("mul.f32 %acc_${g8}_${t}, %acc_${g8}_${t}, %rsc;")
+                p.indent("cvt.rn.bf16.f32 %bf16_out, %acc_${g8}_${t};")
+                if t == 0 {
+                    p.indent("shl.b64 %addr_tmp, %r64, 1;")
+                } else {
+                    p.indent("mad.lo.u64 %addr_tmp, %n64, $t, %r64;")
+                    p.indent("shl.b64 %addr_tmp, %addr_tmp, 1;")
+                }
+                p.indent("add.u64 %addr_tmp, %addr_tmp, %out_ptr;")
+                p.indent("@%pgo st.global.u16 [%addr_tmp], %bf16_out;")
+            }
+        }
+    } else {
+        let rows_w: u32 = n8_pw * 8
+        let slice_stride: u32 = rows_w * toks
+        let rw_stride: u32 = cfg.k_split * slice_stride
+        p.indent("mov.u32 %sbase, smem;")
+        p.indent("mad.lo.u32 %soff, %row_warp, $rw_stride, 0;")
+        p.indent("mad.lo.u32 %soff, %k_slice, $slice_stride, %soff;")
+        p.indent("mad.lo.u32 %soff, %r8, $toks, %soff;")
+        p.indent("shl.b32 %soff, %soff, 2;")
+        p.indent("add.u32 %saddr, %sbase, %soff;")
+        for g8 in 0..n8_pw {
+            let g8_b: u32 = g8 * 8 * toks * 4
+            for t in 0..toks {
+                let off_b: u32 = g8_b + t * 4
+                p.indent("@%pkb0 st.shared.f32 [%saddr+$off_b], %acc_${g8}_${t};")
+            }
+        }
+        p.indent("bar.sync 0;")
+
+        p.indent("setp.eq.u32 %pks0, %k_slice, 0;")
+        p.indent("setp.lt.u32 %pl_out, %lane, $rows_w;")
+        p.indent("and.pred %pgo, %pks0, %pl_out;")
+        p.indent("shl.b32 %u_tmp, %n8_base, 3;")
+        p.indent("add.u32 %u_tmp, %u_tmp, %lane;")
+        p.indent("setp.lt.u32 %prow_tmp, %u_tmp, %n;")
+        p.indent("and.pred %pgo, %pgo, %prow_tmp;")
+        p.indent("@!%pgo bra DONE;")
+
+        p.indent("mad.lo.u32 %soff, %row_warp, $rw_stride, 0;")
+        p.indent("mad.lo.u32 %soff, %lane, $toks, %soff;")
+        p.indent("shl.b32 %soff, %soff, 2;")
+        p.indent("add.u32 %saddr, %sbase, %soff;")
+        p.indent("cvt.u64.u32 %r64, %u_tmp;")
+        p.indent("shl.b64 %addr_tmp, %r64, 2;")
+        p.indent("add.u64 %addr_tmp, %addr_tmp, %rscales_ptr;")
+        p.indent("ld.global.nc.f32 %rsc, [%addr_tmp];")
+
+        let slice_bytes: u32 = slice_stride * 4
+        for t in 0..toks {
+            let tb: u32 = t * 4
+            p.indent("ld.shared.f32 %tot, [%saddr+$tb];")
+            for ks in 1..cfg.k_split {
+                let off_b: u32 = ks * slice_bytes + tb
+                p.indent("ld.shared.f32 %f_lo, [%saddr+$off_b];")
+                p.indent("add.f32 %tot, %tot, %f_lo;")
+            }
+            p.indent("mul.f32 %tot, %tot, %rsc;")
+            p.indent("cvt.rn.bf16.f32 %bf16_out, %tot;")
+            if t == 0 {
+                p.indent("shl.b64 %addr_tmp, %r64, 1;")
+            } else {
+                p.indent("mad.lo.u64 %addr_tmp, %n64, $t, %r64;")
+                p.indent("shl.b64 %addr_tmp, %addr_tmp, 1;")
+            }
+            p.indent("add.u64 %addr_tmp, %addr_tmp, %out_ptr;")
+            p.indent("st.global.u16 [%addr_tmp], %bf16_out;")
+        }
+        p.line("DONE:")
+    }
+
+    p.indent("ret;")
+    p.line("}")
+    p.to_str()
+}
+
+pub fn run_q5_8x16_sweep(out_dir: str, ptxas_bin: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { GenError } {
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "mkdir $path failed: $msg" }
+        },
+    }
+    let manifest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
+    let count: u64 = 0
+    let toks: Vec<u32> = [1, 2, 4]
+    for t in toks {
+        let cfgs: Vec<Q5AlignedConfig> = [
+            // g=1 sub-pipelined (ONLY ~36-52 regs!) across KSplit=6,3,2,1
+            Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072, use_half2: false },
+            Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072, use_half2: true  },
+            Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: 2, k_split: 2, k_dim: 3072, use_half2: false },
+            Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: 2, k_split: 2, k_dim: 3072, use_half2: true  },
+            Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: 4, k_split: 1, k_dim: 3072, use_half2: false },
+            Q5AlignedConfig { tokens: t, n8_per_warp: 1, row_warps: 4, k_split: 1, k_dim: 3072, use_half2: true  },
+            Q5AlignedConfig { tokens: t, n8_per_warp: 2, row_warps: 2, k_split: 2, k_dim: 3072, use_half2: true  },
+            Q5AlignedConfig { tokens: t, n8_per_warp: 2, row_warps: 1, k_split: 3, k_dim: 3072, use_half2: false },
+        ]
+        for cfg in cfgs {
+            let ptx: str = emit_q5_8x16_ptx(cfg)
+            let kname: str = q5_8x16_kernel_name(cfg)
+            let threads: u32 = cfg.row_warps * cfg.k_split * 32
+            let rcta: u32 = cfg.row_warps * cfg.n8_per_warp * 8
+            let meta: str = "q5_8x16\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            count += 1
+        }
+    }
+    let manifest_path: str = std.path.join(out_dir, "manifest.tsv")
+    let mstr: str = (try manifest.to_str()).ok() ?? ""
+    std.sys.write_text(manifest_path, mstr) catch {
+        std.sys.IoError { path, kind } => {
+            let msg: str = kind.message()
+            fail GenError { message: "write $path failed: $msg" }
+        },
+    }
+    write_stdout("blood-ptxgen: emitted & assembled $count Q5Aligned8x16 (g=2/4) sm_121a cubins -> $out_dir/manifest.tsv\n")?
+}

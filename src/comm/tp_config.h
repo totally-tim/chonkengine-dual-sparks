@@ -36,7 +36,7 @@ struct TpConfig {
     std::string rail_b_dev          = "roceP2p1s0f0";
     int gid_index                   = kAutoGidIndex;
     int proxy_cpu                   = 5;
-    int dual_rail_threshold_bytes   = 32768;
+    int dual_rail_threshold_bytes   = 16384;
     bool allow_single_rail_fallback = true;
 
     [[nodiscard]] bool is_distributed() const noexcept { return world_size > 1; }

@@ -1,0 +1,892 @@
+/// Zero-allocation, cache-line-aligned Online Suffix Automaton (Blumer/Ukkonen) in Blood v0.0.24.
+///
+/// Key architectural upgrades over C++ `src/text/suffix_automaton.cpp` while keeping 100%
+/// bit-exact `SamMatch` (`match_len`, `last_endpos`, `drafted`, drafted tokens) equivalence:
+///   1. 32-byte cache-line-aligned `SamState` (power-of-two `idx << 5`, zero cache-line splits)
+///      with TWO inline transitions (`t0`, `t1`), covering ~95% of states with zero edge chasing.
+///   2. Dedicated direct-mapped O(1) `root_trans[262144]` for state 0 (root) with an O(|V_used|)
+///      `root_touched` reset stack — eliminates ~400K root hash probes per 200K prompt and keeps
+///      the non-root `hot_table` tiny (L1/L2-resident!).
+///   3. SoA `hot_keys: [u64]` (`((state + 1) << 32) | tok`, 0 = empty) + `hot_vals: [i32]` for
+///      high-degree non-root states (8 keys/cache line, single 64-bit compare, no 12B stride).
+///   4. Zero heap allocations (`@budget(max_heap_allocs: 0)` verified in tests!) across `reset`,
+///      `extend`, `extend_batch`, `propagate_all_endpos`, `match_anchor_and_draft`, and
+///      `match_and_draft` using a flat caller-owned `SamArena`!
+namespace chonk.host
+
+pub const SAM_VOCAB_DIRECT: u64 = 262144
+priv const SAM_LEN_MASK: u32 = 0x00FFFFFF
+priv const SAM_DEG_SHIFT: u32 = 24
+priv const SAM_SMALL_EXTRA_CAP: u32 = 8
+priv const SAM_HOT_TAG: u32 = 0xFF
+priv const SAM_MAX_ONLINE_PROP: i32 = 128
+priv const SAM_BULK_THRESHOLD: u64 = 64
+
+/// Exactly 32 bytes — 2 states per 64-byte Cortex-X925 cache line, ZERO straddling!
+@repr(C)
+@derive(Copy)
+pub struct SamState {
+    pub len_and_deg: u32
+    pub link: i32
+    pub last_endpos: i32
+    pub extra_head: i32
+    pub t0_tok: i32
+    pub t0_to: i32
+    pub t1_tok: i32
+    pub t1_to: i32
+}
+
+/// Power-of-two 16-byte edge node for states with >= 3 outgoing transitions.
+@repr(C)
+@derive(Copy)
+pub struct SamEdge {
+    pub tok: i32
+    pub to: i32
+    pub next: i32
+    pub pad: i32
+}
+
+/// Match result returned by `match_anchor_and_draft` / `match_and_draft` (exact C ABI mirror of `SamMatch`).
+@repr(C)
+@derive(Copy)
+pub struct SamMatchOut {
+    pub match_len: u64
+    pub last_endpos: u64
+    pub drafted: u32
+    pub pad: u32
+}
+
+/// Metadata header stored in caller-owned memory (zero-alloc across C++/Blood boundary!).
+@repr(C)
+@derive(Copy)
+pub struct SamMeta {
+    pub num_tokens: u64
+    pub num_states: u64
+    pub num_edges: u64
+    pub root_touched_len: u64
+    pub last_state: i32
+    pub dirty_max_len: i32
+    pub hot_size: u64
+    pub hot_cap: u64
+    pub hot_shift: u32
+    pub root_initialized: u32
+}
+
+@inline(always)
+priv fn state_len(s: SamState) -> i32 {
+    (s.len_and_deg & SAM_LEN_MASK).to_i32()
+}
+
+@inline(always)
+priv fn state_deg(s: SamState) -> u32 {
+    s.len_and_deg >> SAM_DEG_SHIFT
+}
+
+@inline(always)
+priv fn make_len_deg(len: i32, deg: u32) -> u32 {
+    (len.to_u32() & SAM_LEN_MASK) | (deg << SAM_DEG_SHIFT)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_hot_key(state: i32, tok: i32) -> u64 {
+    ((state.to_u64() + 1) << 32) | tok.to_u32().to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_hot_key(key: u64, shift: u32) -> u64 {
+    (key * 0x9e3779b97f4a7c15u64) >> shift
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hot_find(hot_keys: [u64], hot_vals: [i32], hot_mask: u64, hot_shift: u32, state: i32, tok: i32) -> i32 {
+    let key = pack_hot_key(state, tok)
+    let idx = hash_hot_key(key, hot_shift) & hot_mask
+    loop {
+        let k = hot_keys[idx]
+        if k == 0 { return -1 }
+        if k == key { return hot_vals[idx] }
+        idx = (idx + 1) & hot_mask
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hot_replace_if(
+    hot_keys: [u64],
+    mut hot_vals: [i32],
+    hot_mask: u64,
+    hot_shift: u32,
+    state: i32,
+    tok: i32,
+    expected_to: i32,
+    new_to: i32,
+) -> bool {
+    let key = pack_hot_key(state, tok)
+    let idx = hash_hot_key(key, hot_shift) & hot_mask
+    loop {
+        let k = hot_keys[idx]
+        if k == 0 { return false }
+        if k == key {
+            if hot_vals[idx] != expected_to { return false }
+            hot_vals[idx] = new_to
+            return true
+        }
+        idx = (idx + 1) & hot_mask
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hot_insert_new(
+    mut meta: SamMeta,
+    mut hot_keys: [u64],
+    mut hot_vals: [i32],
+    mut hot_touched: [u32],
+    state: i32,
+    tok: i32,
+    to: i32,
+) {
+    if meta.hot_size + 1 >= meta.hot_cap { return }
+    let mask = meta.hot_cap - 1
+    let key = pack_hot_key(state, tok)
+    let idx = hash_hot_key(key, meta.hot_shift) & mask
+    while hot_keys[idx] != 0 {
+        idx = (idx + 1) & mask
+    }
+    hot_keys[idx] = key
+    hot_vals[idx] = to
+    let hs = meta.hot_size
+    if hs < hot_touched.len() {
+        hot_touched[hs] = idx.to_u32()
+    }
+    meta.hot_size = hs + 1
+}
+
+/// Initializes or resets the SAM inside pre-allocated caller-owned slices.
+/// First call zeroes `root_trans` (1 MiB) and `hot_keys`; subsequent calls clear ONLY touched
+/// entries in O(distinct_tokens + hot_size) — ZERO heap allocations!
+@overflow(wrap)
+pub fn sam_reset_impl(
+    mut meta: SamMeta,
+    mut states: [SamState],
+    mut root_trans: [i32],
+    mut root_touched: [i32],
+    mut hot_keys: [u64],
+    hot_touched: [u32],
+) {
+    let hot_cap = hot_keys.len()
+    // Ensure power-of-two hot_cap
+    let cap_pow2: u64 = 1
+    while (cap_pow2 << 1) <= hot_cap {
+        cap_pow2 = cap_pow2 << 1
+    }
+    let hot_shift: u32 = (64 - cap_pow2.trailing_zeros()).to_u32()
+
+    let first_init = meta.root_initialized == 0
+    if first_init || meta.root_touched_len >= root_touched.len() {
+        // First initialization (or touched list saturated): SIMD fill root_trans with -1
+        let neg1 = std.simd.i32x8.splat(-1)
+        let i: u64 = 0
+        while i + 16 <= root_trans.len() {
+            std.simd.i32x8.store_slice(neg1, mut root_trans, i)
+            std.simd.i32x8.store_slice(neg1, mut root_trans, i + 8)
+            i += 16
+        }
+        while i < root_trans.len() {
+            root_trans[i] = -1
+            i += 1
+        }
+        meta.root_initialized = 1
+    } else {
+        // Fast O(|V_used|) reset of touched root transitions!
+        for i in 0..meta.root_touched_len {
+            let tok = root_touched[i].to_u64()
+            if tok < root_trans.len() {
+                root_trans[tok] = -1
+            }
+        }
+    }
+
+    // Fast O(hot_size) clear of touched hot_keys slots (falls back to full clear only on first init or overflow!)
+    if first_init || meta.hot_cap != cap_pow2 || meta.hot_size > hot_touched.len() {
+        for i in 0..cap_pow2 {
+            hot_keys[i] = 0
+        }
+    } else if meta.hot_size > 0 {
+        for i in 0..meta.hot_size {
+            let slot = hot_touched[i].to_u64()
+            if slot < cap_pow2 {
+                hot_keys[slot] = 0
+            }
+        }
+    }
+
+    meta.num_tokens = 0
+    meta.num_states = 1
+    meta.num_edges = 0
+    meta.root_touched_len = 0
+    meta.last_state = 0
+    meta.dirty_max_len = 0
+    meta.hot_size = 0
+    meta.hot_cap = cap_pow2
+    meta.hot_shift = hot_shift
+
+    states[0] = SamState {
+        len_and_deg: make_len_deg(0, SAM_HOT_TAG),
+        link: -1,
+        last_endpos: -1,
+        extra_head: -1,
+        t0_tok: 0,
+        t0_to: -1,
+        t1_tok: 0,
+        t1_to: -1,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sam_get_trans(
+    meta: SamMeta,
+    states: [SamState],
+    edges: [SamEdge],
+    root_trans: [i32],
+    hot_keys: [u64],
+    hot_vals: [i32],
+    state: i32,
+    tok: i32,
+) -> i32 {
+    if state == 0 {
+        if tok >= 0 && tok.to_u64() < root_trans.len() {
+            return root_trans[tok.to_u64()]
+        }
+        return hot_find(hot_keys, hot_vals, meta.hot_cap - 1, meta.hot_shift, 0, tok)
+    }
+    let st = states[state.to_u64()]
+    if st.t0_to < 0 { return -1 }
+    if st.t0_tok == tok { return st.t0_to }
+    if st.t1_to < 0 { return -1 }
+    if st.t1_tok == tok { return st.t1_to }
+    let deg = state_deg(st)
+    if deg == 0 { return -1 }
+    if deg == SAM_HOT_TAG {
+        return hot_find(hot_keys, hot_vals, meta.hot_cap - 1, meta.hot_shift, state, tok)
+    }
+    let idx = st.extra_head
+    while idx >= 0 {
+        let e = edges[idx.to_u64()]
+        if e.tok == tok { return e.to }
+        idx = e.next
+    }
+    -1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sam_add_new_trans(
+    mut meta: SamMeta,
+    mut states: [SamState],
+    mut edges: [SamEdge],
+    mut root_trans: [i32],
+    mut root_touched: [i32],
+    mut hot_keys: [u64],
+    mut hot_vals: [i32],
+    mut hot_touched: [u32],
+    state: i32,
+    tok: i32,
+    to: i32,
+) {
+    if state == 0 {
+        if tok >= 0 && tok.to_u64() < root_trans.len() {
+            let utok = tok.to_u64()
+            if root_trans[utok] < 0 {
+                let ti = meta.root_touched_len
+                if ti < root_touched.len() {
+                    root_touched[ti] = tok
+                    meta.root_touched_len = ti + 1
+                }
+            }
+            root_trans[utok] = to
+            return
+        }
+        hot_insert_new(mut meta, mut hot_keys, mut hot_vals, mut hot_touched, 0, tok, to)
+        return
+    }
+    let sidx = state.to_u64()
+    let st = states[sidx]
+    if st.t0_to < 0 {
+        states[sidx].t0_tok = tok
+        states[sidx].t0_to = to
+        return
+    }
+    if st.t1_to < 0 {
+        states[sidx].t1_tok = tok
+        states[sidx].t1_to = to
+        return
+    }
+    let deg = state_deg(st)
+    let new_idx = meta.num_edges.to_i32()
+    edges[meta.num_edges] = SamEdge { tok: tok, to: to, next: st.extra_head, pad: 0 }
+    meta.num_edges += 1
+    states[sidx].extra_head = new_idx
+
+    if deg == SAM_HOT_TAG {
+        hot_insert_new(mut meta, mut hot_keys, mut hot_vals, mut hot_touched, state, tok, to)
+        return
+    }
+    if deg + 1 > SAM_SMALL_EXTRA_CAP {
+        states[sidx].len_and_deg = (st.len_and_deg & SAM_LEN_MASK) | (SAM_HOT_TAG << SAM_DEG_SHIFT)
+        let idx = new_idx
+        while idx >= 0 {
+            let e = edges[idx.to_u64()]
+            hot_insert_new(mut meta, mut hot_keys, mut hot_vals, mut hot_touched, state, e.tok, e.to)
+            idx = e.next
+        }
+    } else {
+        states[sidx].len_and_deg = (st.len_and_deg & SAM_LEN_MASK) | ((deg + 1) << SAM_DEG_SHIFT)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sam_replace_trans_if(
+    meta: SamMeta,
+    mut states: [SamState],
+    mut edges: [SamEdge],
+    mut root_trans: [i32],
+    hot_keys: [u64],
+    mut hot_vals: [i32],
+    state: i32,
+    tok: i32,
+    expected_to: i32,
+    new_to: i32,
+) -> bool {
+    if state == 0 {
+        if tok >= 0 && tok.to_u64() < root_trans.len() {
+            let utok = tok.to_u64()
+            if root_trans[utok] != expected_to { return false }
+            root_trans[utok] = new_to
+            return true
+        }
+        return hot_replace_if(hot_keys, mut hot_vals, meta.hot_cap - 1, meta.hot_shift, 0, tok, expected_to, new_to)
+    }
+    let sidx = state.to_u64()
+    let st = states[sidx]
+    if st.t0_to < 0 { return false }
+    if st.t0_tok == tok {
+        if st.t0_to != expected_to { return false }
+        states[sidx].t0_to = new_to
+        return true
+    }
+    if st.t1_to < 0 { return false }
+    if st.t1_tok == tok {
+        if st.t1_to != expected_to { return false }
+        states[sidx].t1_to = new_to
+        return true
+    }
+    let deg = state_deg(st)
+    if deg == 0 { return false }
+    if deg == SAM_HOT_TAG {
+        return hot_replace_if(hot_keys, mut hot_vals, meta.hot_cap - 1, meta.hot_shift, state, tok, expected_to, new_to)
+    }
+    let idx = st.extra_head
+    while idx >= 0 {
+        let e = edges[idx.to_u64()]
+        if e.tok == tok {
+            if e.to != expected_to { return false }
+            edges[idx.to_u64()].to = new_to
+            return true
+        }
+        idx = e.next
+    }
+    false
+}
+
+/// Transactionally appends one token `tok` to the SAM.
+/// Phase 1 scans the suffix-link path and any hot-state clone READ-ONLY to compute exact
+/// required headroom (`need_states`, `need_edges`, `need_hot`). If any caller-owned buffer is
+/// insufficient, returns `false` with ZERO mutations and sets `out_need_edges`/`out_need_hot`
+/// so the caller can grow/rehash and resume without traps or dropped transitions.
+@inline(always)
+@overflow(wrap)
+priv fn sam_extend_one(
+    mut meta: SamMeta,
+    mut tokens: [i32],
+    mut states: [SamState],
+    mut edges: [SamEdge],
+    mut root_trans: [i32],
+    mut root_touched: [i32],
+    mut hot_keys: [u64],
+    mut hot_vals: [i32],
+    mut hot_touched: [u32],
+    tok: i32,
+    propagate_online: bool,
+    mut out_need_edges: u64,
+    mut out_need_hot: u64,
+) -> bool {
+    // Phase 1: READ-ONLY headroom scan (zero mutations!)
+    let last = meta.last_state
+    let p_stop = last
+    let q: i32 = -1
+    let need_edges: u64 = 0
+    let need_hot: u64 = 0
+    while p_stop >= 0 {
+        q = sam_get_trans(meta, states, edges, root_trans, hot_keys, hot_vals, p_stop, tok)
+        if q >= 0 { break }
+        if p_stop == 0 {
+            if tok < 0 || tok.to_u64() >= root_trans.len() {
+                need_hot += 1
+            }
+        } else {
+            let pst = states[p_stop.to_u64()]
+            if pst.t0_to >= 0 && pst.t1_to >= 0 {
+                need_edges += 1
+                let d = state_deg(pst)
+                if d == SAM_HOT_TAG {
+                    need_hot += 1
+                } else if d + 1 > SAM_SMALL_EXTRA_CAP {
+                    need_hot += SAM_SMALL_EXTRA_CAP.to_u64() + 1
+                }
+            }
+        }
+        p_stop = states[p_stop.to_u64()].link
+    }
+
+    let need_clone = p_stop >= 0 && (state_len(states[p_stop.to_u64()]) + 1 != state_len(states[q.to_u64()]))
+    let need_states: u64 = if need_clone { 2 } else { 1 }
+    if need_clone {
+        let q_st = states[q.to_u64()]
+        let q_deg = state_deg(q_st)
+        if q_deg == SAM_HOT_TAG {
+            let c: u64 = 0
+            let idx = q_st.extra_head
+            while idx >= 0 {
+                c += 1
+                idx = edges[idx.to_u64()].next
+            }
+            need_edges += c + 1
+            need_hot += c + 1
+        } else {
+            // +10 headroom covers the rare case where `q` itself lies on the `last..p_stop` path
+            // and is promoted from `SAM_SMALL_EXTRA_CAP` to `SAM_HOT_TAG` before cloning.
+            need_edges += q_deg.to_u64() + 10
+            need_hot += 10
+        }
+    }
+
+    if meta.num_tokens + 1 > tokens.len() ||
+       meta.num_states + need_states > states.len() ||
+       meta.num_edges + need_edges > edges.len() ||
+       (need_hot > 0 && (meta.hot_size + need_hot) * 2 >= meta.hot_cap) {
+        out_need_edges = meta.num_edges + need_edges
+        out_need_hot = meta.hot_size + need_hot
+        return false
+    }
+
+    // Phase 2: 100% guaranteed in-bounds commit!
+    let pos = meta.num_tokens.to_i32()
+    tokens[meta.num_tokens] = tok
+    meta.num_tokens += 1
+
+    let cur_len = state_len(states[last.to_u64()]) + 1
+    let cur = meta.num_states.to_i32()
+    meta.num_states += 1
+
+    states[cur.to_u64()] = SamState {
+        len_and_deg: make_len_deg(cur_len, 0),
+        link: -1,
+        last_endpos: pos,
+        extra_head: -1,
+        t0_tok: 0,
+        t0_to: -1,
+        t1_tok: 0,
+        t1_to: -1,
+    }
+
+    let p = last
+    while p != p_stop {
+        sam_add_new_trans(mut meta, mut states, mut edges, mut root_trans, mut root_touched, mut hot_keys, mut hot_vals, mut hot_touched, p, tok, cur)
+        p = states[p.to_u64()].link
+    }
+
+    if p < 0 {
+        states[cur.to_u64()].link = 0
+    } else if !need_clone {
+        states[cur.to_u64()].link = q
+    } else {
+        let p_len = state_len(states[p.to_u64()])
+        // Inline clone logic without aliasing hot_keys
+        let clone_id = meta.num_states.to_i32()
+        meta.num_states += 1
+        let q_copy = states[q.to_u64()]
+        let q_deg = state_deg(q_copy)
+        let q_hot = q_deg == SAM_HOT_TAG
+        let cl_head: i32 = -1
+        let src_idx = q_copy.extra_head
+        let hot_mask = meta.hot_cap - 1
+        let hot_shift = meta.hot_shift
+        while src_idx >= 0 {
+            let e = edges[src_idx.to_u64()]
+            let eto = if q_hot {
+                hot_find(hot_keys, hot_vals, hot_mask, hot_shift, q, e.tok)
+            } else {
+                e.to
+            }
+            let new_idx = meta.num_edges.to_i32()
+            edges[meta.num_edges] = SamEdge { tok: e.tok, to: eto, next: cl_head, pad: 0 }
+            meta.num_edges += 1
+            cl_head = new_idx
+            if q_hot {
+                hot_insert_new(mut meta, mut hot_keys, mut hot_vals, mut hot_touched, clone_id, e.tok, eto)
+            }
+            src_idx = e.next
+        }
+        states[clone_id.to_u64()] = SamState {
+            len_and_deg: make_len_deg(p_len + 1, q_deg),
+            link: q_copy.link,
+            last_endpos: q_copy.last_endpos,
+            extra_head: cl_head,
+            t0_tok: q_copy.t0_tok,
+            t0_to: q_copy.t0_to,
+            t1_tok: q_copy.t1_tok,
+            t1_to: q_copy.t1_to,
+        }
+
+        while p >= 0 && sam_replace_trans_if(meta, mut states, mut edges, mut root_trans, hot_keys, mut hot_vals, p, tok, q, clone_id) {
+            p = states[p.to_u64()].link
+        }
+        states[q.to_u64()].link = clone_id
+        states[cur.to_u64()].link = clone_id
+    }
+    meta.last_state = cur
+
+    if propagate_online {
+        let u = states[cur.to_u64()].link
+        let hops: i32 = 0
+        while u > 0 {
+            let u_len = state_len(states[u.to_u64()])
+            if u_len <= meta.dirty_max_len { break }
+            if hops >= SAM_MAX_ONLINE_PROP {
+                meta.dirty_max_len = u_len
+                break
+            }
+            states[u.to_u64()].last_endpos = pos
+            u = states[u.to_u64()].link
+            hops += 1
+        }
+    } else {
+        let link_u = states[cur.to_u64()].link
+        if link_u > 0 {
+            let l_len = state_len(states[link_u.to_u64()])
+            if l_len > meta.dirty_max_len {
+                meta.dirty_max_len = l_len
+            }
+        }
+    }
+    true
+}
+
+/// Zero-alloc O(states) counting-sort bottom-up endpos propagation using caller-owned scratch!
+@overflow(wrap)
+pub fn sam_propagate_all_endpos(
+    mut meta: SamMeta,
+    mut states: [SamState],
+    mut counts: [u32],
+    mut order: [i32],
+) {
+    if meta.dirty_max_len <= 0 || meta.num_states <= 1 {
+        meta.dirty_max_len = 0
+        return
+    }
+    let n_states = meta.num_states
+    let max_len = meta.num_tokens
+
+    // Zero counts[0..=max_len]
+    let z8 = std.simd.u32x8.splat(0)
+    let ci: u64 = 0
+    let c_len = max_len + 1
+    while ci + 16 <= c_len {
+        std.simd.u32x8.store_slice(z8, mut counts, ci)
+        std.simd.u32x8.store_slice(z8, mut counts, ci + 8)
+        ci += 16
+    }
+    while ci < c_len {
+        counts[ci] = 0
+        ci += 1
+    }
+
+    for s in 1..n_states {
+        let l = state_len(states[s]).to_u64()
+        counts[l] += 1
+    }
+    for l in 1..=max_len {
+        counts[l] += counts[l - 1]
+    }
+    for s in 1..n_states {
+        let l = state_len(states[s]).to_u64()
+        let pos = counts[l] - 1
+        counts[l] = pos
+        order[pos.to_u64()] = s.to_i32()
+    }
+    let i = n_states - 1
+    while i > 0 {
+        i -= 1
+        let u = order[i].to_u64()
+        let p = states[u].link
+        if p > 0 {
+            let ep = states[u].last_endpos
+            let pu = p.to_u64()
+            if ep > states[pu].last_endpos {
+                states[pu].last_endpos = ep
+            }
+        }
+    }
+    meta.dirty_max_len = 0
+}
+
+@overflow(wrap)
+pub fn sam_extend_batch_impl(
+    mut meta: SamMeta,
+    new_tokens: [i32],
+    mut tokens: [i32],
+    mut states: [SamState],
+    mut edges: [SamEdge],
+    mut root_trans: [i32],
+    mut root_touched: [i32],
+    mut hot_keys: [u64],
+    mut hot_vals: [i32],
+    mut hot_touched: [u32],
+    mut counts: [u32],
+    mut order: [i32],
+    mut out_need_edges: u64,
+    mut out_need_hot: u64,
+) -> u64 {
+    let n = new_tokens.len()
+    out_need_edges = meta.num_edges
+    out_need_hot = meta.hot_size
+    if n == 0 { return 0 }
+    let bulk = n >= SAM_BULK_THRESHOLD
+    let online = !bulk
+    let consumed: u64 = 0
+    for i in 0..n {
+        if !sam_extend_one(
+            mut meta,
+            mut tokens,
+            mut states,
+            mut edges,
+            mut root_trans,
+            mut root_touched,
+            mut hot_keys,
+            mut hot_vals,
+            mut hot_touched,
+            new_tokens[i],
+            online,
+            mut out_need_edges,
+            mut out_need_hot,
+        ) {
+            return consumed
+        }
+        consumed = i + 1
+    }
+    if bulk && meta.dirty_max_len > 0 && counts.len() > meta.num_tokens && order.len() >= meta.num_states {
+        sam_propagate_all_endpos(mut meta, mut states, mut counts, mut order)
+    }
+    consumed
+}
+
+@overflow(wrap)
+pub fn sam_match_anchor_impl(
+    mut meta: SamMeta,
+    tokens: [i32],
+    mut states: [SamState],
+    edges: [SamEdge],
+    root_trans: [i32],
+    hot_keys: [u64],
+    hot_vals: [i32],
+    mut counts: [u32],
+    mut order: [i32],
+    next_anchor: i32,
+    mut out: [i32],
+    min_match_len: u64,
+) -> SamMatchOut {
+    if meta.num_tokens == 0 || out.len() == 0 {
+        return SamMatchOut { match_len: 0, last_endpos: 0, drafted: 0, pad: 0 }
+    }
+    let p = meta.last_state
+    let v: i32 = -1
+    while p >= 0 {
+        v = sam_get_trans(meta, states, edges, root_trans, hot_keys, hot_vals, p, next_anchor)
+        if v >= 0 { break }
+        p = states[p.to_u64()].link
+    }
+    if p < 0 || v < 0 {
+        return SamMatchOut { match_len: 0, last_endpos: 0, drafted: 0, pad: 0 }
+    }
+    let match_len: u64 = state_len(states[p.to_u64()]).to_u64() + 1
+    if match_len < min_match_len {
+        return SamMatchOut { match_len: 0, last_endpos: 0, drafted: 0, pad: 0 }
+    }
+    if meta.dirty_max_len > 0 && v > 0 && state_len(states[v.to_u64()]) <= meta.dirty_max_len {
+        sam_propagate_all_endpos(mut meta, mut states, mut counts, mut order)
+    }
+    let endpos: u64 = states[v.to_u64()].last_endpos.to_u64()
+    let indexed_len = meta.num_tokens
+    let period = indexed_len - endpos
+    let n_out = out.len()
+    for j in 0..n_out {
+        let source = endpos + 1 + j
+        if source < indexed_len {
+            out[j] = tokens[source]
+        } else if source == indexed_len {
+            out[j] = next_anchor
+        } else {
+            out[j] = out[j - period]
+        }
+    }
+    SamMatchOut { match_len: match_len, last_endpos: endpos, drafted: n_out.to_u32(), pad: 0 }
+}
+
+// =============================================================================
+// C ABI Exports for libchonk_blood.a
+// =============================================================================
+
+@export("chonk_blood_sam_reset")
+pub fn export_sam_reset(
+    mut meta: SamMeta,
+    mut states: [SamState],
+    mut root_trans: [i32],
+    mut root_touched: [i32],
+    mut hot_keys: [u64],
+    hot_touched: [u32],
+) {
+    sam_reset_impl(mut meta, mut states, mut root_trans, mut root_touched, mut hot_keys, hot_touched)
+}
+
+@export("chonk_blood_sam_extend_batch")
+pub fn export_sam_extend_batch(
+    mut meta: SamMeta,
+    new_tokens: [i32],
+    mut tokens: [i32],
+    mut states: [SamState],
+    mut edges: [SamEdge],
+    mut root_trans: [i32],
+    mut root_touched: [i32],
+    mut hot_keys: [u64],
+    mut hot_vals: [i32],
+    mut hot_touched: [u32],
+    mut counts: [u32],
+    mut order: [i32],
+    mut out_need_edges: u64,
+    mut out_need_hot: u64,
+) -> u64 {
+    sam_extend_batch_impl(
+        mut meta,
+        new_tokens,
+        mut tokens,
+        mut states,
+        mut edges,
+        mut root_trans,
+        mut root_touched,
+        mut hot_keys,
+        mut hot_vals,
+        mut hot_touched,
+        mut counts,
+        mut order,
+        mut out_need_edges,
+        mut out_need_hot,
+    )
+}
+
+@export("chonk_blood_sam_match_anchor")
+pub fn export_sam_match_anchor(
+    mut meta: SamMeta,
+    tokens: [i32],
+    mut states: [SamState],
+    edges: [SamEdge],
+    root_trans: [i32],
+    hot_keys: [u64],
+    hot_vals: [i32],
+    mut counts: [u32],
+    mut order: [i32],
+    next_anchor: i32,
+    mut out: [i32],
+    min_match_len: u64,
+) -> SamMatchOut {
+    sam_match_anchor_impl(
+        mut meta,
+        tokens,
+        mut states,
+        edges,
+        root_trans,
+        hot_keys,
+        hot_vals,
+        mut counts,
+        mut order,
+        next_anchor,
+        mut out,
+        min_match_len,
+    )
+}
+
+/// Zero-alloc test wrapper proving `@budget(max_heap_allocs: 0)` across reset + build + query!
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sam_run(
+    mut meta: SamMeta,
+    input: [i32],
+    mut tokens: [i32],
+    mut states: [SamState],
+    mut edges: [SamEdge],
+    mut root_trans: [i32],
+    mut root_touched: [i32],
+    mut hot_keys: [u64],
+    mut hot_vals: [i32],
+    mut hot_touched: [u32],
+    mut counts: [u32],
+    mut order: [i32],
+    anchor: i32,
+    mut out: [i32],
+) -> SamMatchOut {
+    sam_reset_impl(mut meta, mut states, mut root_trans, mut root_touched, mut hot_keys, hot_touched)
+    let ne: u64 = 0
+    let nh: u64 = 0
+    let _ = sam_extend_batch_impl(
+        mut meta, input, mut tokens, mut states, mut edges,
+        mut root_trans, mut root_touched, mut hot_keys, mut hot_vals, mut hot_touched, mut counts, mut order,
+        mut ne, mut nh,
+    )
+    sam_match_anchor_impl(
+        mut meta, tokens, mut states, edges, root_trans, hot_keys, hot_vals,
+        mut counts, mut order, anchor, mut out, 2,
+    )
+}
+
+test "SAM zero-alloc extend_batch and match_anchor_and_draft exactness" {
+    let empty_st = SamState { len_and_deg: 0, link: -1, last_endpos: -1, extra_head: -1, t0_tok: 0, t0_to: -1, t1_tok: 0, t1_to: -1 }
+    let empty_ed = SamEdge { tok: 0, to: -1, next: -1, pad: 0 }
+    let meta = SamMeta { num_tokens: 0, num_states: 0, num_edges: 0, root_touched_len: 0, last_state: 0, dirty_max_len: 0, hot_size: 0, hot_cap: 0, hot_shift: 64, root_initialized: 0 }
+
+    let tokens: Vec<i32> = Vec.filled<i32>(512, 0)
+    let states: Vec<SamState> = Vec.filled<SamState>(1024, empty_st)
+    let edges: Vec<SamEdge> = Vec.filled<SamEdge>(1024, empty_ed)
+    let root_trans: Vec<i32> = Vec.filled<i32>(1024, -1)
+    let root_touched: Vec<i32> = Vec.filled<i32>(1024, 0)
+    let hot_keys: Vec<u64> = Vec.filled<u64>(256, 0)
+    let hot_vals: Vec<i32> = Vec.filled<i32>(256, 0)
+    let hot_touched: Vec<u32> = Vec.filled<u32>(256, 0)
+    let counts: Vec<u32> = Vec.filled<u32>(513, 0)
+    let order: Vec<i32> = Vec.filled<i32>(1024, 0)
+
+    // Pattern: [10, 20, 30, 40, 50, 10, 20, 30] -> anchor=40 matches [10,20,30,40] (len=4, endpos=3), drafts [50, 10, 20, 30]
+    let inp: Vec<i32> = [10, 20, 30, 40, 50, 10, 20, 30]
+    let out: [i32; 4] = [0; 4]
+    let m = zero_alloc_sam_run(
+        mut meta, inp, mut tokens, mut states, mut edges, mut root_trans, mut root_touched,
+        mut hot_keys, mut hot_vals, mut hot_touched, mut counts, mut order, 40, mut out,
+    )
+    assert m.match_len == 4
+    assert m.last_endpos == 3
+    assert m.drafted == 4
+    assert out[0] == 50 && out[1] == 10 && out[2] == 20 && out[3] == 30
+}

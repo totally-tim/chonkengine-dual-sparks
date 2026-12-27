@@ -13,6 +13,7 @@
 #include "core/model_dims.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/q5_q6_v5.h"
 #include "kernels/moe/moe.h"
 
 #include <cuda_bf16.h>
@@ -41,16 +42,21 @@ struct DenseWeight {
     // Optional low-bit copy, at most one active, read instead of the base for T <= lowbit_max_t.
     kernels::Nvfp4Weight nvfp4{};
     kernels::Q5Weight q5{};
+    kernels::Q5Aligned8x16Weight q5_aligned8x16{};
     kernels::Q6Weight q6{};
     kernels::Q6SplitWeight q6_split{};
+    kernels::Q6SplitPackedV3Weight q6_split_v3{};
     std::int32_t lowbit_max_t = 0;
     [[nodiscard]] bool is_mxfp8() const noexcept { return mxfp8.codes != nullptr; }
     [[nodiscard]] bool is_nvfp4() const noexcept { return nvfp4.codes != nullptr; }
     [[nodiscard]] bool is_q5() const noexcept { return q5.lo4 != nullptr; }
+    [[nodiscard]] bool is_q5_aligned8x16() const noexcept { return q5_aligned8x16.valid(); }
     [[nodiscard]] bool is_q6() const noexcept { return q6.lo4 != nullptr; }
     [[nodiscard]] bool is_q6_split() const noexcept { return q6_split.valid(); }
+    [[nodiscard]] bool is_q6_split_v3() const noexcept { return q6_split_v3.valid(); }
     [[nodiscard]] bool reads_lowbit(std::int32_t T) const noexcept {
-        return (is_nvfp4() || is_q5() || is_q6() || is_q6_split()) && T <= lowbit_max_t;
+        return (is_nvfp4() || is_q5() || is_q5_aligned8x16() || is_q6() || is_q6_split()) &&
+               T <= lowbit_max_t;
     }
     [[nodiscard]] bool valid() const noexcept { return mxfp8.codes != nullptr || bf16.data != nullptr; }
 };
@@ -163,8 +169,8 @@ struct WeightSwitches {
     std::int32_t trunk_lowbit_max_t;  // CHONKENGINE_TRUNK_LOWBIT_MAX_T, 1..32, widest step reading them
     std::int32_t nvfp4_46;          // CHONKENGINE_NVFP4_46, 1 = 4/6 NVFP4 block scale search
     std::uint32_t gdp_qkv_nvfp4_mask;  // CHONKENGINE_GDP_QKV_LAYERS, bitmask of GDP layers [0..31] in NVFP4
-    std::uint32_t reserved_pad;     // explicit zero padding for deterministic TCP/RDMA control exchange
-    std::uint64_t mtp_id_map_hash;  // FNV-1a hash of CHONKENGINE_MTP_ID_MAP (0 = contiguous)
+    std::uint32_t moe_v5;              // CHONKENGINE_MOE_V5, 1 = in-place w1_blk8/w2_blk8 + fused V5 decode
+    std::uint64_t mtp_id_map_hash;     // FNV-1a hash of CHONKENGINE_MTP_ID_MAP (0 = contiguous)
 
     static WeightSwitches from_env();
     [[nodiscard]] std::string describe() const;
