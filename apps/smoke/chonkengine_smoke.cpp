@@ -110,8 +110,9 @@ int main(int argc, char** argv) {
         score_opt.command += (score_opt.command.empty() ? "" : " ") + a;
         if (a != argv[i]) score_opt.command += std::string(" ") + argv[i];
     }
-    const bool has_score_inputs = !score_opt.texts.empty() || !score_opt.dirs.empty();
-    if (!has_score_inputs &&
+    const bool has_score_inputs =
+        !score_opt.texts.empty() || !score_opt.dirs.empty() || (tp_rank != 0 && score_opt.require_tp2);
+    if (tp_rank == 0 && !has_score_inputs &&
         (!score_opt.out.empty() || !score_opt.dump_full_path.empty() ||
          !score_opt.compare_full_ref.empty() || !score_opt.compare_full_out.empty() ||
          !score_opt.perturb.empty() || !score_opt.require.empty() || score_opt.require_tp2)) {

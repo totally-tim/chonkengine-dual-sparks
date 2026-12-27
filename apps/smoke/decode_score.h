@@ -678,50 +678,9 @@ inline int run(const Options& opt_in, const model::ModelWeights& weights, model:
     const int rank   = weights.tp_rank();
     const bool is_r0 = (rank == 0);
 
-    // Expand --score-dir entries into sorted *.txt paths.
-    for (const auto& dir : opt.dirs) {
-        std::vector<std::string> found;
-        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".txt") {
-                found.push_back(entry.path().string());
-            }
-        }
-        std::sort(found.begin(), found.end());
-        if (found.empty()) throw std::runtime_error("--score-dir has no *.txt files: " + dir);
-        opt.texts.insert(opt.texts.end(), found.begin(), found.end());
-    }
-
     // Validate every input before spending GPU time.
     if (opt.require_tp2 && tp != 2) throw std::invalid_argument("--score-tp2 requires --tp-size 2");
     if (tp > 1 && comm == nullptr) throw std::invalid_argument("TP=2 scoring requires RdmaTransport");
-    if (opt.texts.empty()) throw std::invalid_argument("scoring requires --score-text or --score-dir");
-    if (opt.out.empty() && opt.dump_full_path.empty() && opt.compare_full_ref.empty()) {
-        throw std::invalid_argument(
-            "--score-text/--score-dir needs at least one of --score-out, --dump-full-logprobs, or --compare-full-ref");
-    }
-    if (opt.full_dtype != "fp32" && opt.full_dtype != "fp16") {
-        throw std::invalid_argument("--full-dtype must be fp32 or fp16");
-    }
-    if (opt.prefill < 1 || (opt.prefill % kPrefillChunk != 0 &&
-                            opt.prefill % kPrefillChunk < kMinPrefillChunk)) {
-        throw std::invalid_argument("--score-prefill must leave no prefill chunk under 64 tokens");
-    }
-    if (opt.max_tokens < 0) throw std::invalid_argument("--score-tokens must be >= 0");
-    int step = 1;
-    for (std::size_t i = 0; i < opt.widths.size(); ++i) {
-        const int w = opt.widths[i];
-        if (w < 1 || w > kMaxWidth) throw std::invalid_argument("--score-widths must be in 1..8");
-        if (std::count(opt.widths.begin(), opt.widths.end(), w) != 1) {
-            throw std::invalid_argument("--score-widths has a duplicate");
-        }
-        step = std::lcm(step, w);
-    }
-    for (const auto& need : opt.require) {
-        const auto all = named({});
-        if (std::none_of(all.begin(), all.end(), [&](const auto& p) { return p.first == need; })) {
-            throw std::invalid_argument("--score-require: unknown path " + need);
-        }
-    }
 
     struct Text {
         std::string name;
@@ -730,28 +689,109 @@ inline int run(const Options& opt_in, const model::ModelWeights& weights, model:
     };
     std::vector<Text> texts;
     std::size_t total = 0;
-    for (const auto& path : opt.texts) {
-        std::ifstream in(path, std::ios::binary);
-        if (!in) throw std::runtime_error("cannot read --score-text " + path);
-        const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        Text t;
-        t.name = std::filesystem::path(path).filename().string();
-        t.toks = {dims::kTokBos};
-        const auto enc = frontend.tokenize_text(body);
-        t.toks.insert(t.toks.end(), enc.begin(), enc.end());
-        int avail = static_cast<int>(t.toks.size()) - 1 - opt.prefill;
-        if (opt.max_tokens > 0) avail = std::min(avail, opt.max_tokens);
-        t.scored = avail > 0 ? (avail / step) * step : 0;
-        if (t.scored == 0) throw std::runtime_error(path + " is too short for --score-prefill");
-        t.toks.resize(static_cast<std::size_t>(opt.prefill + t.scored + 1));
-        if (static_cast<int>(t.toks.size()) > state.capacity()) {
-            throw std::runtime_error(path + " needs --ctx >= " + std::to_string(t.toks.size()));
+
+    if (is_r0) {
+        // Expand --score-dir entries into sorted *.txt paths on Rank 0.
+        for (const auto& dir : opt.dirs) {
+            std::vector<std::string> found;
+            for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".txt") {
+                    found.push_back(entry.path().string());
+                }
+            }
+            std::sort(found.begin(), found.end());
+            if (found.empty()) throw std::runtime_error("--score-dir has no *.txt files: " + dir);
+            opt.texts.insert(opt.texts.end(), found.begin(), found.end());
         }
-        total += static_cast<std::size_t>(t.scored);
-        if (is_r0) {
+
+        if (opt.texts.empty()) throw std::invalid_argument("scoring requires --score-text or --score-dir");
+        if (opt.out.empty() && opt.dump_full_path.empty() && opt.compare_full_ref.empty()) {
+            throw std::invalid_argument(
+                "--score-text/--score-dir needs at least one of --score-out, --dump-full-logprobs, or --compare-full-ref");
+        }
+        if (opt.full_dtype != "fp32" && opt.full_dtype != "fp16") {
+            throw std::invalid_argument("--full-dtype must be fp32 or fp16");
+        }
+        if (opt.prefill < 1 || (opt.prefill % kPrefillChunk != 0 &&
+                                opt.prefill % kPrefillChunk < kMinPrefillChunk)) {
+            throw std::invalid_argument("--score-prefill must leave no prefill chunk under 64 tokens");
+        }
+        if (opt.max_tokens < 0) throw std::invalid_argument("--score-tokens must be >= 0");
+        int step = 1;
+        for (std::size_t i = 0; i < opt.widths.size(); ++i) {
+            const int w = opt.widths[i];
+            if (w < 1 || w > kMaxWidth) throw std::invalid_argument("--score-widths must be in 1..8");
+            if (std::count(opt.widths.begin(), opt.widths.end(), w) != 1) {
+                throw std::invalid_argument("--score-widths has a duplicate");
+            }
+            step = std::lcm(step, w);
+        }
+        for (const auto& need : opt.require) {
+            const auto all = named({});
+            if (std::none_of(all.begin(), all.end(), [&](const auto& p) { return p.first == need; })) {
+                throw std::invalid_argument("--score-require: unknown path " + need);
+            }
+        }
+
+        for (const auto& path : opt.texts) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) throw std::runtime_error("cannot read --score-text " + path);
+            const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            Text t;
+            t.name = std::filesystem::path(path).filename().string();
+            t.toks = {dims::kTokBos};
+            const auto enc = frontend.tokenize_text(body);
+            t.toks.insert(t.toks.end(), enc.begin(), enc.end());
+            int avail = static_cast<int>(t.toks.size()) - 1 - opt.prefill;
+            if (opt.max_tokens > 0) avail = std::min(avail, opt.max_tokens);
+            t.scored = avail > 0 ? (avail / step) * step : 0;
+            if (t.scored == 0) throw std::runtime_error(path + " is too short for --score-prefill");
+            t.toks.resize(static_cast<std::size_t>(opt.prefill + t.scored + 1));
+            if (static_cast<int>(t.toks.size()) > state.capacity()) {
+                throw std::runtime_error(path + " needs --ctx >= " + std::to_string(t.toks.size()));
+            }
+            total += static_cast<std::size_t>(t.scored);
             std::cout << "text " << t.name << ": prefill " << opt.prefill << ", scored " << t.scored << "\n";
+            texts.push_back(std::move(t));
         }
-        texts.push_back(std::move(t));
+
+        if (tp > 1) {
+            const std::int32_t hdr[3] = {
+                opt.prefill,
+                static_cast<std::int32_t>(opt.widths.size()),
+                static_cast<std::int32_t>(texts.size()),
+            };
+            comm->send_control(hdr, sizeof(hdr));
+            comm->send_control(opt.widths.data(), opt.widths.size() * sizeof(int));
+            for (const auto& t : texts) {
+                const std::int32_t thdr[2] = {t.scored, static_cast<std::int32_t>(t.toks.size())};
+                comm->send_control(thdr, sizeof(thdr));
+                comm->send_control(t.toks.data(), t.toks.size() * sizeof(std::int32_t));
+            }
+        }
+    } else {
+        // TP=2 Rank 1 receives exact tokenized eval inputs from Rank 0 so spark-2 needs no local eval copies.
+        std::int32_t hdr[3] = {0, 0, 0};
+        comm->recv_control(hdr, sizeof(hdr));
+        opt.prefill = hdr[0];
+        opt.widths.resize(static_cast<std::size_t>(hdr[1]));
+        if (!opt.widths.empty()) {
+            comm->recv_control(opt.widths.data(), opt.widths.size() * sizeof(int));
+        }
+        texts.resize(static_cast<std::size_t>(hdr[2]));
+        for (auto& t : texts) {
+            std::int32_t thdr[2] = {0, 0};
+            comm->recv_control(thdr, sizeof(thdr));
+            t.scored = thdr[0];
+            t.toks.resize(static_cast<std::size_t>(thdr[1]));
+            if (!t.toks.empty()) {
+                comm->recv_control(t.toks.data(), t.toks.size() * sizeof(std::int32_t));
+            }
+            if (static_cast<int>(t.toks.size()) > state.capacity()) {
+                throw std::runtime_error("rank 1 needs --ctx >= " + std::to_string(t.toks.size()));
+            }
+            total += static_cast<std::size_t>(t.scored);
+        }
     }
 
     const std::size_t total_rows = total * opt.widths.size();

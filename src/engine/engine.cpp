@@ -684,12 +684,12 @@ public:
             scfg.high_load_mixed_prefill_chunk_size = (scfg.prefill_chunk_size > 256) ? 256 : 0;
             scfg.high_load_decode_threshold         = 4;
             if (layer_sliced_prefill) {
-                int slice_blocks = 3;
+                int slice_blocks = 2;
                 if (const char* sb = std::getenv("CHONKENGINE_PREFILL_SLICE_BLOCKS");
                     sb != nullptr && *sb != '\0') {
                     slice_blocks = std::clamp<int>(std::atoi(sb), 1, dims::kLayers);
                 }
-                float slice_budget_ms = 14.0f;
+                float slice_budget_ms = 10.0f;
                 if (const char* bm = std::getenv("CHONKENGINE_PREFILL_SLICE_BUDGET_MS");
                     bm != nullptr && *bm != '\0') {
                     const float v = std::strtof(bm, nullptr);
