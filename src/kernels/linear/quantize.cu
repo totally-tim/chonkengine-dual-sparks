@@ -803,4 +803,50 @@ void pack_q6_split_sb8x16(const Q6SplitWeight& src, std::uint8_t* hi3_sb8x16_dst
     }
 }
 
+namespace {
+
+// Transpose [n][k/32] UE8M0 scales into [k/64][align8(n)][2] so every 64-K panel's B scales
+// across BN rows are contiguous and 16-byte aligned (zero-padded for n <= row < align8(n)).
+__global__ __launch_bounds__(256) void pack_mxfp8_scales_kpanel_kernel(
+    const std::uint8_t* __restrict__ src, std::int32_t n, std::int32_t k_panels,
+    std::int32_t n_pad, std::uint8_t* __restrict__ dst) {
+    const std::int64_t total = static_cast<std::int64_t>(k_panels) * n_pad;
+    const std::int64_t idx   = static_cast<std::int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= total) return;
+
+    const std::int32_t kp  = static_cast<std::int32_t>(idx / n_pad);
+    const std::int32_t row = static_cast<std::int32_t>(idx - static_cast<std::int64_t>(kp) * n_pad);
+    std::uint16_t pair     = 0u;
+    if (row < n) {
+        const std::int64_t k_blocks = static_cast<std::int64_t>(k_panels) * 2;
+        pair = *reinterpret_cast<const std::uint16_t*>(src + static_cast<std::int64_t>(row) * k_blocks +
+                                                       static_cast<std::int64_t>(kp) * 2);
+    }
+    reinterpret_cast<std::uint16_t*>(dst)[idx] = pair;
+}
+
+}  // namespace
+
+std::size_t mxfp8_scales_kpanel_bytes(std::int32_t n, std::int32_t k) noexcept {
+    if (n <= 0 || k <= 0 || (k & 63) != 0) return 0u;
+    const std::size_t n_pad    = (static_cast<std::size_t>(n) + 7u) & ~std::size_t{7u};
+    const std::size_t k_panels = static_cast<std::size_t>(k >> 6);
+    return k_panels * n_pad * 2u;
+}
+
+void pack_mxfp8_scales_kpanel(const std::uint8_t* scales_rowmajor, std::int32_t n, std::int32_t k,
+                              std::uint8_t* scales_kpanel_out, cudaStream_t stream) {
+    if (n <= 0 || k <= 0 || scales_kpanel_out == nullptr) return;
+    if ((k & 63) != 0) {
+        throw std::invalid_argument("pack_mxfp8_scales_kpanel: k % 64 != 0");
+    }
+    const std::int32_t n_pad    = (n + 7) & ~7;
+    const std::int32_t k_panels = k >> 6;
+    const std::int64_t total    = static_cast<std::int64_t>(k_panels) * n_pad;
+    const auto grid             = static_cast<unsigned int>((total + 255) / 256);
+    pack_mxfp8_scales_kpanel_kernel<<<grid, 256, 0, stream>>>(
+        scales_rowmajor, n, k_panels, n_pad, scales_kpanel_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace chonkengine::kernels

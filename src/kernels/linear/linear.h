@@ -17,10 +17,11 @@
 namespace chonkengine::kernels {
 
 struct Mxfp8Weight {
-    const std::uint8_t* codes  = nullptr;  // E4M3FN [n][k], 16-byte aligned
-    const std::uint8_t* scales = nullptr;  // UE8M0  [n][k/32], 4-byte aligned
-    std::int32_t n             = 0;
-    std::int32_t k             = 0;
+    const std::uint8_t* codes         = nullptr;  // E4M3FN [n][k], 16-byte aligned
+    const std::uint8_t* scales        = nullptr;  // UE8M0  [n][k/32], 4-byte aligned
+    std::int32_t n                    = 0;
+    std::int32_t k                    = 0;
+    const std::uint8_t* scales_kpanel = nullptr;  // optional coalesced UE8M0 [k/64][align8(n)][2]
 };
 
 struct Bf16Weight {
@@ -165,6 +166,12 @@ void linear_mxfp8_prequantized(const std::uint8_t* a_codes, const std::uint8_t* 
 void quantize_bf16_to_mxfp8_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                                  std::uint8_t* codes_out, std::uint8_t* scales_out,
                                  cudaStream_t stream);
+
+// Byte size and load-time permutation of MXFP8 weight scales [n][k/32] -> [k/64][align8(n)][2]
+// so prefill MXFP8 GEMMs stream B scales with 100% coalesced 16B cp.async bursts (16x fewer sectors).
+[[nodiscard]] std::size_t mxfp8_scales_kpanel_bytes(std::int32_t n, std::int32_t k) noexcept;
+void pack_mxfp8_scales_kpanel(const std::uint8_t* scales_rowmajor, std::int32_t n, std::int32_t k,
+                              std::uint8_t* scales_kpanel_out, cudaStream_t stream);
 
 
 struct Nvfp4Weight {

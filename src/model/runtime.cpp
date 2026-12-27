@@ -535,7 +535,8 @@ void ModelRuntime::prefill_paged_chunk(
     const k::SamplingConfig* sample_cfg, uint64_t seed, int32_t* first_token_out,
     const VisionChunkInput* vision, bool cold_start,
     const std::function<void(int32_t)>& on_first_token, int32_t block_table_offset,
-    const uint32_t* local_logit_mask, int32_t known_token) {
+    const uint32_t* local_logit_mask, int32_t known_token, int32_t in_pass_ckpt_offset,
+    int32_t in_pass_ckpt_slot) {
     const int32_t T = static_cast<int32_t>(tokens.size());
     if (T <= 0) return;
 
@@ -605,11 +606,22 @@ void ModelRuntime::prefill_paged_chunk(
     io.last_row_only       = true;
     io.allow_screened_head =
         (local_logit_mask == nullptr) && (!sample_cfg || !prefill_needs_exact_logits(*sample_cfg));
-    io.vision_embeds    = vis_count > 0 ? vision->vision_embeds : nullptr;
-    io.vision_chunk_pos = vis_count > 0 ? ws.vision_chunk_pos : nullptr;
-    io.vision_count     = vis_count;
+    io.vision_embeds        = vis_count > 0 ? vision->vision_embeds : nullptr;
+    io.vision_chunk_pos     = vis_count > 0 ? ws.vision_chunk_pos : nullptr;
+    io.vision_count         = vis_count;
+    io.gdp_ckpt_save_offset = in_pass_ckpt_offset;
+    io.gdp_ckpt_save_slot   = in_pass_ckpt_slot;
 
     forward_->run_trunk(io, stream_, tiles_ptr);
+
+    if (in_pass_ckpt_offset > 0 && in_pass_ckpt_offset <= T && in_pass_ckpt_slot >= 0 &&
+        in_pass_ckpt_slot < static_cast<int32_t>(ckpt_has_last_hidden_.size())) {
+        CUDA_CHECK(cudaMemcpyAsync(
+            state_->ckpt_last_hidden(in_pass_ckpt_slot),
+            ws.mtp_trunk_hidden() + static_cast<std::size_t>(in_pass_ckpt_offset - 1) * kHidden,
+            kHidden * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        ckpt_has_last_hidden_[static_cast<std::size_t>(in_pass_ckpt_slot)] = 1u;
+    }
 
     int32_t sampled_tok = known_token;
     if (need_logits) {
@@ -696,10 +708,12 @@ void ModelRuntime::prefill_packed_batch(
         for (int32_t j = 0; j < len; ++j) pos_stage[off + j] = r.start_pos + j;
 
         gdp_tbl.seqs[i] = k::GdpPackedSeqDesc{
-            .offset      = off,
-            .length      = len,
-            .active_slot = r.active_slot,
-            .cold_start  = r.cold_start ? 1 : 0,
+            .offset           = off,
+            .length           = len,
+            .active_slot      = r.active_slot,
+            .cold_start       = r.cold_start ? 1 : 0,
+            .ckpt_save_offset = r.in_pass_ckpt_offset,
+            .ckpt_save_slot   = r.in_pass_ckpt_slot,
         };
         dsa_tbl.seqs[i] = k::DsaPackedSeqDesc{
             .offset      = off,
@@ -741,6 +755,23 @@ void ModelRuntime::prefill_packed_batch(
     io.last_position  = max_last_pos;
     io.compute_logits = false;
     forward_->run_trunk(io, stream_);
+
+    off = 0;
+    for (int32_t i = 0; i < K; ++i) {
+        const auto& r     = reqs[static_cast<std::size_t>(i)];
+        const int32_t len = static_cast<int32_t>(r.tokens.size());
+        if (r.in_pass_ckpt_offset > 0 && r.in_pass_ckpt_offset <= len &&
+            r.in_pass_ckpt_slot >= 0 &&
+            r.in_pass_ckpt_slot < static_cast<int32_t>(ckpt_has_last_hidden_.size())) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                state_->ckpt_last_hidden(r.in_pass_ckpt_slot),
+                ws.mtp_trunk_hidden() +
+                    static_cast<std::size_t>(off + r.in_pass_ckpt_offset - 1) * kHidden,
+                kHidden * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+            ckpt_has_last_hidden_[static_cast<std::size_t>(r.in_pass_ckpt_slot)] = 1u;
+        }
+        off += len;
+    }
 
     // Sample all final-chunk requests in ONE batched lm_head + Top-K exchange!
     const int32_t n_final = gather_tbl.num_rows;

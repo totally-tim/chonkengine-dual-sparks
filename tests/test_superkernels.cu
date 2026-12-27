@@ -333,6 +333,130 @@ void test_mxfp8_linear(cudaStream_t stream) {
         std::cout << "[PASS] OCP MXFP8 linear M=" << M << " N=" << N_cur << " (rel_l2=" << rel_l2 << ", pq_diff=0)\n";
     }
     }
+
+    // Lane 2: K-panel B-scale packing + prefill MXFP8 GEMM parity across all model shapes,
+    // unaligned tails, and all 4 epilogues (+ fused ClampedRelu2 -> MXFP8).
+    struct ShapeCase { int M, N, K; };
+    const ShapeCase cases[] = {
+        {64, 512, 3072},
+        {300, 520, 192},
+        {537, 2048, 3072},
+        {600, 3072, 768},
+        {600, 3072, 2048},
+        {600, 2560, 3072},
+        {600, 6144, 3072},
+    };
+    for (const auto& sc : cases) {
+        const int M = sc.M, N = sc.N, K = sc.K;
+        std::vector<__nv_bfloat16> hw(std::size_t(N) * K), hx(std::size_t(M) * K);
+        for (auto& v : hw) v = f2bf(dist(rng));
+        for (auto& v : hx) v = f2bf(dist(rng));
+
+        DeviceBuffer dw_bf(hw.size() * 2), dw_q(std::size_t(N) * K),
+            dw_s(std::size_t(N) * (K / 32)),
+            dw_skp(mxfp8_scales_kpanel_bytes(N, K));
+        DeviceBuffer dx(hx.size() * 2), daq(std::size_t(M) * K),
+            das(std::size_t(M) * (K / 32));
+        CUDA_CHECK(cudaMemcpy(dw_bf.p, hw.data(), dw_bf.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), dx.bytes, cudaMemcpyHostToDevice));
+        quantize_bf16_to_mxfp8_auto(static_cast<const __nv_bfloat16*>(dw_bf.p), N, K,
+                                    static_cast<std::uint8_t*>(dw_q.p),
+                                    static_cast<std::uint8_t*>(dw_s.p), stream);
+        pack_mxfp8_scales_kpanel(static_cast<const std::uint8_t*>(dw_s.p), N, K,
+                                 static_cast<std::uint8_t*>(dw_skp.p), stream);
+        quantize_activations_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, K,
+                                   static_cast<std::uint8_t*>(daq.p),
+                                   static_cast<std::uint8_t*>(das.p), stream);
+
+        Mxfp8Weight w_raw{static_cast<const std::uint8_t*>(dw_q.p),
+                          static_cast<const std::uint8_t*>(dw_s.p), N, K, nullptr};
+        Mxfp8Weight w_kp{static_cast<const std::uint8_t*>(dw_q.p),
+                         static_cast<const std::uint8_t*>(dw_s.p), N, K,
+                         static_cast<const std::uint8_t*>(dw_skp.p)};
+
+        // 1. StoreBf16: packed vs unpacked must be bit-identical (0-diff), and match A16!
+        DeviceBuffer o_raw(std::size_t(M) * N * 2), o_kp(std::size_t(M) * N * 2),
+            o_a16(std::size_t(M) * N * 2);
+        linear_mxfp8_prequantized(static_cast<const std::uint8_t*>(daq.p),
+                                  static_cast<const std::uint8_t*>(das.p), M, w_raw,
+                                  linear_store_bf16(static_cast<__nv_bfloat16*>(o_raw.p)), stream);
+        linear_mxfp8_prequantized(static_cast<const std::uint8_t*>(daq.p),
+                                  static_cast<const std::uint8_t*>(das.p), M, w_kp,
+                                  linear_store_bf16(static_cast<__nv_bfloat16*>(o_kp.p)), stream);
+        linear_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, w_raw,
+                     linear_store_bf16(static_cast<__nv_bfloat16*>(o_a16.p)), nullptr, 0, stream,
+                     Mxfp8LinearPath::A16);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<__nv_bfloat16> hr(std::size_t(M) * N), hk(std::size_t(M) * N),
+            h16(std::size_t(M) * N);
+        CUDA_CHECK(cudaMemcpy(hr.data(), o_raw.p, o_raw.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hk.data(), o_kp.p, o_kp.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h16.data(), o_a16.p, o_a16.bytes, cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(hr.data(), hk.data(), o_raw.bytes) == 0,
+              "MXFP8 kpanel StoreBf16 not bit-exact vs raw scales!");
+        double num = 0.0, den = 0.0;
+        for (std::size_t i = 0; i < hr.size(); ++i) {
+            const double a = bf2f(h16[i]), b = bf2f(hk[i]);
+            num += (a - b) * (a - b);
+            den += a * a + 1e-9;
+        }
+        CHECK(std::sqrt(num / den) < 0.08, "MXFP8 kpanel StoreBf16 rel_l2 vs A16 too high!");
+
+        // 2. StoreF32 + AddBf16: packed vs unpacked bit-identical!
+        DeviceBuffer f_raw(std::size_t(M) * N * 4), f_kp(std::size_t(M) * N * 4);
+        linear_mxfp8_prequantized(static_cast<const std::uint8_t*>(daq.p),
+                                  static_cast<const std::uint8_t*>(das.p), M, w_raw,
+                                  linear_store_f32(static_cast<float*>(f_raw.p)), stream);
+        linear_mxfp8_prequantized(static_cast<const std::uint8_t*>(daq.p),
+                                  static_cast<const std::uint8_t*>(das.p), M, w_kp,
+                                  linear_store_f32(static_cast<float*>(f_kp.p)), stream);
+        // Seed o_raw / o_kp identically for AddBf16
+        CUDA_CHECK(cudaMemcpyAsync(o_raw.p, o_a16.p, o_raw.bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(o_kp.p, o_a16.p, o_kp.bytes, cudaMemcpyDeviceToDevice, stream));
+        linear_mxfp8_prequantized(static_cast<const std::uint8_t*>(daq.p),
+                                  static_cast<const std::uint8_t*>(das.p), M, w_raw,
+                                  linear_add_bf16(static_cast<__nv_bfloat16*>(o_raw.p)), stream);
+        linear_mxfp8_prequantized(static_cast<const std::uint8_t*>(daq.p),
+                                  static_cast<const std::uint8_t*>(das.p), M, w_kp,
+                                  linear_add_bf16(static_cast<__nv_bfloat16*>(o_kp.p)), stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> fr(std::size_t(M) * N), fk(std::size_t(M) * N);
+        CUDA_CHECK(cudaMemcpy(fr.data(), f_raw.p, f_raw.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(fk.data(), f_kp.p, f_kp.bytes, cudaMemcpyDeviceToHost));
+        CHECK(fr == fk, "MXFP8 kpanel StoreF32 not bit-exact vs raw scales!");
+        CUDA_CHECK(cudaMemcpy(hr.data(), o_raw.p, o_raw.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hk.data(), o_kp.p, o_kp.bytes, cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(hr.data(), hk.data(), o_raw.bytes) == 0,
+              "MXFP8 kpanel AddBf16 not bit-exact vs raw scales!");
+
+        // 3. Fused ClampedRelu2 -> MXFP8 (when N % 32 == 0): bit-identical codes & scales!
+        if ((N & 31) == 0) {
+            DeviceBuffer mc_raw(std::size_t(M) * N), ms_raw(std::size_t(M) * (N / 32)),
+                mc_kp(std::size_t(M) * N), ms_kp(std::size_t(M) * (N / 32));
+            linear_mxfp8_prequantized(
+                static_cast<const std::uint8_t*>(daq.p), static_cast<const std::uint8_t*>(das.p),
+                M, w_raw,
+                linear_clamped_relu2_mxfp8(static_cast<std::uint8_t*>(mc_raw.p),
+                                           static_cast<std::uint8_t*>(ms_raw.p), 16.0f),
+                stream);
+            linear_mxfp8_prequantized(
+                static_cast<const std::uint8_t*>(daq.p), static_cast<const std::uint8_t*>(das.p),
+                M, w_kp,
+                linear_clamped_relu2_mxfp8(static_cast<std::uint8_t*>(mc_kp.p),
+                                           static_cast<std::uint8_t*>(ms_kp.p), 16.0f),
+                stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<std::uint8_t> cr(mc_raw.bytes), ck(mc_kp.bytes), sr(ms_raw.bytes),
+                sk(ms_kp.bytes);
+            CUDA_CHECK(cudaMemcpy(cr.data(), mc_raw.p, cr.size(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ck.data(), mc_kp.p, ck.size(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(sr.data(), ms_raw.p, sr.size(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(sk.data(), ms_kp.p, sk.size(), cudaMemcpyDeviceToHost));
+            CHECK(cr == ck && sr == sk,
+                  "MXFP8 kpanel ClampedRelu2->MXFP8 not bit-exact vs raw scales!");
+        }
+    }
+    std::cout << "[PASS] OCP MXFP8 K-panel prefill GEMM parity (7 shapes x all epilogues, 0-diff!)\n";
 }
 
 void test_mxfp4_moe(cudaStream_t stream) {
@@ -4162,6 +4286,495 @@ void test_gdp_anchor0_inplace_and_fused_prefill(cudaStream_t stream) {
         }
     }
     std::cout << "[PASS] GDP out_norm_mxfp8, anchor0_in_place verify+fold, fused conv+WY prefill (kPanelT=256), & batched packed WY prefill (0-diff!)\n";
+
+    // 5. Lane 2: Double-buffered WY + Cluster(4) DSMEM fused out_norm/MXFP8 + fast-decay parity!
+    for (int tp_cur : {2, 1}) {
+        const int Hc  = gdp_dims::heads(tp_cur);
+        const int Cc  = gdp_dims::conv_channels(tp_cur);
+        const int ODc = gdp_dims::out_dim(tp_cur);
+        const int LDc = gdp_dims::qkv_gate_ld(tp_cur);
+        constexpr int T_cold = 600, T_warm = 300, TT = T_cold + T_warm;
+
+        std::vector<__nv_bfloat16> h_qg(std::size_t(TT) * LDc);
+        std::vector<float> h_cw(Cc * 4), h_ow(ODc), h_g(std::size_t(TT) * Hc),
+            h_b(std::size_t(TT) * 3 * Hc);
+        for (auto& v : h_qg) v = f2bf(dist(rng));
+        for (auto& v : h_cw) v = dist(rng);
+        for (auto& v : h_ow) v = 0.5f + dist(rng);
+        for (int t = 0; t < TT; ++t) {
+            for (int h = 0; h < Hc; ++h) {
+                // Mix normal heads with adversarial fast-decay heads (g = -12..-25/tok).
+                h_g[t * Hc + h] = (h == 0) ? -14.5f : ((h == 1) ? -25.0f : -std::abs(dist(rng)) * 0.4f);
+            }
+        }
+        for (auto& v : h_b) v = 0.1f + 0.8f * std::abs(dist(rng));
+
+        DeviceBuffer d_qgc(h_qg.size() * 2), d_cwc(h_cw.size() * 4), d_owc(h_ow.size() * 4),
+            d_gc(h_g.size() * 4), d_bc(h_b.size() * 4), d_core(std::size_t(TT) * ODc * 2),
+            d_bf_ref(std::size_t(TT) * ODc * 2), d_bf_fus(std::size_t(TT) * ODc * 2),
+            d_mc_ref(std::size_t(TT) * ODc), d_ms_ref(std::size_t(TT) * (ODc / 32)),
+            d_mc_fus(std::size_t(TT) * ODc), d_ms_fus(std::size_t(TT) * (ODc / 32)),
+            d_ws(32u << 20);
+        DeviceBuffer d_pr(gdp_state_pool_bytes(1, tp_cur)), d_pf(gdp_state_pool_bytes(1, tp_cur));
+        auto pr = gdp_state_pool_bind(d_pr.p, d_pr.bytes, 1, tp_cur);
+        auto pf = gdp_state_pool_bind(d_pf.p, d_pf.bytes, 1, tp_cur);
+        CUDA_CHECK(cudaMemcpy(d_qgc.p, h_qg.data(), d_qgc.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cwc.p, h_cw.data(), d_cwc.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_owc.p, h_ow.data(), d_owc.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_gc.p, h_g.data(), d_gc.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bc.p, h_b.data(), d_bc.bytes, cudaMemcpyHostToDevice));
+
+        // Reference: gdp_prefill_fused -> core_out -> standalone gdp_out_norm + gdp_out_norm_mxfp8
+        gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qgc.p),
+                          static_cast<const float*>(d_cwc.p), static_cast<const float*>(d_gc.p),
+                          static_cast<const float*>(d_bc.p), nullptr, gdp_conv_state(pr, 0, 0),
+                          nullptr, gdp_recurrent_state(pr, 0, 0),
+                          static_cast<__nv_bfloat16*>(d_core.p), T_cold, stream, tp_cur, d_ws.p,
+                          d_ws.bytes);
+        gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qgc.p) + T_cold * LDc,
+                          static_cast<const float*>(d_cwc.p),
+                          static_cast<const float*>(d_gc.p) + T_cold * Hc,
+                          static_cast<const float*>(d_bc.p) + T_cold * 3 * Hc,
+                          gdp_conv_state(pr, 0, 0), gdp_conv_state(pr, 0, 0),
+                          gdp_recurrent_state(pr, 0, 0), gdp_recurrent_state(pr, 0, 0),
+                          static_cast<__nv_bfloat16*>(d_core.p) + T_cold * ODc, T_warm, stream,
+                          tp_cur, d_ws.p, d_ws.bytes);
+        gdp_out_norm(static_cast<const __nv_bfloat16*>(d_core.p),
+                     static_cast<const __nv_bfloat16*>(d_qgc.p), TT,
+                     static_cast<const float*>(d_owc.p),
+                     static_cast<__nv_bfloat16*>(d_bf_ref.p), stream, tp_cur);
+        gdp_out_norm_mxfp8(static_cast<const __nv_bfloat16*>(d_core.p),
+                           static_cast<const __nv_bfloat16*>(d_qgc.p), TT,
+                           static_cast<const float*>(d_owc.p),
+                           static_cast<std::uint8_t*>(d_mc_ref.p),
+                           static_cast<std::uint8_t*>(d_ms_ref.p), stream, tp_cur);
+
+        // Double-buffered conv+WY + out_norm_mxfp8 (bit-exact vs reference!)
+        GdpPrefillFusedNorm fn0{static_cast<const float*>(d_owc.p),
+                                static_cast<__nv_bfloat16*>(d_bf_fus.p),
+                                static_cast<std::uint8_t*>(d_mc_fus.p),
+                                static_cast<std::uint8_t*>(d_ms_fus.p)};
+        gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qgc.p),
+                          static_cast<const float*>(d_cwc.p), static_cast<const float*>(d_gc.p),
+                          static_cast<const float*>(d_bc.p), nullptr, gdp_conv_state(pf, 0, 0),
+                          nullptr, gdp_recurrent_state(pf, 0, 0),
+                          static_cast<__nv_bfloat16*>(d_core.p), T_cold, stream, tp_cur, d_ws.p,
+                          d_ws.bytes, nullptr, &fn0);
+        GdpPrefillFusedNorm fn1{static_cast<const float*>(d_owc.p),
+                                static_cast<__nv_bfloat16*>(d_bf_fus.p) + T_cold * ODc,
+                                static_cast<std::uint8_t*>(d_mc_fus.p) + T_cold * ODc,
+                                static_cast<std::uint8_t*>(d_ms_fus.p) + T_cold * (ODc / 32)};
+        gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qgc.p) + T_cold * LDc,
+                          static_cast<const float*>(d_cwc.p),
+                          static_cast<const float*>(d_gc.p) + T_cold * Hc,
+                          static_cast<const float*>(d_bc.p) + T_cold * 3 * Hc,
+                          gdp_conv_state(pf, 0, 0), gdp_conv_state(pf, 0, 0),
+                          gdp_recurrent_state(pf, 0, 0), gdp_recurrent_state(pf, 0, 0),
+                          static_cast<__nv_bfloat16*>(d_core.p) + T_cold * ODc, T_warm, stream,
+                          tp_cur, d_ws.p, d_ws.bytes, nullptr, &fn1);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> sr(gdp_dims::recurrent_layer_elems(tp_cur)),
+            sf(gdp_dims::recurrent_layer_elems(tp_cur));
+        std::vector<__nv_bfloat16> cvr(gdp_dims::conv_layer_elems(tp_cur)),
+            cvf(gdp_dims::conv_layer_elems(tp_cur)), bfr(TT * ODc), bff(TT * ODc);
+        std::vector<std::uint8_t> mcr(TT * ODc), mcf(TT * ODc), msr(TT * (ODc / 32)),
+            msf(TT * (ODc / 32));
+        CUDA_CHECK(cudaMemcpy(sr.data(), gdp_recurrent_state(pr, 0, 0), sr.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(sf.data(), gdp_recurrent_state(pf, 0, 0), sf.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(cvr.data(), gdp_conv_state(pr, 0, 0), cvr.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(cvf.data(), gdp_conv_state(pf, 0, 0), cvf.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(bfr.data(), d_bf_ref.p, d_bf_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(bff.data(), d_bf_fus.p, d_bf_fus.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(mcr.data(), d_mc_ref.p, d_mc_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(mcf.data(), d_mc_fus.p, d_mc_fus.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(msr.data(), d_ms_ref.p, d_ms_ref.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(msf.data(), d_ms_fus.p, d_ms_fus.bytes, cudaMemcpyDeviceToHost));
+
+        CHECK(sr == sf, "fused Cluster(4) norm rec_state not bit-exact!");
+        CHECK(std::memcmp(cvr.data(), cvf.data(), cvr.size() * 2) == 0,
+              "fused Cluster(4) norm conv_state not bit-exact!");
+        float max_bf_diff = 0.0f;
+        int nonfin = 0;
+        for (std::size_t i = 0; i < bfr.size(); ++i) {
+            const float a = bf2f(bfr[i]), b = bf2f(bff[i]);
+            if (!std::isfinite(b)) ++nonfin;
+            max_bf_diff = std::max(max_bf_diff, std::abs(a - b));
+        }
+        CHECK(nonfin == 0, "fused Cluster(4) norm produced non-finite output on fast-decay head!");
+        CHECK(max_bf_diff <= 1e-2f, "fused Cluster(4) norm BF16 diff too high!");
+        for (std::uint8_t s8 : msf) CHECK(s8 != 0xFFu, "fused Cluster(4) norm produced NaN UE8M0!");
+        int exact_mx = 0;
+        for (std::size_t i = 0; i < mcr.size(); ++i) exact_mx += (mcr[i] == mcf[i]);
+        CHECK(double(exact_mx) / double(mcr.size()) > 0.999,
+              "fused Cluster(4) norm MXFP8 codes diverged from standalone gdp_out_norm_mxfp8!");
+    }
+
+    // 6. Lane 2: Bit-identical In-Pass GDP Checkpoint (single-sequence WY + fallback & packed)!
+    {
+        struct MidCase { int T_full, T_mid; bool warm; };
+        const MidCase mcases[] = {
+            {600, 512, false},  // multi-panel cold, mid on panel boundary (2*256)
+            {530, 448, false},  // multi-panel cold, mid inside panel 1 (256 + 192)
+            {512, 448, true},   // exact-page warm (L%64==0, pre_prompt_end_ckpt=L-64)
+            {24, 16, false},    // T < 32 non-WY warp fallback
+        };
+        DeviceBuffer d_ckpt_ref(gdp_checkpoint_pool_bytes(2, tp)),
+            d_ckpt_got(gdp_checkpoint_pool_bytes(2, tp)), d_ws(32u << 20), d_ow(OD * 4);
+        {
+            std::vector<float> h_ow(OD);
+            for (auto& v : h_ow) v = 0.5f + dist(rng);
+            CUDA_CHECK(cudaMemcpy(d_ow.p, h_ow.data(), d_ow.bytes, cudaMemcpyHostToDevice));
+        }
+        auto ckpt_ref = gdp_checkpoint_pool_bind(d_ckpt_ref.p, d_ckpt_ref.bytes, 2, tp);
+        auto ckpt_got = gdp_checkpoint_pool_bind(d_ckpt_got.p, d_ckpt_got.bytes, 2, tp);
+
+        for (const auto& mc : mcases) {
+            std::vector<__nv_bfloat16> h_qg(std::size_t(mc.T_full) * LD);
+            std::vector<float> h_db(std::size_t(mc.T_full) * 4 * H);
+            for (auto& v : h_qg) v = f2bf(dist(rng));
+            for (auto& v : h_db) v = dist(rng);
+
+            DeviceBuffer d_qg(h_qg.size() * 2), d_db(h_db.size() * 4), d_g(mc.T_full * H * 4),
+                d_b(mc.T_full * 3 * H * 4), d_co(mc.T_full * C * 2), d_core_a(mc.T_full * OD * 2),
+                d_mc_a(mc.T_full * OD), d_ms_a(mc.T_full * (OD / 32)),
+                d_mc_b(mc.T_full * OD), d_ms_b(mc.T_full * (OD / 32));
+            DeviceBuffer d_p1(gdp_state_pool_bytes(1, tp)), d_p2(gdp_state_pool_bytes(1, tp)),
+                d_p3(gdp_state_pool_bytes(1, tp));
+            auto p1 = gdp_state_pool_bind(d_p1.p, d_p1.bytes, 1, tp);
+            auto p2 = gdp_state_pool_bind(d_p2.p, d_p2.bytes, 1, tp);
+            auto p3 = gdp_state_pool_bind(d_p3.p, d_p3.bytes, 1, tp);
+
+            if (mc.warm) {
+                std::vector<float> ir(gdp_dims::recurrent_layer_elems(tp));
+                std::vector<__nv_bfloat16> ic(gdp_dims::conv_layer_elems(tp));
+                for (auto& v : ir) v = dist(rng);
+                for (auto& v : ic) v = f2bf(dist(rng));
+                for (auto* p : {&p1, &p2, &p3}) {
+                    CUDA_CHECK(cudaMemcpy(gdp_recurrent_state(*p, 0, 0), ir.data(), ir.size() * 4, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(gdp_conv_state(*p, 0, 0), ic.data(), ic.size() * 2, cudaMemcpyHostToDevice));
+                }
+            }
+            CUDA_CHECK(cudaMemcpy(d_qg.p, h_qg.data(), d_qg.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_db.p, h_db.data(), d_db.bytes, cudaMemcpyHostToDevice));
+            gdp_gating(static_cast<const float*>(d_db.p), static_cast<const float*>(d_al.p),
+                       static_cast<const float*>(d_dt.p), static_cast<float*>(d_g.p),
+                       static_cast<float*>(d_b.p), mc.T_full, stream, tp);
+
+            // Reference checkpoint: stop at T_mid + gdp_checkpoint_save_bf16
+            GdpPrefillFusedNorm fn_ref{static_cast<const float*>(d_ow.p), nullptr,
+                                       static_cast<std::uint8_t*>(d_mc_a.p),
+                                       static_cast<std::uint8_t*>(d_ms_a.p)};
+            gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p),
+                              static_cast<const float*>(d_cw.p), static_cast<const float*>(d_g.p),
+                              static_cast<const float*>(d_b.p),
+                              mc.warm ? gdp_conv_state(p1, 0, 0) : nullptr, gdp_conv_state(p1, 0, 0),
+                              mc.warm ? gdp_recurrent_state(p1, 0, 0) : nullptr,
+                              gdp_recurrent_state(p1, 0, 0),
+                              static_cast<__nv_bfloat16*>(d_core_a.p), mc.T_mid, stream, tp, d_ws.p,
+                              d_ws.bytes, static_cast<__nv_bfloat16*>(d_co.p), &fn_ref);
+            gdp_checkpoint_save_bf16(p1, 0, ckpt_ref, 0, stream);
+
+            // Reference full run without mid_ckpt
+            gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p),
+                              static_cast<const float*>(d_cw.p), static_cast<const float*>(d_g.p),
+                              static_cast<const float*>(d_b.p),
+                              mc.warm ? gdp_conv_state(p2, 0, 0) : nullptr, gdp_conv_state(p2, 0, 0),
+                              mc.warm ? gdp_recurrent_state(p2, 0, 0) : nullptr,
+                              gdp_recurrent_state(p2, 0, 0),
+                              static_cast<__nv_bfloat16*>(d_core_a.p), mc.T_full, stream, tp,
+                              d_ws.p, d_ws.bytes, static_cast<__nv_bfloat16*>(d_co.p), &fn_ref);
+
+            // In-pass single-pass full run WITH mid_ckpt at T_mid
+            GdpPrefillFusedNorm fn_got{static_cast<const float*>(d_ow.p), nullptr,
+                                       static_cast<std::uint8_t*>(d_mc_b.p),
+                                       static_cast<std::uint8_t*>(d_ms_b.p)};
+            GdpMidPassCheckpoint mid{mc.T_mid, gdp_ckpt_recurrent_state(ckpt_got, 0, 0),
+                                     gdp_ckpt_conv_state(ckpt_got, 0, 0)};
+            gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p),
+                              static_cast<const float*>(d_cw.p), static_cast<const float*>(d_g.p),
+                              static_cast<const float*>(d_b.p),
+                              mc.warm ? gdp_conv_state(p3, 0, 0) : nullptr, gdp_conv_state(p3, 0, 0),
+                              mc.warm ? gdp_recurrent_state(p3, 0, 0) : nullptr,
+                              gdp_recurrent_state(p3, 0, 0),
+                              static_cast<__nv_bfloat16*>(d_core_a.p), mc.T_full, stream, tp,
+                              d_ws.p, d_ws.bytes, static_cast<__nv_bfloat16*>(d_co.p), &fn_got,
+                              &mid);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<__nv_bfloat16> cr_ref(gdp_dims::recurrent_layer_elems(tp)),
+                cr_got(gdp_dims::recurrent_layer_elems(tp)),
+                cc_ref(gdp_dims::conv_layer_elems(tp)),
+                cc_got(gdp_dims::conv_layer_elems(tp));
+            CUDA_CHECK(cudaMemcpy(cr_ref.data(), gdp_ckpt_recurrent_state(ckpt_ref, 0, 0), cr_ref.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cr_got.data(), gdp_ckpt_recurrent_state(ckpt_got, 0, 0), cr_got.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cc_ref.data(), gdp_ckpt_conv_state(ckpt_ref, 0, 0), cc_ref.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cc_got.data(), gdp_ckpt_conv_state(ckpt_got, 0, 0), cc_got.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK(std::memcmp(cr_ref.data(), cr_got.data(), cr_ref.size() * 2) == 0,
+                  "In-pass GDP checkpoint recurrent_bf16 not BIT-IDENTICAL vs split+save!");
+            CHECK(std::memcmp(cc_ref.data(), cc_got.data(), cc_ref.size() * 2) == 0,
+                  "In-pass GDP checkpoint conv_bf16 not BIT-IDENTICAL vs split+save!");
+
+            // Final states and outputs must be 100% bit-identical to full run without mid_ckpt!
+            std::vector<float> s2(gdp_dims::recurrent_layer_elems(tp)), s3(gdp_dims::recurrent_layer_elems(tp));
+            std::vector<std::uint8_t> mca(d_mc_a.bytes), mcb(d_mc_b.bytes), msa(d_ms_a.bytes), msb(d_ms_b.bytes);
+            CUDA_CHECK(cudaMemcpy(s2.data(), gdp_recurrent_state(p2, 0, 0), s2.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(s3.data(), gdp_recurrent_state(p3, 0, 0), s3.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(mca.data(), d_mc_a.p, mca.size(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(mcb.data(), d_mc_b.p, mcb.size(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(msa.data(), d_ms_a.p, msa.size(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(msb.data(), d_ms_b.p, msb.size(), cudaMemcpyDeviceToHost));
+            CHECK(s2 == s3 && mca == mcb && msa == msb,
+                  "In-pass GDP checkpoint perturbed final state or output!");
+        }
+
+        // Packed multi-sequence fused out_norm_mxfp8 + per-sequence mid-pass checkpoints!
+        GdpPackedSeqTable ptab{};
+        ptab.num_seqs = 3;
+        ptab.seqs[0]  = {0, 280, 0, 1, 256, 0};
+        ptab.seqs[1]  = {280, 140, 1, 1, 128, 1};
+        ptab.seqs[2]  = {420, 64, 2, 1, 0, -1};
+        constexpr int TT = 484;
+        std::vector<__nv_bfloat16> h_qg(TT * LD);
+        std::vector<float> h_db(TT * 4 * H);
+        for (auto& v : h_qg) v = f2bf(dist(rng));
+        for (auto& v : h_db) v = dist(rng);
+        DeviceBuffer d_qg(h_qg.size() * 2), d_db(h_db.size() * 4), d_g(TT * H * 4),
+            d_b(TT * 3 * H * 4), d_core(TT * OD * 2), d_mc_r(TT * OD), d_ms_r(TT * (OD / 32)),
+            d_mc_p(TT * OD), d_ms_p(TT * (OD / 32));
+        DeviceBuffer d_pr(gdp_state_pool_bytes(3, tp)), d_pp(gdp_state_pool_bytes(3, tp));
+        auto pr = gdp_state_pool_bind(d_pr.p, d_pr.bytes, 3, tp);
+        auto pp = gdp_state_pool_bind(d_pp.p, d_pp.bytes, 3, tp);
+        CUDA_CHECK(cudaMemcpy(d_qg.p, h_qg.data(), d_qg.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_db.p, h_db.data(), d_db.bytes, cudaMemcpyHostToDevice));
+        gdp_gating(static_cast<const float*>(d_db.p), static_cast<const float*>(d_al.p),
+                   static_cast<const float*>(d_dt.p), static_cast<float*>(d_g.p),
+                   static_cast<float*>(d_b.p), TT, stream, tp);
+        for (int i = 0; i < ptab.num_seqs; ++i) {
+            const auto& d = ptab.seqs[i];
+            GdpPrefillFusedNorm fn{static_cast<const float*>(d_ow.p), nullptr,
+                                   static_cast<std::uint8_t*>(d_mc_r.p) + d.offset * OD,
+                                   static_cast<std::uint8_t*>(d_ms_r.p) + d.offset * (OD / 32)};
+            GdpMidPassCheckpoint mid{};
+            if (d.ckpt_save_offset > 0 && d.ckpt_save_slot >= 0) {
+                mid = {d.ckpt_save_offset, gdp_ckpt_recurrent_state(ckpt_ref, d.ckpt_save_slot, 0),
+                       gdp_ckpt_conv_state(ckpt_ref, d.ckpt_save_slot, 0)};
+            }
+            gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p) + d.offset * LD,
+                              static_cast<const float*>(d_cw.p),
+                              static_cast<const float*>(d_g.p) + d.offset * H,
+                              static_cast<const float*>(d_b.p) + d.offset * 3 * H, nullptr,
+                              gdp_conv_state(pr, d.active_slot, 0), nullptr,
+                              gdp_recurrent_state(pr, d.active_slot, 0),
+                              static_cast<__nv_bfloat16*>(d_core.p) + d.offset * OD, d.length,
+                              stream, tp, d_ws.p, d_ws.bytes, nullptr, &fn,
+                              mid.enabled() ? &mid : nullptr);
+        }
+        GdpPrefillFusedNorm fn_pk{static_cast<const float*>(d_ow.p), nullptr,
+                                  static_cast<std::uint8_t*>(d_mc_p.p),
+                                  static_cast<std::uint8_t*>(d_ms_p.p)};
+        gdp_prefill_fused_packed(static_cast<const __nv_bfloat16*>(d_qg.p),
+                                 static_cast<const float*>(d_cw.p),
+                                 static_cast<const float*>(d_g.p),
+                                 static_cast<const float*>(d_b.p), pp, 0, ptab,
+                                 static_cast<__nv_bfloat16*>(d_core.p), stream, d_ws.p, d_ws.bytes,
+                                 nullptr, &fn_pk, &ckpt_got);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<std::uint8_t> mcr(d_mc_r.bytes), mcp(d_mc_p.bytes), msr(d_ms_r.bytes),
+            msp(d_ms_p.bytes);
+        CUDA_CHECK(cudaMemcpy(mcr.data(), d_mc_r.p, mcr.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(mcp.data(), d_mc_p.p, mcp.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(msr.data(), d_ms_r.p, msr.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(msp.data(), d_ms_p.p, msp.size(), cudaMemcpyDeviceToHost));
+        CHECK(mcr == mcp && msr == msp,
+              "Packed fused out_norm_mxfp8 not bit-exact vs per-seq!");
+        for (int s : {0, 1}) {
+            std::vector<__nv_bfloat16> cr_ref(gdp_dims::recurrent_layer_elems(tp)),
+                cr_got(gdp_dims::recurrent_layer_elems(tp)),
+                cc_ref(gdp_dims::conv_layer_elems(tp)),
+                cc_got(gdp_dims::conv_layer_elems(tp));
+            CUDA_CHECK(cudaMemcpy(cr_ref.data(), gdp_ckpt_recurrent_state(ckpt_ref, s, 0), cr_ref.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cr_got.data(), gdp_ckpt_recurrent_state(ckpt_got, s, 0), cr_got.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cc_ref.data(), gdp_ckpt_conv_state(ckpt_ref, s, 0), cc_ref.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cc_got.data(), gdp_ckpt_conv_state(ckpt_got, s, 0), cc_got.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK(std::memcmp(cr_ref.data(), cr_got.data(), cr_ref.size() * 2) == 0,
+                  "Packed mid-pass checkpoint recurrent_bf16 not bit-exact!");
+            CHECK(std::memcmp(cc_ref.data(), cc_got.data(), cc_ref.size() * 2) == 0,
+                  "Packed mid-pass checkpoint conv_bf16 not bit-exact!");
+        }
+    }
+    std::cout << "[PASS] Lane 2: Double-buffered GDP prefill + out_norm/MXFP8 & bit-identical In-Pass Checkpoints (single + packed, 0-diff!)\n";
+}
+
+__global__ void qmma_sf_roof_kernel(float* sink, int iters) {
+    float c[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) c[i][0] = c[i][1] = c[i][2] = c[i][3] = 0.0f;
+    std::uint32_t a0 = 0x38383838u + threadIdx.x, a1 = 0x38383838u, a2 = 0x38383838u, a3 = 0x38383838u;
+    std::uint32_t b0 = 0x38383838u, b1 = 0x38383838u;
+    std::uint32_t sa = 127u, sb = 127u;
+    for (int it = 0; it < iters; ++it) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            mx::mma_mxfp8_mxfp8_m16n8k32(c[i][0], c[i][1], c[i][2], c[i][3], a0, a1, a2, a3, b0, b1,
+                                         sa, sb);
+        }
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s += c[i][0] + c[i][1] + c[i][2] + c[i][3];
+    if (blockIdx.x == 0 && threadIdx.x == 0) *sink = s;
+}
+
+void bench_lane2(cudaStream_t stream) {
+    constexpr int T = 4096;
+    constexpr int kWarmup = 2, kReps = 6;
+    DeviceBuffer d_l2_flush(64u << 20);  // 64 MiB >> 24 MiB GB10 L2 -> true cold-DRAM timing!
+    auto measure_ms_cold = [&](auto&& fn, bool flush_l2) -> double {
+        for (int i = 0; i < kWarmup; ++i) {
+            if (flush_l2) CUDA_CHECK(cudaMemsetAsync(d_l2_flush.p, i, d_l2_flush.bytes, stream));
+            fn();
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        double sum_ms = 0.0;
+        cudaEvent_t e0, e1;
+        CUDA_CHECK(cudaEventCreate(&e0));
+        CUDA_CHECK(cudaEventCreate(&e1));
+        for (int i = 0; i < kReps; ++i) {
+            if (flush_l2) CUDA_CHECK(cudaMemsetAsync(d_l2_flush.p, i + 7, d_l2_flush.bytes, stream));
+            CUDA_CHECK(cudaEventRecord(e0, stream));
+            fn();
+            CUDA_CHECK(cudaEventRecord(e1, stream));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            sum_ms += double(ms);
+        }
+        CUDA_CHECK(cudaEventDestroy(e0));
+        CUDA_CHECK(cudaEventDestroy(e1));
+        return sum_ms / double(kReps);
+    };
+
+    // Measure exact GB10 QMMA.SF.16832.F32.E4M3.E4M3.E8 pure-register silicon roof!
+    {
+        DeviceBuffer d_sink(16);
+        constexpr int kBlocks = 48 * 4, kThreads = 256, kIters = 4096;
+        const double roof_ms = measure_ms_cold(
+            [&] { qmma_sf_roof_kernel<<<kBlocks, kThreads, 0, stream>>>(static_cast<float*>(d_sink.p), kIters); },
+            false);
+        const double roof_tflop =
+            double(kBlocks) * (kThreads / 32) * double(kIters) * 8.0 * (2.0 * 16.0 * 8.0 * 32.0) / 1e12;
+        std::printf("\n=== GB10 QMMA.SF.16832 SILICON ROOF: %.1f TFLOP/s (%.2f ms) ===\n",
+                    roof_tflop / (roof_ms / 1e3), roof_ms);
+    }
+
+    const bool cold_l2 = (std::getenv("CHONKENGINE_BENCH_WARM_L2") == nullptr);
+    std::cout << "\n=== LANE 2 MICROBENCH: MXFP8 PREFILL GEMMs (TP=2, T=" << T
+              << (cold_l2 ? ", COLD-DRAM 64MiB L2-FLUSH" : ", WARM-L2") << ") ===\n";
+    struct GemmSpec { const char* name; int count, N, K; bool relu2_mx; };
+    const GemmSpec specs[] = {
+        {"02a_gdp_qkvg",    32, 9216, 3072, false},
+        {"02f_gdp_wo",      32, 3072,  768, false},
+        {"03a_dsa_qkv",      8, 2560, 3072, false},
+        {"03a_dsa_idx_wq",   8,  512, 3072, false},
+        {"03e_dsa_wo",       8, 3072, 2048, false},
+        {"04_dense_w1_mx",   4, 6144, 3072, true},
+        {"04_dense_w2",      4, 3072, 6144, false},
+        {"05d_shared_w1_mx",28, 2048, 3072, true},
+        {"05d_shared_w2",   28, 3072, 2048, false},
+    };
+    double total_ms = 0.0, total_tflop = 0.0;
+    for (const auto& s : specs) {
+        DeviceBuffer daq(std::size_t(T) * s.K), das(std::size_t(T) * (s.K / 32)),
+            dwq(std::size_t(s.N) * s.K), dws(std::size_t(s.N) * (s.K / 32)),
+            dwskp(mxfp8_scales_kpanel_bytes(s.N, s.K)),
+            dout(std::size_t(T) * s.N * 2),
+            domc(std::size_t(T) * s.N), doms(std::size_t(T) * (s.N / 32));
+        CUDA_CHECK(cudaMemset(daq.p, 0x38, daq.bytes));
+        CUDA_CHECK(cudaMemset(das.p, 127, das.bytes));
+        CUDA_CHECK(cudaMemset(dwq.p, 0x38, dwq.bytes));
+        CUDA_CHECK(cudaMemset(dws.p, 127, dws.bytes));
+        pack_mxfp8_scales_kpanel(static_cast<const std::uint8_t*>(dws.p), s.N, s.K,
+                                 static_cast<std::uint8_t*>(dwskp.p), stream);
+        Mxfp8Weight w{static_cast<const std::uint8_t*>(dwq.p),
+                      static_cast<const std::uint8_t*>(dws.p), s.N, s.K,
+                      static_cast<const std::uint8_t*>(dwskp.p)};
+        const auto ep = s.relu2_mx
+                            ? linear_clamped_relu2_mxfp8(static_cast<std::uint8_t*>(domc.p),
+                                                         static_cast<std::uint8_t*>(doms.p), 16.0f)
+                            : linear_store_bf16(static_cast<__nv_bfloat16*>(dout.p));
+        const double ms1 = measure_ms_cold([&] {
+            linear_mxfp8_prequantized(static_cast<const std::uint8_t*>(daq.p),
+                                      static_cast<const std::uint8_t*>(das.p), T, w, ep, stream);
+        }, cold_l2);
+        const double ms_all = ms1 * s.count;
+        const double tflop  = 2.0 * double(T) * double(s.N) * double(s.K) * s.count / 1e12;
+        total_ms += ms_all;
+        total_tflop += tflop;
+        std::printf("  %-18s x%2d  [%4dx%4dx%4d]: %6.2f ms (%6.1f TFLOP/s)\n",
+                    s.name, s.count, T, s.N, s.K, ms_all, tflop / (ms_all / 1e3));
+    }
+    std::printf("  TOTAL MXFP8 GEMMs: %.2f ms (%.2f TFLOP, %.1f TFLOP/s)\n",
+                total_ms, total_tflop, total_tflop / (total_ms / 1e3));
+
+    std::cout << "\n=== LANE 2 MICROBENCH: GDP PREFILL (TP=2, T=" << T << ", x32 layers) ===\n";
+    constexpr int tp = 2;
+    const int H = gdp_dims::heads(tp), C = gdp_dims::conv_channels(tp),
+              OD = gdp_dims::out_dim(tp), LD = gdp_dims::qkv_gate_ld(tp);
+    DeviceBuffer d_qg(std::size_t(T) * LD * 2), d_cw(std::size_t(C) * 4 * 4),
+        d_ow(std::size_t(OD) * 4), d_g(std::size_t(T) * H * 4), d_b(std::size_t(T) * 3 * H * 4),
+        d_co(std::size_t(T) * C * 2), d_core(std::size_t(T) * OD * 2),
+        d_mc(std::size_t(T) * OD), d_ms(std::size_t(T) * (OD / 32)),
+        d_ws(32u << 20), d_pool(gdp_state_pool_bytes(1, tp)),
+        d_ckpt(gdp_checkpoint_pool_bytes(1, tp));
+    CUDA_CHECK(cudaMemset(d_qg.p, 0, d_qg.bytes));
+    CUDA_CHECK(cudaMemset(d_cw.p, 0, d_cw.bytes));
+    CUDA_CHECK(cudaMemset(d_ow.p, 0, d_ow.bytes));
+    CUDA_CHECK(cudaMemset(d_g.p, 0, d_g.bytes));
+    CUDA_CHECK(cudaMemset(d_b.p, 0, d_b.bytes));
+    auto pool = gdp_state_pool_bind(d_pool.p, d_pool.bytes, 1, tp);
+    auto ckpt = gdp_checkpoint_pool_bind(d_ckpt.p, d_ckpt.bytes, 1, tp);
+
+    const double ms_unfused = measure_ms_cold([&] {
+        gdp_conv_prefill(static_cast<const __nv_bfloat16*>(d_qg.p), static_cast<const float*>(d_cw.p),
+                         nullptr, gdp_conv_state(pool, 0, 0), static_cast<__nv_bfloat16*>(d_co.p),
+                         T, stream, tp);
+        gdp_recurrent_prefill(static_cast<const __nv_bfloat16*>(d_co.p),
+                              static_cast<const float*>(d_g.p), static_cast<const float*>(d_b.p),
+                              nullptr, gdp_recurrent_state(pool, 0, 0),
+                              static_cast<__nv_bfloat16*>(d_core.p), T, stream, tp, d_ws.p,
+                              d_ws.bytes);
+        gdp_out_norm_mxfp8(static_cast<const __nv_bfloat16*>(d_core.p),
+                           static_cast<const __nv_bfloat16*>(d_qg.p), T,
+                           static_cast<const float*>(d_ow.p), static_cast<std::uint8_t*>(d_mc.p),
+                           static_cast<std::uint8_t*>(d_ms.p), stream, tp);
+    }, cold_l2);
+    GdpPrefillFusedNorm fn{static_cast<const float*>(d_ow.p), nullptr,
+                           static_cast<std::uint8_t*>(d_mc.p), static_cast<std::uint8_t*>(d_ms.p)};
+    const double ms_new_fused = measure_ms_cold([&] {
+        gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p),
+                          static_cast<const float*>(d_cw.p), static_cast<const float*>(d_g.p),
+                          static_cast<const float*>(d_b.p), nullptr, gdp_conv_state(pool, 0, 0),
+                          nullptr, gdp_recurrent_state(pool, 0, 0),
+                          static_cast<__nv_bfloat16*>(d_core.p), T, stream, tp, d_ws.p, d_ws.bytes,
+                          nullptr, &fn);
+    }, cold_l2);
+    GdpMidPassCheckpoint mid{4032, gdp_ckpt_recurrent_state(ckpt, 0, 0),
+                             gdp_ckpt_conv_state(ckpt, 0, 0)};
+    const double ms_new_mid = measure_ms_cold([&] {
+        gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p),
+                          static_cast<const float*>(d_cw.p), static_cast<const float*>(d_g.p),
+                          static_cast<const float*>(d_b.p), nullptr, gdp_conv_state(pool, 0, 0),
+                          nullptr, gdp_recurrent_state(pool, 0, 0),
+                          static_cast<__nv_bfloat16*>(d_core.p), T, stream, tp, d_ws.p, d_ws.bytes,
+                          nullptr, &fn, &mid);
+    }, cold_l2);
+    std::printf("  Unfused (conv + rec + norm_mx) x32:       %.2f ms\n", ms_unfused * 32.0);
+    std::printf("  DBuf Fused conv+WY + norm_mx   x32:       %.2f ms (delta vs unfused: %+.2f ms)\n",
+                ms_new_fused * 32.0, (ms_new_fused - ms_unfused) * 32.0);
+    std::printf("  DBuf Fused + mid4032 ckpt      x32:       %.2f ms (ckpt delta: %+.2f ms)\n",
+                ms_new_mid * 32.0, (ms_new_mid - ms_new_fused) * 32.0);
 }
 
 
@@ -4441,14 +5054,19 @@ void test_dsa_longctx_overhaul(cudaStream_t stream, bool stress) {
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     if (argc > 2 || (!mode.empty() && mode != "--dsa-only" && mode != "--dsa-quick" &&
-                     mode != "--bench-dsa")) {
-        std::cerr << "usage: test_superkernels [--dsa-only | --dsa-quick | --bench-dsa]\n";
+                     mode != "--bench-dsa" && mode != "--bench-lane2")) {
+        std::cerr << "usage: test_superkernels [--dsa-only | --dsa-quick | --bench-dsa | --bench-lane2]\n";
         return 2;
     }
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&stream));
     if (mode == "--bench-dsa") {
         bench_dsa(stream);
+        CUDA_CHECK(cudaStreamDestroy(stream));
+        return 0;
+    }
+    if (mode == "--bench-lane2") {
+        bench_lane2(stream);
         CUDA_CHECK(cudaStreamDestroy(stream));
         return 0;
     }

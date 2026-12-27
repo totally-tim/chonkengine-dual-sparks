@@ -298,26 +298,27 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
         gdp_super_fused_enabled() &&
         (io.pass == Pass::Decode || (io.pass == Pass::Verify && io.tree == nullptr));
 
+    // Keep GDP workspace (TURBO-3k / WY-16 / Prefill WY double-buffer) strictly after
+    // wo_codes/wo_scales in ws.linear_ws.
+    void* wy_ws             = ws.linear_ws;
+    std::size_t wy_ws_bytes = ws.linear_ws_bytes;
+    if (wo_prequant) {
+        const std::size_t wo_used =
+            align256(static_cast<std::size_t>(T) * static_cast<std::size_t>(kGdpOutDim / tp)) +
+            align256(static_cast<std::size_t>(T) * static_cast<std::size_t>((kGdpOutDim / tp) >> 5));
+        if (ws.linear_ws_bytes > wo_used) {
+            wy_ws       = static_cast<std::uint8_t*>(ws.linear_ws) + wo_used;
+            wy_ws_bytes = ws.linear_ws_bytes - wo_used;
+        } else {
+            wy_ws       = nullptr;
+            wy_ws_bytes = 0u;
+        }
+    }
+
     if (use_super_fused) {
         __nv_bfloat16* out_bf16 = wo_prequant ? nullptr : ws.gdp_normed;
         std::uint8_t* out_c     = wo_prequant ? wo_codes : nullptr;
         std::uint8_t* out_s     = wo_prequant ? wo_scales : nullptr;
-
-        // Keep GDP workspace (TURBO-3k / WY-16) strictly after wo_codes/wo_scales in ws.linear_ws.
-        void* wy_ws             = ws.linear_ws;
-        std::size_t wy_ws_bytes = ws.linear_ws_bytes;
-        if (wo_prequant) {
-            const std::size_t wo_used =
-                align256(static_cast<std::size_t>(T) * static_cast<std::size_t>(kGdpOutDim / tp)) +
-                align256(static_cast<std::size_t>(T) * static_cast<std::size_t>((kGdpOutDim / tp) >> 5));
-            if (ws.linear_ws_bytes > wo_used) {
-                wy_ws       = static_cast<std::uint8_t*>(ws.linear_ws) + wo_used;
-                wy_ws_bytes = ws.linear_ws_bytes - wo_used;
-            } else {
-                wy_ws       = nullptr;
-                wy_ws_bytes = 0u;
-            }
-        }
 
         if (io.pass == Pass::Decode) {
             if (io.batched) {
@@ -342,21 +343,39 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
                                     wy_ws_bytes);
             }
         }
-    } else {
-        if (io.pass == Pass::Prefill) {
-            if (io.packed) {
-                k::gdp_prefill_fused_packed(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
-                                            st.gdp_pool(), gi, io.gdp_packed, ws.gdp_core, s,
-                                            ws.linear_ws, ws.linear_ws_bytes, ws.gdp_conv_out);
-            } else {
-                __nv_bfloat16* conv_dst = st.gdp_conv(gi, io.active_slot);
-                float* rec_dst          = st.gdp_recurrent(gi, io.active_slot);
-                k::gdp_prefill_fused(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
-                                     io.cold_start ? nullptr : conv_dst, conv_dst,
-                                     io.cold_start ? nullptr : rec_dst, rec_dst, ws.gdp_core, T, s, tp,
-                                     ws.linear_ws, ws.linear_ws_bytes, ws.gdp_conv_out);
+    } else if (io.pass == Pass::Prefill) {
+        k::GdpPrefillFusedNorm fused_norm{};
+        fused_norm.o_norm_w      = w.o_norm.data;
+        fused_norm.out_bf16      = wo_prequant ? nullptr : ws.gdp_normed;
+        fused_norm.out_mx_codes  = wo_prequant ? wo_codes : nullptr;
+        fused_norm.out_mx_scales = wo_prequant ? wo_scales : nullptr;
+
+        if (io.packed) {
+            const k::GdpCheckpointPool* ckpt_pool_ptr =
+                (st.gdp_ckpt_slots() > 0) ? &st.gdp_ckpt_pool() : nullptr;
+            k::gdp_prefill_fused_packed(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
+                                        st.gdp_pool(), gi, io.gdp_packed, ws.gdp_core, s, wy_ws,
+                                        wy_ws_bytes, ws.gdp_conv_out, &fused_norm, ckpt_pool_ptr);
+        } else {
+            __nv_bfloat16* conv_dst = st.gdp_conv(gi, io.active_slot);
+            float* rec_dst          = st.gdp_recurrent(gi, io.active_slot);
+            k::GdpMidPassCheckpoint mid_ckpt{};
+            if (io.gdp_ckpt_save_offset > 0 && io.gdp_ckpt_save_slot >= 0 &&
+                st.gdp_ckpt_slots() > 0) {
+                mid_ckpt.save_offset = io.gdp_ckpt_save_offset;
+                mid_ckpt.rec_bf16_out =
+                    k::gdp_ckpt_recurrent_state(st.gdp_ckpt_pool(), io.gdp_ckpt_save_slot, gi);
+                mid_ckpt.conv_bf16_out =
+                    k::gdp_ckpt_conv_state(st.gdp_ckpt_pool(), io.gdp_ckpt_save_slot, gi);
             }
-        } else if (io.pass == Pass::Decode) {
+            k::gdp_prefill_fused(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
+                                 io.cold_start ? nullptr : conv_dst, conv_dst,
+                                 io.cold_start ? nullptr : rec_dst, rec_dst, ws.gdp_core, T, s, tp,
+                                 wy_ws, wy_ws_bytes, ws.gdp_conv_out, &fused_norm,
+                                 mid_ckpt.enabled() ? &mid_ckpt : nullptr);
+        }
+    } else {
+        if (io.pass == Pass::Decode) {
             if (io.batched) {
                 k::gdp_conv_decode_batched(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi, io.B,
                                            io.active_slots, ws.gdp_conv_out, s);

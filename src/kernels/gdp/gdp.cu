@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace chonkengine::kernels {
@@ -160,6 +161,44 @@ cudaError_t gdp_pdl_cluster_launch(void (*kernel)(Params...), dim3 grid, dim3 bl
     cfg.attrs                 = attr;
     cfg.numAttrs              = 2;
     return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+}
+
+struct GdpPrefillAux {
+    cudaStream_t prep_stream = nullptr;
+    cudaEvent_t ev_start     = nullptr;
+    cudaEvent_t ev_prep[2]   = {nullptr, nullptr};
+    cudaEvent_t ev_scan[2]   = {nullptr, nullptr};
+    int device               = -1;
+
+    void ensure() {
+        int dev = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        if (prep_stream != nullptr && device == dev) return;
+        if (prep_stream != nullptr) {
+            cudaStreamDestroy(prep_stream);
+            cudaEventDestroy(ev_start);
+            cudaEventDestroy(ev_prep[0]);
+            cudaEventDestroy(ev_prep[1]);
+            cudaEventDestroy(ev_scan[0]);
+            cudaEventDestroy(ev_scan[1]);
+            prep_stream = nullptr;
+        }
+        CUDA_CHECK(cudaStreamCreateWithFlags(&prep_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_start, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_prep[0], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_prep[1], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_scan[0], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_scan[1], cudaEventDisableTiming));
+        device = dev;
+    }
+};
+
+GdpPrefillAux& gdp_prefill_aux() {
+    // Intentionally heap-leaked singleton: avoids cudaStreamDestroy during static teardown after
+    // CUDA runtime unload.
+    static auto* aux = new GdpPrefillAux();
+    aux->ensure();
+    return *aux;
 }
 
 bool gdp_device_supports_cluster() noexcept {
@@ -439,7 +478,8 @@ __global__ __launch_bounds__(256) void gdp_conv_prefill_packed_2d_kernel(
 
 __global__ __launch_bounds__(256) void gdp_conv_save_state_packed_kernel(
     const __nv_bfloat16* __restrict__ qkv_gate, __nv_bfloat16* __restrict__ conv_pool,
-    std::int32_t layer, GdpPackedSeqTable table, std::int32_t C, std::int32_t ld) {
+    std::int32_t layer, GdpPackedSeqTable table, std::int32_t C, std::int32_t ld,
+    __nv_bfloat16* __restrict__ ckpt_conv_pool = nullptr) {
     const int seq_idx    = static_cast<int>(blockIdx.y);
     const std::int32_t c = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     if (seq_idx >= table.num_seqs || c >= C) return;
@@ -449,6 +489,24 @@ __global__ __launch_bounds__(256) void gdp_conv_save_state_packed_kernel(
     const std::size_t slot_stride  = static_cast<std::size_t>(gdp_dims::kLayers) * layer_stride;
     __nv_bfloat16* st              = conv_pool + static_cast<std::size_t>(d.active_slot) * slot_stride +
                                      static_cast<std::size_t>(layer) * layer_stride;
+
+    // Save optional mid-pass checkpoint conv state BEFORE overwriting `st`.
+    if (ckpt_conv_pool != nullptr && d.ckpt_save_offset > 0 && d.ckpt_save_offset <= d.length &&
+        d.ckpt_save_slot >= 0) {
+        __nv_bfloat16* cst = ckpt_conv_pool +
+                             static_cast<std::size_t>(d.ckpt_save_slot) * slot_stride +
+                             static_cast<std::size_t>(layer) * layer_stride;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const std::int32_t idx = d.ckpt_save_offset - 3 + k;
+            if (idx < 0) {
+                cst[k * C + c] = d.cold_start ? __float2bfloat16_rn(0.0f)
+                                              : st[static_cast<std::int64_t>(3 + idx) * C + c];
+            } else {
+                cst[k * C + c] = qkv_gate[static_cast<std::int64_t>(d.offset + idx) * ld + c];
+            }
+        }
+    }
 
     __nv_bfloat16 vals[3];
 #pragma unroll
@@ -750,7 +808,8 @@ __global__ __launch_bounds__(32) void gdp_recurrent_prefill_kernel(
     const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
     const float* __restrict__ beta, const float* state_in,
     float* state_out, __nv_bfloat16* __restrict__ core_out,
-    std::int32_t T, std::int32_t H) {
+    std::int32_t T, std::int32_t H,
+    std::int32_t ckpt_save_offset = 0, __nv_bfloat16* __restrict__ ckpt_rec_bf16 = nullptr) {
     const int hv     = static_cast<int>(blockIdx.x);
     const int h      = hv >> 3;
     const int v_blk  = hv & 7;
@@ -791,6 +850,13 @@ __global__ __launch_bounds__(32) void gdp_recurrent_prefill_kernel(
         const float* b3          = beta + static_cast<std::int64_t>(t) * (H * kNH) + h * kNH;
         __nv_bfloat16* o_p       = core_out + static_cast<std::int64_t>(t) * (H * kDVal) + h * kDVal;
         gdp_step_token_warp(S_reg, q_p, k_p, v_p, g_log, b3, o_p, s_qk, lane, v_row, k_lane);
+        if (ckpt_rec_bf16 != nullptr && t + 1 == ckpt_save_offset) {
+            __nv_bfloat162* cp = reinterpret_cast<__nv_bfloat162*>(ckpt_rec_bf16 + head_off);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                cp[i] = __floats2bfloat162_rn(S_reg[i * 2 + 0], S_reg[i * 2 + 1]);
+            }
+        }
     }
 
     if (state_out != nullptr) {
@@ -805,7 +871,8 @@ __global__ __launch_bounds__(32) void gdp_recurrent_prefill_kernel(
 __global__ __launch_bounds__(32) void gdp_recurrent_prefill_packed_kernel(
     const __nv_bfloat16* __restrict__ conv_out, const float* __restrict__ g,
     const float* __restrict__ beta, float* __restrict__ rec_pool, std::int32_t layer,
-    GdpPackedSeqTable table, __nv_bfloat16* __restrict__ core_out, std::int32_t H) {
+    GdpPackedSeqTable table, __nv_bfloat16* __restrict__ core_out, std::int32_t H,
+    __nv_bfloat16* __restrict__ ckpt_rec_pool = nullptr) {
     const int hv      = static_cast<int>(blockIdx.x);
     const int h       = hv >> 3;
     const int v_blk   = hv & 7;
@@ -821,6 +888,11 @@ __global__ __launch_bounds__(32) void gdp_recurrent_prefill_packed_kernel(
     const std::size_t slot_elems  = static_cast<std::size_t>(gdp_dims::kLayers) * layer_elems;
     float* st = rec_pool + static_cast<std::size_t>(d.active_slot) * slot_elems +
                 static_cast<std::size_t>(layer) * layer_elems;
+    __nv_bfloat16* ckpt_st =
+        (ckpt_rec_pool != nullptr && d.ckpt_save_offset > 0 && d.ckpt_save_slot >= 0)
+            ? (ckpt_rec_pool + static_cast<std::size_t>(d.ckpt_save_slot) * slot_elems +
+               static_cast<std::size_t>(layer) * layer_elems)
+            : nullptr;
     const std::size_t head_off = static_cast<std::size_t>(h) * kDVal * kDKey +
                                  static_cast<std::size_t>(v_row) * kDKey + k_lane * 32;
 
@@ -856,6 +928,13 @@ __global__ __launch_bounds__(32) void gdp_recurrent_prefill_packed_kernel(
         const float* b3          = beta + t * (H * kNH) + h * kNH;
         __nv_bfloat16* o_p       = core_out + t * (H * kDVal) + h * kDVal;
         gdp_step_token_warp(S_reg, q_p, k_p, v_p, g_log, b3, o_p, s_qk, lane, v_row, k_lane);
+        if (ckpt_st != nullptr && i + 1 == d.ckpt_save_offset) {
+            __nv_bfloat162* cp = reinterpret_cast<__nv_bfloat162*>(ckpt_st + head_off);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                cp[j] = __floats2bfloat162_rn(S_reg[j * 2 + 0], S_reg[j * 2 + 1]);
+            }
+        }
     }
 
     float4* dp = reinterpret_cast<float4*>(st + head_off);
@@ -1767,10 +1846,17 @@ __global__ __launch_bounds__(256, 2) void gdp_chunk_wy_prep_packed_kernel(
 
 // Shared Stage-2 chunk-to-chunk state scan body (256t = 8 warps: exact 6 D + 2 Q@S^T = 8 lockstep
 // tiles AND 2x S_reg update throughput with S_reg[2][4] per thread!).
+//   - Double-buffered sM[2][16][48] (40.5 KiB static SMEM <= 48 KiB -> 2 CTAs/SM) eliminates the
+//     3rd __syncthreads() per 16-token chunk, combines next-chunk W+U+Q+M prefetch into one
+//     cp.async group, and lets warps 0..5 start S_reg update immediately without waiting on
+//     warps 6..7's M@D_T + core_out stores!
+//   - Mid-pass BF16 checkpoint dump (`ckpt_after_chunk`, `ckpt_rec_bf16`): saves bit-identical
+//     BF16 recurrent state straight from S_reg at an exact 16-token chunk boundary mid-pass!
 __device__ __forceinline__ void gdp_state_scan_body(
     const GdpChunkWorkspace& ws, std::size_t hc0, const float* state_in, float* state_out,
     __nv_bfloat16* __restrict__ core_out, std::int32_t cur_t, std::int32_t H,
-    std::int32_t num_chunks, int h, int v_blk) {
+    std::int32_t num_chunks, int h, int v_blk, int ckpt_after_chunk = -1,
+    __nv_bfloat16* __restrict__ ckpt_rec_bf16 = nullptr) {
     const int v_base = v_blk * 16;
 
     const int tid  = static_cast<int>(threadIdx.x);
@@ -1779,13 +1865,13 @@ __device__ __forceinline__ void gdp_state_scan_body(
     const int gid  = lane >> 2;  // 0..7
     const int tg   = lane & 3;   // 0..3
 
-    // 39.0 KiB static SMEM -> 2 CTAs/SM, 0 bank conflicts!
+    // 40.5 KiB static SMEM (<= 48 KiB -> 2 CTAs/SM, co-resides with wy_prep 37.1 KiB on GB10!).
     __shared__ alignas(16) __nv_bfloat16 sS[16][kDKey];
     __shared__ alignas(16) __nv_bfloat16 sW[kGdpChunkL][kDKey];
     __shared__ alignas(16) __nv_bfloat16 sK_T[kDKey][kPad48];
     __shared__ alignas(16) __nv_bfloat16 sQ[kGdpChunkT][kDKey];
     __shared__ alignas(16) __nv_bfloat16 sD_T[16][kPad48];
-    __shared__ alignas(16) __nv_bfloat16 sM[kGdpChunkT][kPad48];
+    __shared__ alignas(16) __nv_bfloat16 sM[2][kGdpChunkT][kPad48];
     __shared__ alignas(16) __nv_bfloat16 sU[kGdpChunkL][16];
 
     const std::size_t state_base =
@@ -1808,9 +1894,11 @@ __device__ __forceinline__ void gdp_state_scan_body(
         }
     }
 
-    auto issue_wu = [&](std::size_t hc_idx) {
+    auto issue_wuqm = [&](std::size_t hc_idx, int m_buf) {
         const __nv_bfloat16* w_src = ws.W + hc_idx * (kGdpChunkL * kDKey);
         const __nv_bfloat16* u_src = ws.U + hc_idx * (kGdpChunkL * kDVal) + v_base;
+        const __nv_bfloat16* q_src = ws.Q + hc_idx * (kGdpChunkT * kDKey);
+        const __nv_bfloat16* m_src = ws.M + hc_idx * (kGdpChunkT * kGdpChunkL);
 #pragma unroll
         for (int i = tid; i < kGdpChunkL * 16; i += 256) {
             const int r = i >> 4;
@@ -1821,31 +1909,28 @@ __device__ __forceinline__ void gdp_state_scan_body(
             const int r = tid >> 1;
             const int c = (tid & 1) * 8;
             gdp_cp_async16(&sU[r][c], u_src + r * kDVal + c);
+        } else if (tid < kGdpChunkL * 2 + kGdpChunkT * 6) {
+            const int j = tid - kGdpChunkL * 2;
+            const int r = j / 6;
+            const int c = (j % 6) * 8;
+            gdp_cp_async16(&sM[m_buf][r][c], m_src + r * kGdpChunkL + c);
         }
-        gdp_cp_async_commit();
-    };
-    auto issue_qm = [&](std::size_t hc_idx) {
-        const __nv_bfloat16* q_src = ws.Q + hc_idx * (kGdpChunkT * kDKey);
-        const __nv_bfloat16* m_src = ws.M + hc_idx * (kGdpChunkT * kGdpChunkL);
         {
             const int r = tid >> 4;
             const int c = (tid & 15) * 8;
             gdp_cp_async16(&sQ[r][bf_swiz128(r, c)], q_src + r * kDKey + c);
         }
-        if (tid < kGdpChunkT * 6) {
-            const int r = tid / 6;
-            const int c = (tid % 6) * 8;
-            gdp_cp_async16(&sM[r][c], m_src + r * kGdpChunkL + c);
-        }
         gdp_cp_async_commit();
     };
 
-    issue_wu(hc0);
-    issue_qm(hc0);
+    const std::int64_t out_dim = static_cast<std::int64_t>(H) * kDVal;
+
+    issue_wuqm(hc0, 0);
 
     for (int c_idx = 0; c_idx < num_chunks; ++c_idx) {
         const std::size_t hc       = hc0 + c_idx;
         const bool has_next        = (c_idx + 1 < num_chunks);
+        const int m_cur            = c_idx & 1;
         const std::int32_t t0      = c_idx * kGdpChunkT;
         const int c_len            = min(kGdpChunkT, cur_t - t0);
         const __nv_bfloat16* k_src = ws.K_T + hc * (kDKey * kGdpChunkL);
@@ -1889,33 +1974,33 @@ __device__ __forceinline__ void gdp_state_scan_body(
         } else {
             warp_gemm_nt_bf16_swiz128(sQ, 0, sS, (warp - 6) * 8, o0, o1, o2, o3, lane);
         }
+        // Complete sK_T (overlapped behind all 24 W@S^T MMAs!) before a single __syncthreads()!
+        gdp_cp_async_wait<0>();
         __syncthreads();
 
-        if (has_next) issue_wu(hc + 1);
+        // sW, sU, sQ, and sM[m_cur^1] are all consumed -> prefetch next chunk's W+U+Q+M now!
+        if (has_next) issue_wuqm(hc + 1, m_cur ^ 1);
 
         if (warp >= 6) {
             const int c_base = (warp - 6) * 8;
-            warp_gemm_nt_bf16_pad48(&sM[0][0], &sD_T[c_base][0], kGdpChunkL, o0, o1, o2, o3, lane);
+            warp_gemm_nt_bf16_pad48(&sM[m_cur][0][0], &sD_T[c_base][0], kGdpChunkL, o0, o1, o2, o3,
+                                    lane);
             const int ta = gid;
             const int tb = gid + 8;
             const int v0 = v_base + c_base + tg * 2;
             if (ta < c_len) {
-                const std::int64_t dst = static_cast<std::int64_t>(t0 + ta) * (H * kDVal) + h * kDVal + v0;
+                const std::int64_t dst =
+                    static_cast<std::int64_t>(t0 + ta) * out_dim + h * kDVal + v0;
                 *reinterpret_cast<__nv_bfloat162*>(core_out + dst) =
                     __floats2bfloat162_rn(o0 * kQScale, o1 * kQScale);
             }
             if (tb < c_len) {
-                const std::int64_t dst = static_cast<std::int64_t>(t0 + tb) * (H * kDVal) + h * kDVal + v0;
+                const std::int64_t dst =
+                    static_cast<std::int64_t>(t0 + tb) * out_dim + h * kDVal + v0;
                 *reinterpret_cast<__nv_bfloat162*>(core_out + dst) =
                     __floats2bfloat162_rn(o2 * kQScale, o3 * kQScale);
             }
         }
-
-        if (has_next) gdp_cp_async_wait<1>();
-        else          gdp_cp_async_wait<0>();
-        __syncthreads();
-
-        if (has_next) issue_qm(hc + 1);
 
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
@@ -1925,6 +2010,19 @@ __device__ __forceinline__ void gdp_state_scan_body(
             S_reg[nt][3] *= decay_end;
             warp_gemm_nt_bf16_pad48(&sD_T[0][0], &sK_T[warp * 16 + nt * 8][0], kGdpChunkL,
                                     S_reg[nt][0], S_reg[nt][1], S_reg[nt][2], S_reg[nt][3], lane);
+        }
+
+        // Optional mid-pass bit-identical BF16 checkpoint snapshot directly from S_reg!
+        if (ckpt_rec_bf16 != nullptr && c_idx == ckpt_after_chunk) {
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int k0 = warp * 16 + nt * 8 + tg * 2;
+                *reinterpret_cast<__nv_bfloat162*>(ckpt_rec_bf16 + state_base + gid * kDKey + k0) =
+                    __floats2bfloat162_rn(S_reg[nt][0], S_reg[nt][1]);
+                *reinterpret_cast<__nv_bfloat162*>(ckpt_rec_bf16 + state_base + (gid + 8) * kDKey +
+                                                   k0) =
+                    __floats2bfloat162_rn(S_reg[nt][2], S_reg[nt][3]);
+            }
         }
     }
 
@@ -1944,19 +2042,21 @@ __device__ __forceinline__ void gdp_state_scan_body(
 __global__ __launch_bounds__(256, 2) void gdp_chunk_state_scan_kernel(
     const GdpChunkWorkspace ws, const float* state_in, float* state_out,
     __nv_bfloat16* __restrict__ core_out, std::int32_t T, std::int32_t H,
-    std::int32_t num_chunks) {
+    std::int32_t num_chunks, int ckpt_after_chunk = -1,
+    __nv_bfloat16* __restrict__ ckpt_rec_bf16 = nullptr) {
     const int hv          = static_cast<int>(blockIdx.x);
     const int h           = hv >> 2;
     const int v_blk       = hv & 3;
     const std::size_t hc0 = static_cast<std::size_t>(h) * num_chunks;
-    gdp_state_scan_body(ws, hc0, state_in, state_out, core_out, T, H, num_chunks, h, v_blk);
+    gdp_state_scan_body(ws, hc0, state_in, state_out, core_out, T, H, num_chunks, h, v_blk,
+                        ckpt_after_chunk, ckpt_rec_bf16);
 }
 
 // Stage 2 (packed multi-sequence): runs ALL active sequences in parallel across blockIdx.y!
 __global__ __launch_bounds__(256, 2) void gdp_chunk_state_scan_packed_kernel(
     const GdpChunkWorkspace ws, float* __restrict__ rec_pool, std::int32_t layer,
     GdpPackedSeqTable table, GdpPackedPanelDesc panel, __nv_bfloat16* __restrict__ core_out,
-    std::int32_t H) {
+    std::int32_t H, __nv_bfloat16* __restrict__ ckpt_rec_pool = nullptr) {
     const int hv    = static_cast<int>(blockIdx.x);
     const int h     = hv >> 2;
     const int v_blk = hv & 3;
@@ -1973,10 +2073,21 @@ __global__ __launch_bounds__(256, 2) void gdp_chunk_state_scan_packed_kernel(
     float* st                     = rec_pool + static_cast<std::size_t>(d.active_slot) * slot_elems +
                                     static_cast<std::size_t>(layer) * layer_elems;
     const float* p_in             = (seq_t_off == 0 && d.cold_start) ? nullptr : st;
-    __nv_bfloat16* core_panel =
-        core_out + static_cast<std::int64_t>(d.offset + seq_t_off) * (H * kDVal);
+    const std::int64_t tok_off    = static_cast<std::int64_t>(d.offset + seq_t_off);
+    const std::int64_t out_dim    = static_cast<std::int64_t>(H) * kDVal;
+
+    int ckpt_after_chunk        = -1;
+    __nv_bfloat16* ckpt_rec_ptr = nullptr;
+    if (ckpt_rec_pool != nullptr && d.ckpt_save_offset > seq_t_off &&
+        d.ckpt_save_offset <= seq_t_off + cur_t && d.ckpt_save_slot >= 0) {
+        ckpt_after_chunk = (d.ckpt_save_offset - seq_t_off) / kGdpChunkT - 1;
+        ckpt_rec_ptr     = ckpt_rec_pool + static_cast<std::size_t>(d.ckpt_save_slot) * slot_elems +
+                           static_cast<std::size_t>(layer) * layer_elems;
+    }
+
     const std::size_t hc0 = static_cast<std::size_t>(h) * panel.total_chunks + c_base;
-    gdp_state_scan_body(ws, hc0, p_in, st, core_panel, cur_t, H, nc_i, h, v_blk);
+    gdp_state_scan_body(ws, hc0, p_in, st, core_out + tok_off * out_dim, cur_t, H, nc_i, h, v_blk,
+                        ckpt_after_chunk, ckpt_rec_ptr);
 }
 
 template <bool FusedConv>
@@ -1985,8 +2096,12 @@ void launch_gdp_prefill_packed_wy(const __nv_bfloat16* conv_out, const __nv_bflo
                                   const GdpStatePool& pool, std::int32_t layer,
                                   const GdpPackedSeqTable& table, __nv_bfloat16* core_out,
                                   cudaStream_t stream, void* workspace,
-                                  std::size_t workspace_bytes) {
-    const std::int32_t H = gdp_dims::heads(pool.tp);
+                                  std::size_t workspace_bytes,
+                                  const GdpCheckpointPool* ckpt_pool = nullptr) {
+    const std::int32_t H          = gdp_dims::heads(pool.tp);
+    __nv_bfloat16* ckpt_rec_pool  = (ckpt_pool != nullptr) ? ckpt_pool->recurrent_bf16 : nullptr;
+    __nv_bfloat16* ckpt_conv_pool = (ckpt_pool != nullptr) ? ckpt_pool->conv_bf16 : nullptr;
+
     // Compute max chunks per panel fitting both workspace_bytes and GB10's L2 budget (~14 MiB).
     const std::size_t one_chunk = gdp_chunk_workspace_bytes_nc(1u, H);
     std::int32_t max_nc =
@@ -2055,10 +2170,10 @@ void launch_gdp_prefill_packed_wy(const __nv_bfloat16* conv_out, const __nv_bflo
             <<<dim3(static_cast<unsigned int>(panel.total_chunks), static_cast<unsigned int>(H)),
                256, 0, stream>>>(conv_out, qkv_gate, conv_w, pool.conv, layer, g, beta, table, panel,
                                  H, ws);
-        gdp_chunk_state_scan_packed_kernel
-            <<<dim3(static_cast<unsigned int>(H * kGdpChunkVBlks),
-                    static_cast<unsigned int>(panel.num_active)),
-               256, 0, stream>>>(ws, pool.recurrent, layer, table, panel, core_out, H);
+        const dim3 sgrid(static_cast<unsigned int>(H * kGdpChunkVBlks),
+                         static_cast<unsigned int>(panel.num_active));
+        gdp_chunk_state_scan_packed_kernel<<<sgrid, 256, 0, stream>>>(
+            ws, pool.recurrent, layer, table, panel, core_out, H, ckpt_rec_pool);
     }
     if constexpr (FusedConv) {
         const std::int32_t C  = gdp_dims::conv_channels(pool.tp);
@@ -2066,7 +2181,7 @@ void launch_gdp_prefill_packed_wy(const __nv_bfloat16* conv_out, const __nv_bflo
         const dim3 sgrid(static_cast<unsigned int>(div_up(C, 256)),
                          static_cast<unsigned int>(table.num_seqs));
         gdp_conv_save_state_packed_kernel<<<sgrid, 256, 0, stream>>>(
-            qkv_gate, pool.conv, layer, table, C, ld);
+            qkv_gate, pool.conv, layer, table, C, ld, ckpt_conv_pool);
     }
 }
 
@@ -4011,6 +4126,20 @@ GdpCheckpointPool gdp_checkpoint_pool_bind(void* backing, std::size_t bytes, std
     return pool;
 }
 
+__nv_bfloat16* gdp_ckpt_recurrent_state(const GdpCheckpointPool& pool, std::int32_t ckpt_slot,
+                                        std::int32_t layer) {
+    const std::size_t le = gdp_dims::recurrent_layer_elems(pool.tp);
+    return pool.recurrent_bf16 +
+           (static_cast<std::size_t>(ckpt_slot) * gdp_dims::kLayers + layer) * le;
+}
+
+__nv_bfloat16* gdp_ckpt_conv_state(const GdpCheckpointPool& pool, std::int32_t ckpt_slot,
+                                   std::int32_t layer) {
+    const std::size_t le = gdp_dims::conv_layer_elems(pool.tp);
+    return pool.conv_bf16 +
+           (static_cast<std::size_t>(ckpt_slot) * gdp_dims::kLayers + layer) * le;
+}
+
 void gdp_checkpoint_save_bf16(const GdpStatePool& active_pool, std::int32_t active_slot,
                               const GdpCheckpointPool& ckpt_pool, std::int32_t ckpt_slot,
                               cudaStream_t stream) {
@@ -4163,50 +4292,155 @@ void gdp_prefill_fused(const __nv_bfloat16* qkv_gate, const float* conv_w, const
                        __nv_bfloat16* conv_state_out, const float* rec_state_in,
                        float* rec_state_out, __nv_bfloat16* core_out, std::int32_t T,
                        cudaStream_t stream, std::int32_t tp, void* workspace,
-                       std::size_t workspace_bytes, __nv_bfloat16* fallback_conv_out) {
+                       std::size_t workspace_bytes, __nv_bfloat16* fallback_conv_out,
+                       const GdpPrefillFusedNorm* fused_norm,
+                       const GdpMidPassCheckpoint* mid_ckpt) {
     if (T <= 0) return;
-    const std::int32_t H = gdp_dims::heads(tp);
+    const std::int32_t H  = gdp_dims::heads(tp);
+    const std::int32_t C  = gdp_dims::conv_channels(tp);
+    const std::int32_t ld = gdp_dims::qkv_gate_ld(tp);
+    const bool want_norm  = (fused_norm != nullptr && fused_norm->enabled());
+    const bool want_mxfp8 = want_norm && fused_norm->out_mx_codes != nullptr &&
+                            fused_norm->out_mx_scales != nullptr;
+    const bool want_mid   = (mid_ckpt != nullptr && mid_ckpt->enabled());
+    if (want_mid && (mid_ckpt->save_offset <= 0 || mid_ckpt->save_offset > T)) {
+        throw std::invalid_argument("gdp_prefill_fused: mid_ckpt.save_offset out of (0, T]");
+    }
+
 #ifdef CHONKENGINE_GB10
-    constexpr std::int32_t kPanelT = 256;
+    constexpr std::int32_t kPanelT = 128;  // 2x 3.49 MiB = 6.98 MiB (TP=2) / 13.96 MiB (TP=1) <= 24 MiB L2
     const std::int32_t panel_t     = (rec_state_out != nullptr && T > kPanelT) ? kPanelT : T;
 #else
-    const std::int32_t panel_t     = T;
+    const std::int32_t panel_t = T;
 #endif
-    const std::size_t need = gdp_chunk_workspace_bytes(panel_t, H);
-    const bool use_fused   = workspace != nullptr && workspace_bytes >= need &&
-                             (T >= 32 || fallback_conv_out == nullptr);
+    const std::size_t panel_bytes = align256(gdp_chunk_workspace_bytes(panel_t, H));
+    const bool wy_mid_ok = !want_mid || ((mid_ckpt->save_offset % kGdpChunkT) == 0);
+    const bool use_fused = workspace != nullptr && workspace_bytes >= panel_bytes && wy_mid_ok &&
+                           (T >= 32 || fallback_conv_out == nullptr);
     if (use_fused) {
-        const std::int32_t out_d = H * kDVal;
-        for (std::int32_t t_off = 0; t_off < T; t_off += panel_t) {
+        const std::int32_t out_d      = H * kDVal;
+        const std::int32_t num_panels = div_up(T, panel_t);
+
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool is_capturing =
+            (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+             cap_status != cudaStreamCaptureStatusNone);
+        const bool use_dbuf = !is_capturing && num_panels >= 2 &&
+                              (workspace_bytes >= 2u * panel_bytes);
+
+        auto launch_prep = [&](std::int32_t p, void* ws_ptr, cudaStream_t ps) {
+            const std::int32_t t_off = p * panel_t;
             const std::int32_t cur_t = std::min(panel_t, T - t_off);
             const std::int32_t nc    = div_up(cur_t, kGdpChunkT);
-            auto ws                  = make_gdp_chunk_workspace(workspace, cur_t, H);
-            const float* p_in        = (t_off == 0) ? rec_state_in : rec_state_out;
+            auto ws                  = make_gdp_chunk_workspace(ws_ptr, cur_t, H);
             gdp_chunk_wy_prep_kernel<true>
-                <<<dim3(static_cast<unsigned int>(nc), static_cast<unsigned int>(H)), 256, 0,
-                   stream>>>(nullptr, qkv_gate, conv_w, conv_state_in, g, beta, t_off, cur_t, H, nc,
-                             ws);
-            gdp_chunk_state_scan_kernel<<<static_cast<unsigned int>(H * kGdpChunkVBlks), 256, 0,
-                                          stream>>>(
-                ws, p_in, rec_state_out, core_out + static_cast<std::int64_t>(t_off) * out_d, cur_t,
-                H, nc);
+                <<<dim3(static_cast<unsigned int>(nc), static_cast<unsigned int>(H)), 256, 0, ps>>>(
+                    nullptr, qkv_gate, conv_w, conv_state_in, g, beta, t_off, cur_t, H, nc, ws);
+        };
+
+        auto launch_scan = [&](std::int32_t p, void* ws_ptr, cudaStream_t ss) {
+            const std::int32_t t_off = p * panel_t;
+            const std::int32_t cur_t = std::min(panel_t, T - t_off);
+            const std::int32_t nc    = div_up(cur_t, kGdpChunkT);
+            auto ws                  = make_gdp_chunk_workspace(ws_ptr, cur_t, H);
+            const float* p_in        = (t_off == 0) ? rec_state_in : rec_state_out;
+
+            int ckpt_after_chunk        = -1;
+            __nv_bfloat16* ckpt_rec_ptr = nullptr;
+            if (want_mid && mid_ckpt->rec_bf16_out != nullptr &&
+                mid_ckpt->save_offset > t_off && mid_ckpt->save_offset <= t_off + cur_t) {
+                ckpt_after_chunk = (mid_ckpt->save_offset - t_off) / kGdpChunkT - 1;
+                ckpt_rec_ptr     = mid_ckpt->rec_bf16_out;
+            }
+
+            const dim3 sgrid(static_cast<unsigned int>(H * kGdpChunkVBlks));
+            gdp_chunk_state_scan_kernel<<<sgrid, 256, 0, ss>>>(
+                ws, p_in, rec_state_out, core_out + static_cast<std::int64_t>(t_off) * out_d,
+                cur_t, H, nc, ckpt_after_chunk, ckpt_rec_ptr);
+        };
+
+        if (use_dbuf) {
+            auto& aux         = gdp_prefill_aux();
+            void* ws_bufs[2]  = {workspace, static_cast<std::uint8_t*>(workspace) + panel_bytes};
+            CUDA_CHECK(cudaEventRecord(aux.ev_start, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(aux.prep_stream, aux.ev_start, 0));
+
+            launch_prep(0, ws_bufs[0], aux.prep_stream);
+            CUDA_CHECK(cudaEventRecord(aux.ev_prep[0], aux.prep_stream));
+
+            for (std::int32_t p = 0; p < num_panels; ++p) {
+                const int cur = p & 1;
+                const int nxt = cur ^ 1;
+                // Launch Scan(p) FIRST so it claims 1 slot/SM before Prep(p+1) fills the 2nd
+                // slot/SM concurrently (41.75 + 37.1 = 78.9 KiB <= 100 KiB)!
+                CUDA_CHECK(cudaStreamWaitEvent(stream, aux.ev_prep[cur], 0));
+                launch_scan(p, ws_bufs[cur], stream);
+                if (p + 2 < num_panels) {
+                    CUDA_CHECK(cudaEventRecord(aux.ev_scan[cur], stream));
+                }
+                if (p + 1 < num_panels) {
+                    if (p >= 1) {
+                        CUDA_CHECK(cudaStreamWaitEvent(aux.prep_stream, aux.ev_scan[nxt], 0));
+                    }
+                    launch_prep(p + 1, ws_bufs[nxt], aux.prep_stream);
+                    CUDA_CHECK(cudaEventRecord(aux.ev_prep[nxt], aux.prep_stream));
+                }
+            }
+        } else {
+            for (std::int32_t p = 0; p < num_panels; ++p) {
+                launch_prep(p, workspace, stream);
+                launch_scan(p, workspace, stream);
+            }
+        }
+
+        // Save mid-pass conv checkpoint BEFORE overwriting conv_state_out (safe even in-place!).
+        if (want_mid && mid_ckpt->conv_bf16_out != nullptr) {
+            gdp_conv_save_state_kernel<<<div_up(C, 256), 256, 0, stream>>>(
+                qkv_gate, conv_state_in, mid_ckpt->conv_bf16_out, mid_ckpt->save_offset, C, ld);
         }
         if (conv_state_out != nullptr) {
-            const std::int32_t C  = gdp_dims::conv_channels(tp);
-            const std::int32_t ld = gdp_dims::qkv_gate_ld(tp);
             gdp_conv_save_state_kernel<<<div_up(C, 256), 256, 0, stream>>>(
                 qkv_gate, conv_state_in, conv_state_out, T, C, ld);
+        }
+        if (want_norm) {
+            if (want_mxfp8) {
+                CUDA_CHECK(pdl_launch(gdp_out_norm_mxfp8_kernel, dim3(div_up(T * H, 8)), dim3(256),
+                                      0, stream, core_out, qkv_gate, fused_norm->o_norm_w,
+                                      fused_norm->out_mx_codes, fused_norm->out_mx_scales, T, H, C,
+                                      ld, fused_norm->out_bf16));
+            } else {
+                gdp_out_norm(core_out, qkv_gate, T, fused_norm->o_norm_w, fused_norm->out_bf16,
+                             stream, tp);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+
     if (fallback_conv_out == nullptr) {
         throw std::invalid_argument("gdp_prefill_fused: insufficient workspace and no fallback_conv_out");
     }
+    if (want_mid && mid_ckpt->conv_bf16_out != nullptr) {
+        gdp_conv_save_state_kernel<<<div_up(C, 256), 256, 0, stream>>>(
+            qkv_gate, conv_state_in, mid_ckpt->conv_bf16_out, mid_ckpt->save_offset, C, ld);
+    }
     gdp_conv_prefill(qkv_gate, conv_w, conv_state_in, conv_state_out, fallback_conv_out, T, stream,
                      tp);
-    gdp_recurrent_prefill(fallback_conv_out, g, beta, rec_state_in, rec_state_out, core_out, T,
-                          stream, tp, workspace, workspace_bytes);
+    gdp_recurrent_prefill_kernel<<<static_cast<unsigned int>(H * kGdpVBlocks), 32, 0, stream>>>(
+        fallback_conv_out, g, beta, rec_state_in, rec_state_out, core_out, T, H,
+        want_mid ? mid_ckpt->save_offset : 0, want_mid ? mid_ckpt->rec_bf16_out : nullptr);
+    if (want_norm) {
+        if (want_mxfp8) {
+            CUDA_CHECK(pdl_launch(gdp_out_norm_mxfp8_kernel, dim3(div_up(T * H, 8)), dim3(256), 0,
+                                  stream, core_out, qkv_gate, fused_norm->o_norm_w,
+                                  fused_norm->out_mx_codes, fused_norm->out_mx_scales, T, H, C, ld,
+                                  fused_norm->out_bf16));
+        } else {
+            gdp_out_norm(core_out, qkv_gate, T, fused_norm->o_norm_w, fused_norm->out_bf16, stream,
+                         tp);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void gdp_conv_prefill_packed(const __nv_bfloat16* qkv_gate, const float* conv_w,
@@ -4263,20 +4497,47 @@ void gdp_prefill_fused_packed(const __nv_bfloat16* qkv_gate, const float* conv_w
                               const float* beta, const GdpStatePool& pool, std::int32_t layer,
                               const GdpPackedSeqTable& table, __nv_bfloat16* core_out,
                               cudaStream_t stream, void* workspace, std::size_t workspace_bytes,
-                              __nv_bfloat16* fallback_conv_out) {
+                              __nv_bfloat16* fallback_conv_out,
+                              const GdpPrefillFusedNorm* fused_norm,
+                              const GdpCheckpointPool* ckpt_pool) {
     if (table.num_seqs <= 0) return;
     const std::int32_t H = gdp_dims::heads(pool.tp);
     std::int32_t max_len = 0;
+    std::int32_t total_T = 0;
+    bool wy_mid_ok       = true;
     for (int i = 0; i < table.num_seqs; ++i) {
-        max_len = std::max(max_len, table.seqs[i].length);
+        const auto& d = table.seqs[i];
+        max_len       = std::max(max_len, d.length);
+        total_T       = std::max(total_T, d.offset + d.length);
+        if (d.ckpt_save_offset > 0 && d.ckpt_save_slot >= 0 && (d.ckpt_save_offset % kGdpChunkT) != 0) {
+            wy_mid_ok = false;
+        }
     }
     if (max_len <= 0) return;
-    const bool use_fused = workspace != nullptr &&
-                           workspace_bytes >= gdp_chunk_workspace_bytes_nc(1u, H) &&
-                           (max_len >= 32 || fallback_conv_out == nullptr);
+
+    const bool want_norm  = (fused_norm != nullptr && fused_norm->enabled());
+    const bool want_mxfp8 = want_norm && fused_norm->out_mx_codes != nullptr &&
+                            fused_norm->out_mx_scales != nullptr;
+    const bool use_fused  = workspace != nullptr &&
+                            workspace_bytes >= gdp_chunk_workspace_bytes_nc(1u, H) && wy_mid_ok &&
+                            (max_len >= 32 || fallback_conv_out == nullptr);
     if (use_fused) {
         launch_gdp_prefill_packed_wy<true>(nullptr, qkv_gate, conv_w, g, beta, pool, layer, table,
-                                           core_out, stream, workspace, workspace_bytes);
+                                           core_out, stream, workspace, workspace_bytes, ckpt_pool);
+        if (want_norm) {
+            const std::int32_t C  = gdp_dims::conv_channels(pool.tp);
+            const std::int32_t ld = gdp_dims::qkv_gate_ld(pool.tp);
+            if (want_mxfp8) {
+                CUDA_CHECK(pdl_launch(gdp_out_norm_mxfp8_kernel, dim3(div_up(total_T * H, 8)),
+                                      dim3(256), 0, stream, core_out, qkv_gate,
+                                      fused_norm->o_norm_w, fused_norm->out_mx_codes,
+                                      fused_norm->out_mx_scales, total_T, H, C, ld,
+                                      fused_norm->out_bf16));
+            } else {
+                gdp_out_norm(core_out, qkv_gate, total_T, fused_norm->o_norm_w,
+                             fused_norm->out_bf16, stream, pool.tp);
+            }
+        }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -4284,9 +4545,35 @@ void gdp_prefill_fused_packed(const __nv_bfloat16* qkv_gate, const float* conv_w
         throw std::invalid_argument(
             "gdp_prefill_fused_packed: insufficient workspace and no fallback_conv_out");
     }
-    gdp_conv_prefill_packed(qkv_gate, conv_w, pool, layer, table, fallback_conv_out, stream);
-    gdp_recurrent_prefill_packed(fallback_conv_out, g, beta, pool, layer, table, core_out, stream,
-                                 workspace, workspace_bytes);
+    const std::int32_t C  = gdp_dims::conv_channels(pool.tp);
+    const std::int32_t ld = gdp_dims::qkv_gate_ld(pool.tp);
+    const dim3 cgrid(static_cast<unsigned int>(div_up(C, 256)),
+                     static_cast<unsigned int>(div_up(max_len, kConvTileT)),
+                     static_cast<unsigned int>(table.num_seqs));
+    gdp_conv_prefill_packed_2d_kernel<<<cgrid, 256, 0, stream>>>(
+        qkv_gate, conv_w, pool.conv, layer, table, fallback_conv_out, C, ld);
+    const dim3 sgrid(static_cast<unsigned int>(div_up(C, 256)),
+                     static_cast<unsigned int>(table.num_seqs));
+    gdp_conv_save_state_packed_kernel<<<sgrid, 256, 0, stream>>>(
+        qkv_gate, pool.conv, layer, table, C, ld,
+        ckpt_pool != nullptr ? ckpt_pool->conv_bf16 : nullptr);
+    const dim3 rgrid(static_cast<unsigned int>(H * kGdpVBlocks),
+                     static_cast<unsigned int>(table.num_seqs));
+    gdp_recurrent_prefill_packed_kernel<<<rgrid, 32, 0, stream>>>(
+        fallback_conv_out, g, beta, pool.recurrent, layer, table, core_out, H,
+        ckpt_pool != nullptr ? ckpt_pool->recurrent_bf16 : nullptr);
+    if (want_norm) {
+        if (want_mxfp8) {
+            CUDA_CHECK(pdl_launch(gdp_out_norm_mxfp8_kernel, dim3(div_up(total_T * H, 8)),
+                                  dim3(256), 0, stream, core_out, qkv_gate, fused_norm->o_norm_w,
+                                  fused_norm->out_mx_codes, fused_norm->out_mx_scales, total_T, H,
+                                  C, ld, fused_norm->out_bf16));
+        } else {
+            gdp_out_norm(core_out, qkv_gate, total_T, fused_norm->o_norm_w, fused_norm->out_bf16,
+                         stream, pool.tp);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void gdp_conv_decode(const __nv_bfloat16* qkv_gate, const float* conv_w, const GdpStatePool& pool,

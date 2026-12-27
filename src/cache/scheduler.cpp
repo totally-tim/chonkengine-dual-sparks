@@ -13,7 +13,7 @@ namespace chonkengine::cache {
 namespace {
 
 constexpr std::uint32_t kStepPlanMagic = 0x51575350u;  // "QWSP"
-constexpr std::uint32_t kStepPlanVersion = 5u;
+constexpr std::uint32_t kStepPlanVersion = 6u;
 constexpr std::uint32_t kPackedShortPrefillMaxTokens = 512u;
 constexpr std::uint32_t kMinBranchCheckpointTokens = 256u;
 constexpr std::uint32_t kMaxWaitingHolSkips = 8u;
@@ -216,6 +216,8 @@ public:
         write_i32(pf.forced_token);
         write_filter(pf.token_filter);
         write_bool(pf.has_logit_mask);
+        write_u32(pf.in_pass_ckpt_offset);
+        write_i32(pf.in_pass_ckpt_slot);
     }
 
     [[nodiscard]] std::vector<std::uint8_t> take() { return std::move(buf_); }
@@ -334,6 +336,8 @@ public:
         pf.forced_token = read_i32();
         pf.token_filter = read_filter();
         pf.has_logit_mask = read_bool();
+        pf.in_pass_ckpt_offset = read_u32();
+        pf.in_pass_ckpt_slot = read_i32();
         return pf;
     }
 
@@ -371,7 +375,10 @@ bool StepPlan::PrefillChunkPlan::operator==(const PrefillChunkPlan& other) const
            history_prev1 == other.history_prev1 && history_prev2 == other.history_prev2 &&
            rope_delta == other.rope_delta && enable_dflash == other.enable_dflash &&
            token_filter == other.token_filter && forced_token == other.forced_token &&
-           has_logit_mask == other.has_logit_mask && sampling_equal(sampling, other.sampling);
+           has_logit_mask == other.has_logit_mask &&
+           in_pass_ckpt_offset == other.in_pass_ckpt_offset &&
+           in_pass_ckpt_slot == other.in_pass_ckpt_slot &&
+           sampling_equal(sampling, other.sampling);
 }
 
 bool StepPlan::DecodeEntry::operator==(const DecodeEntry& other) const noexcept {
@@ -670,6 +677,11 @@ void Scheduler::release_running_request(std::uint64_t request_id, FinishReason r
     erase_from_phase_list(request_id);
 
     // If an in-flight or rolling checkpoint slot was never committed, return it cleanly.
+    if (req.in_flight_mid_save_ckpt >= 0) {
+        gdn_pool_.free(req.in_flight_mid_save_ckpt);
+        req.in_flight_mid_save_ckpt = -1;
+        req.in_flight_mid_save_pos = 0;
+    }
     if (req.in_flight_save_ckpt >= 0) {
         gdn_pool_.free(req.in_flight_save_ckpt);
         req.in_flight_save_ckpt = -1;
@@ -1076,6 +1088,11 @@ void Scheduler::preempt_request(std::uint64_t victim_id, StepPlan* active_decode
             active_decode_plan->pre_ops.end());
     }
 
+    if (req.in_flight_mid_save_ckpt >= 0) {
+        gdn_pool_.free(req.in_flight_mid_save_ckpt);
+        req.in_flight_mid_save_ckpt = -1;
+        req.in_flight_mid_save_pos = 0;
+    }
     if (req.in_flight_save_ckpt >= 0) {
         gdn_pool_.free(req.in_flight_save_ckpt);
         req.in_flight_save_ckpt = -1;
@@ -1255,6 +1272,7 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
         std::uint32_t aligned_prompt_end = 0;
         std::uint32_t pre_prompt_end_ckpt = 0;
         std::uint32_t branch_ckpt = 0;
+        std::uint32_t in_pass_ckpt_pos = 0;
         bool is_final = false;
         bool shared_boundary = false;
         std::size_t current_pages = 0;
@@ -1315,15 +1333,6 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
             b.start_pos + b.chunk_len > b.branch_ckpt) {
             b.chunk_len = b.branch_ckpt - b.start_pos;
         }
-        if (b.pre_prompt_end_ckpt > 0 && b.start_pos < b.pre_prompt_end_ckpt &&
-            b.start_pos + b.chunk_len > b.pre_prompt_end_ckpt) {
-            b.chunk_len = b.pre_prompt_end_ckpt - b.start_pos;
-        }
-        if (allow_prompt_split && b.start_pos < b.aligned_prompt_end &&
-            b.start_pos + b.chunk_len > b.aligned_prompt_end &&
-            b.aligned_prompt_end < prompt_len) {
-            b.chunk_len = b.aligned_prompt_end - b.start_pos;
-        }
         b.end_pos = b.start_pos + b.chunk_len;
         if (look_for_branch && allow_prompt_split) {
             bool shared_boundary = false;
@@ -1331,6 +1340,19 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
             b.shared_boundary = shared_boundary;
             b.end_pos = shared;
             b.chunk_len = b.end_pos - b.start_pos;
+        }
+        // Save prompt-end aligned checkpoints (pre_prompt_end_ckpt on L%64==0 or
+        // aligned_prompt_end on L%64!=0) IN-PASS inside the single trunk chunk instead of
+        // splitting off a separate 1..64 token tail pass!
+        if (allow_prompt_split) {
+            if (b.pre_prompt_end_ckpt > b.start_pos && b.pre_prompt_end_ckpt < b.end_pos &&
+                b.pre_prompt_end_ckpt > req.last_ckpt_pos) {
+                b.in_pass_ckpt_pos = b.pre_prompt_end_ckpt;
+            } else if (b.aligned_prompt_end > b.start_pos && b.aligned_prompt_end < b.end_pos &&
+                       b.aligned_prompt_end < prompt_len &&
+                       b.aligned_prompt_end > req.last_ckpt_pos) {
+                b.in_pass_ckpt_pos = b.aligned_prompt_end;
+            }
         }
         b.is_final = (b.end_pos == prompt_len);
         b.current_pages = req.block_table.size();
@@ -1369,6 +1391,18 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
             req.pending_restore_ckpt = -1;
         } else if (b.start_pos == 0 && !req.has_run_any_step) {
             cp.reset_active_slot = true;
+        }
+
+        if (req.allow_prefix_reuse && b.in_pass_ckpt_pos > b.start_pos &&
+            b.in_pass_ckpt_pos < b.end_pos && b.in_pass_ckpt_pos > req.last_ckpt_pos &&
+            ((b.in_pass_ckpt_pos - b.start_pos) & 15u) == 0u) {
+            const std::int32_t mid_ckpt = alloc_ckpt_slot_with_eviction();
+            if (mid_ckpt >= 0) {
+                cp.in_pass_ckpt_offset = b.in_pass_ckpt_pos - b.start_pos;
+                cp.in_pass_ckpt_slot = mid_ckpt;
+                req.in_flight_mid_save_ckpt = mid_ckpt;
+                req.in_flight_mid_save_pos = b.in_pass_ckpt_pos;
+            }
         }
 
         const bool at_aligned_boundary = (b.end_pos % static_cast<std::uint32_t>(kPageSize)) == 0;
@@ -1894,8 +1928,18 @@ void Scheduler::commit_single_prefill_result(const PrefillChunkResult& result) {
     req.has_run_any_step = true;
     req.needs_full_block_table_sync = false;
 
-    // Commit any checkpoint saved in this chunk's post_ops before checking cancellation so
-    // completed chunk work is preserved in the Radix tree.
+    // Commit any in-pass mid-chunk checkpoint first, then any post_ops end-of-chunk checkpoint,
+    // before checking cancellation so completed chunk work is preserved in the Radix tree.
+    if (req.in_flight_mid_save_ckpt >= 0) {
+        const std::int32_t ckpt = req.in_flight_mid_save_ckpt;
+        const std::uint32_t save_pos = req.in_flight_mid_save_pos;
+        req.in_flight_mid_save_ckpt = -1;
+        req.in_flight_mid_save_pos = 0;
+        const auto base = req.locked_node_id;
+        if (commit_segment_to_radix(req, save_pos, ckpt, /*attach_dflash_tip=*/false, nullptr)) {
+            share_prefill_checkpoint(req, base);
+        }
+    }
     if (req.in_flight_save_ckpt >= 0) {
         const std::int32_t ckpt = req.in_flight_save_ckpt;
         const std::uint32_t save_pos = req.in_flight_save_pos;
