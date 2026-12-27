@@ -62,8 +62,8 @@ struct RuntimeOptions {
 
     // Multimodal Pixtral 30-layer ViT vision encoder.
     bool enable_vision               = true;
-    // Dedicated PrefillSliceBuffer for block-boundary interruptible/layer-sliced prefill.
-    bool layer_sliced_prefill        = true;
+    // Dedicated PrefillSliceBuffer for block-boundary interruptible/layer-sliced prefill (allocated lazily if false).
+    bool layer_sliced_prefill        = false;
 };
 
 struct VisionChunkInput {
@@ -143,7 +143,6 @@ public:
     void save_checkpoint(int32_t active_slot, int32_t ckpt_slot);
     void restore_checkpoint(int32_t ckpt_slot, int32_t active_slot);
     void clear_active_slot(int32_t active_slot);
-    void discard_prefill_slice() noexcept;
 
     void discard_vision(int32_t active_slot = -1);
     void encode_vision_slice(const VisionImageInput& image, VisionSlice slice, int32_t active_slot = 0);

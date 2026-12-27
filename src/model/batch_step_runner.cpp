@@ -1702,7 +1702,7 @@ void BatchStepRunner::enqueue_fused_verify_mtp_graph(int32_t W, int32_t depth, i
                               mtp_in_dev_, mtp_btable_dev_, mtp_commit_h_dev_, mtp_cfg_dev_,
                               fused_timing_mapped_, s);
 
-    // With kDraftLowbitMaxT = 8 (Wave D1), head_w == 0 for ALL W in {1..8}!
+    // With kDraftLowbitMaxT >= W, head_w == 0 for all supported B=1 verify widths.
     const int32_t head_w = std::max<int32_t>(0, W - kDraftLowbitMaxT);
     const int32_t tail_w = W - head_w;
     if (head_w > 0) {

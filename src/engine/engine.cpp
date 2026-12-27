@@ -1035,11 +1035,13 @@ private:
         const kernels::SamplingConfig& sampling, std::size_t batch, bool finished) const {
         const bool cache = rt_->has_mtp() && !finished && req.remaining_output_tokens() > 0;
         const int32_t room = req.remaining_model_tokens();
-        const std::size_t eff_batch =
+        const std::size_t raw_eff_batch =
             scheduler_ != nullptr
                 ? std::max<std::size_t>(batch, scheduler_->running_count() +
                                                    scheduler_->waiting_count())
                 : batch;
+        const std::size_t eff_batch =
+            std::min<std::size_t>(raw_eff_batch, static_cast<std::size_t>(rt_->state().max_running()));
         int32_t depth =
             cache && room > 1 ? std::min(mtp_depth(eff_batch, req, end_len), room - 1) : 0;
         if (depth > 0 && req.constraints().active()) {

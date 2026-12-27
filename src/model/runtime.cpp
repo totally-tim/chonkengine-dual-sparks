@@ -415,10 +415,6 @@ void ModelRuntime::clear_active_slot(int32_t active_slot) {
     }
 }
 
-void ModelRuntime::discard_prefill_slice() noexcept {
-    active_slice_ = {};
-}
-
 uint32_t ModelRuntime::next_seq() {
     ++seq_;
     if (seq_ == 0u) seq_ = 1u;

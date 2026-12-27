@@ -240,26 +240,39 @@ def row_stats_dps(ref, test):
 
 def row_stats_ful(lp_p, lse_p, nll_p, top1_p, lp_q, lse_q, nll_q, top1_q, top_k=256):
     if np is not None:
-        p = np.exp(lp_p)
-        exact_kl = float(np.sum(p * (lp_p - lp_q)))
-        max_lpd = float(np.max(np.abs(lp_q - lp_p)))
-        max_ld = float(np.max(np.abs((lp_q + lse_q) - (lp_p + lse_p))))
-        k = min(top_k, lp_p.shape[0])
-        idx_p = np.argpartition(lp_p, -k)[-k:]
-        idx_q = np.argpartition(lp_q, -k)[-k:]
+        lp_p64 = np.asarray(lp_p, dtype=np.float64)
+        lp_q64 = np.asarray(lp_q, dtype=np.float64)
+        # Renormalize in FP64 so FP16 quantization of stored logprobs never yields negative KL.
+        mp = float(np.max(lp_p64))
+        mq = float(np.max(lp_q64))
+        lp_p64 = lp_p64 - (mp + math.log(float(np.sum(np.exp(lp_p64 - mp)))))
+        lp_q64 = lp_q64 - (mq + math.log(float(np.sum(np.exp(lp_q64 - mq)))))
+        p = np.exp(lp_p64)
+        exact_kl = max(0.0, float(np.sum(p * (lp_p64 - lp_q64))))
+        max_lpd = float(np.max(np.abs(lp_q64 - lp_p64)))
+        max_ld = float(np.max(np.abs((lp_q64 + lse_q) - (lp_p64 + lse_p))))
+        k = min(top_k, lp_p64.shape[0])
+        idx_p = np.argpartition(lp_p64, -k)[-k:]
+        idx_q = np.argpartition(lp_q64, -k)[-k:]
         set_q = set(idx_q.tolist())
         common = [int(i) for i in idx_p.tolist() if int(i) in set_q]
         if common:
             c_idx = np.array(common, dtype=np.int64)
-            kl_t256 = float(np.sum(p[c_idx] * (lp_p[c_idx] - lp_q[c_idx])))
+            kl_t256 = float(np.sum(p[c_idx] * (lp_p64[c_idx] - lp_q64[c_idx])))
             rest_p = max(0.0, 1.0 - float(np.sum(p[c_idx])))
-            rest_q = max(0.0, 1.0 - float(np.sum(np.exp(lp_q[c_idx]))))
+            rest_q = max(0.0, 1.0 - float(np.sum(np.exp(lp_q64[c_idx]))))
         else:
             kl_t256, rest_p, rest_q = 0.0, 1.0, 1.0
         if rest_p > 0.0:
             kl_t256 += rest_p * math.log(rest_p / max(rest_q, 1e-30))
         return (exact_kl, float(top1_p == top1_q), nll_q - nll_p, nll_p, nll_q, kl_t256, max_ld, max_lpd)
 
+    mp = max(lp_p)
+    mq = max(lp_q)
+    np_norm = mp + math.log(sum(math.exp(a - mp) for a in lp_p))
+    nq_norm = mq + math.log(sum(math.exp(b - mq) for b in lp_q))
+    lp_p = [a - np_norm for a in lp_p]
+    lp_q = [b - nq_norm for b in lp_q]
     exact_kl = 0.0
     max_ld = 0.0
     max_lpd = 0.0
@@ -271,6 +284,7 @@ def row_stats_ful(lp_p, lse_p, nll_p, top1_p, lp_q, lse_q, nll_q, top1_q, top_k=
             max_lpd = lpd
         if ld > max_ld:
             max_ld = ld
+    exact_kl = max(0.0, exact_kl)
     V = len(lp_p)
     k = min(top_k, V)
     top_p = sorted(range(V), key=lambda i: (-lp_p[i], i))[:k]

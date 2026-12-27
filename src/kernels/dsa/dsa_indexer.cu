@@ -2439,6 +2439,7 @@ __global__ __launch_bounds__(kRadixThreads) void dsa_indexer_overflow_fallback_k
                 __syncthreads();
                 const int tail = sh.buf_n[r] - kTopK;
                 if (tid < tail) crow[tid] = crow[kTopK + tid];
+                __syncthreads();
                 if (tid == 0) {
                     sh.cur_count[r] = kTopK;
                     sh.buf_n[r]     = tail;

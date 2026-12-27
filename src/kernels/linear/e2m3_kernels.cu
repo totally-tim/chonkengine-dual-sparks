@@ -1597,7 +1597,11 @@ void linear_e2m3(const __nv_bfloat16* x, std::int32_t tokens, const E2m3Weight& 
         }
     }
 
-    // 3. General CUDA E2M3 GEMV fallback (any K % 32 == 0, all epilogues & HeadTiles).
+    // 3. General CUDA E2M3 GEMV fallback (any K % 32 == 0, all non-MXFP8-quantized epilogues & HeadTiles).
+    if (epilogue.out_mx_codes != nullptr || epilogue.out_mx_scales != nullptr) {
+        throw std::invalid_argument(
+            "linear_e2m3: MXFP8-quantized epilogue requires MMA dispatch (workspace + aligned shape)");
+    }
     const auto run = [&]<LinearEpilogue Kind>() {
         dispatch_e2m3_gemv_cuda(x, tokens, weight,
                                 detail::EpilogueTraits<Kind>::make(epilogue, weight.n), stream);

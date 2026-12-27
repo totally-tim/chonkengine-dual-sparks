@@ -577,6 +577,33 @@ public:
     [[nodiscard]] const std::string& dtype() const noexcept { return dtype_; }
     [[nodiscard]] const std::string& command() const noexcept { return command_; }
     [[nodiscard]] const std::string& paths_json() const noexcept { return paths_json_; }
+    [[nodiscard]] std::string texts_json_slice() const {
+        const std::string needle = "\"texts\":[";
+        const auto pos           = head_json_.find(needle);
+        if (pos == std::string::npos) return {};
+        const auto start = pos + std::string("\"texts\":").size();
+        int depth        = 0;
+        bool in_str      = false;
+        for (std::size_t i = start; i < head_json_.size(); ++i) {
+            const char c = head_json_[i];
+            if (in_str) {
+                if (c == '\\' && i + 1 < head_json_.size()) {
+                    ++i;
+                } else if (c == '"') {
+                    in_str = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                in_str = true;
+            } else if (c == '[') {
+                ++depth;
+            } else if (c == ']') {
+                if (--depth == 0) return head_json_.substr(start, i - start + 1);
+            }
+        }
+        return {};
+    }
 
 private:
     static std::uint64_t make_key(int w, int t, int pos) noexcept {
@@ -757,12 +784,16 @@ inline int run(const Options& opt_in, const model::ModelWeights& weights, model:
         }
 
         if (tp > 1) {
-            const std::int32_t hdr[3] = {
+            const std::int32_t hdr[4] = {
                 opt.prefill,
                 static_cast<std::int32_t>(opt.widths.size()),
                 static_cast<std::int32_t>(texts.size()),
+                static_cast<std::int32_t>(opt.perturb.size()),
             };
             comm->send_control(hdr, sizeof(hdr));
+            if (!opt.perturb.empty()) {
+                comm->send_control(opt.perturb.data(), opt.perturb.size());
+            }
             comm->send_control(opt.widths.data(), opt.widths.size() * sizeof(int));
             for (const auto& t : texts) {
                 const std::int32_t thdr[2] = {t.scored, static_cast<std::int32_t>(t.toks.size())};
@@ -771,10 +802,14 @@ inline int run(const Options& opt_in, const model::ModelWeights& weights, model:
             }
         }
     } else {
-        // TP=2 Rank 1 receives exact tokenized eval inputs from Rank 0 so spark-2 needs no local eval copies.
-        std::int32_t hdr[3] = {0, 0, 0};
+        // TP=2 Rank 1 receives exact tokenized eval inputs & perturb spec from Rank 0.
+        std::int32_t hdr[4] = {0, 0, 0, 0};
         comm->recv_control(hdr, sizeof(hdr));
         opt.prefill = hdr[0];
+        opt.perturb.resize(static_cast<std::size_t>(hdr[3]));
+        if (!opt.perturb.empty()) {
+            comm->recv_control(opt.perturb.data(), opt.perturb.size());
+        }
         opt.widths.resize(static_cast<std::size_t>(hdr[1]));
         if (!opt.widths.empty()) {
             comm->recv_control(opt.widths.data(), opt.widths.size() * sizeof(int));
@@ -818,6 +853,11 @@ inline int run(const Options& opt_in, const model::ModelWeights& weights, model:
             throw std::runtime_error("--compare-full-ref prefill (" +
                                      std::to_string(ref_reader->prefill()) + ") != --score-prefill (" +
                                      std::to_string(opt.prefill) + ")");
+        }
+        const std::string ref_texts = ref_reader->texts_json_slice();
+        if (ref_texts.empty() || ref_texts != texts_json()) {
+            throw std::runtime_error(
+                "--compare-full-ref texts/token histories do not match current --score-text inputs");
         }
         for (int W : opt.widths) (void)ref_reader->resolve_ref_width(W, opt.ref_width);
     }
@@ -953,13 +993,34 @@ inline int run(const Options& opt_in, const model::ModelWeights& weights, model:
                         if (rh.target != target) {
                             throw std::runtime_error("forced target token mismatch vs --compare-full-ref");
                         }
+                        // Renormalize both logprob vectors in FP64 so FP16 reference quantization
+                        // rounding cannot bias exact KL negative (e.g. -0.0002 on flat distributions).
+                        double max_r = -1e300, max_q = -1e300;
+                        for (int v = 0; v < dims::kVocab; ++v) {
+                            const double r_v = static_cast<double>(lp_ref[static_cast<std::size_t>(v)]);
+                            const double q_v = static_cast<double>(lp_test[static_cast<std::size_t>(v)]);
+                            if (r_v > max_r) max_r = r_v;
+                            if (q_v > max_q) max_q = q_v;
+                        }
+                        double sum_r = 0.0, sum_q = 0.0;
+                        for (int v = 0; v < dims::kVocab; ++v) {
+                            sum_r += std::exp(static_cast<double>(lp_ref[static_cast<std::size_t>(v)]) - max_r);
+                            sum_q += std::exp(static_cast<double>(lp_test[static_cast<std::size_t>(v)]) - max_q);
+                        }
+                        const double norm_r = max_r + std::log(sum_r);
+                        const double norm_q = max_q + std::log(sum_q);
+                        for (int v = 0; v < dims::kVocab; ++v) {
+                            lp_ref[static_cast<std::size_t>(v)] =
+                                static_cast<float>(static_cast<double>(lp_ref[static_cast<std::size_t>(v)]) - norm_r);
+                        }
+
                         double kl_exact = 0.0;
                         double max_ld   = 0.0;
                         double max_lpd  = 0.0;
                         const double rlse = static_cast<double>(rh.lse);
                         for (int v = 0; v < dims::kVocab; ++v) {
                             const double lpr = static_cast<double>(lp_ref[static_cast<std::size_t>(v)]);
-                            const double lpq = static_cast<double>(lp_test[static_cast<std::size_t>(v)]);
+                            const double lpq = static_cast<double>(lp_test[static_cast<std::size_t>(v)]) - norm_q;
                             kl_exact += std::exp(lpr) * (lpr - lpq);
                             const double ref_logit = lpr + rlse;
                             const double ld        = std::fabs(static_cast<double>(row_logits[v]) - ref_logit);
@@ -967,6 +1028,7 @@ inline int run(const Options& opt_in, const model::ModelWeights& weights, model:
                             if (ld > max_ld) max_ld = ld;
                             if (lpd > max_lpd) max_lpd = lpd;
                         }
+                        if (kl_exact < 0.0 && kl_exact > -1e-9) kl_exact = 0.0;
                         const double kl_t256 =
                             compute_top256_kl(lp_ref.data(), lp_test.data(), order_ref, order);
                         const int top1_eq = (info.top1_id == rh.top1_id) ? 1 : 0;
@@ -1140,6 +1202,11 @@ inline int verify_sliced_prefill(int slice_blocks, const std::vector<std::int32_
                                  comm::RdmaTransport* comm = nullptr) {
     const int T = static_cast<int>(toks.size());
     if (T <= 0) throw std::invalid_argument("--verify-sliced-prefill needs >= 1 token");
+    if (T > state.capacity()) {
+        throw std::invalid_argument("--verify-sliced-prefill requires --ctx >= " +
+                                    std::to_string(T) + " (got " +
+                                    std::to_string(state.capacity()) + ")");
+    }
     if (slice_blocks < 1 || slice_blocks >= dims::kLayers) {
         throw std::invalid_argument("--verify-sliced-prefill blocks must be in 1..39");
     }
@@ -1607,6 +1674,13 @@ inline int dump_eagle_features(const std::string& manifest_path, const std::stri
                   static_cast<std::streamsize>(top_mass.size() * sizeof(float)));
         if ((si + 1) % 25 == 0 || si + 1 == mhdr.num_seqs) {
             std::cout << "dumped eagle features " << (si + 1) << "/" << mhdr.num_seqs << std::endl;
+        }
+    }
+    for (auto& o : outs) {
+        if (o.is_open()) {
+            o.flush();
+            if (!o.good()) throw std::runtime_error("failed writing EAGLE-3 features to " + out_path);
+            o.close();
         }
     }
     std::cout << "wrote EAGLE-3 features (" << mhdr.num_seqs << " seqs) to " << out_path << std::endl;
