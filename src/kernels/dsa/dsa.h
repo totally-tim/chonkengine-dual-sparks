@@ -268,6 +268,29 @@ void dsa_attention_packed(const DsaKvCache& cache, const __nv_bfloat16* qkv, std
                           void* workspace, std::size_t workspace_bytes, __nv_bfloat16* out,
                           cudaStream_t stream);
 
+// Pack local rank's Q heads for `T` contiguous rows from interleaved `qkv` ([T][(q_heads+2)*256])
+// into contiguous `q_out` ([T][q_heads*256]) for TP=2 query-owned 16-head prefill exchange.
+void dsa_pack_q_heads(const __nv_bfloat16* qkv, std::int32_t q_heads, std::int32_t T,
+                      __nv_bfloat16* q_out, cudaStream_t stream);
+
+// Cache-volatile bulk copy (ld.global.cv) from an RDMA RX slice into a coherent local buffer.
+// Both pointers and `bytes` must be 16-byte aligned.
+void dsa_copy_rx_cv(const void* rx_src, void* dst, std::size_t bytes, cudaStream_t stream);
+
+// Query-owned 16-head prefill Sparse MQA Attention (TP=2 split-Q):
+//   Reads local 8 Q heads from `qkv` (stride `10*256`) and peer 8 Q heads from `peer_q`
+//   (stride `8*256`, with optional cache-volatile loads when `peer_q_cv=true` for zero-copy RX).
+//   Reads each FP8/BF16 KV block ONCE for all 16 heads via tc::attend<2>, writing local 8 O heads
+//   to `local_out` and peer 8 O heads to `peer_out` (both stride `8*256`). Bit-exact vs two
+//   independent 8-head dsa_attention calls.
+void dsa_attention_prefill_splitq_16h(const DsaKvCache& cache, const __nv_bfloat16* qkv,
+                                      const __nv_bfloat16* peer_q, const std::int32_t* positions,
+                                      const std::int32_t* selected, const std::int32_t* counts,
+                                      std::int32_t T, __nv_bfloat16* local_out,
+                                      __nv_bfloat16* peer_out, cudaStream_t stream,
+                                      const std::int32_t* block_table = nullptr,
+                                      bool peer_q_cv = false);
+
 // Computes the bitmask of tree nodes visible to `node` (bit j is 1 iff node j is an ancestor of
 // `node`, including root 0 and `node` itself; supports all M <= kSpecTreeMaxNodes = 16 trees).
 #if defined(__CUDACC__)

@@ -1115,7 +1115,7 @@ void test_indexer_k_slab_parity(cudaStream_t stream, int rows, int max_keys, std
     const int pages  = (max_keys + 63) / 64;
     const int stride = pages * 64;
     const auto plan  = dsa_score_plan(rows, stride, ws_bytes, /*single_sequence=*/true);
-    CHECK(plan.k_slab_keys == kSlabKeys, "fixture must exercise outer K-slab tiling");
+    CHECK(plan.k_slab_keys == kSeedKeys, "fixture must exercise streaming exact K-slab tiling");
 
     auto tables = page_tables(1, pages, false);
     std::vector<int> positions(rows);
@@ -1156,7 +1156,7 @@ void test_indexer_k_slab_parity(cudaStream_t stream, int rows, int max_keys, std
     std::fill_n(q.data() + 512, 512, 0);
     q[512 + 0] = 0x38;
     weights[4] = -1.0f;
-    // Row 6: >2048 beaters concentrated in the final slab (forces slab_radix_extract_from_hist<true>).
+    // Row 6: >2048 beaters concentrated in the final recency window (exercises seed top-K).
     if (rows > 6) {
         std::fill_n(q.data() + 6 * 512, 512, 0);
         q[6 * 512 + 1] = 0x40;  // +2.0
@@ -1177,6 +1177,31 @@ void test_indexer_k_slab_parity(cudaStream_t stream, int rows, int max_keys, std
         for (int pos = 0; pos < 2500; ++pos) {
             const int slot = tables[pos / 64] * 64 + (pos % 64);
             k[static_cast<std::size_t>(slot) * 128 + 2] = 0x40;
+        }
+    }
+    // Row 8: >5,200 beaters concentrated in the final middle filtered slab -> forces
+    // cand_count > kStreamCandCap (4096) and exercises dsa_indexer_overflow_fallback_kernel!
+    if (rows > 8 && max_keys > kSeedKeys + 6000) {
+        std::fill_n(q.data() + 8 * 512, 512, 0);
+        q[8 * 512 + 3] = 0x40;  // +2.0
+        std::fill_n(weights.data() + 8 * 4, 4, 0.0f);
+        weights[8 * 4] = 1.0f;
+        for (int pos = 4096; pos < 4096 + 5200 && pos < max_keys - 4096; ++pos) {
+            const int slot = tables[pos / 64] * 64 + (pos % 64);
+            k[static_cast<std::size_t>(slot) * 128 + 3] = (pos % 3 == 0) ? 0x40 : 0x38;
+        }
+    }
+    // Row 9: >5,200 beaters in an EARLIER (non-last) filtered slab -> exercises overflow fallback
+    // updating running_pairs & row_state before subsequent filtered slabs!
+    if (rows > 9 && max_keys >= 32768) {
+        std::fill_n(q.data() + 9 * 512, 512, 0);
+        q[9 * 512 + 4] = 0x40;  // +2.0
+        std::fill_n(weights.data() + 9 * 4, 4, 0.0f);
+        weights[9 * 4] = 1.0f;
+        const int hi_begin = std::max(4096, max_keys - 4096 - 6000);
+        for (int pos = hi_begin; pos < max_keys - 4096; ++pos) {
+            const int slot = tables[pos / 64] * 64 + (pos % 64);
+            k[static_cast<std::size_t>(slot) * 128 + 4] = (pos & 1) ? 0x40 : 0x38;
         }
     }
 
@@ -4140,6 +4165,279 @@ void test_gdp_anchor0_inplace_and_fused_prefill(cudaStream_t stream) {
 }
 
 
+void test_dsa_longctx_overhaul(cudaStream_t stream, bool stress) {
+    // 1. Exact streaming top-2048 across 2048, 4096, 16384, 32768 (and 215040 in stress),
+    //    including full tie plateaus (all-zero & constant positive), >4096 middle-slab overflow
+    //    storms, T=16 @ 215K 48-SM head-packed MMA + parallel radix, and TP=2 sharded parity!
+    {
+        std::vector<int> lengths = {2048, 4096, 16384, 32768};
+        if (stress) lengths.push_back(215040);
+
+        constexpr std::uint8_t kExactCodes[5] = {0x00, 0x38, 0xB8, 0x40, 0xC0};
+        for (int max_keys : lengths) {
+            const int rows   = (max_keys >= 32768) ? 72 : 68;
+            const int pages  = (max_keys + 63) / 64;
+            const int stride = pages * 64;
+            auto tables      = page_tables(1, pages, false);
+            std::vector<int> positions(rows);
+            for (int t = 0; t < rows; ++t) {
+                if (t == 0)      positions[t] = max_keys - 1;                   // all-zero tie plateau
+                else if (t == 1) positions[t] = std::min(max_keys - 1, 2047);   // dense boundary
+                else if (t == 2) positions[t] = std::min(max_keys - 1, 2048);   // first sparse pos
+                else             positions[t] = std::max(0, max_keys - 1 - (t % 37));
+            }
+
+            std::mt19937 rng(7070 + max_keys);
+            std::vector<std::uint8_t> k(static_cast<std::size_t>(stride) * 128, 0);
+            std::vector<std::uint8_t> q(static_cast<std::size_t>(rows) * 512, 0);
+            std::vector<float> scales(stride, 1.0f);
+            std::vector<float> weights(rows * 4, 0.5f);
+            for (int s = 0; s < stride; ++s) {
+                scales[s] = std::ldexp(1.0f, (s % 3) - 1);
+                for (int d = 6; d < 128; ++d) {
+                    k[static_cast<std::size_t>(s) * 128 + d] = kExactCodes[rng() % 5];
+                }
+                k[static_cast<std::size_t>(s) * 128 + 5] = 0x38;  // constant +1.0 tie channel
+            }
+            for (int t = 0; t < rows; ++t) {
+                for (int h = 0; h < 4; ++h) {
+                    weights[t * 4 + h] = (rng() & 1) ? 0.5f : -0.5f;
+                    for (int d = 6; d < 128; ++d) {
+                        q[(static_cast<std::size_t>(t) * 4 + h) * 128 + d] = kExactCodes[rng() % 5];
+                    }
+                }
+            }
+            // Row 0: all-zero plateau -> MUST select [0..2047] exact ascending tie-break!
+            std::fill_n(q.data(), 512, 0);
+            std::fill_n(weights.data(), 4, 0.0f);
+            // Row 3: constant positive tie plateau (all keys tie at exact same score!)
+            std::fill_n(q.data() + 3 * 512, 512, 0);
+            q[3 * 512 + 5] = 0x38;
+            std::fill_n(weights.data() + 3 * 4, 4, 0.0f);
+            weights[3 * 4] = 1.0f;
+            // Apply 0.85..1.15 per-4K-slab scale perturbation on middle slabs (mirroring
+            // chonkengine-profile) for rows >= 20, while keeping exact 1.0 scales on tie/overflow
+            // test keys when max_keys < 16384.
+            for (int s = 0; s < stride; ++s) {
+                const int sl = s / 4096;
+                scales[s] = (sl == 0 || max_keys < 16384)
+                                ? 1.0f
+                                : (0.85f + 0.30f * (static_cast<float>((sl * 37) % 251) / 250.0f));
+            }
+            // Rows 4..16 (13 rows = 4+4+4+1 -> exercises full 4-query head-packed overflow fallback
+            // + q_cnt=1 tail + multiple 2048-key SMEM flushes!): place >6000 beaters strictly on
+            // unseeded middle pages so seed thresh stays 0 and cand_count > 4096 is GUARANTEED!
+            if (max_keys >= 16384) {
+                for (int r = 4; r <= 16 && r < rows; ++r) {
+                    std::fill_n(q.data() + static_cast<std::size_t>(r) * 512, 512, 0);
+                    q[static_cast<std::size_t>(r) * 512 + 4] = 0x40;
+                    std::fill_n(weights.data() + r * 4, 4, 0.0f);
+                    weights[r * 4] = 1.0f + 0.0625f * static_cast<float>(r - 4);
+                }
+                const int unsh_step = std::max(1, (pages - 64) / 64);
+                const int sh_step   = std::max(1, ((pages / 2) - 64) / 64);
+                for (int lp = 32; lp < pages - 32; ++lp) {
+                    const int d = lp - 32;
+                    if (d < 64 * unsh_step && (d % unsh_step) == 0) continue;
+                    const int slp = lp / 2;
+                    if (slp >= 32 && slp < (pages / 2) - 32) {
+                        const int sd = slp - 32;
+                        if (sd < 64 * sh_step && (sd % sh_step) == 0) continue;
+                    }
+                    const int pp = tables[lp];
+                    for (int off = 0; off < 64; ++off) {
+                        const int slot = pp * 64 + off;
+                        k[static_cast<std::size_t>(slot) * 128 + 4] = ((lp + off) & 1) ? 0x40 : 0x38;
+                    }
+                }
+            }
+            // Keep Row 3's constant-score tie plateau exact by setting its unique channel scale=1
+            // only when testing constant scales (skip row 3 exact [0..2047] check if scales vary).
+            const bool constant_scales = (max_keys < 16384);
+
+            TestBuffer<std::uint8_t> dk(k), dq(q);
+            TestBuffer<float> ds(scales), dw(weights);
+            TestBuffer<int> dp(positions), dt(tables);
+            TestBuffer<int> ids_got(rows * top_k), cnt_got(rows);
+            TestBuffer<int> ids_ref(rows * top_k), cnt_ref(rows);
+            DsaIndexerCache cache{pages, dk.p, ds.p};
+            const std::size_t ws_bytes =
+                std::max<std::size_t>(dsa_indexer_workspace_bytes(rows, max_keys), std::size_t{8} << 20);
+            DeviceBuffer ws(ws_bytes);
+            DeviceBuffer ws_ref(static_cast<std::size_t>(stride) * sizeof(float));
+            ws.fill(0x7f);
+
+            dsa_indexer_score_topk(dq.p, dw.p, cache, dp.p, rows, max_keys, ws.p, ws.bytes,
+                                   ids_got.p, cnt_got.p, stream, dt.p);
+            for (int t = 0; t < rows; ++t) {
+                dsa_indexer_score_topk(dq.p + static_cast<std::size_t>(t) * 512,
+                                       dw.p + static_cast<std::size_t>(t) * 4, cache, dp.p + t, 1,
+                                       max_keys, ws_ref.p, ws_ref.bytes, ids_ref.p + t * top_k,
+                                       cnt_ref.p + t, stream, dt.p);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            const auto cg = cnt_got.read();
+            const auto cr = cnt_ref.read();
+            CHECK(cg == cr, "streaming exact top-K counts mismatch");
+            const auto ig = ids_got.read();
+            const auto ir = ids_ref.read();
+            for (int t = 0; t < rows; ++t) {
+                if (positions[t] + 1 <= top_k) continue;
+                std::vector<int> a(ig.begin() + t * top_k, ig.begin() + (t + 1) * top_k);
+                std::vector<int> b(ir.begin() + t * top_k, ir.begin() + (t + 1) * top_k);
+                std::sort(a.begin(), a.end());
+                std::sort(b.begin(), b.end());
+                CHECK(a == b, "streaming exact top-K IDs mismatch vs scalar reference");
+                if (t == 0 || (t == 3 && constant_scales)) {
+                    for (int j = 0; j < top_k; ++j) {
+                        CHECK(a[j] == j, "tie plateau failed exact lowest-pos tie-break");
+                    }
+                }
+            }
+
+            // Also verify streaming TP=2 sharded (rows=72) & multi-Q decode (T=5,8,12,16 ->
+            // dsa_indexer_headpacked_mma_multiq_kernel unsharded + TP=2 sharded!) at >= 32768.
+            if (max_keys >= 32768) {
+                TestBuffer<int> ids_sh(rows * top_k), cnt_sh(rows);
+                TestBuffer<DsaScorePos> p0_all(rows * top_k), p1_all(rows * top_k);
+                dsa_indexer_score_topk_sharded(dq.p, dw.p, cache, dp.p, rows, max_keys, 0, ws.p,
+                                               ws.bytes, p0_all.p, stream, dt.p);
+                dsa_indexer_score_topk_sharded(dq.p, dw.p, cache, dp.p, rows, max_keys, 1, ws.p,
+                                               ws.bytes, p1_all.p, stream, dt.p);
+                dsa_indexer_merge_topk_pairs(p0_all.p, p1_all.p, dp.p, rows, ids_sh.p, cnt_sh.p,
+                                             stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const auto ish = ids_sh.read();
+                const auto csh = cnt_sh.read();
+                CHECK(csh == cr, "streaming TP=2 sharded counts mismatch");
+                for (int t = 0; t < rows; ++t) {
+                    if (positions[t] + 1 <= top_k) continue;
+                    std::vector<int> s(ish.begin() + t * top_k, ish.begin() + (t + 1) * top_k);
+                    std::vector<int> b(ir.begin() + t * top_k, ir.begin() + (t + 1) * top_k);
+                    std::sort(s.begin(), s.end());
+                    std::sort(b.begin(), b.end());
+                    CHECK(s == b, "streaming TP=2 sharded top-2048 mismatch");
+                }
+
+                const std::size_t ws_mq_bytes =
+                    std::max<std::size_t>(dsa_indexer_workspace_bytes(64, max_keys), std::size_t{24} << 20);
+                DeviceBuffer ws_mq(ws_mq_bytes);
+                for (int Tm : {5, 8, 12, 16}) {
+                    TestBuffer<int> idsm(Tm * top_k), cntm(Tm);
+                    TestBuffer<int> idsm_sh(Tm * top_k), cntm_sh(Tm);
+                    TestBuffer<DsaScorePos> p0(Tm * top_k), p1(Tm * top_k);
+                    dsa_indexer_score_topk(dq.p, dw.p, cache, dp.p, Tm, max_keys, ws_mq.p,
+                                           ws_mq.bytes, idsm.p, cntm.p, stream, dt.p);
+                    dsa_indexer_score_topk_sharded(dq.p, dw.p, cache, dp.p, Tm, max_keys, 0,
+                                                   ws_mq.p, ws_mq.bytes, p0.p, stream, dt.p);
+                    dsa_indexer_score_topk_sharded(dq.p, dw.p, cache, dp.p, Tm, max_keys, 1,
+                                                   ws_mq.p, ws_mq.bytes, p1.p, stream, dt.p);
+                    dsa_indexer_merge_topk_pairs(p0.p, p1.p, dp.p, Tm, idsm_sh.p, cntm_sh.p,
+                                                 stream);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    const auto im   = idsm.read();
+                    const auto imsh = idsm_sh.read();
+                    const auto cm   = cntm.read();
+                    const auto cmsh = cntm_sh.read();
+                    for (int t = 0; t < Tm; ++t) {
+                        CHECK(cm[t] == cr[t] && cmsh[t] == cr[t], "multiq counts mismatch");
+                        if (positions[t] + 1 <= top_k) continue;
+                        std::vector<int> a(im.begin() + t * top_k, im.begin() + (t + 1) * top_k);
+                        std::vector<int> s(imsh.begin() + t * top_k, imsh.begin() + (t + 1) * top_k);
+                        std::vector<int> b(ir.begin() + t * top_k, ir.begin() + (t + 1) * top_k);
+                        std::sort(a.begin(), a.end());
+                        std::sort(s.begin(), s.end());
+                        std::sort(b.begin(), b.end());
+                        CHECK(a == b, "multiq 48-SM single-K-load top-2048 mismatch");
+                        CHECK(s == b, "multiq TP=2 sharded 48-SM single-K-load top-2048 mismatch");
+                    }
+                }
+            }
+        }
+        std::cout << "[PASS] Streaming exact indexer top-2048 (2K/4K/16K/32K"
+                  << (stress ? "/215K" : "")
+                  << ", stratified 0.85..1.15 scales, tie plateaus, 13-row 4-query overflow fallback, "
+                     "TP=2 sharded, & multiq T=5/8/12/16)\n";
+    }
+
+    // 2. Bit-exact 16-head query-owned split-Q attention (dsa_pack_q_heads + dsa_copy_rx_cv +
+    //    dsa_attention_prefill_splitq_16h) vs two independent 8-head dsa_attention calls!
+    {
+        constexpr int T     = 96;
+        constexpr int D     = 256;
+        constexpr int H8    = 8;
+        constexpr int qkvLd = (H8 + 2) * D;
+        constexpr int q8Dim = H8 * D;
+        constexpr int max_k = 2600;
+        constexpr int pages = (max_k + 63) / 64;
+        auto tables         = page_tables(1, pages, false);
+
+        std::mt19937 rng(9191);
+        std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+        std::vector<__nv_bfloat16> h_qkv0(T * qkvLd), h_qkv1(T * qkvLd);
+        for (auto& x : h_qkv0) x = f2bf(dist(rng));
+        for (auto& x : h_qkv1) x = f2bf(dist(rng));
+
+        std::vector<int> h_pos(T), h_cnt(T), h_sel(T * top_k, 0);
+        for (int t = 0; t < T; ++t) {
+            if (t == 0)      h_pos[t] = -1;          // count == 0 edge case
+            else if (t < 12) h_pos[t] = t * 17;      // dense
+            else if (t == 12) h_pos[t] = 2047;       // exact dense boundary
+            else if (t == 13) h_pos[t] = 2048;       // exact first sparse pos
+            else             h_pos[t] = 2200 + (t * 3) % (max_k - 2200);
+            const int n = (h_pos[t] >= 0) ? (h_pos[t] + 1) : 0;
+            h_cnt[t]    = std::min(n, top_k);
+            if (n > top_k) {
+                for (int j = 0; j < top_k; ++j) h_sel[t * top_k + j] = (j * 13 + t * 7) % n;
+            }
+        }
+
+        TestBuffer<__nv_bfloat16> d_qkv0(h_qkv0), d_qkv1(h_qkv1);
+        TestBuffer<int> d_pos(h_pos), d_cnt(h_cnt), d_sel(h_sel), d_bt(tables);
+        TestBuffer<__nv_bfloat16> d_peer_q(T * q8Dim), d_o0_ref(T * q8Dim), d_o1_ref(T * q8Dim);
+        TestBuffer<__nv_bfloat16> d_o0_got(T * q8Dim), d_o1_raw(T * q8Dim), d_o1_cv(T * q8Dim);
+        DeviceBuffer attn_ws(dsa_attention_workspace_bytes(T, 2));
+
+        dsa_pack_q_heads(d_qkv1.p, H8, T, d_peer_q.p, stream);
+
+        for (DsaKvFormat fmt : {DsaKvFormat::Fp8, DsaKvFormat::BF16}) {
+            DeviceBuffer kv_buf(dsa_kv_layer_bytes(fmt, pages));
+            auto kv = dsa_kv_cache_bind(fmt, kv_buf.p, kv_buf.bytes, pages);
+            fill_attention_cache(kv);
+
+            // Reference: two independent 8-head dsa_attention calls (one per TP=2 rank).
+            dsa_attention(kv, d_qkv0.p, H8, d_pos.p, d_sel.p, d_cnt.p, T, attn_ws.p, attn_ws.bytes,
+                          d_o0_ref.p, stream, d_bt.p);
+            dsa_attention(kv, d_qkv1.p, H8, d_pos.p, d_sel.p, d_cnt.p, T, attn_ws.p, attn_ws.bytes,
+                          d_o1_ref.p, stream, d_bt.p);
+
+            for (bool peer_q_cv : {false, true}) {
+                d_o0_got.storage.fill(0xff);
+                d_o1_raw.storage.fill(0xff);
+                d_o1_cv.storage.fill(0xff);
+                dsa_attention_prefill_splitq_16h(kv, d_qkv0.p, d_peer_q.p, d_pos.p, d_sel.p,
+                                                 peer_q_cv ? nullptr : d_cnt.p, T, d_o0_got.p,
+                                                 d_o1_raw.p, stream, d_bt.p, peer_q_cv);
+                dsa_copy_rx_cv(d_o1_raw.p, d_o1_cv.p,
+                               static_cast<std::size_t>(T) * q8Dim * sizeof(__nv_bfloat16), stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                const auto r0 = d_o0_ref.read();
+                const auto r1 = d_o1_ref.read();
+                const auto g0 = d_o0_got.read();
+                const auto g1 = d_o1_cv.read();
+                CHECK(std::memcmp(r0.data(), g0.data(), r0.size() * 2) == 0,
+                      "splitq_16h local 8-head output not bit-exact vs 8-head dsa_attention!");
+                CHECK(std::memcmp(r1.data(), g1.data(), r1.size() * 2) == 0,
+                      "splitq_16h peer 8-head output not bit-exact vs 8-head dsa_attention!");
+            }
+        }
+        std::cout << "[PASS] Query-owned 16-head split-Q DSA attention + pack_q + copy_rx_cv "
+                     "(FP8 + BF16, peer_q_cv=0/1, dense+sparse+count0, 0-ULP BIT-EXACT!)\n";
+    }
+}
+
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     if (argc > 2 || (!mode.empty() && mode != "--dsa-only" && mode != "--dsa-quick" &&
@@ -4170,6 +4468,7 @@ int main(int argc, char** argv) {
         test_eagle3_fusion(stream);
     }
     test_dsa_oracles(stream, mode != "--dsa-quick");
+    test_dsa_longctx_overhaul(stream, mode != "--dsa-quick");
     test_dsa_layernorm_mxfp8_and_fused_prep(stream);
     if (mode != "--dsa-quick") {
         test_dsa_sparse_and_dense(stream);

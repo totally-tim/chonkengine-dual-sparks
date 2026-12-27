@@ -659,89 +659,132 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
     }
 
     // 2 + 3. Sparse Indexer Top-K + Sparse MQA Attention.
-    bool attn_done = false;
-    // P3.2: TP=2 query-row sharded prefill indexer on dedicated slot 130 (kDsaPrefillExchangeSlot)
-    // overlapping local T/2 dsa_attention behind the 8-16 MiB RoCEv2 selected-ID exchange!
-    if (run_indexer && tp == 2 && dsa_tp_shard_ && !io.packed && !io.batched && io.tree == nullptr &&
-        T >= 256 && (T & 1) == 0 && max_k >= 32768) {
+    // P3.2 (Query-Owned 16-Head Split-Q): TP=2 query-row sharded prefill on slot 130 (16 MiB split
+    // into two disjoint <= 8 MiB halves: [0, half_q_bytes) for Q-heads on trailer 130, and
+    // [half_q_bytes, 2 * half_q_bytes) for O-heads on trailer dsa_exchange_small_slot(cache_idx)):
+    //   1. Pack peer's half of local 8 Q heads into tx(130)[0] & publish (hidden behind T/2 indexer!)
+    //   2. Run streaming exact indexer on my T/2 rows -> ws.dsa_selected[my_row0]
+    //   3. Wait Q-head trailer 130 (zero-copy RX via ld.global.cv in split-Q attention!)
+    //   4. Run 16-head tc::attend<2> on my T/2 rows (HALF the KV traffic!), writing local 8 O heads
+    //      to ws.dsa_attn_out[my_row0] and peer 8 O heads directly to tx(130)[half_q_bytes]
+    //   5. Publish O-head sub-stripe, overlap w.wo on my T/2 rows, wait O-head trailer, CV-copy
+    //      peer O-heads into ws.dsa_attn_out[peer_row0], and finish w.wo on peer T/2 rows!
+    if (run_indexer && tp == 2 && q_heads == 8 && dsa_tp_shard_ && !io.packed && !io.batched &&
+        io.tree == nullptr && T >= 256 && (T & 1) == 0 &&
+        max_k >= std::max<std::int32_t>(k::kDsaSplitQMinKeys, T + kIndexerTopK)) {
         const std::int32_t half_t      = T >> 1;
-        const std::size_t half_id_bytes =
-            static_cast<std::size_t>(half_t) * kIndexerTopK * sizeof(std::int32_t);
-        if (half_id_bytes <= comm::kDsaPrefillSlotBytes) {
-            const auto handle           = ctx_.comm->device_handle();
-            const std::int32_t my_row0  = (ctx_.tp_rank == 0) ? 0 : half_t;
+        const std::size_t half_q_bytes = static_cast<std::size_t>(half_t) *
+                                         static_cast<std::size_t>(q_dim) * sizeof(__nv_bfloat16);
+        if (2u * half_q_bytes <= comm::kDsaPrefillSlotBytes) {
+            const auto handle            = ctx_.comm->device_handle();
+            const std::int32_t my_row0   = (ctx_.tp_rank == 0) ? 0 : half_t;
             const std::int32_t peer_row0 = (ctx_.tp_rank == 0) ? half_t : 0;
-            const std::int32_t qkv_ld   = q_dim + 2 * kDsaKvDim;
-            auto* tx_ids = handle.tx_buf_as<std::int32_t>(comm::kDsaPrefillExchangeSlot);
-            auto* peer_sel_dst =
-                ws.dsa_selected + static_cast<std::int64_t>(peer_row0) * kIndexerTopK;
+            const std::int32_t qkv_ld    = q_dim + 2 * kDsaKvDim;
+            const std::uint32_t o_tr =
+                static_cast<std::uint32_t>(dsa_exchange_small_slot(cache_idx));
+
+            auto* tx_q = handle.tx_buf_as<__nv_bfloat16>(comm::kDsaPrefillExchangeSlot);
+            auto* rx_q = handle.rx_buf_as<__nv_bfloat16>(comm::kDsaPrefillExchangeSlot);
+            auto* tx_o = reinterpret_cast<__nv_bfloat16*>(
+                handle.tx_buf_as<std::uint8_t>(comm::kDsaPrefillExchangeSlot) + half_q_bytes);
+            auto* rx_o = reinterpret_cast<const __nv_bfloat16*>(
+                handle.rx_buf_as<const std::uint8_t>(comm::kDsaPrefillExchangeSlot) + half_q_bytes);
+            auto* my_sel = ws.dsa_selected + static_cast<std::int64_t>(my_row0) * kIndexerTopK;
+
+            k::dsa_pack_q_heads(ws.dsa_qkv + static_cast<std::int64_t>(peer_row0) * qkv_ld,
+                                q_heads, half_t, tx_q, s);
+            comm::launch_tp2_exchange_publish(s, handle, comm::kDsaPrefillExchangeSlot, tx_q,
+                                              half_q_bytes);
 
             k::dsa_indexer_score_topk(
                 ws.idx_q_fp8 + static_cast<std::int64_t>(my_row0) * kIndexerQRows,
                 ws.idx_w_eff + static_cast<std::int64_t>(my_row0) * kIndexerHeads, st.indexer,
-                io.positions + my_row0, half_t, max_k, ws.score_ws, ws.score_ws_bytes, tx_ids,
+                io.positions + my_row0, half_t, max_k, ws.score_ws, ws.score_ws_bytes, my_sel,
                 ws.dsa_counts + my_row0, s, io.block_table);
 
-            comm::launch_tp2_exchange_publish(s, handle, comm::kDsaPrefillExchangeSlot, tx_ids,
-                                              half_id_bytes);
+            comm::launch_tp2_exchange_wait(s, handle, comm::kDsaPrefillExchangeSlot, rx_q,
+                                           half_q_bytes);
 
-            k::dsa_attention(st.kv, ws.dsa_qkv + static_cast<std::int64_t>(my_row0) * qkv_ld,
-                             q_heads, io.positions + my_row0, tx_ids, nullptr, half_t, ws.attn_ws,
-                             ws.attn_ws_bytes,
-                             ws.dsa_attn_out + static_cast<std::int64_t>(my_row0) * q_dim, s,
-                             io.block_table);
+            k::dsa_attention_prefill_splitq_16h(
+                st.kv, ws.dsa_qkv + static_cast<std::int64_t>(my_row0) * qkv_ld, rx_q,
+                io.positions + my_row0, my_sel, ws.dsa_counts + my_row0, half_t,
+                ws.dsa_attn_out + static_cast<std::int64_t>(my_row0) * q_dim, tx_o, s,
+                io.block_table, /*peer_q_cv=*/true);
 
-            // Copy peer IDs out of rx_buf(130) via cache-volatile loads into ws.dsa_selected so
-            // peer dsa_attention reads clean L2-coherent memory with zero stale-cache hazard!
-            comm::launch_tp2_exchange_wait(s, handle, comm::kDsaPrefillExchangeSlot, peer_sel_dst,
-                                           half_id_bytes);
+            comm::launch_tp2_signal_stripes_range(
+                s, handle, comm::kDsaPrefillExchangeSlot,
+                static_cast<std::uint32_t>(half_q_bytes), 1u,
+                static_cast<std::uint32_t>(half_q_bytes),
+                static_cast<std::uint32_t>(half_q_bytes), o_tr);
 
-            k::dsa_attention(st.kv, ws.dsa_qkv + static_cast<std::int64_t>(peer_row0) * qkv_ld,
-                             q_heads, io.positions + peer_row0, peer_sel_dst, nullptr, half_t,
-                             ws.attn_ws, ws.attn_ws_bytes,
-                             ws.dsa_attn_out + static_cast<std::int64_t>(peer_row0) * q_dim, s,
-                             io.block_table);
-            attn_done = true;
+            std::uint32_t ar_slot   = 0u;
+            __nv_bfloat16* proj_dst = nullptr;
+            bool do_ar              = false;
+            if (defer_ar_slot_out != nullptr) {
+                ar_slot            = pick_ar_slot(slot_id, defer_ar_elems);
+                *defer_ar_slot_out = ar_slot;
+                proj_dst           = handle.tx_buf_as<__nv_bfloat16>(ar_slot);
+            } else if (defer_ar_dst != nullptr) {
+                proj_dst = defer_ar_dst;
+            } else {
+                ar_slot  = pick_ar_slot(slot_id, static_cast<std::size_t>(T) * kHidden);
+                proj_dst = handle.tx_buf_as<__nv_bfloat16>(ar_slot);
+                do_ar    = true;
+            }
+
+            dense(ws.dsa_attn_out + static_cast<std::int64_t>(my_row0) * q_dim, half_t, w.wo,
+                  k::linear_store_bf16(proj_dst + static_cast<std::int64_t>(my_row0) * kHidden), s);
+
+            comm::launch_tp2_wait_stripe(s, handle, o_tr, /*seq_back_offset=*/0u,
+                                         static_cast<std::uint32_t>(half_q_bytes));
+            k::dsa_copy_rx_cv(rx_o,
+                              ws.dsa_attn_out + static_cast<std::int64_t>(peer_row0) * q_dim,
+                              half_q_bytes, s);
+
+            dense(ws.dsa_attn_out + static_cast<std::int64_t>(peer_row0) * q_dim, half_t, w.wo,
+                  k::linear_store_bf16(proj_dst + static_cast<std::int64_t>(peer_row0) * kHidden),
+                  s);
+
+            if (do_ar) {
+                allreduce_bf16(ar_slot, proj_dst, out_buf, static_cast<std::size_t>(T) * kHidden, s);
+            }
+            return;
         }
     }
 
-    if (!attn_done) {
-        if (run_indexer) {
-            run_dsa_score_topk(cache_idx, st.indexer, io.positions, T, max_k, io.block_table,
-                               io.batched, io.B, io.T_per_seq, io.block_tables,
-                               io.max_pages_per_seq, io.packed, io.dsa_packed, s, io.tree);
-        } else if (need_sparse && reuse_selected_from_prev) {
-            if (io.tree != nullptr) {
-                k::dsa_indexer_reuse_update_tree(io.positions, T, io.tree, ws.dsa_selected,
-                                                 ws.dsa_counts, s, ws.idx_q_fp8, ws.idx_w_eff,
-                                                 &st.indexer, io.block_table, 1);
-            } else {
-                k::dsa_indexer_reuse_update(io.positions, T, ws.dsa_selected, ws.dsa_counts, s,
-                                            ws.idx_q_fp8, ws.idx_w_eff, &st.indexer,
-                                            io.batched ? io.block_tables : io.block_table,
-                                            io.batched ? io.max_pages_per_seq : 0,
-                                            io.batched ? io.T_per_seq : 1, io.batched ? io.B : 1);
-            }
-        }
-
-        if (io.packed) {
-            k::dsa_attention_packed(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
-                                    ws.dsa_counts, io.dsa_packed, ws.attn_ws, ws.attn_ws_bytes,
-                                    ws.dsa_attn_out, s);
-        } else if (io.batched) {
-            k::dsa_attention_batched(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
-                                     ws.dsa_counts, io.block_tables, io.max_pages_per_seq, io.B,
-                                     io.T_per_seq, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out,
-                                     s);
-        } else if (io.tree != nullptr) {
-            k::dsa_attention_tree(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
-                                  ws.dsa_counts, T, io.tree, ws.attn_ws, ws.attn_ws_bytes,
-                                  ws.dsa_attn_out, s, io.block_table);
+    if (run_indexer) {
+        run_dsa_score_topk(cache_idx, st.indexer, io.positions, T, max_k, io.block_table,
+                           io.batched, io.B, io.T_per_seq, io.block_tables,
+                           io.max_pages_per_seq, io.packed, io.dsa_packed, s, io.tree);
+    } else if (need_sparse && reuse_selected_from_prev) {
+        if (io.tree != nullptr) {
+            k::dsa_indexer_reuse_update_tree(io.positions, T, io.tree, ws.dsa_selected,
+                                             ws.dsa_counts, s, ws.idx_q_fp8, ws.idx_w_eff,
+                                             &st.indexer, io.block_table, 1);
         } else {
-            k::dsa_attention(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
-                             ws.dsa_counts, T, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s,
-                             io.block_table);
+            k::dsa_indexer_reuse_update(io.positions, T, ws.dsa_selected, ws.dsa_counts, s,
+                                        ws.idx_q_fp8, ws.idx_w_eff, &st.indexer,
+                                        io.batched ? io.block_tables : io.block_table,
+                                        io.batched ? io.max_pages_per_seq : 0,
+                                        io.batched ? io.T_per_seq : 1, io.batched ? io.B : 1);
         }
+    }
+
+    if (io.packed) {
+        k::dsa_attention_packed(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
+                                ws.dsa_counts, io.dsa_packed, ws.attn_ws, ws.attn_ws_bytes,
+                                ws.dsa_attn_out, s);
+    } else if (io.batched) {
+        k::dsa_attention_batched(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
+                                 ws.dsa_counts, io.block_tables, io.max_pages_per_seq, io.B,
+                                 io.T_per_seq, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s);
+    } else if (io.tree != nullptr) {
+        k::dsa_attention_tree(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected,
+                              ws.dsa_counts, T, io.tree, ws.attn_ws, ws.attn_ws_bytes,
+                              ws.dsa_attn_out, s, io.block_table);
+    } else {
+        k::dsa_attention(st.kv, ws.dsa_qkv, q_heads, io.positions, ws.dsa_selected, ws.dsa_counts,
+                         T, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s, io.block_table);
     }
 
     if (defer_ar_slot_out != nullptr && tp > 1) {
