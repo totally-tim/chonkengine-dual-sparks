@@ -26,13 +26,28 @@ constexpr std::int32_t select_mtp_keys_bucket(std::int32_t end_pos, std::int32_t
 inline constexpr int kQueryTile = 8;
 inline constexpr int kMmaQueryTile = 64;
 
-// Outer K-slab tiling constants for long-context prefill:
-//   - kSlabKeys = 16384 (256 pages <= kRadixMaskKeys) keeps slab bitmap radix enabled
-//   - kSlabMaxQChunk = 256 (4 full 64-row MMA tiles -> 100% M-warp utilization,
-//     256 x 16384 x 4 B = 16 MiB L2-resident score buffer on GB10).
-inline constexpr int kSlabKeys = 16384;
-inline constexpr int kSlabPages = kSlabKeys / 64;
-inline constexpr int kSlabMaxQChunk = 256;
+// Outer streaming exact K-slab constants for long-context prefill:
+//   - Stratified global seed pass scores 32 sink pages [0..31] + 64 uniformly strided middle pages
+//     + 32 recency pages [L-32..L-1] = 128 pages (8192 keys) in <= 256-row L2-resident sub-chunks
+//     (<= 8 MiB) to pin every sparse query's exact initial top-2048 and exact
+//     (thresh_u32, cutoff_max_pos) cutoff across the entire context immediately.
+//   - Remaining unseeded middle pages [32 .. local_pages - 32) scan backwards in doubling geometric
+//     slabs with exact threshold filtering fused directly into the FP8 MMA epilogue: only surviving
+//     (score, gpos) pairs are written into a compact per-query buffer (kStreamCandCap = 4096 =
+//     2x kIndexerTopK -> +45 sigma headroom under IID random scores; aliases with seed scores!).
+//   - Per-query workspace = 16 KiB (running_pairs) + 32 KiB (cand_buf / seed_scores) = 48 KiB ->
+//     Q_chunk up to 1024 (16 MMA tiles -> 16x L2 K reuse!) fits inside the 52.5 MiB 215K workspace.
+inline constexpr int kSlabKeys           = 16384;
+inline constexpr int kSlabPages          = kSlabKeys / 64;
+inline constexpr int kSlabMaxQChunk      = 256;
+inline constexpr int kSeedEndPages       = 32;  // 32 sink pages [0..31] + 32 recency pages [L-32..L-1]
+inline constexpr int kSeedMidPages       = 64;  // 64 uniformly strided pages across [32 .. L-32)
+inline constexpr int kSeedPages          = kSeedEndPages * 2 + kSeedMidPages;  // 128 pages = 8192 keys
+inline constexpr int kSeedKeys           = kSeedPages * 64;                    // 8192
+inline constexpr int kStreamCandCap      = 4096;
+inline constexpr int kStreamMaxQChunk    = 1024;
+inline constexpr int kStreamSeedSubQ     = 256;
+inline constexpr int kDsaSplitQMinKeys   = 4096;
 inline constexpr std::size_t kScorePosBytes = 8;  // sizeof(DsaScorePos) == sizeof(comm::TopKPair)
 
 // Thresholds for streaming K loads, TP=2 even/odd page sharding, and 48-SM parallel radix.
@@ -53,6 +68,18 @@ constexpr int dsa_score_pages_per_cta(int pages, int query_tiles) noexcept {
     constexpr int target = 2 * 48;  // Two CTAs per SM on GB10.
     const int tiles = pages * query_tiles;
     return tiles >= 8 * target ? 8 : tiles >= 4 * target ? 4 : tiles >= 2 * target ? 2 : 1;
+}
+
+// Amortize sQ loads over up to 32 consecutive pages (2048 keys) in threshold-filtered slabs.
+constexpr int dsa_filtered_pages_per_cta(int pages, int query_tiles) noexcept {
+    constexpr int target = 2 * 48;  // Two CTAs per SM on GB10.
+    const int tiles = pages * query_tiles;
+    return tiles >= 32 * target ? 32
+         : tiles >= 16 * target ? 16
+         : tiles >= 8 * target  ? 8
+         : tiles >= 4 * target  ? 4
+         : tiles >= 2 * target  ? 2
+                                : 1;
 }
 
 constexpr std::size_t dsa_live_score_bytes(std::size_t workspace_bytes) noexcept {
@@ -85,35 +112,36 @@ constexpr int dsa_score_capacity(int total, int stride, std::size_t workspace_by
     return fit >= kQueryTile ? fit - fit % kQueryTile : fit;
 }
 
-// Total workspace bytes required for one K-slab Q-chunk of `q_chunk` rows:
-//   scores [q_chunk][kSlabKeys] FP32
-//   + running_pairs [q_chunk][kIndexerTopK] DsaScorePos (8 B)
-//   + slab_row_state [q_chunk] 16 B ({thresh_u32, count, cutoff_max_pos, pad})
+// Total workspace bytes required for one streaming exact K-slab Q-chunk of `q_chunk` rows:
+//   running_pairs [q_chunk][kIndexerTopK] DsaScorePos (16 KiB/row)
+//   + cand_buf    [q_chunk][kStreamCandCap] DsaScorePos (32 KiB/row; aliased with seed_scores
+//                 [min(q_chunk, kStreamSeedSubQ)][kSeedKeys] FP32 since 4096*8 == 8192*4 == 32 KiB!)
+//   + row_state   [q_chunk] 16 B ({thresh_u32, count, cutoff_max_pos, pad})
+//   + cand_count  [q_chunk] int32_t
+//   + overflow    [q_chunk + 1] int32_t ({overflow_count, overflow_list[q_chunk]})
 constexpr std::size_t dsa_k_slab_workspace_bytes(int q_chunk) noexcept {
     if (q_chunk <= 0) return 0;
     const std::size_t q = static_cast<std::size_t>(q_chunk);
-    return dsa_plan_align256(q * static_cast<std::size_t>(kSlabKeys) * sizeof(float)) +
-           dsa_plan_align256(q * static_cast<std::size_t>(dims::kIndexerTopK) * kScorePosBytes) +
-           dsa_plan_align256(q * 16u);
+    return dsa_plan_align256(q * static_cast<std::size_t>(dims::kIndexerTopK) * kScorePosBytes) +
+           dsa_plan_align256(q * static_cast<std::size_t>(kStreamCandCap) * kScorePosBytes) +
+           dsa_plan_align256(q * 16u) +
+           dsa_plan_align256(q * sizeof(std::int32_t)) +
+           dsa_plan_align256((q + 1u) * sizeof(std::int32_t));
 }
 
-// Choose Q-chunk size (up to kSlabMaxQChunk = 256) for outer K-slab tiling so that:
-//   1. The live score slab [q][16384] stays within dsa_live_score_bytes (<= 16 MiB on GB10),
-//   2. Scores + running top-2048 + row state fit inside physical `workspace_bytes`,
-//   3. Intermediate chunks align to kMmaQueryTile (64) for 100% M-warp utilization.
+// Choose Q-chunk size (up to kStreamMaxQChunk = 1024) for streaming exact K-slab prefill so that:
+//   1. running_pairs + cand_buf/seed_scores + metadata fit strictly inside `workspace_bytes`,
+//   2. Intermediate chunks align to kMmaQueryTile (64) for 100% M-warp utilization and high L2 K reuse.
 constexpr int dsa_k_slab_q_chunk(int total, std::size_t workspace_bytes) noexcept {
     if (total <= 0) return 0;
-    const std::size_t score_budget = dsa_live_score_bytes(workspace_bytes);
-    const std::size_t score_fit_sz = score_budget / (static_cast<std::size_t>(kSlabKeys) * sizeof(float));
     int q = total;
-    if (static_cast<std::size_t>(q) > static_cast<std::size_t>(kSlabMaxQChunk)) q = kSlabMaxQChunk;
-    if (static_cast<std::size_t>(q) > score_fit_sz) q = static_cast<int>(score_fit_sz);
+    if (q > kStreamMaxQChunk) q = kStreamMaxQChunk;
 
     constexpr std::size_t kPerRowApprox =
-        static_cast<std::size_t>(kSlabKeys) * sizeof(float) +
-        static_cast<std::size_t>(dims::kIndexerTopK) * kScorePosBytes + 16u;
-    const int ws_fit = static_cast<int>(workspace_bytes / kPerRowApprox);
-    if (q > ws_fit) q = ws_fit;
+        static_cast<std::size_t>(dims::kIndexerTopK) * kScorePosBytes +
+        static_cast<std::size_t>(kStreamCandCap) * kScorePosBytes + 24u;
+    const std::size_t ws_fit_sz = workspace_bytes / kPerRowApprox;
+    if (static_cast<std::size_t>(q) > ws_fit_sz) q = static_cast<int>(ws_fit_sz);
     while (q > 0 && dsa_k_slab_workspace_bytes(q) > workspace_bytes) --q;
     if (q < total) {
         if (q >= kMmaQueryTile) {
@@ -207,18 +235,26 @@ constexpr DsaScorePlan dsa_score_plan(int total, int stride, std::size_t workspa
     int flat_cap = dsa_score_capacity(total, stride, dsa_live_score_bytes(workspace_bytes));
     if (flat_cap < total && flat_cap >= kMmaQueryTile) flat_cap -= flat_cap % kMmaQueryTile;
 
-    // Outer K-slab tiling for single-sequence prefill (total >= 16, stride > 16384):
-    // activate whenever K-slab increases Q-chunk (reducing K rescans & filling 64-row MMA tiles)
-    // OR stride > kRadixMaskKeys (restoring L2 residency and bitmap radix).
-    if (total >= 16 && stride > kSlabKeys) {
+    // Small decode/verify chunks (total <= 32, e.g. T=16 @ 215K) stay on 48-SM head-packed MMA
+    // + 48-SM parallel radix whenever they fit flat, avoiding 64-row MMA under-utilization and
+    // 16-CTA radix stalls on 48 SMs.
+    if (total <= 32 && flat_cap >= total && stride > kHeadPackedMmaMinKeys &&
+        dsa_parallel_radix_shards(total, stride, workspace_bytes) >= 2) {
+        return {flat_cap, 0, 0, 0};
+    }
+
+    // Streaming exact threshold-filtered K-slab tiling for single-sequence prefill
+    // (total >= 16, stride > kSeedKeys = 8192): eliminates >95% of FP32 score DRAM traffic
+    // for all stride > kSlabKeys (16384), and also activates at 16K when it widens Q-chunk.
+    if (total >= 16 && stride > kSeedKeys) {
         const int slab_q = dsa_k_slab_q_chunk(total, workspace_bytes);
-        if (slab_q >= 16 && (slab_q > flat_cap || stride > kRadixMaskKeys)) {
+        if (slab_q >= 16 && (stride > kSlabKeys || slab_q > flat_cap)) {
             int mma_rows = total;
             if (flat_cap > 0) {
                 const int tail = total % slab_q;
                 mma_rows = (tail < 16) ? (total - tail) : total;
             }
-            return {flat_cap, mma_rows, kSlabKeys, slab_q};
+            return {flat_cap, mma_rows, kSeedKeys, slab_q};
         }
     }
 

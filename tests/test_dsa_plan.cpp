@@ -24,77 +24,103 @@ namespace {
 void test_k_slab_plan() {
     constexpr std::size_t kMiB = std::size_t{1} << 20;
 
-    // 256 MiB workspace at 215K and 512K prefill (T=2048): full 256-row Q-chunks (4 MMA tiles),
-    // 16K K-slabs, 16 MiB L2-resident score buffer.
+    // Ample workspace & real 215K workspace (52.5 MiB) at 215K..1M prefill (T=2048):
+    // full 1024-row Q-chunks (16 MMA tiles -> 16x L2 K reuse), 8K seed + streaming filtered slabs.
     for (int stride : {215040, 262144, 512000, 1048576}) {
         const auto plan = dsa_score_plan(2048, stride, 256 * kMiB, /*single_sequence=*/true);
-        CHECK(plan.k_slab_keys == kSlabKeys);
-        CHECK(plan.k_slab_q_chunk == 256);
+        CHECK(plan.k_slab_keys == kSeedKeys);
+        CHECK(plan.k_slab_q_chunk == kStreamMaxQChunk);
         CHECK(plan.mma_rows == 2048);
         CHECK(dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) <= 256 * kMiB);
-        CHECK(static_cast<std::size_t>(plan.k_slab_q_chunk) * plan.k_slab_keys * sizeof(float) ==
-              16 * kMiB);
+    }
+    {
+        const std::size_t ws_215k = static_cast<std::size_t>(64) * 215040 * sizeof(float);  // 52.5 MiB
+        const auto plan = dsa_score_plan(2048, 215040, ws_215k, /*single_sequence=*/true);
+        CHECK(plan.k_slab_keys == kSeedKeys);
+        CHECK(plan.k_slab_q_chunk == 1024);
+        CHECK(plan.mma_rows == 2048);
+        CHECK(dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) <= ws_215k);
     }
 
-    // Tight 16 MiB workspace at 215K prefill (T=2048): scores + running pairs + thresh must fit <= 16 MiB,
-    // aligned to kMmaQueryTile (64) -> Q_chunk = 192 (12 MiB scores + 3 MiB running pairs <= 16 MiB).
+    // Tight 16 MiB workspace at 215K prefill (T=2048): streaming per-row = 48 KiB ->
+    // 320 rows (5 x 64 MMA tiles, ~15 MiB <= 16 MiB).
     {
         const auto plan = dsa_score_plan(2048, 215040, 16 * kMiB, /*single_sequence=*/true);
-        CHECK(plan.k_slab_keys == kSlabKeys);
-        CHECK(plan.k_slab_q_chunk == 192);
+        CHECK(plan.k_slab_keys == kSeedKeys);
+        CHECK(plan.k_slab_q_chunk == 320);
         CHECK(plan.k_slab_q_chunk % kMmaQueryTile == 0);
         CHECK(dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) <= 16 * kMiB);
-        CHECK(plan.mma_rows == 2048);  // 2048 % 192 = 128 >= 16
+        CHECK(plan.mma_rows == 2048);  // 2048 % 320 = 128 >= 16
     }
 
-    // Short tail (< 16 rows) after 256-row K-slab chunks stays SIMT when flat capacity fits.
+    // 32K prefill with real 8 MiB workspace: activates streaming K-slab with Q_chunk = 128.
     {
-        const auto plan = dsa_score_plan(264, 215040, 256 * kMiB, /*single_sequence=*/true);
-        CHECK(plan.k_slab_keys == kSlabKeys);
-        CHECK(plan.k_slab_q_chunk == 256);
-        CHECK(plan.mma_rows == 256);
+        const auto plan = dsa_score_plan(2048, 32768, 8 * kMiB, /*single_sequence=*/true);
+        CHECK(plan.k_slab_keys == kSeedKeys);
+        CHECK(plan.k_slab_q_chunk == 128);
+        CHECK(dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) <= 8 * kMiB);
+        CHECK(plan.mma_rows == 2048);
+    }
+
+    // Short tail (< 16 rows) after streaming Q-chunk stays SIMT when flat capacity fits.
+    {
+        const auto plan = dsa_score_plan(1032, 215040, 256 * kMiB, /*single_sequence=*/true);
+        CHECK(plan.k_slab_keys == kSeedKeys);
+        CHECK(plan.k_slab_q_chunk == 1024);
+        CHECK(plan.mma_rows == 1024);
         CHECK(plan.capacity >= 8);
     }
 
-    // Small workspace that cannot fit even 1 flat 1M row still runs K-slab cleanly on all rows.
+    // Small workspace that cannot fit even 1 flat 1M row still runs streaming K-slab on all rows.
     {
         const auto plan = dsa_score_plan(24, 1048576, 3 * kMiB, /*single_sequence=*/true);
-        CHECK(plan.k_slab_keys == kSlabKeys);
+        CHECK(plan.k_slab_keys == kSeedKeys);
         CHECK(plan.k_slab_q_chunk == 24);
         CHECK(plan.mma_rows == 24);
         CHECK(dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) <= 3 * kMiB);
     }
 
-    // Non-prefill decode/verify (total < 16) and batched (single_sequence=false) NEVER trigger K-slab.
-    for (int total : {1, 2, 3, 4, 8, 12, 15}) {
-        const auto plan = dsa_score_plan(total, 215040, 256 * kMiB, /*single_sequence=*/true);
-        CHECK(plan.k_slab_keys == 0);
-        CHECK(plan.mma_rows == 0);
-        CHECK(plan.capacity == total);
+    // Decode/verify (total <= 32, including T=16 @ 215K!) stays on 48-SM head-packed MMA +
+    // 48-SM parallel radix whenever flat workspace fits!
+    {
+        const std::size_t ws_215k = static_cast<std::size_t>(64) * 215040 * sizeof(float);
+        for (int total : {1, 2, 3, 4, 8, 12, 15, 16}) {
+            for (int stride : {107520, 215040}) {
+                const auto plan = dsa_score_plan(total, stride, ws_215k, /*single_sequence=*/true);
+                CHECK(plan.k_slab_keys == 0);
+                CHECK(plan.mma_rows == 0);
+                CHECK(plan.capacity >= total);
+            }
+        }
+        // T=32 TP=2 sharded (stride=107520) also fits inside 16 MiB live score budget -> 48-SM path.
+        const auto p32 = dsa_score_plan(32, 107520, ws_215k, /*single_sequence=*/true);
+        CHECK(p32.k_slab_keys == 0);
+        CHECK(p32.mma_rows == 0);
+        CHECK(p32.capacity >= 32);
     }
+
+    // Batched (single_sequence=false) NEVER triggers K-slab.
     for (int total : {4, 16, 64, 256}) {
         const auto plan = dsa_score_plan(total, 215040, 256 * kMiB, /*single_sequence=*/false);
         CHECK(plan.k_slab_keys == 0);
         CHECK(plan.mma_rows == 0);
     }
 
-    // Short context (stride <= 16384) stays flat even for T=2048.
-    for (int stride : {2048, 2112, 8192, 16384}) {
+    // Short context (stride <= kSeedKeys = 8192) stays flat even for T=2048.
+    for (int stride : {2048, 2112, 4096, 8192}) {
         const auto plan = dsa_score_plan(2048, stride, 256 * kMiB, /*single_sequence=*/true);
         CHECK(plan.k_slab_keys == 0);
     }
 
-    // GB10 live score cap vs non-GB10 behavior at stride=32768, T=2048, ws=256 MiB:
+    // 32K prefill ALWAYS uses streaming exact K-slab (4x fewer score writes than flat!).
     {
         const auto plan = dsa_score_plan(2048, 32768, 256 * kMiB, /*single_sequence=*/true);
-#ifdef CHONKENGINE_GB10
-        CHECK(plan.k_slab_keys == kSlabKeys);
-        CHECK(plan.k_slab_q_chunk == 256);
-#else
-        CHECK(plan.k_slab_keys == 0);
-        CHECK(plan.capacity == 2048);
-#endif
+        CHECK(plan.k_slab_keys == kSeedKeys);
+        CHECK(plan.k_slab_q_chunk == kStreamMaxQChunk);
     }
+
+    // Lowered P3.2 query-owned split-Q threshold covers 4K..215K.
+    CHECK(kDsaSplitQMinKeys == 4096);
 }
 
 void test_parallel_radix_plan() {

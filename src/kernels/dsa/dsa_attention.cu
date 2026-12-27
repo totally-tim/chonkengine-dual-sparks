@@ -254,24 +254,33 @@ template <bool Fp8>
 struct Query {
     unsigned b[4][2];
 
+    template <bool Cv = false>
     __device__ __forceinline__ void load(const __nv_bfloat16* q, int warp, int lane) {
         const int head = lane / 4;
         const int col  = warp * kCols + 2 * (lane & 3);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const auto* p = q + head * kD + col + i * 16;
+            unsigned raw0, raw1;
+            if constexpr (Cv) {
+                asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(raw0) : "l"(p) : "memory");
+                asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(raw1) : "l"(p + 8) : "memory");
+            } else {
+                raw0 = load_vec<unsigned>(p);
+                raw1 = load_vec<unsigned>(p + 8);
+            }
             if constexpr (Fp8) {
                 // Absorb exact power-of-2 kScale = 1/16 into Q so every |Q| in [9.8e-4, 1.05e6]
                 // converts 0-ULP bit-exactly from BF16 into FP16 (10 mantissa bits >= BF16's 7).
-                const float2 f0   = __bfloat1622float2(load_vec<__nv_bfloat162>(p));
-                const float2 f1   = __bfloat1622float2(load_vec<__nv_bfloat162>(p + 8));
-                const __half2 h0  = __floats2half2_rn(f0.x * kScale, f0.y * kScale);
-                const __half2 h1  = __floats2half2_rn(f1.x * kScale, f1.y * kScale);
-                b[i][0]           = load_vec<unsigned>(&h0);
-                b[i][1]           = load_vec<unsigned>(&h1);
+                const float2 f0  = __bfloat1622float2(load_vec<__nv_bfloat162>(&raw0));
+                const float2 f1  = __bfloat1622float2(load_vec<__nv_bfloat162>(&raw1));
+                const __half2 h0 = __floats2half2_rn(f0.x * kScale, f0.y * kScale);
+                const __half2 h1 = __floats2half2_rn(f1.x * kScale, f1.y * kScale);
+                b[i][0]          = load_vec<unsigned>(&h0);
+                b[i][1]          = load_vec<unsigned>(&h1);
             } else {
-                b[i][0] = load_vec<unsigned>(p);
-                b[i][1] = load_vec<unsigned>(p + 8);
+                b[i][0] = raw0;
+                b[i][1] = raw1;
             }
         }
     }
@@ -428,12 +437,14 @@ struct Output {
     }
 };
 
-template <int Groups, bool Fp8, bool DirectOut, bool TreeMask = false>
+template <int Groups, bool Fp8, bool DirectOut, bool TreeMask = false, bool SplitQ = false,
+          bool PeerQCv = false>
 __device__ __forceinline__ void attend(
     Shared& smem, const DsaKvCache& cache, const __nv_bfloat16* qkv, int group_stride,
     const KeyList<TreeMask>& keys, int end0, int end1, __nv_bfloat16* out,
     float* partial_o = nullptr, float* partial_m = nullptr, float* partial_l = nullptr,
-    std::int64_t th_base = 0, int splits = 1, int split_id = 0) {
+    std::int64_t th_base = 0, int splits = 1, int split_id = 0,
+    const __nv_bfloat16* peer_q = nullptr, __nv_bfloat16* peer_out = nullptr) {
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     Query<Fp8> q[Groups];
@@ -447,8 +458,14 @@ __device__ __forceinline__ void attend(
     const Page first_page = keys.lookup(first_pos);
     Page page             = keys.lookup(next_pos);
     pending.fetch(cache, first_page.slot(cache.num_pages), warp, lane);
+    if constexpr (SplitQ) {
+        static_assert(Groups == 2 && DirectOut);
+        q[0].template load<false>(qkv, warp, lane);
+        q[1].template load<PeerQCv>(peer_q, warp, lane);
+    } else {
 #pragma unroll
-    for (int g = 0; g < Groups; ++g) q[g].load(qkv + g * group_stride, warp, lane);
+        for (int g = 0; g < Groups; ++g) q[g].template load<false>(qkv + g * group_stride, warp, lane);
+    }
     Stripe& k = smem.k[warp];
     pending.stage(k, smem.tiles[0].v[warp], lane);
     int bank = 0;
@@ -507,9 +524,14 @@ __device__ __forceinline__ void attend(
     }
 
     if constexpr (DirectOut) {
+        if constexpr (SplitQ) {
+            o[0].store(out, softmax[0].sum, warp, lane);
+            o[1].store(peer_out, softmax[1].sum, warp, lane);
+        } else {
 #pragma unroll
-        for (int g = 0; g < Groups; ++g) {
-            o[g].store(out + g * 8 * kD, softmax[g].sum, warp, lane);
+            for (int g = 0; g < Groups; ++g) {
+                o[g].store(out + g * 8 * kD, softmax[g].sum, warp, lane);
+            }
         }
     } else {
         static_assert(Groups == 1);
@@ -695,6 +717,81 @@ __global__ __launch_bounds__(128, 3) void dsa_attention_prefill_kernel(
     } else {
         tc::attend<1, Fp8, true, false>(smem, cache, q, 0, keys, count, 0, dst);
     }
+}
+
+// Pack `q_heads` Q heads out of interleaved `qkv` ([T][(q_heads+2)*256]) into contiguous
+// `q_out` ([T][q_heads*256]) — 1 CTA per row, 256 threads x 16 B vectorized copies.
+__global__ __launch_bounds__(256) void dsa_pack_q_heads_kernel(
+    const __nv_bfloat16* __restrict__ qkv, std::int32_t q_heads, __nv_bfloat16* __restrict__ q_out) {
+    const std::int64_t t       = static_cast<std::int64_t>(blockIdx.x);
+    const std::int64_t q_vecs  = static_cast<std::int64_t>(q_heads) * (kD / 8);
+    const std::int64_t ld_vecs = static_cast<std::int64_t>(q_heads + 2) * (kD / 8);
+    const auto* src            = reinterpret_cast<const uint4*>(qkv) + t * ld_vecs;
+    auto* dst                  = reinterpret_cast<uint4*>(q_out) + t * q_vecs;
+    for (std::int64_t i = static_cast<std::int64_t>(threadIdx.x); i < q_vecs;
+         i += static_cast<std::int64_t>(blockDim.x)) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ __launch_bounds__(256) void dsa_copy_rx_cv_kernel(const uint4* __restrict__ rx,
+                                                             uint4* __restrict__ dst,
+                                                             std::size_t vec_n) {
+    const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = idx; i < vec_n; i += stride) {
+        uint4 v;
+        asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(rx + i)
+                     : "memory");
+        dst[i] = v;
+    }
+}
+
+// Query-owned 16-head prefill Sparse MQA Attention (TP=2 split-Q):
+//   Group 0: local 8 Q heads from `qkv` (row stride `10 * 256`) -> `local_out` (stride `8 * 256`).
+//   Group 1: remote 8 Q heads from `peer_q` (stride `8 * 256`, optional ld.global.cv) -> `peer_out`.
+//   Each FP8/BF16 KV block is fetched ONCE for all 16 heads via tc::attend<2>, cutting KV DRAM
+//   bandwidth in half with 0-ULP bit-exact parity vs independent 8-head attention!
+template <bool Fp8, bool PeerQCv>
+__global__ __launch_bounds__(128, 3) void dsa_attention_prefill_splitq_16h_kernel(
+    DsaKvCache cache, const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ peer_q, const int* __restrict__ positions,
+    const int* __restrict__ selected, const int* __restrict__ counts,
+    const int* __restrict__ block_table, __nv_bfloat16* __restrict__ local_out,
+    __nv_bfloat16* __restrict__ peer_out) {
+    const int t        = static_cast<int>(blockIdx.x);
+    const int n        = attention_length(positions[t], cache.capacity_tokens, 0);
+    const int count    = key_count(n, counts, t);
+    constexpr int kQ8  = 8 * kD;
+    constexpr int kLd  = 10 * kD;
+    auto* dst_local    = local_out + static_cast<std::int64_t>(t) * kQ8;
+    auto* dst_peer     = peer_out + static_cast<std::int64_t>(t) * kQ8;
+
+    if (!count) {
+        for (int i = static_cast<int>(threadIdx.x); i < kQ8 / 8; i += blockDim.x) {
+            store_vec(dst_local + 8 * i, uint4{});
+            store_vec(dst_peer + 8 * i, uint4{});
+        }
+        return;
+    }
+
+    tc::KeyList<false> keys{};
+    keys.ids     = (n > kTopK && selected != nullptr)
+                       ? selected + static_cast<std::int64_t>(t) * kTopK
+                       : nullptr;
+    keys.table   = block_table;
+    keys.length  = n;
+    keys.k_begin = 0;
+    keys.k_end   = count;
+
+    const auto* q_local = qkv + static_cast<std::int64_t>(t) * kLd;
+    const auto* q_peer  = peer_q + static_cast<std::int64_t>(t) * kQ8;
+    __shared__ tc::Shared smem;
+    tc::attend<2, Fp8, true, false, true, PeerQCv>(
+        smem, cache, q_local, 0, keys, count, count, dst_local, nullptr, nullptr, nullptr, 0, 1, 0,
+        q_peer, dst_peer);
 }
 
 // Single-launch batched packed multi-sequence Tensor Core attention (replaces serial host loop!).
@@ -941,6 +1038,49 @@ void dsa_attention_packed(const DsaKvCache& cache, const __nv_bfloat16* qkv, std
                       out + static_cast<std::int64_t>(d.offset) * (q_heads * kD), stream,
                       d.block_table);
     }
+}
+
+void dsa_pack_q_heads(const __nv_bfloat16* qkv, std::int32_t q_heads, std::int32_t T,
+                      __nv_bfloat16* q_out, cudaStream_t stream) {
+    if (T <= 0 || q_heads <= 0) return;
+    dsa_pack_q_heads_kernel<<<static_cast<unsigned int>(T), 256, 0, stream>>>(qkv, q_heads, q_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dsa_copy_rx_cv(const void* rx_src, void* dst, std::size_t bytes, cudaStream_t stream) {
+    if (bytes == 0) return;
+    if ((bytes & 15u) != 0u || (reinterpret_cast<std::uintptr_t>(rx_src) & 15u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(dst) & 15u) != 0u) {
+        throw std::invalid_argument("dsa_copy_rx_cv requires 16-byte aligned pointers and size");
+    }
+    const std::size_t vec_n = bytes >> 4;
+    const unsigned int grid =
+        static_cast<unsigned int>(std::min<std::size_t>(512u, (vec_n + 255u) >> 8));
+    dsa_copy_rx_cv_kernel<<<grid, 256, 0, stream>>>(static_cast<const uint4*>(rx_src),
+                                                    static_cast<uint4*>(dst), vec_n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dsa_attention_prefill_splitq_16h(const DsaKvCache& cache, const __nv_bfloat16* qkv,
+                                      const __nv_bfloat16* peer_q, const std::int32_t* positions,
+                                      const std::int32_t* selected, const std::int32_t* counts,
+                                      std::int32_t T, __nv_bfloat16* local_out,
+                                      __nv_bfloat16* peer_out, cudaStream_t stream,
+                                      const std::int32_t* block_table, bool peer_q_cv) {
+    if (T <= 0) return;
+    const bool fp8 = (cache.format == DsaKvFormat::Fp8);
+    auto launch    = [&](auto kernel) {
+        kernel<<<static_cast<unsigned int>(T), tc::kWarps * 32, 0, stream>>>(
+            cache, qkv, peer_q, positions, selected, counts, block_table, local_out, peer_out);
+    };
+    if (fp8) {
+        if (peer_q_cv) launch(dsa_attention_prefill_splitq_16h_kernel<true, true>);
+        else launch(dsa_attention_prefill_splitq_16h_kernel<true, false>);
+    } else {
+        if (peer_q_cv) launch(dsa_attention_prefill_splitq_16h_kernel<false, true>);
+        else launch(dsa_attention_prefill_splitq_16h_kernel<false, false>);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void dsa_attention_tree(const DsaKvCache& cache, const __nv_bfloat16* qkv, std::int32_t q_heads,
