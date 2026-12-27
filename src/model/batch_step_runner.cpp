@@ -61,10 +61,10 @@ int32_t parse_env_int(const char* name, int32_t default_val, int32_t lo, int32_t
 }
 
 k::SpecTreeMode parse_spec_tree_mode(const char* name) noexcept {
-    // Default Off: opt-in via CHONKENGINE_SPEC_TREE=auto|1 (now supports M=4 Tree-4 (2+1) on
-    // T<=4 screened head as well as M=5/6/7 once Wave D1 T<=32 screened head lands).
+    // Default Auto: 1-graph fused conditional Tree-4 (2+1) / Tree-3 (1+1) on B=1 greedy/low-temp
+    // (temp <= 0.35) with 0.0000 KL and zero inter-graph sync; override with 0|off|auto|1|all.
     const char* raw = std::getenv(name);
-    if (!raw || !*raw) return k::SpecTreeMode::Off;
+    if (!raw || !*raw) return k::SpecTreeMode::Auto;
     const std::string_view v(raw);
     if (v == "0" || v == "off" || v == "OFF" || v == "false" || v == "FALSE") {
         return k::SpecTreeMode::Off;
@@ -76,7 +76,7 @@ k::SpecTreeMode parse_spec_tree_mode(const char* name) noexcept {
     if (v == "auto" || v == "AUTO") {
         return k::SpecTreeMode::Auto;
     }
-    return k::SpecTreeMode::Off;
+    return k::SpecTreeMode::Auto;
 }
 
 const char* spec_tree_mode_name(k::SpecTreeMode m) noexcept {
@@ -1516,6 +1516,7 @@ void BatchStepRunner::reset_graphs() {
     fused_graphs_.clear();
     batched_fused_graphs_.clear();
     cond_graphs_.clear();
+    cond_tree_graphs_.clear();
     tree_graphs_.clear();
     mtp_pass0_graphs_.clear();
     mtp_tail_lin_graphs_.clear();
@@ -1557,8 +1558,8 @@ void BatchStepRunner::enqueue_tree_step_graph(int32_t M, int32_t max_keys, cudaS
     io.compute_logits       = true;
     io.last_row_only        = false;
     io.allow_screened_head  = true;
-    // Leak 2 + full-Z guard: tree_in_dev_->pad[0] is non-zero whenever penalties/allowlist/full-Z apply.
-    io.force_exact_head_dev = &tree_in_dev_->pad[0];
+    // Leak 2 + full-Z guard: tree_in_dev_->force_exact is non-zero whenever penalties/allowlist/full-Z apply.
+    io.force_exact_head_dev = &tree_in_dev_->force_exact;
     io.gdp_anchor0_in_place = true;
     fwd.run_trunk(io, s, nullptr);
 
@@ -1996,12 +1997,175 @@ DecodeGraphExecutable& BatchStepRunner::get_or_capture_batched_fused_graph(int32
 
 // -----------------------------------------------------------------------------
 // CUDA 13.0 Conditional 1-Graph (CHONKENGINE_COND_GRAPH):
-//   - Node 1: Trunk Verify + Bridge setting SWITCH(0..W) + IF(run_mtp)
-//   - Node 2 (parallel on gdp_fold_stream_!): gdp_fold_batched(..., anchor0_in_place=true)
-//   - Node 3: SWITCH(0..W) unpadded MTP Pass 0 (branch 0 = EOS no-op; branch c = exact T=c rows!)
+//   - Linear (`get_or_build_cond_graph`) AND Tree (`get_or_build_cond_tree_graph`)!
+//   - Node 1: Trunk Verify (linear W or tree M=3..7) + Bridge setting SWITCH(0..max_commit) + IF(run_mtp)
+//   - Node 2 (parallel on gdp_fold_stream_!): gdp_fold_batched OR gdp_tree_fold + dsa_tree_commit_kv
+//   - Node 3: SWITCH(0..max_commit) unpadded MTP Pass 0 (branch 0 = EOS no-op; branch c = exact T=c rows!)
 //   - Node 4: IF(run_mtp) Pass 0 head + 0-KL q_0 Top-2/Early-Exit + IF-guarded Pass 1..depth-1
-//             (skips Pass 2 on Tree-4 (2+1) with zero host sync!) + Finish!
+//             (skips Pass 2 on Tree-4 (2+1) & Pass 1..2 on Tree-3 (1+1) with zero host sync!) + Finish!
 // -----------------------------------------------------------------------------
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+void BatchStepRunner::append_cond_mtp_tail(
+    cudaGraph_t root, cudaGraphNode_t verify_node, int32_t max_commit, int32_t depth,
+    int32_t max_keys, bool allow_tree4, bool fused_mtp_head, const int32_t* eos_token_dev,
+    cudaGraphConditionalHandle switch_commit_h, cudaGraphConditionalHandle run_mtp_h,
+    const std::array<cudaGraphConditionalHandle, kMtpDrafts>& cont_h) {
+    auto& ws                = rt_.ws();
+    auto& st                = rt_.state();
+    auto& fwd               = rt_.forward();
+    const int32_t max_pages = st.max_pages_per_seq();
+    cudaStream_t s          = rt_.stream();
+
+    auto capture_child = [&](cudaStream_t cap_s, auto&& fn) -> cudaGraph_t {
+        cudaGraph_t child = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal));
+        try {
+            fn(cap_s);
+        } catch (...) {
+            cudaGraph_t discard = nullptr;
+            (void)cudaStreamEndCapture(cap_s, &discard);
+            if (discard) (void)cudaGraphDestroy(discard);
+            throw;
+        }
+        CUDA_CHECK(cudaStreamEndCapture(cap_s, &child));
+        return child;
+    };
+
+    // Node 3: CUDA 13.0 SWITCH(0..max_commit) — branch 0 is empty (EOS/skip), branch c runs EXACT T=c rows!
+    cudaGraphNodeParams switch_params{};
+    switch_params.type               = cudaGraphNodeTypeConditional;
+    switch_params.conditional.handle = switch_commit_h;
+    switch_params.conditional.type   = cudaGraphCondTypeSwitch;
+    switch_params.conditional.size   = static_cast<unsigned int>(max_commit + 1);
+    cudaGraphNode_t switch_node      = nullptr;
+    CUDA_CHECK(add_graph_node_compat(&switch_node, root, &verify_node, 1, &switch_params));
+
+    for (int32_t c = 1; c <= max_commit; ++c) {
+        cudaGraph_t body_c  = switch_params.conditional.phGraph_out[c];
+        cudaGraph_t pass0_c = capture_child(s, [&](cudaStream_t cs) {
+            const int32_t head_w = std::max<int32_t>(0, c - kDraftLowbitMaxT);
+            const int32_t tail_w = c - head_w;
+            if (head_w > 0) {
+                fwd.run_mtp_step(mtp_in_dev_->commit_toks, mtp_commit_h_dev_, mtp_in_dev_->pos0,
+                                 head_w, nullptr, max_keys, /*batched=*/true, 1, head_w,
+                                 mtp_btable_dev_, max_pages, cs, /*cache_only=*/true);
+            }
+            fwd.run_mtp_step(mtp_in_dev_->commit_toks + head_w,
+                             mtp_commit_h_dev_ + static_cast<std::size_t>(head_w) * kHidden,
+                             mtp_in_dev_->pos0 + head_w, tail_w, mtp_btable_dev_, max_keys,
+                             /*batched=*/false, 1, tail_w, nullptr, 0, cs, /*cache_only=*/false,
+                             /*last_row_only=*/tail_w > 1);
+        });
+        cudaGraphNode_t branch_node = nullptr;
+        CUDA_CHECK(cudaGraphAddChildGraphNode(&branch_node, body_c, nullptr, 0, pass0_c));
+        CUDA_CHECK(cudaGraphDestroy(pass0_c));
+    }
+
+    // Node 4: IF(run_mtp_h) — Pass 0 head + 0-KL q_0 Top-2/Early-Exit + IF-guarded Pass 1..depth-1
+    //         (skips Pass 2 on Tree-4 (2+1) & Pass 1..2 on Tree-3 (1+1) with zero host sync!) + Finish!
+    cudaGraphNodeParams mtp_if_params{};
+    mtp_if_params.type               = cudaGraphNodeTypeConditional;
+    mtp_if_params.conditional.handle = run_mtp_h;
+    mtp_if_params.conditional.type   = cudaGraphCondTypeIf;
+    mtp_if_params.conditional.size   = 1u;
+    cudaGraphNode_t mtp_if_node      = nullptr;
+    CUDA_CHECK(add_graph_node_compat(&mtp_if_node, root, &switch_node, 1, &mtp_if_params));
+
+    cudaGraph_t mtp_body              = mtp_if_params.conditional.phGraph_out[0];
+    const k::LocalTopKEntry* mtp_peer = (rt_.tp_size() == 2) ? mtp_peer_topk_dev_ : nullptr;
+
+    // 4a: Pass 0 head + TopK + 0-KL q_0 Top-2 / Early-Exit / Tree-4(2+1) / Tree-3(1+1) gate!
+    cudaGraph_t p0_head_child = capture_child(s, [&](cudaStream_t cs) {
+        enqueue_mtp_head_topk1(fused_mtp_head, /*force_full_topk=*/true, cs);
+        if (rt_.tp_size() == 2) {
+            comm::launch_tp2_exchange_topk(
+                cs, rt_.comm()->device_handle(), /*slot=*/127u,
+                reinterpret_cast<const comm::TopKPair*>(mtp_local_topk_dev_),
+                reinterpret_cast<comm::TopKPair*>(mtp_peer_topk_dev_), 1, k::kDraftSupport);
+        }
+        CondMtpEarlyExitParams ee{};
+        ee.cont_handle        = (depth >= 2) ? cont_h[1] : cudaGraphConditionalHandle{};
+        ee.tree4_handle       = cudaGraphConditionalHandle{};
+        ee.cum_reach_dev      = mtp_cum_reach_dev_;
+        ee.actual_depth_dev   = mtp_actual_depth_dev_;
+        ee.choose_tree4_dev   = mtp_choose_tree4_dev_;
+        ee.out_b1_dev         = mtp_b1_dev_;
+        ee.eos_token_dev      = eos_token_dev;
+        ee.min_reach_prob     = early_exit_min_reach_;
+        const bool tree3_only  = (depth == 2);
+        ee.tree4_min_top2_prob =
+            (spec_tree_mode_ == k::SpecTreeMode::All) ? 0.12f : 0.16f;
+        ee.tree4_max_top1_prob =
+            tree3_only
+                ? ((spec_tree_mode_ == k::SpecTreeMode::All) ? 0.50f : 0.42f)
+                : ((spec_tree_mode_ == k::SpecTreeMode::All) ? 0.72f : 0.65f);
+        ee.allow_tree4 = (allow_tree4 && depth >= 2) ? 1 : 0;
+        ee.allow_tree3 = (allow_tree4 && depth >= 2) ? (tree3_only ? 2 : 1) : 0;
+        ee.max_depth   = depth;
+        step_mtp_sample_top2_from_topk_cond(
+            mtp_local_topk_dev_, mtp_peer, k::kDraftSupport, mtp_cfg_dev_, &mtp_in_dev_->dpos[0],
+            &mtp_in_dev_->draw_ctr, mtp_in_dev_, &mtp_drafts_dev_[0], &mtp_tmp_dists_dev_[0],
+            slot_mtp_dists_dev_, slot_tree_dists_dev_, mtp_pass0_out_mapped_, ee, cs);
+    });
+    cudaGraphNode_t prev_node = nullptr;
+    CUDA_CHECK(cudaGraphAddChildGraphNode(&prev_node, mtp_body, nullptr, 0, p0_head_child));
+    CUDA_CHECK(cudaGraphDestroy(p0_head_child));
+
+    // 4b: IF-guarded Pass 1..depth-1 (zero host sync; early exits on low q_d reach OR Tree-4!).
+    for (int32_t d = 1; d < depth; ++d) {
+        cudaGraphNodeParams pass_if_params{};
+        pass_if_params.type               = cudaGraphNodeTypeConditional;
+        pass_if_params.conditional.handle = cont_h[static_cast<std::size_t>(d)];
+        pass_if_params.conditional.type   = cudaGraphCondTypeIf;
+        pass_if_params.conditional.size   = 1u;
+        cudaGraphNode_t pass_if_node      = nullptr;
+        CUDA_CHECK(add_graph_node_compat(&pass_if_node, mtp_body, &prev_node, 1, &pass_if_params));
+
+        cudaGraph_t pass_body  = pass_if_params.conditional.phGraph_out[0];
+        cudaGraph_t pass_child = capture_child(s, [&](cudaStream_t cs) {
+            fwd.run_mtp_step(&mtp_drafts_dev_[d - 1], ws.mtp_hid, &mtp_in_dev_->dpos[d], 1,
+                             mtp_btable_dev_, max_keys, /*batched=*/false, 1, 1, nullptr, 0, cs,
+                             /*cache_only=*/false, /*last_row_only=*/false,
+                             /*reuse_selected_from_prev=*/true);
+            enqueue_mtp_head_topk1(fused_mtp_head, /*force_full_topk=*/false, cs);
+            if (rt_.tp_size() == 2) {
+                comm::launch_tp2_exchange_topk(
+                    cs, rt_.comm()->device_handle(), /*slot=*/127u,
+                    reinterpret_cast<const comm::TopKPair*>(mtp_local_topk_dev_),
+                    reinterpret_cast<comm::TopKPair*>(mtp_peer_topk_dev_), 1, k::kDraftSupport);
+            }
+            CondMtpEarlyExitParams ee{};
+            ee.cont_handle =
+                (d + 1 < depth) ? cont_h[static_cast<std::size_t>(d + 1)]
+                                : cudaGraphConditionalHandle{};
+            ee.cum_reach_dev    = mtp_cum_reach_dev_;
+            ee.actual_depth_dev = mtp_actual_depth_dev_;
+            ee.choose_tree4_dev = mtp_choose_tree4_dev_;
+            ee.min_reach_prob   = early_exit_min_reach_;
+            ee.max_depth        = depth;
+            step_mtp_sample_from_topk_cond(
+                mtp_local_topk_dev_, mtp_peer, 1, k::kDraftSupport, mtp_cfg_dev_,
+                &mtp_in_dev_->dpos[d], d, &mtp_in_dev_->draw_ctr, &mtp_drafts_dev_[d],
+                &mtp_tmp_dists_dev_[d], ee, cs);
+        });
+        cudaGraphNode_t pass_inner = nullptr;
+        CUDA_CHECK(cudaGraphAddChildGraphNode(&pass_inner, pass_body, nullptr, 0, pass_child));
+        CUDA_CHECK(cudaGraphDestroy(pass_child));
+        prev_node = pass_if_node;
+    }
+
+    // 4c: Finish node (copies drafts + actual_depth + choose_tree4 + b1 + linear & tree dists + timing!).
+    cudaGraph_t finish_child = capture_child(s, [&](cudaStream_t cs) {
+        step_mtp_finish(mtp_drafts_dev_, mtp_tmp_dists_dev_, mtp_in_dev_, slot_mtp_dists_dev_,
+                        mtp_out_mapped_, cs, fused_timing_mapped_, mtp_actual_depth_dev_,
+                        mtp_choose_tree4_dev_, mtp_b1_dev_, slot_tree_dists_dev_);
+    });
+    cudaGraphNode_t finish_node = nullptr;
+    CUDA_CHECK(cudaGraphAddChildGraphNode(&finish_node, mtp_body, &prev_node, 1, finish_child));
+    CUDA_CHECK(cudaGraphDestroy(finish_child));
+}
+#endif
 
 BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
     int32_t W, int32_t depth, int32_t max_keys, bool allow_tree4, bool fused_mtp_head) {
@@ -2035,9 +2199,6 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
     auto& fwd               = rt_.forward();
     const int32_t v_local   = kVocab / rt_.tp_size();
     const int32_t v_off     = rt_.tp_rank() * v_local;
-    const int32_t mtp_vloc  = rt_.weights().mtp_vocab_local();
-    const int32_t mtp_voff  = rt_.tp_rank() * mtp_vloc;
-    const int32_t* id_map   = rt_.weights().mtp_id_map();
     const int32_t max_pages = st.max_pages_per_seq();
     const int32_t cap       = st.capacity();
     cudaStream_t s          = rt_.stream();
@@ -2061,10 +2222,6 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
     CUDA_CHECK(cudaGraphCreate(&exec_ptr->graph, 0));
     cudaGraph_t root = exec_ptr->graph;
 
-    // Create root-scoped conditional handles (all reset to 0 on every launch via AssignDefault):
-    //   - switch_commit_h    : 0 (skip/EOS) or 1..W (exact unpadded commit_count)
-    //   - run_mtp_h          : 1 iff commit_count > 0 && !EOS && remaining > cnt
-    //   - cont_h[1..depth-1] : 0-KL q_d-stat early exit (and Tree-4 stops after pass 1!)
     cudaGraphConditionalHandle switch_commit_h{};
     cudaGraphConditionalHandle run_mtp_h{};
     std::array<cudaGraphConditionalHandle, kMtpDrafts> cont_h{};
@@ -2148,133 +2305,8 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
         CUDA_CHECK(cudaGraphDestroy(fold_child));
     }
 
-    // Node 3: CUDA 13.0 SWITCH(0..W) — branch 0 is empty (EOS/skip), branch c runs EXACT T=c rows!
-    cudaGraphNodeParams switch_params{};
-    switch_params.type               = cudaGraphNodeTypeConditional;
-    switch_params.conditional.handle = switch_commit_h;
-    switch_params.conditional.type   = cudaGraphCondTypeSwitch;
-    switch_params.conditional.size   = static_cast<unsigned int>(W + 1);
-    cudaGraphNode_t switch_node      = nullptr;
-    CUDA_CHECK(add_graph_node_compat(&switch_node, root, &verify_node, 1, &switch_params));
-
-    for (int32_t c = 1; c <= W; ++c) {
-        cudaGraph_t body_c  = switch_params.conditional.phGraph_out[c];
-        cudaGraph_t pass0_c = capture_child(s, [&](cudaStream_t cs) {
-            const int32_t head_w = std::max<int32_t>(0, c - kDraftLowbitMaxT);
-            const int32_t tail_w = c - head_w;
-            if (head_w > 0) {
-                fwd.run_mtp_step(mtp_in_dev_->commit_toks, mtp_commit_h_dev_, mtp_in_dev_->pos0,
-                                 head_w, nullptr, max_keys, /*batched=*/true, 1, head_w,
-                                 mtp_btable_dev_, max_pages, cs, /*cache_only=*/true);
-            }
-            fwd.run_mtp_step(mtp_in_dev_->commit_toks + head_w,
-                             mtp_commit_h_dev_ + static_cast<std::size_t>(head_w) * kHidden,
-                             mtp_in_dev_->pos0 + head_w, tail_w, mtp_btable_dev_, max_keys,
-                             /*batched=*/false, 1, tail_w, nullptr, 0, cs, /*cache_only=*/false,
-                             /*last_row_only=*/tail_w > 1);
-        });
-        cudaGraphNode_t branch_node = nullptr;
-        CUDA_CHECK(cudaGraphAddChildGraphNode(&branch_node, body_c, nullptr, 0, pass0_c));
-        CUDA_CHECK(cudaGraphDestroy(pass0_c));
-    }
-
-    // Node 4: IF(run_mtp_h) — Pass 0 head + 0-KL q_0 Top-2/Early-Exit + IF-guarded Pass 1..depth-1
-    //         (skips Pass 2 on Tree-4 (2+1) with zero host sync!) + Finish!
-    cudaGraphNodeParams mtp_if_params{};
-    mtp_if_params.type               = cudaGraphNodeTypeConditional;
-    mtp_if_params.conditional.handle = run_mtp_h;
-    mtp_if_params.conditional.type   = cudaGraphCondTypeIf;
-    mtp_if_params.conditional.size   = 1u;
-    cudaGraphNode_t mtp_if_node      = nullptr;
-    CUDA_CHECK(add_graph_node_compat(&mtp_if_node, root, &switch_node, 1, &mtp_if_params));
-
-    cudaGraph_t mtp_body              = mtp_if_params.conditional.phGraph_out[0];
-    const k::LocalTopKEntry* mtp_peer = (rt_.tp_size() == 2) ? mtp_peer_topk_dev_ : nullptr;
-
-    // 4a: Pass 0 head + TopK + 0-KL q_0 Top-2 / Early-Exit / Tree-4 gate!
-    cudaGraph_t p0_head_child = capture_child(s, [&](cudaStream_t cs) {
-        enqueue_mtp_head_topk1(fused_mtp_head, /*force_full_topk=*/true, cs);
-        if (rt_.tp_size() == 2) {
-            comm::launch_tp2_exchange_topk(
-                cs, rt_.comm()->device_handle(), /*slot=*/127u,
-                reinterpret_cast<const comm::TopKPair*>(mtp_local_topk_dev_),
-                reinterpret_cast<comm::TopKPair*>(mtp_peer_topk_dev_), 1, k::kDraftSupport);
-        }
-        CondMtpEarlyExitParams ee{};
-        ee.cont_handle        = (depth >= 2) ? cont_h[1] : cudaGraphConditionalHandle{};
-        ee.tree4_handle       = cudaGraphConditionalHandle{};
-        ee.cum_reach_dev      = mtp_cum_reach_dev_;
-        ee.actual_depth_dev   = mtp_actual_depth_dev_;
-        ee.choose_tree4_dev   = mtp_choose_tree4_dev_;
-        ee.out_b1_dev         = mtp_b1_dev_;
-        ee.min_reach_prob     = early_exit_min_reach_;
-        ee.tree4_min_top2_prob =
-            (spec_tree_mode_ == k::SpecTreeMode::All) ? 0.08f : 0.16f;
-        ee.tree4_max_top1_prob =
-            (spec_tree_mode_ == k::SpecTreeMode::All) ? 0.92f : 0.72f;
-        ee.allow_tree4 = (allow_tree4 && depth >= 2) ? 1 : 0;
-        ee.max_depth   = depth;
-        step_mtp_sample_top2_from_topk_cond(
-            mtp_local_topk_dev_, mtp_peer, k::kDraftSupport, mtp_cfg_dev_, &mtp_in_dev_->dpos[0],
-            &mtp_in_dev_->draw_ctr, mtp_in_dev_, &mtp_drafts_dev_[0], &mtp_tmp_dists_dev_[0],
-            slot_mtp_dists_dev_, slot_tree_dists_dev_, mtp_pass0_out_mapped_, ee, cs);
-    });
-    cudaGraphNode_t prev_node = nullptr;
-    CUDA_CHECK(cudaGraphAddChildGraphNode(&prev_node, mtp_body, nullptr, 0, p0_head_child));
-    CUDA_CHECK(cudaGraphDestroy(p0_head_child));
-
-    // 4b: IF-guarded Pass 1..depth-1 (zero host sync; early exits on low q_d reach OR Tree-4!).
-    for (int32_t d = 1; d < depth; ++d) {
-        cudaGraphNodeParams pass_if_params{};
-        pass_if_params.type               = cudaGraphNodeTypeConditional;
-        pass_if_params.conditional.handle = cont_h[static_cast<std::size_t>(d)];
-        pass_if_params.conditional.type   = cudaGraphCondTypeIf;
-        pass_if_params.conditional.size   = 1u;
-        cudaGraphNode_t pass_if_node      = nullptr;
-        CUDA_CHECK(add_graph_node_compat(&pass_if_node, mtp_body, &prev_node, 1, &pass_if_params));
-
-        cudaGraph_t pass_body  = pass_if_params.conditional.phGraph_out[0];
-        cudaGraph_t pass_child = capture_child(s, [&](cudaStream_t cs) {
-            fwd.run_mtp_step(&mtp_drafts_dev_[d - 1], ws.mtp_hid, &mtp_in_dev_->dpos[d], 1,
-                             mtp_btable_dev_, max_keys, /*batched=*/false, 1, 1, nullptr, 0, cs,
-                             /*cache_only=*/false, /*last_row_only=*/false,
-                             /*reuse_selected_from_prev=*/true);
-            enqueue_mtp_head_topk1(fused_mtp_head, /*force_full_topk=*/false, cs);
-            if (rt_.tp_size() == 2) {
-                comm::launch_tp2_exchange_topk(
-                    cs, rt_.comm()->device_handle(), /*slot=*/127u,
-                    reinterpret_cast<const comm::TopKPair*>(mtp_local_topk_dev_),
-                    reinterpret_cast<comm::TopKPair*>(mtp_peer_topk_dev_), 1, k::kDraftSupport);
-            }
-            CondMtpEarlyExitParams ee{};
-            ee.cont_handle =
-                (d + 1 < depth) ? cont_h[static_cast<std::size_t>(d + 1)]
-                                : cudaGraphConditionalHandle{};
-            ee.cum_reach_dev    = mtp_cum_reach_dev_;
-            ee.actual_depth_dev = mtp_actual_depth_dev_;
-            ee.choose_tree4_dev = mtp_choose_tree4_dev_;
-            ee.min_reach_prob   = early_exit_min_reach_;
-            ee.max_depth        = depth;
-            step_mtp_sample_from_topk_cond(
-                mtp_local_topk_dev_, mtp_peer, 1, k::kDraftSupport, mtp_cfg_dev_,
-                &mtp_in_dev_->dpos[d], d, &mtp_in_dev_->draw_ctr, &mtp_drafts_dev_[d],
-                &mtp_tmp_dists_dev_[d], ee, cs);
-        });
-        cudaGraphNode_t pass_inner = nullptr;
-        CUDA_CHECK(cudaGraphAddChildGraphNode(&pass_inner, pass_body, nullptr, 0, pass_child));
-        CUDA_CHECK(cudaGraphDestroy(pass_child));
-        prev_node = pass_if_node;
-    }
-
-    // 4c: Finish node (copies drafts + actual_depth + choose_tree4 + b1 + linear & tree dists + timing!).
-    cudaGraph_t finish_child = capture_child(s, [&](cudaStream_t cs) {
-        step_mtp_finish(mtp_drafts_dev_, mtp_tmp_dists_dev_, mtp_in_dev_, slot_mtp_dists_dev_,
-                        mtp_out_mapped_, cs, fused_timing_mapped_, mtp_actual_depth_dev_,
-                        mtp_choose_tree4_dev_, mtp_b1_dev_, slot_tree_dists_dev_);
-    });
-    cudaGraphNode_t finish_node = nullptr;
-    CUDA_CHECK(cudaGraphAddChildGraphNode(&finish_node, mtp_body, &prev_node, 1, finish_child));
-    CUDA_CHECK(cudaGraphDestroy(finish_child));
+    append_cond_mtp_tail(root, verify_node, W, depth, max_keys, allow_tree4, fused_mtp_head,
+                         &in_dev_->seq_eos_tokens[0], switch_commit_h, run_mtp_h, cont_h);
 
     CUDA_CHECK(cudaGraphInstantiate(&exec_ptr->exec, root, 0));
     CUDA_CHECK(cudaGraphUpload(exec_ptr->exec, s));
@@ -2284,7 +2316,165 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
     (void)depth;
     (void)max_keys;
     (void)allow_tree4;
+    (void)fused_mtp_head;
     throw std::logic_error("BatchStepRunner: CUDA 13.0 conditional MTP kernels not compiled in");
+#endif
+}
+
+BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_tree_graph(
+    int32_t M, int32_t depth, int32_t max_keys, bool allow_tree4, bool fused_mtp_head) {
+    const CondTreeGraphKey key{M, depth, max_keys, allow_tree4, fused_mtp_head};
+    if (auto* hit = cond_tree_graphs_.find(key); hit != nullptr) return *hit;
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+    if (cond_tree_graphs_.needs_eviction()) {
+        CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+        cond_tree_graphs_.evict_lru();
+    }
+
+    // Seed benign dummy inputs before sub-graph captures.
+    std::memset(tree_in_host_, 0, sizeof(TreeStepInDev));
+    const int32_t len_a    = (M >= 6) ? 3 : std::max<int32_t>(1, M - 2);
+    const int32_t len_b    = std::max<int32_t>(0, M - 1 - len_a);
+    const int32_t dummy[3] = {0, 0, 0};
+    tree_in_host_->tree    = k::spec_tree_make_depth1_top2(0, dummy, std::min<int32_t>(len_a, 3),
+                                                           dummy, std::min<int32_t>(len_b, 3),
+                                                           true);
+    tree_in_host_->tree.active_slot = -1;
+    tree_in_host_->tree.pos0        = -1;
+    tree_in_host_->eos_token        = dims::kTokEos;
+    for (int32_t i = 0; i < k::kSpecTreeMaxNodes; ++i) tree_in_host_->positions[i] = -1;
+
+    std::memset(mtp_in_host_, 0, sizeof(MtpStepInDev));
+    mtp_in_host_->slot = -1;
+    for (int32_t i = 0; i < kStepMaxTokens; ++i) mtp_in_host_->pos0[i] = -1;
+    for (int32_t d = 0; d < kMtpDrafts; ++d) mtp_in_host_->dpos[d] = -1;
+    std::memset(fused_timing_host_, 0, sizeof(FusedStepTimingDev));
+
+    auto& ws                 = rt_.ws();
+    auto& st                 = rt_.state();
+    auto& fwd                = rt_.forward();
+    const int32_t v_local    = kVocab / rt_.tp_size();
+    const int32_t v_off      = rt_.tp_rank() * v_local;
+    const int32_t max_pages  = st.max_pages_per_seq();
+    const int32_t cap        = st.capacity();
+    const int32_t max_commit = std::min(M, kStepMaxTokens);
+    cudaStream_t s           = rt_.stream();
+
+    auto capture_child = [&](cudaStream_t cap_s, auto&& fn) -> cudaGraph_t {
+        cudaGraph_t child = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal));
+        try {
+            fn(cap_s);
+        } catch (...) {
+            cudaGraph_t discard = nullptr;
+            (void)cudaStreamEndCapture(cap_s, &discard);
+            if (discard) (void)cudaGraphDestroy(discard);
+            throw;
+        }
+        CUDA_CHECK(cudaStreamEndCapture(cap_s, &child));
+        return child;
+    };
+
+    auto exec_ptr = std::make_unique<CondGraphExecutable>();
+    CUDA_CHECK(cudaGraphCreate(&exec_ptr->graph, 0));
+    cudaGraph_t root = exec_ptr->graph;
+
+    cudaGraphConditionalHandle switch_commit_h{};
+    cudaGraphConditionalHandle run_mtp_h{};
+    std::array<cudaGraphConditionalHandle, kMtpDrafts> cont_h{};
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&switch_commit_h, root, 0,
+                                                cudaGraphCondAssignDefault));
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&run_mtp_h, root, 0, cudaGraphCondAssignDefault));
+    for (int32_t d = 1; d < depth; ++d) {
+        CUDA_CHECK(cudaGraphConditionalHandleCreate(&cont_h[static_cast<std::size_t>(d)], root, 0,
+                                                    cudaGraphCondAssignDefault));
+    }
+
+    // Node 1: Trunk Tree Verify + TopK + Lossless SpecInfer Verify-Accept + Bridge to MTP!
+    cudaGraph_t verify_child = capture_child(s, [&](cudaStream_t cs) {
+        step_copy_tree_in(tree_in_dev_, tree_in_mapped_, cs, fused_timing_mapped_);
+        step_tree_prep(tree_in_dev_, slot_token_counts_dev_, st.block_tables_dev(), max_pages,
+                       seq_cfgs_dev_, batch_block_tables_dev_, cs);
+
+        StepIo io{};
+        io.pass                 = Pass::Verify;
+        io.T                    = M;
+        io.tokens               = tree_in_dev_->tree.tokens;
+        io.positions            = tree_in_dev_->positions;
+        io.last_position        = std::max(0, max_keys - 1);
+        io.block_table          = batch_block_tables_dev_;
+        io.batched              = false;
+        io.B                    = 1;
+        io.T_per_seq            = M;
+        io.max_pages_per_seq    = max_pages;
+        io.tree                 = &tree_in_dev_->tree;
+        io.compute_logits       = true;
+        io.last_row_only        = false;
+        io.allow_screened_head  = true;
+        io.force_exact_head_dev = &tree_in_dev_->force_exact;
+        io.gdp_anchor0_in_place = true;
+        fwd.run_trunk(io, cs, nullptr);
+
+        auto* local_stats                   = k::topk_packed_stats(ws.local_topk, M, kTargetVerifyK);
+        const k::LocalTopKEntry* peer       = nullptr;
+        const k::LocalTopKStats* peer_stats = nullptr;
+        k::head_verify_topk(ws.logits, M, v_local, v_off, kTargetVerifyK, seq_cfgs_dev_,
+                            ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, cs,
+                            &tree_in_dev_->tree, nullptr, M, nullptr, nullptr, nullptr,
+                            local_stats);
+        if (rt_.tp_size() == 2) {
+            comm::launch_tp2_exchange_topk_with_stats(cs, rt_.comm()->device_handle(), /*slot=*/126u,
+                                                      ws.local_topk, ws.peer_topk, M,
+                                                      kTargetVerifyK);
+            peer       = ws.peer_topk;
+            peer_stats = k::topk_packed_stats(ws.peer_topk, M, kTargetVerifyK);
+        }
+
+        step_tree_verify_accept(ws.local_topk, peer, M, kTargetVerifyK, tree_in_dev_, seq_cfgs_dev_,
+                                slot_tree_dists_dev_, out_dev_, tree_commit_dev_, cs, local_stats,
+                                peer_stats);
+        step_copy_batch_out(out_mapped_, out_dev_, 1, kStepMaxTokens, cs);
+
+        step_tree_verify_to_mtp_bridge_cond(
+            tree_in_dev_, out_dev_, tree_commit_dev_, seq_cfgs_dev_, ws.mtp_trunk_hidden(),
+            st.block_tables_dev(), max_pages, max_commit, depth, cap, &mtp_in_mapped_->draw_ctr,
+            mtp_in_dev_, mtp_btable_dev_, mtp_commit_h_dev_, slot_mtp_hidden_dev_, mtp_cfg_dev_,
+            switch_commit_h, run_mtp_h, mtp_cum_reach_dev_, mtp_actual_depth_dev_,
+            mtp_choose_tree4_dev_, mtp_b1_dev_, fused_timing_mapped_, cs);
+    });
+    cudaGraphNode_t verify_node = nullptr;
+    CUDA_CHECK(cudaGraphAddChildGraphNode(&verify_node, root, nullptr, 0, verify_child));
+    CUDA_CHECK(cudaGraphDestroy(verify_child));
+
+    // Node 2 (CONCURRENT with MTP!): Overlap BOTH gdp_tree_fold AND trunk dsa_tree_commit_kv
+    // behind MTP Pass 0..depth-1 on gdp_fold_stream_ (zero buffer overlap: MTP only reads/writes
+    // layer-8 kMtpCache, mtp_btable_dev_, and mtp_commit_h_dev_, never trunk GDP/DSA caches!).
+    cudaGraph_t fold_child = capture_child(gdp_fold_stream_, [&](cudaStream_t fs) {
+        k::gdp_tree_fold(st.gdp_pool(), st.gdp_records(), tree_commit_dev_, fs, nullptr,
+                         /*anchor0_in_place=*/true);
+        k::dsa_tree_commit_kv(st.trunk_dsa_commit_caches(), batch_block_tables_dev_,
+                              tree_commit_dev_, fs);
+    });
+    cudaGraphNode_t fold_node = nullptr;
+    CUDA_CHECK(cudaGraphAddChildGraphNode(&fold_node, root, &verify_node, 1, fold_child));
+    CUDA_CHECK(cudaGraphDestroy(fold_child));
+
+    // Nodes 3 & 4: Unpadded SWITCH(0..max_commit) MTP Pass 0 + IF-guarded Pass 1..depth-1 + Finish!
+    append_cond_mtp_tail(root, verify_node, max_commit, depth, max_keys, allow_tree4,
+                         fused_mtp_head, &tree_in_dev_->eos_token, switch_commit_h, run_mtp_h,
+                         cont_h);
+
+    CUDA_CHECK(cudaGraphInstantiate(&exec_ptr->exec, root, 0));
+    CUDA_CHECK(cudaGraphUpload(exec_ptr->exec, s));
+    return cond_tree_graphs_.insert(key, std::move(exec_ptr));
+#else
+    (void)M;
+    (void)depth;
+    (void)max_keys;
+    (void)allow_tree4;
+    (void)fused_mtp_head;
+    throw std::logic_error("BatchStepRunner: CUDA 13.0 conditional tree kernels not compiled in");
 #endif
 }
 
@@ -2364,11 +2554,15 @@ bool BatchStepRunner::try_run_single_cond_verify_and_mtp_draft(const BatchDecode
     if (verify_max_keys != mtp_max_keys) return false;
     const int32_t max_keys = verify_max_keys;
 
+    const int32_t need_tree_room = (depth == 2) ? 3 : 4;
+    const bool tree_temp_ok =
+        (spec_tree_mode_ == k::SpecTreeMode::All) ||
+        (e.sampling.temperature <= k::kSpecTreeAutoMaxTemp);
     const bool allow_tree4 =
-        (spec_tree_mode_ != k::SpecTreeMode::Off) && (depth >= 2) && (remaining - W >= 4) &&
-        (e.pos0 + W + 4 <= max_pos) && (e.forced_count == 0) && e.override_drafts.empty() &&
-        (e.sampling.target_filter.size == 0) &&
-        k::spec_tree_should_dispatch(spec_tree_mode_, e.sampling.temperature, false, 0);
+        (spec_tree_mode_ != k::SpecTreeMode::Off) && tree_temp_ok && (depth >= 2) &&
+        (remaining - W >= need_tree_room) && (e.pos0 + W + need_tree_room <= max_pos) &&
+        (e.forced_count == 0) && e.override_drafts.empty() &&
+        (e.sampling.target_filter.size == 0);
 
     CondGraphExecutable& g =
         get_or_build_cond_graph(W, depth, max_keys, allow_tree4, can_fuse_mtp_head(e.sampling));
@@ -2453,14 +2647,15 @@ bool BatchStepRunner::try_run_single_cond_verify_and_mtp_draft(const BatchDecode
         }
         slot_mtp_count_[static_cast<std::size_t>(e.active_slot)] = actual;
         drafted_dep                                              = actual;
-        if (allow_tree4 && mtp_out_host_->choose_tree4 != 0 && actual >= 2 &&
+        if (allow_tree4 && mtp_out_host_->choose_tree4 != 0 &&
             mtp_out_host_->b1 >= 0 && mtp_out_host_->b1 != mtp_out_host_->drafts[0]) {
+            const int32_t len_a    = (actual >= 2) ? 2 : 1;
             const int32_t br_a[2]  = {mtp_out_host_->drafts[0], mtp_out_host_->drafts[1]};
             const int32_t br_b[1]  = {mtp_out_host_->b1};
             const bool point_mass  = !(e.sampling.temperature > 0.0f);
             const int32_t root_tok = r.licensed[static_cast<std::size_t>(cnt - 1)];
             slot_mtp_tree_[static_cast<std::size_t>(e.active_slot)] =
-                k::spec_tree_make_depth1_top2(root_tok, br_a, 2, br_b, 1, point_mass);
+                k::spec_tree_make_depth1_top2(root_tok, br_a, len_a, br_b, 1, point_mass);
             slot_has_tree_[static_cast<std::size_t>(e.active_slot)] = 1u;
         } else {
             slot_has_tree_[static_cast<std::size_t>(e.active_slot)] = 0u;
@@ -2649,9 +2844,30 @@ void BatchStepRunner::warmup_graphs() {
         for (int32_t w = 1; w <= d + 1; ++w) {
             (void)get_or_build_cond_graph(w, d, max_keys, /*allow_tree4=*/false,
                                           default_fused_head);
-            if (spec_tree_mode_ != k::SpecTreeMode::Off && d >= 2) {
+            if (spec_tree_mode_ != k::SpecTreeMode::Off) {
                 (void)get_or_build_cond_graph(w, d, max_keys, /*allow_tree4=*/true,
                                               default_fused_head);
+            }
+        }
+        if (spec_tree_mode_ != k::SpecTreeMode::Off) {
+            if (kMtpDrafts >= 2) {
+                (void)get_or_build_cond_graph(3, 2, max_keys, /*allow_tree4=*/true,
+                                              default_fused_head);
+                (void)get_or_build_cond_tree_graph(3, 2, max_keys, /*allow_tree4=*/true,
+                                                   default_fused_head);
+            }
+            if (kMtpDrafts >= 3) {
+                (void)get_or_build_cond_tree_graph(3, 3, max_keys, /*allow_tree4=*/true,
+                                                   default_fused_head);
+                (void)get_or_build_cond_tree_graph(4, 3, max_keys, /*allow_tree4=*/true,
+                                                   default_fused_head);
+            }
+        }
+        if (lookup_graft_enabled_) {
+            const bool t4 = (spec_tree_mode_ != k::SpecTreeMode::Off);
+            const int32_t max_m = std::clamp<int32_t>(spec_tree_max_m_, 4, 7);
+            for (int32_t M = 4; M <= max_m; ++M) {
+                (void)get_or_build_cond_tree_graph(M, d, max_keys, t4, default_fused_head);
             }
         }
     };
@@ -2822,10 +3038,6 @@ bool BatchStepRunner::try_run_single_tree_verify_and_draft(const BatchDecodeEntr
     const bool has_graft = !e.lookup_graft_drafts.empty();
     if (!has_tree && !has_graft) return false;
     if (!has_graft && spec_tree_mode_ == k::SpecTreeMode::Off) return false;
-    if (!has_graft &&
-        !k::spec_tree_should_dispatch(spec_tree_mode_, e.sampling.temperature, false, 0)) {
-        return false;
-    }
 
     const int32_t cap = rt_.state().capacity();
     int32_t remaining = cap - e.pos0;
@@ -2875,30 +3087,173 @@ bool BatchStepRunner::try_run_single_tree_verify_and_draft(const BatchDecodeEntr
     }
 
     const int32_t M = tree.num_nodes;
-    // Lowered M < 5 -> M < 3 and remaining < 7 -> remaining < M so Tree-4 (2+1) (M=4) and
-    // compact SAM+MTP grafted trees run cleanly!
     if (M < 3 || M > k::kSpecTreeMaxNodes) return false;
     if (e.max_valid_drafts >= 0 && e.max_valid_drafts < tree.max_depth) return false;
     if (remaining < M || e.pos0 < 0 || e.pos0 + M > cap || e.pos0 + M > max_pos) return false;
 
-    const int32_t max_keys = k::select_mtp_keys_bucket(e.pos0 + M, cap);
+    const int32_t max_commit      = std::min(M, kStepMaxTokens);
+    const int32_t requested       = e.next_mtp_drafts >= 0 ? e.next_mtp_drafts : e.max_valid_drafts;
+    const int32_t depth           = std::clamp(requested >= 0 ? requested : kMtpDrafts, 0, kMtpDrafts);
+    const int32_t verify_max_keys = k::select_mtp_keys_bucket(e.pos0 + M, cap);
+    const int32_t mtp_max_keys =
+        (depth > 0) ? k::select_mtp_keys_bucket(e.pos0 + max_commit + depth - 1, cap)
+                    : verify_max_keys;
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+    // 1-Graph Fused Conditional Tree Verify + Overlapped GDP/DSA Commit + MTP Draft:
+    // ZERO inter-graph host sync, ZERO 2-graph penalty, overlapped gdp_tree_fold + dsa_tree_commit_kv!
+    const bool can_cond_tree =
+        cond_graph_ && use_graphs_ && (depth > 0) && (remaining - max_commit - 1 >= depth) &&
+        (e.pos0 + max_commit + depth - 1 <= max_pos) && (verify_max_keys == mtp_max_keys);
+    if (can_cond_tree) {
+        const int32_t max_keys = verify_max_keys;
+        const int32_t need_tree_room = (depth == 2) ? 3 : 4;
+        const bool tree_temp_ok =
+            (spec_tree_mode_ == k::SpecTreeMode::All) ||
+            (e.sampling.temperature <= k::kSpecTreeAutoMaxTemp);
+        const bool allow_tree4 =
+            (spec_tree_mode_ != k::SpecTreeMode::Off) && tree_temp_ok && (depth >= 2) &&
+            (remaining - max_commit >= need_tree_room) &&
+            (e.pos0 + max_commit + need_tree_room <= max_pos) &&
+            (e.sampling.target_filter.size == 0);
+
+        CondGraphExecutable& g = get_or_build_cond_tree_graph(
+            M, depth, max_keys, allow_tree4, can_fuse_mtp_head(e.sampling));
+
+        const auto t0 = std::chrono::steady_clock::now();
+
+        tree.tokens[0]                  = e.anchor;
+        tree.active_slot                = e.active_slot;
+        tree.pos0                       = e.pos0;
+        tree_in_host_->tree             = tree;
+        tree_in_host_->cfg              = e.sampling;
+        tree_in_host_->cfg.seed         = e.seed;
+        tree_in_host_->seq_step         = rt_.next_seq();
+        tree_in_host_->eos_token        = e.eos_token;
+        tree_in_host_->force_exact      = requires_exact_head(e.sampling) ? 1 : 0;
+        tree_in_host_->remaining_tokens = remaining;
+        for (int32_t i = 0; i < k::kSpecTreeMaxNodes; ++i) {
+            tree_in_host_->positions[i] = (i < M) ? (e.pos0 + i) : -1;
+        }
+
+        mtp_in_host_->draw_ctr      = rt_.next_seq();
+        mtp_out_host_->actual_depth = 0;
+        mtp_out_host_->choose_tree4 = 0;
+        mtp_out_host_->b1           = -1;
+        std::memset(fused_timing_host_, 0, sizeof(FusedStepTimingDev));
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+
+        g.launch(s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const auto t_end = std::chrono::steady_clock::now();
+
+        const int32_t cnt = __atomic_load_n(&out_host_->licensed_count[0], __ATOMIC_ACQUIRE);
+        r                 = BatchDecodeOutput{};
+        r.licensed_count  = cnt;
+        r.accepted        = out_host_->accepted[0];
+        r.offered         = tree.max_depth;
+        r.forced          = 0;
+        r.anchor          = out_host_->anchor[0];
+        r.used_mtp        = true;
+        r.used_override   = false;
+        for (int32_t j = 0; j < cnt && j < kStepMaxTokens; ++j) {
+            r.licensed[static_cast<std::size_t>(j)] = out_host_->licensed[j];
+        }
+
+        const bool hit_eos =
+            (e.eos_token >= 0) && cnt > 0 &&
+            r.licensed[static_cast<std::size_t>(cnt - 1)] == e.eos_token;
+        r.allow_gen_end_checkpoint = true;
+        if (cnt > 0 && (e.pos0 + cnt) % k::kDsaPageTokens == 0) {
+            const auto row = slot_u * kStepMaxTokens + cnt - 1;
+            CUDA_CHECK(cudaMemcpyAsync(rt_.slot_last_hidden(e.active_slot),
+                                       slot_mtp_hidden_dev_ + row * kHidden,
+                                       kHidden * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice,
+                                       s));
+        }
+
+        int32_t drafted_dep = 0;
+        const int32_t reported_actual_depth =
+            __atomic_load_n(&mtp_out_host_->actual_depth, __ATOMIC_ACQUIRE);
+        if (!hit_eos && cnt > 0 && reported_actual_depth > 0) {
+            const int32_t actual = std::clamp(reported_actual_depth, 1, depth);
+            for (int32_t d = 0; d < actual; ++d) {
+                slot_mtp_drafts_[slot_u][static_cast<std::size_t>(d)] = mtp_out_host_->drafts[d];
+            }
+            slot_mtp_count_[slot_u] = actual;
+            drafted_dep             = actual;
+            if (allow_tree4 && mtp_out_host_->choose_tree4 != 0 && mtp_out_host_->b1 >= 0 &&
+                mtp_out_host_->b1 != mtp_out_host_->drafts[0]) {
+                const int32_t len_a    = (actual >= 2) ? 2 : 1;
+                const int32_t br_a[2]  = {mtp_out_host_->drafts[0], mtp_out_host_->drafts[1]};
+                const int32_t br_b[1]  = {mtp_out_host_->b1};
+                const bool point_mass  = !(e.sampling.temperature > 0.0f);
+                const int32_t root_tok = r.licensed[static_cast<std::size_t>(cnt - 1)];
+                slot_mtp_tree_[slot_u] =
+                    k::spec_tree_make_depth1_top2(root_tok, br_a, len_a, br_b, 1, point_mass);
+                slot_has_tree_[slot_u] = 1u;
+            } else {
+                slot_has_tree_[slot_u] = 0u;
+            }
+        } else {
+            slot_mtp_count_[slot_u] = 0;
+            slot_has_tree_[slot_u]  = 0u;
+        }
+
+        const double total_ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
+        const uint64_t ts     = fused_timing_host_->t_start_ns;
+        const uint64_t tm     = fused_timing_host_->t_mid_ns;
+        const uint64_t te     = fused_timing_host_->t_end_ns;
+        double verify_ms      = total_ms;
+        double draft_ms       = 0.0;
+        if (!hit_eos && cnt > 0 && drafted_dep > 0) {
+            if (te > tm && tm >= ts) {
+                const double gpu_v   = static_cast<double>(tm - ts) * 1e-6;
+                const double gpu_d   = static_cast<double>(te - tm) * 1e-6;
+                const double gpu_tot = gpu_v + gpu_d;
+                if (gpu_tot > 0.0 && gpu_tot <= total_ms) {
+                    draft_ms  = gpu_d;
+                    verify_ms = total_ms - gpu_d;
+                } else if (gpu_tot > 0.0) {
+                    verify_ms = total_ms * (gpu_v / gpu_tot);
+                    draft_ms  = total_ms * (gpu_d / gpu_tot);
+                }
+            } else {
+                draft_ms  = std::min(total_ms * 0.25, 0.55 * static_cast<double>(drafted_dep));
+                verify_ms = std::max(0.05, total_ms - draft_ms);
+            }
+        }
+
+        r.seconds                = total_ms * 1e-3;
+        r.verify_ms              = verify_ms;
+        r.draft_ms               = draft_ms;
+        r.verified_drafts        = M - 1;
+        r.active_verified_drafts = M - 1;
+        r.drafted_depth          = drafted_dep;
+        r.max_keys_bucket        = max_keys;
+        return true;
+    }
+#endif
+
+    const int32_t max_keys = verify_max_keys;
 
     // Capture BEFORE timing and populating tree_in_host_ so capture never inflates SpecPolicy EMA.
     DecodeGraphExecutable* g = use_graphs_ ? &get_or_capture_tree_graph(M, max_keys) : nullptr;
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    tree.tokens[0]           = e.anchor;
-    tree.active_slot         = e.active_slot;
-    tree.pos0                = e.pos0;
-    tree_in_host_->tree      = tree;
-    tree_in_host_->cfg       = e.sampling;
-    tree_in_host_->cfg.seed  = e.seed;
-    tree_in_host_->seq_step  = rt_.next_seq();
-    tree_in_host_->eos_token = e.eos_token;
+    tree.tokens[0]                  = e.anchor;
+    tree.active_slot                = e.active_slot;
+    tree.pos0                       = e.pos0;
+    tree_in_host_->tree             = tree;
+    tree_in_host_->cfg              = e.sampling;
+    tree_in_host_->cfg.seed         = e.seed;
+    tree_in_host_->seq_step         = rt_.next_seq();
+    tree_in_host_->eos_token        = e.eos_token;
     // Leak 2 guard: force exact full-vocab lm_head for penalties or allowlist target_filter.
-    tree_in_host_->pad[0] = requires_exact_head(e.sampling) ? 1 : 0;
-    tree_in_host_->pad[1] = 0;
+    tree_in_host_->force_exact      = requires_exact_head(e.sampling) ? 1 : 0;
+    tree_in_host_->remaining_tokens = remaining;
     for (int32_t i = 0; i < k::kSpecTreeMaxNodes; ++i) {
         tree_in_host_->positions[i] = (i < M) ? (e.pos0 + i) : -1;
     }

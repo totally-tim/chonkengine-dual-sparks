@@ -246,7 +246,8 @@ struct alignas(16) TreeStepInDev {
     kernels::SamplingConfig cfg;
     uint32_t seq_step;
     int32_t eos_token;
-    int32_t pad[2];
+    int32_t force_exact;       // non-zero => force exact full-vocab lm_head (penalties/allowlist/full-Z)
+    int32_t remaining_tokens;  // 0 = unbounded (used by conditional 1-graph tree bridge)
 };
 static_assert(sizeof(TreeStepInDev) % 16 == 0, "TreeStepInDev must be 16B-aligned");
 
@@ -283,7 +284,8 @@ struct alignas(16) MtpTreeTailOutDev {
 };
 static_assert(sizeof(MtpTreeTailOutDev) % 16 == 0, "MtpTreeTailOutDev must be 16B-aligned");
 
-void step_copy_tree_in(TreeStepInDev* dst, const TreeStepInDev* src, cudaStream_t s);
+void step_copy_tree_in(TreeStepInDev* dst, const TreeStepInDev* src, cudaStream_t s,
+                       FusedStepTimingDev* timing_mapped = nullptr);
 
 void step_tree_prep(const TreeStepInDev* in, int32_t* slot_token_counts,
                     const int32_t* state_block_tables, int32_t max_pages_per_seq,
@@ -344,12 +346,14 @@ struct CondMtpEarlyExitParams {
     cudaGraphConditionalHandle tree4_handle = 0;        // optional IF handle for Tree-4(2+1) flag
     float* cum_reach_dev                    = nullptr;  // device [1] running R_d (init 1.0f at bridge)
     int32_t* actual_depth_dev               = nullptr;  // device [1] drafted depth (0..max_depth)
-    int32_t* choose_tree4_dev               = nullptr;  // device [1] 1 if Tree-4(2+1) selected at d=0
+    int32_t* choose_tree4_dev               = nullptr;  // device [1] 1 if Tree-4(2+1) / Tree-3(1+1) selected at d=0
     int32_t* out_b1_dev                     = nullptr;  // device [1] without-replacement b1 from d=0
+    const int32_t* eos_token_dev            = nullptr;  // optional device [1] per-request EOS token
     float min_reach_prob                    = 0.21f;    // continue d->d+1 iff R_d * top1_prob >= thresh
-    float tree4_min_top2_prob               = 0.20f;    // Tree-4(2+1) iff top2 >= min && top1 < max
-    float tree4_max_top1_prob               = 0.72f;
-    int32_t allow_tree4                     = 0;        // 1 if Tree-4(2+1) is legal this step
+    float tree4_min_top2_prob               = 0.16f;    // Tree-4(2+1) iff top2 >= min && top1 < max
+    float tree4_max_top1_prob               = 0.65f;
+    int32_t allow_tree4                     = 0;        // 1 if Tree-4(2+1) / Tree-3(1+1) is legal this step
+    int32_t allow_tree3                     = 0;        // 1: Tree-3 on top1<min_reach; 2: force Tree-3 (depth==2)
     int32_t max_depth                       = 1;        // configured max depth (1..kMtpDrafts)
 };
 
@@ -364,6 +368,24 @@ void step_verify_to_mtp_bridge_cond(
     const int32_t* state_block_tables, int32_t max_pages_per_seq, int32_t W, int32_t depth,
     int32_t eos_token, int32_t max_context, const uint32_t* draw_ctr_mapped,
     MtpStepInDev* mtp_in_dev, int32_t* mtp_btable_out, __nv_bfloat16* mtp_commit_h_out,
+    kernels::SamplingConfig* mtp_cfg_out,
+    cudaGraphConditionalHandle switch_commit_handle,
+    cudaGraphConditionalHandle run_mtp_handle,
+    float* cum_reach_dev, int32_t* actual_depth_dev, int32_t* choose_tree4_dev,
+    int32_t* out_b1_dev, FusedStepTimingDev* timing_mapped, cudaStream_t s);
+
+// Tree-verify equivalent of step_verify_to_mtp_bridge_cond: gathers winning-path hidden states
+// `trunk_hidden[commit->path[0..cnt)]` into BOTH `slot_hidden_pool` (even on EOS for page-boundary
+// checkpoints) and left-aligned `mtp_commit_h_out`, populates `mtp_in_dev` + `mtp_btable_out`,
+// records `timing_mapped->t_mid_ns`, and sets `switch_commit_handle` (`0` or `cnt` in
+// `1..max_commit`) + `run_mtp_handle` inside a single CUDA 13.0 conditional tree graph.
+void step_tree_verify_to_mtp_bridge_cond(
+    const TreeStepInDev* tree_in_dev, const BatchStepOutDev* batch_out_dev,
+    const kernels::SpecTreeCommit* commit, const kernels::SamplingConfig* seq_cfg,
+    const __nv_bfloat16* trunk_hidden, const int32_t* state_block_tables,
+    int32_t max_pages_per_seq, int32_t max_commit, int32_t depth, int32_t max_context,
+    const uint32_t* draw_ctr_mapped, MtpStepInDev* mtp_in_dev, int32_t* mtp_btable_out,
+    __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* slot_hidden_pool,
     kernels::SamplingConfig* mtp_cfg_out,
     cudaGraphConditionalHandle switch_commit_handle,
     cudaGraphConditionalHandle run_mtp_handle,

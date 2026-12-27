@@ -1393,7 +1393,11 @@ void step_batched_verify_to_mtp_bridge(
 namespace {
 
 __global__ void copy_tree_in_kernel(TreeStepInDev* __restrict__ dst,
-                                    const TreeStepInDev* __restrict__ src) {
+                                    const TreeStepInDev* __restrict__ src,
+                                    FusedStepTimingDev* __restrict__ timing_mapped) {
+    if (threadIdx.x == 0 && timing_mapped != nullptr) {
+        timing_mapped->t_start_ns = read_globaltimer_ns();
+    }
     constexpr int kVecs = static_cast<int>(sizeof(TreeStepInDev) / sizeof(uint4));
     const uint4* sv     = reinterpret_cast<const uint4*>(src);
     uint4* dv           = reinterpret_cast<uint4*>(dst);
@@ -1996,6 +2000,154 @@ __global__ void verify_to_mtp_bridge_cond_kernel(
     }
 }
 
+__global__ void tree_verify_to_mtp_bridge_cond_kernel(
+    const TreeStepInDev* __restrict__ tree_in_dev,
+    const BatchStepOutDev* __restrict__ batch_out_dev,
+    const kernels::SpecTreeCommit* __restrict__ commit,
+    const kernels::SamplingConfig* __restrict__ seq_cfg,
+    const __nv_bfloat16* __restrict__ trunk_hidden,
+    const int32_t* __restrict__ state_block_tables, int32_t max_pages_per_seq,
+    int32_t max_commit, int32_t depth, int32_t max_context,
+    const uint32_t* __restrict__ draw_ctr_mapped, MtpStepInDev* __restrict__ mtp_in_dev,
+    int32_t* __restrict__ mtp_btable_out, __nv_bfloat16* __restrict__ mtp_commit_h_out,
+    __nv_bfloat16* __restrict__ slot_hidden_pool, kernels::SamplingConfig* __restrict__ mtp_cfg_out,
+    cudaGraphConditionalHandle switch_commit_handle, cudaGraphConditionalHandle run_mtp_handle,
+    float* __restrict__ cum_reach_dev, int32_t* __restrict__ actual_depth_dev,
+    int32_t* __restrict__ choose_tree4_dev, int32_t* __restrict__ out_b1_dev,
+    FusedStepTimingDev* __restrict__ timing_mapped) {
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ int32_t s_slot;
+    __shared__ int32_t s_cnt;
+    __shared__ int32_t s_skip;
+    __shared__ int32_t s_path[kStepMaxTokens];
+
+    if (tid == 0) {
+        if (timing_mapped != nullptr) {
+            timing_mapped->t_mid_ns = read_globaltimer_ns();
+        }
+        if (cum_reach_dev != nullptr) st_rel_gpu_f32(cum_reach_dev, 1.0f);
+        if (actual_depth_dev != nullptr) st_rel_gpu_i32(actual_depth_dev, 0);
+        if (choose_tree4_dev != nullptr) st_rel_gpu_i32(choose_tree4_dev, 0);
+        if (out_b1_dev != nullptr) st_rel_gpu_i32(out_b1_dev, -1);
+
+        const int32_t slot    = tree_in_dev->tree.active_slot;
+        const int32_t start   = tree_in_dev->tree.pos0;
+        const int32_t rem     = tree_in_dev->remaining_tokens;
+        const int32_t eff_eos = tree_in_dev->eos_token;
+        int32_t cnt           = (slot >= 0) ? batch_out_dev->licensed_count[0] : 0;
+        if (cnt < 0) cnt = 0;
+        if (cnt > max_commit) cnt = max_commit;
+        if (cnt > kStepMaxTokens) cnt = kStepMaxTokens;
+
+        for (int32_t i = 0; i < kStepMaxTokens; ++i) {
+            s_path[i] = (commit != nullptr && i < cnt && i < kernels::kSpecTreeMaxDepth)
+                            ? commit->path[i]
+                            : 0;
+        }
+
+        const bool hit_eos = (eff_eos >= 0 && cnt > 0 && batch_out_dev->anchor[0] == eff_eos);
+        const bool hit_rem = (rem > 0 && cnt >= rem);
+        const bool hit_ctx = (max_context > 0 && start >= 0 && (start + cnt) >= max_context);
+        const bool skip    = (slot < 0 || start < 0 || cnt <= 0 || depth <= 0 || hit_eos ||
+                              hit_rem || hit_ctx);
+        s_slot             = slot;
+        s_cnt              = cnt;
+        s_skip             = skip ? 1 : 0;
+
+        if (skip) {
+            mtp_in_dev->slot         = -1;
+            mtp_in_dev->commit_count = 0;
+            mtp_in_dev->draw_ctr     = 0u;
+            for (int32_t i = 0; i < kStepMaxTokens; ++i) {
+                mtp_in_dev->commit_toks[i] = 0;
+                mtp_in_dev->pos0[i]        = -1;
+            }
+            for (int32_t d = 0; d < kMtpDrafts; ++d) {
+                mtp_in_dev->dpos[d] = -1;
+            }
+            const kernels::SamplingConfig empty_cfg{};
+            mtp_in_dev->cfg = empty_cfg;
+            *mtp_cfg_out    = empty_cfg;
+            if (switch_commit_handle) cudaGraphSetConditional(switch_commit_handle, 0u);
+            if (run_mtp_handle) cudaGraphSetConditional(run_mtp_handle, 0u);
+        } else {
+            mtp_in_dev->slot         = slot;
+            mtp_in_dev->commit_count = cnt;
+            mtp_in_dev->draw_ctr     = draw_ctr_mapped != nullptr ? *draw_ctr_mapped : 0u;
+            for (int32_t i = 0; i < kStepMaxTokens; ++i) {
+                if (i < cnt) {
+                    mtp_in_dev->commit_toks[i] = batch_out_dev->licensed[i];
+                    mtp_in_dev->pos0[i]        = start + i;
+                } else {
+                    mtp_in_dev->commit_toks[i] = 0;
+                    mtp_in_dev->pos0[i]        = -1;
+                }
+            }
+            const int32_t d0       = start + cnt - 1;
+            const int32_t last_pos = d0 + (depth > 0 ? (depth - 1) : 0);
+            for (int32_t d = 0; d < kMtpDrafts; ++d) {
+                const int32_t dp    = d0 + d;
+                mtp_in_dev->dpos[d] = (dp < last_pos) ? dp : last_pos;
+            }
+            const kernels::SamplingConfig cf = *seq_cfg;
+            mtp_in_dev->cfg                  = cf;
+            *mtp_cfg_out                     = cf;
+            if (switch_commit_handle) {
+                cudaGraphSetConditional(switch_commit_handle, static_cast<unsigned int>(cnt));
+            }
+            if (run_mtp_handle) {
+                cudaGraphSetConditional(run_mtp_handle, 1u);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int32_t slot = s_slot;
+    const int32_t cnt  = s_cnt;
+    const bool skip    = (s_skip != 0);
+    if (slot < 0 || cnt <= 0) return;
+
+    // Gather winning-path hidden states once into both slot_hidden_pool (for page-boundary
+    // checkpoints, even on EOS/skip) and left-aligned mtp_commit_h_out (when !skip).
+    if (trunk_hidden != nullptr) {
+        constexpr int kVecCols = dims::kHidden >> 3;  // 384 uint4s = 3072 BF16
+        for (int32_t k = 0; k < cnt; ++k) {
+            const int32_t src_node = s_path[k];
+            if (src_node < 0 || src_node >= kernels::kSpecTreeMaxNodes) continue;
+            const uint4* sv = reinterpret_cast<const uint4*>(
+                trunk_hidden + static_cast<std::int64_t>(src_node) * dims::kHidden);
+            uint4* dv_slot =
+                (slot_hidden_pool != nullptr)
+                    ? reinterpret_cast<uint4*>(
+                          slot_hidden_pool +
+                          (static_cast<std::int64_t>(slot) * kStepMaxTokens + k) * dims::kHidden)
+                    : nullptr;
+            uint4* dv_mtp =
+                (!skip && mtp_commit_h_out != nullptr)
+                    ? reinterpret_cast<uint4*>(
+                          mtp_commit_h_out + static_cast<std::int64_t>(k) * dims::kHidden)
+                    : nullptr;
+            for (int i = tid; i < kVecCols; i += static_cast<int>(blockDim.x)) {
+                const uint4 v = sv[i];
+                if (dv_slot != nullptr) dv_slot[i] = v;
+                if (dv_mtp != nullptr) dv_mtp[i] = v;
+            }
+        }
+    }
+
+    if (!skip && state_block_tables != nullptr && mtp_btable_out != nullptr) {
+        int32_t pages = (mtp_in_dev->dpos[kMtpDrafts - 1] + 64) / 64;
+        if (pages < 0) pages = 0;
+        if (pages > max_pages_per_seq) pages = max_pages_per_seq;
+        const int32_t* src_bt = state_block_tables +
+                                static_cast<std::size_t>(slot) *
+                                    static_cast<std::size_t>(max_pages_per_seq);
+        for (int i = tid; i < pages; i += static_cast<int>(blockDim.x)) {
+            mtp_btable_out[i] = src_bt[i];
+        }
+    }
+}
+
 __launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_cond_kernel(
     const kernels::LocalTopKEntry* __restrict__ local_topk,
     const kernels::LocalTopKEntry* __restrict__ peer_topk, int32_t K,
@@ -2118,17 +2270,28 @@ __launch_bounds__(32) __global__ void mtp_sample_top2_from_topk_cond_kernel(
         out_mapped->pad[1]    = 0;
     }
 
-    // 0-KL early-exit & Tree-4(2+1) decision strictly from q_0 stats (top1_prob, top2_prob).
-    const bool choose_t4 = (cond.allow_tree4 != 0 && b1 >= 0 && b1 != a1 &&
-                            top2_prob >= cond.tree4_min_top2_prob &&
-                            top1_prob < cond.tree4_max_top1_prob);
+    // 0-KL early-exit & Tree-4(2+1) / Tree-3(1+1) decision strictly from q_0 stats
+    // (top1_prob, top2_prob, top1_id, top2_id), NEVER from the realized draw a1.
+    const int32_t eos_tok = (cond.eos_token_dev != nullptr) ? *cond.eos_token_dev : -1;
+    const bool eos_top1   = (eos_tok >= 0 && top1_id == eos_tok);
+    const bool eos_top2   = (eos_tok >= 0 && top2_id == eos_tok);
+    const bool choose_t4  = (cond.allow_tree4 != 0 && !eos_top1 && !eos_top2 &&
+                             top2_id >= 0 && top2_id != top1_id &&
+                             top2_prob >= cond.tree4_min_top2_prob &&
+                             top1_prob < cond.tree4_max_top1_prob);
     if (cond.cum_reach_dev != nullptr) st_rel_gpu_f32(cond.cum_reach_dev, top1_prob);
     if (cond.actual_depth_dev != nullptr) st_rel_gpu_i32(cond.actual_depth_dev, 1);
     if (cond.choose_tree4_dev != nullptr) st_rel_gpu_i32(cond.choose_tree4_dev, choose_t4 ? 1 : 0);
     if (cond.out_b1_dev != nullptr) st_rel_gpu_i32(cond.out_b1_dev, b1);
 
+    const bool stop_for_tree3 =
+        (choose_t4 && (cond.allow_tree3 >= 2 ||
+                       (cond.allow_tree3 == 1 && top1_prob < cond.min_reach_prob)));
     const unsigned int cont_p1 =
-        (cond.max_depth > 1 && (choose_t4 || top1_prob >= cond.min_reach_prob)) ? 1u : 0u;
+        (!eos_top1 && !stop_for_tree3 && cond.max_depth > 1 &&
+         (choose_t4 || top1_prob >= cond.min_reach_prob))
+            ? 1u
+            : 0u;
     if (cond.cont_handle) cudaGraphSetConditional(cond.cont_handle, cont_p1);
     if (cond.tree4_handle) cudaGraphSetConditional(cond.tree4_handle, choose_t4 ? 1u : 0u);
 }
@@ -2236,8 +2399,9 @@ __launch_bounds__(32) __global__ void mtp_sample_from_topk_cond_kernel(
 
 }  // namespace
 
-void step_copy_tree_in(TreeStepInDev* dst, const TreeStepInDev* src, cudaStream_t s) {
-    copy_tree_in_kernel<<<1, 128, 0, s>>>(dst, src);
+void step_copy_tree_in(TreeStepInDev* dst, const TreeStepInDev* src, cudaStream_t s,
+                       FusedStepTimingDev* timing_mapped) {
+    copy_tree_in_kernel<<<1, 128, 0, s>>>(dst, src, timing_mapped);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2327,6 +2491,32 @@ void step_verify_to_mtp_bridge_cond(
         W, depth, eos_token, max_context, draw_ctr_mapped, mtp_in_dev, mtp_btable_out,
         mtp_commit_h_out, mtp_cfg_out, switch_commit_handle, run_mtp_handle, cum_reach_dev,
         actual_depth_dev, choose_tree4_dev, out_b1_dev, timing_mapped);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void step_tree_verify_to_mtp_bridge_cond(
+    const TreeStepInDev* tree_in_dev, const BatchStepOutDev* batch_out_dev,
+    const kernels::SpecTreeCommit* commit, const kernels::SamplingConfig* seq_cfg,
+    const __nv_bfloat16* trunk_hidden, const int32_t* state_block_tables,
+    int32_t max_pages_per_seq, int32_t max_commit, int32_t depth, int32_t max_context,
+    const uint32_t* draw_ctr_mapped, MtpStepInDev* mtp_in_dev, int32_t* mtp_btable_out,
+    __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* slot_hidden_pool,
+    kernels::SamplingConfig* mtp_cfg_out, cudaGraphConditionalHandle switch_commit_handle,
+    cudaGraphConditionalHandle run_mtp_handle, float* cum_reach_dev, int32_t* actual_depth_dev,
+    int32_t* choose_tree4_dev, int32_t* out_b1_dev, FusedStepTimingDev* timing_mapped,
+    cudaStream_t s) {
+    if (max_commit <= 0 || max_commit > kStepMaxTokens) {
+        throw std::invalid_argument("step_tree_verify_to_mtp_bridge_cond: max_commit out of range");
+    }
+    if (depth < 0 || depth > kMtpDrafts) {
+        throw std::invalid_argument("step_tree_verify_to_mtp_bridge_cond: depth out of range");
+    }
+    tree_verify_to_mtp_bridge_cond_kernel<<<1, 256, 0, s>>>(
+        tree_in_dev, batch_out_dev, commit, seq_cfg, trunk_hidden, state_block_tables,
+        max_pages_per_seq, max_commit, depth, max_context, draw_ctr_mapped, mtp_in_dev,
+        mtp_btable_out, mtp_commit_h_out, slot_hidden_pool, mtp_cfg_out, switch_commit_handle,
+        run_mtp_handle, cum_reach_dev, actual_depth_dev, choose_tree4_dev, out_b1_dev,
+        timing_mapped);
     CUDA_CHECK(cudaGetLastError());
 }
 
