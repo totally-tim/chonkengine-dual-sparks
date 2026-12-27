@@ -30,13 +30,24 @@ namespace chonkengine::comm {
 // hazard-free without extra barriers.
 inline constexpr std::uint32_t kSmallSlots             = 128;
 inline constexpr std::size_t kSmallSlotBytes           = 1024ULL * 1024ULL;
-inline constexpr std::size_t kSmallRxSlotStride        = kSmallSlotBytes + 4096ULL;
+inline constexpr std::size_t kSmallRxGuardBytes        = 4096ULL;
+inline constexpr std::size_t kSmallRxDualABytes        = 131072ULL;  // 128 KiB dedicated dual-rail 1-WQE Rail A RX
+inline constexpr std::size_t kSmallRxDualATrailerOff   = kSmallSlotBytes + kSmallRxGuardBytes +
+                                                         kSmallRxDualABytes;  // 1,183,744 B (guard page A)
+inline constexpr std::size_t kSmallRxSlotStride        = kSmallRxDualATrailerOff + kSmallRxGuardBytes;  // 1,187,840 B
+inline constexpr std::uint32_t kDualOneWqeMaxBytes     = 262144u;    // 256 KiB (covers T <= 32 packed 240 KiB)
+inline constexpr std::uint32_t kOneWqeSingleBit        = 1u << 0;
+inline constexpr std::uint32_t kOneWqeDualBit          = 1u << 1;
 inline constexpr std::uint32_t kLargeArSlots           = 2;
 inline constexpr std::uint32_t kLargeSlots             = 3;
 inline constexpr std::size_t kLargeSlotBytes           = 32ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint32_t kDsaPrefillExchangeSlot = kSmallSlots + kLargeArSlots; // 130
 inline constexpr std::size_t kDsaPrefillSlotBytes      = 16ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint32_t kTotalSlots             = kSmallSlots + kLargeSlots;   // 131
+
+// Block-32 FP8 E4M3FN + FP16 scale prefill AllReduce wire row size (H = 3072 -> 96 blocks of 32):
+// 3072 B E4M3FN codes + 192 B FP16 scales = 3264 B/row (64B-aligned; 12.750 MiB @ T=4096, -46.9% wire).
+inline constexpr std::uint32_t kFp8WireRowBytes        = 3264u;
 
 // Canonical RDMA slot map (131 slots total, 0..130), shared by Forward, AllReduce, and
 // compile-time disjointness checks so no call site can drift into a slot collision.
@@ -209,6 +220,21 @@ static_assert(offsetof(DeviceSeqState, abort) == 72);
 static_assert(offsetof(DeviceSeqState, wait_ns_accum) == 128);
 static_assert(offsetof(DeviceSeqState, wait_misses_accum) == 136);
 
+// GPU-written diagnostic record placed inside the dedicated 4 KiB seq_state slab page after
+// GridSyncLine (offset 320..384) so kernels trap cleanly with zero device-side printf stack frames.
+struct alignas(64) TrailerTrapDiag {
+    std::uint64_t reason;        // 0 = none, 1 = trailer mismatch, 2 = 60s timeout
+    std::uint64_t expected_tag;
+    std::uint64_t observed_tag;
+    std::uint64_t ar_seq;
+    std::uint64_t abort_val;
+    std::uint64_t pad[3];
+};
+static_assert(sizeof(TrailerTrapDiag) == 64);
+inline constexpr std::size_t kTrailerTrapDiagOffset = 320;
+static_assert(kTrailerTrapDiagOffset + sizeof(TrailerTrapDiag) <= kPageAlign,
+              "TrailerTrapDiag must fit inside the 4 KiB seq_state slab page");
+
 // Logit + token ID pair exchanged across TP=2 ranks for distributed sampling/argmax.
 // Binary- and alignment-compatible with kernels::LocalTopKEntry.
 struct alignas(8) TopKPair {
@@ -293,17 +319,31 @@ CHONKENGINE_COMM_HD DualRailSplit compute_dual_rail_split(std::uint32_t bytes,
     return DualRailSplit{half, half, bytes - half, true};
 }
 
-// Guardrail B: 1-WQE 64B BlueFlame contiguous payload+trailer is strictly limited to single-rail,
-// non-sub-stripe, small-slot AllReduce collectives (> 512 B, 16-byte aligned so right-aligned
-// RX base rx_slot + (kSmallSlotBytes - bytes) stays 16B-aligned while the 8B trailer always lands
-// in the dedicated never-payload-touched guard page at rx_slot + kSmallSlotBytes).
+// Guardrail B: 1-WQE 64B BlueFlame contiguous payload+trailer on small-slot AllReduce collectives
+// (> 512 B, 16-byte aligned). Single-rail right-aligns payload to rx_slot + kSmallSlotBytes with
+// 8B trailer in never-payload-touched guard page B (rx_slot + kSmallSlotBytes).
 CHONKENGINE_COMM_HD bool can_use_one_wqe(std::uint32_t one_wqe_bf_active,
                                          std::uint32_t slot,
                                          std::uint32_t bytes,
                                          bool use_dual_rail) noexcept {
-    return one_wqe_bf_active != 0u && !use_dual_rail && slot < kSmallSlots &&
+    return (one_wqe_bf_active & kOneWqeSingleBit) != 0u && !use_dual_rail && slot < kSmallSlots &&
            bytes > 512u && (bytes & 15u) == 0u &&
            static_cast<std::size_t>(bytes) <= kSmallSlotBytes;
+}
+
+// Dual-rail 1-WQE 64B BlueFlame for small-slot collectives <= 256 KiB (T <= 32):
+//   - Rail A writes [0, rail_a_bytes) right-aligned to rx_slot + kSmallRxDualATrailerOff with
+//     8B trailer in dedicated never-payload-touched guard page A (rx_slot + kSmallRxDualATrailerOff).
+//   - Rail B writes [rail_b_offset, bytes) right-aligned to rx_slot + kSmallSlotBytes with
+//     8B trailer in never-payload-touched guard page B (rx_slot + kSmallSlotBytes).
+CHONKENGINE_COMM_HD bool can_use_dual_one_wqe(std::uint32_t one_wqe_bf_active,
+                                              std::uint32_t slot,
+                                              std::uint32_t bytes,
+                                              const DualRailSplit& split) noexcept {
+    return (one_wqe_bf_active & kOneWqeDualBit) != 0u && split.use_dual_rail &&
+           slot < kSmallSlots && bytes <= kDualOneWqeMaxBytes && (bytes & 15u) == 0u &&
+           split.rail_a_bytes > 512u && split.rail_b_bytes > 512u &&
+           static_cast<std::size_t>(split.rail_a_bytes) <= kSmallRxDualABytes;
 }
 
 // Single contiguous page-aligned slab layout registered once with CUDA and both RDMA MRs.

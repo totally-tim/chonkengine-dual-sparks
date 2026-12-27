@@ -73,3 +73,61 @@ test "connectx7_wqe_bit_exact_and_zero_alloc" {
     assert(compute_dual_rail_split_a(98304u32, 16384u32, true) == 49152u32)
     assert(compute_dual_rail_split_a(122880u32, 16384u32, true) == 61440u32)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_1wqe_zero_alloc_check(buf_addr: u64) -> u64 needs { std.Unsafe } {
+    let lkey_be = std.u32.swap_bytes(0x001820ddu32)
+    let rkey_be = std.u32.swap_bytes(0x00179957u32)
+    let bf: u64 = 0u64
+    for i in 0u32..1000u32 {
+        let (_, bv) = write_wqe_1wqe(
+            buf_addr,
+            255u32,
+            i & 255u32,
+            457u32,
+            lkey_be,
+            rkey_be,
+            0x0000f2ad2d600000u64,
+            0x0000e468ecd00000u64,
+            12288u32,
+            0x0000f2ad2d700020u64,
+            true,
+        )
+        bf = bv
+    }
+    bf
+}
+
+test "connectx7_1wqe_2sge_bit_exact_and_zero_alloc" {
+    let sq_addr = provide { Mlx5Mmio } { Mlx5Mmio.test_sq_addr() }
+    provide { std.Unsafe } {
+        let lkey_be = std.u32.swap_bytes(0x001820ddu32)
+        let rkey_be = std.u32.swap_bytes(0x00179957u32)
+        let (wqe_addr, bf0) = write_wqe_1wqe(
+            sq_addr,
+            255u32,
+            2u32,
+            457u32,
+            lkey_be,
+            rkey_be,
+            0x0000f2ad2d600000u64,
+            0x0000e468ecd00000u64,
+            12288u32,
+            0x0000f2ad2d700020u64,
+            true,
+        )
+        assert(wqe_addr == sq_addr + 128u64)
+        let w0 = std.ffi.MutPtr.from_raw<u32>(wqe_addr)
+        assert(w0.read_at(0u64) == 0x08020000u32)
+        assert(w0.read_at(1u64) == 0x04c90100u32)
+        assert(w0.read_at(2u64) == 0x08000000u32)
+        assert(w0.read_at(6u64) == 0x57991700u32)
+        assert(w0.read_at(8u64) == 0x00300000u32)
+        assert(w0.read_at(9u64) == 0xdd201800u32)
+        assert(w0.read_at(12u64) == 0x08000000u32)
+        assert(w0.read_at(13u64) == 0xdd201800u32)
+        assert(bf0 == 0x04c9010008020000u64)
+
+        let _ = run_1wqe_zero_alloc_check(sq_addr)
+    }
+}

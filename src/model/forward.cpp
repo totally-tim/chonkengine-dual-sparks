@@ -101,6 +101,34 @@ bool moe_filler_mask_enabled() noexcept {
     return enabled;
 }
 
+comm::PrefillArWireMode prefill_ar_wire_mode() noexcept {
+    static const comm::PrefillArWireMode mode = []() {
+        return parse_env_bool("CHONKENGINE_PREFILL_AR_FP8", false) ? comm::PrefillArWireMode::Fp8
+                                                                   : comm::PrefillArWireMode::Bf16;
+    }();
+    return mode;
+}
+
+// Deterministic 4-tile split [T/8, T/4, 5T/16, 5T/16] for TP=2 non-MoE GDP w.wo producer-tiled
+// AllReduce (starts Tile 0 wire at t=0.035ms so Tile 0 arrives BEFORE w.wo finishes!).
+bool can_tile_non_moe_gdp_wo(const BlockWeights& L, std::int32_t T, std::int32_t tp,
+                             bool prequant_a, const Workspace& ws) noexcept {
+    if (tp <= 1 || L.spec.is_dsa || L.spec.ffn_kind == FfnKind::Moe || T < 1024 || (T % 256) != 0 ||
+        !prequant_a || !L.gdp.wo.is_mxfp8() || L.gdp.wo.reads_lowbit(T)) {
+        return false;
+    }
+    std::uint8_t* c = nullptr;
+    std::uint8_t* s = nullptr;
+    return split_mxfp8_scratch(ws.linear_ws, ws.linear_ws_bytes, T, kGdpOutDim / tp, c, s);
+}
+
+void gdp_wo_tile_rows(std::int32_t T, std::int32_t (&rows)[4]) noexcept {
+    rows[0] = T / 8;
+    rows[1] = T / 4;
+    rows[2] = (T * 5) / 16;
+    rows[3] = T - rows[0] - rows[1] - rows[2];
+}
+
 // Dedicated small RDMA slots (<= 1 MiB) for TP=2 sharded DSA top-2048 exchanges:
 //   - Trunk DSA layers 0..7 -> slots 2, 5, 8, 11, 14, 17, 20, 23 (% 3 == 2 and < 110,
 //     strictly disjoint from trunk b*3 / b*3+1, trailers 110/113/116/119, MTP 120..124, TopK 126..127).
@@ -157,10 +185,14 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
         struct StartupFlags {
             std::uint8_t dsa_tp_shard;
             std::uint8_t eagle3_fusion;
+            std::uint8_t prefill_ar_fp8;
+            std::uint8_t pad0;
         };
         const StartupFlags local{
             dsa_tp_shard_ ? std::uint8_t{1} : std::uint8_t{0},
             ctx_.weights->has_eagle3_fusion() ? std::uint8_t{1} : std::uint8_t{0},
+            static_cast<std::uint8_t>(prefill_ar_wire_mode()),
+            std::uint8_t{0},
         };
         StartupFlags peer = local;
         if (ctx_.tp_rank == 0) ctx_.comm->send_control(&local, sizeof(local));
@@ -178,6 +210,12 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
                 std::to_string(ctx_.tp_rank) + "=" + std::to_string(local.eagle3_fusion) +
                 ", peer=" + std::to_string(peer.eagle3_fusion) +
                 "); ensure both ranks load the same --mtp-overlay");
+        }
+        if (peer.prefill_ar_fp8 != local.prefill_ar_fp8) {
+            throw std::runtime_error(
+                "CHONKENGINE_PREFILL_AR_FP8 differs between TP ranks (rank " +
+                std::to_string(ctx_.tp_rank) + "=" + std::to_string(local.prefill_ar_fp8) +
+                ", peer=" + std::to_string(peer.prefill_ar_fp8) + ")");
         }
     }
 }
@@ -424,16 +462,48 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
     }
 
     if (wo_prequant) {
-        const auto wo_ep = k::linear_store_bf16(proj_dst);
-        if (reads_prequantized_e2m3(w.wo, T)) {
-            ++paths_.dense_e2m3;
-            k::linear_e2m3_prequantized(wo_codes, wo_scales, T, w.wo.e2m3, wo_ep, s);
+        std::uint32_t tiled_slot = 0u;
+        if (defer_ar_dst != nullptr && can_tile_non_moe_gdp_wo(L, T, tp, prequant_a, ws)) {
+            const auto& handle = ctx_.comm->device_handle();
+            if (static_cast<const void*>(proj_dst) == handle.tx_buf(comm::kSmallSlots)) {
+                tiled_slot = comm::kSmallSlots;
+            } else if (static_cast<const void*>(proj_dst) ==
+                       handle.tx_buf(comm::kSmallSlots + 1u)) {
+                tiled_slot = comm::kSmallSlots + 1u;
+            }
+        }
+        if (tiled_slot != 0u) {
+            const auto& handle = ctx_.comm->device_handle();
+            auto tile_plan = comm::make_prefill_ar_tile_plan(tiled_slot, comm::PrefillArWireMode::Bf16);
+            std::int32_t q_rows[4];
+            gdp_wo_tile_rows(T, q_rows);
+            const std::size_t wo_k = static_cast<std::size_t>(kGdpOutDim / tp);
+            std::int32_t row0 = 0;
+            for (int q = 0; q < 4; ++q) {
+                ++paths_.dense_mxfp8;
+                __nv_bfloat16* tile_dst = proj_dst + static_cast<std::size_t>(row0) * kHidden;
+                k::linear_mxfp8_prequantized(
+                    wo_codes + static_cast<std::size_t>(row0) * wo_k,
+                    wo_scales + static_cast<std::size_t>(row0) * (wo_k >> 5), q_rows[q],
+                    w.wo.mxfp8, k::linear_store_bf16(tile_dst), s);
+                comm::launch_tp2_publish_prefill_tile(
+                    s, handle, tile_plan, tile_dst, static_cast<std::uint32_t>(row0),
+                    static_cast<std::uint32_t>(q_rows[q]), (q == 3) ? 4u : 1u);
+                row0 += q_rows[q];
+            }
         } else {
-            ++paths_.dense_mxfp8;
-            if (coalesced_mma_enabled() && k::can_dispatch_coalesced_mma_mxfp8(T, w.wo.mxfp8, wo_ep)) {
-                k::linear_mxfp8_coalesced_mma(wo_codes, wo_scales, T, w.wo.mxfp8, wo_ep, s);
+            const auto wo_ep = k::linear_store_bf16(proj_dst);
+            if (reads_prequantized_e2m3(w.wo, T)) {
+                ++paths_.dense_e2m3;
+                k::linear_e2m3_prequantized(wo_codes, wo_scales, T, w.wo.e2m3, wo_ep, s);
             } else {
-                k::linear_mxfp8_prequantized(wo_codes, wo_scales, T, w.wo.mxfp8, wo_ep, s);
+                ++paths_.dense_mxfp8;
+                if (coalesced_mma_enabled() &&
+                    k::can_dispatch_coalesced_mma_mxfp8(T, w.wo.mxfp8, wo_ep)) {
+                    k::linear_mxfp8_coalesced_mma(wo_codes, wo_scales, T, w.wo.mxfp8, wo_ep, s);
+                } else {
+                    k::linear_mxfp8_prequantized(wo_codes, wo_scales, T, w.wo.mxfp8, wo_ep, s);
+                }
             }
         }
     } else {
@@ -1194,22 +1264,29 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                 // Allocate mixer_slot in exact stream execution order: for DSA layers, run_dsa
                 // finishes all sharded top-K exchanges FIRST, then allocates mixer_slot and writes
                 // w.wo directly into tx so consecutive large ops strictly alternate 128 <-> 129.
-                std::uint32_t mixer_slot = 0u;
-                __nv_bfloat16* tx        = nullptr;
+                const comm::PrefillArWireMode ar_wire = prefill_ar_wire_mode();
+                std::uint32_t mixer_slot              = 0u;
+                __nv_bfloat16* tx                     = nullptr;
+                __nv_bfloat16* mixer_partial          = nullptr;
+                bool use_fp8_mixer                    = false;
                 if (L.spec.is_dsa) {
                     run_dsa(L.dsa, L.spec.dsa_idx, mixer_small_slot, ws.norm_a, ws.out_a, io, s,
                             nullptr, prequant_a, false, &mixer_slot, ar_elems);
-                    tx = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
+                    tx            = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
+                    mixer_partial = tx;
                 } else {
-                    mixer_slot = pick_ar_slot(mixer_small_slot, ar_elems);
-                    tx         = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
-                    run_gdp(b, io, s, tx, prequant_a);
+                    mixer_slot    = pick_ar_slot(mixer_small_slot, ar_elems);
+                    tx            = handle.tx_buf_as<__nv_bfloat16>(mixer_slot);
+                    use_fp8_mixer = (!is_moe && mixer_slot >= comm::kSmallSlots && T >= 512 &&
+                                     ar_wire != comm::PrefillArWireMode::Bf16);
+                    mixer_partial = use_fp8_mixer ? ws.out_a : tx;
+                    run_gdp(b, io, s, mixer_partial, prequant_a);
                 }
 
                 if (is_moe && mixer_slot >= comm::kSmallSlots) {
                     // Early mixer publish (R1): transmit the ready [T][3072] mixer prefix over
                     // dual-rail RoCEv2 WHILE routed MoE prefill executes, then publish the
-                    // [T][768] latent suffix and consume both ranges in one fused WideRes kernel.
+                    // [T][768] latent suffix and hide its wire transfer behind streaming WideRes!
                     const std::uint32_t mixer_bytes =
                         static_cast<std::uint32_t>(mixer_elems * sizeof(__nv_bfloat16));
                     const std::uint32_t lat_bytes = static_cast<std::uint32_t>(
@@ -1223,22 +1300,38 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
                                            io.positions);
                     comm::launch_tp2_signal_stripes_range(s, handle, mixer_slot, mixer_bytes, 1u,
                                                           lat_bytes, lat_bytes, tr_lat);
-                    comm::launch_tp2_wait_stripe(s, handle, tr_mix, 1u, mixer_bytes);
-                    comm::launch_tp2_wait_stripe(s, handle, tr_lat, 0u, lat_bytes);
-                    comm::launch_tp2_wide_res_reduce_ready(s, handle, mixer_slot, X_buf, T, attn_ws,
+                    comm::launch_tp2_wide_res_r1_pipelined(s, handle, mixer_slot, X_buf, T, attn_ws,
                                                            to_comm_read(post_mixer_r1),
                                                            to_comm_read(post_mixer_r2),
                                                            ws.y_lat_norm, L.moe.latent_norm.data);
+                } else if (!use_fp8_mixer && mixer_slot >= comm::kSmallSlots &&
+                           mixer_slot < comm::kSmallSlots + comm::kLargeArSlots &&
+                           can_tile_non_moe_gdp_wo(L, T, tp, prequant_a, ws)) {
+                    auto tile_plan =
+                        comm::make_prefill_ar_tile_plan(mixer_slot, comm::PrefillArWireMode::Bf16);
+                    std::int32_t q_rows[4];
+                    gdp_wo_tile_rows(T, q_rows);
+                    std::uint32_t row0 = 0u;
+                    for (int q = 0; q < 4; ++q) {
+                        comm::append_prefill_ar_tile(tile_plan, row0,
+                                                     static_cast<std::uint32_t>(q_rows[q]),
+                                                     (q == 3) ? 4u : 1u);
+                        row0 += static_cast<std::uint32_t>(q_rows[q]);
+                    }
+                    comm::launch_tp2_consume_prefill_tiles_wide_res(
+                        s, handle, tile_plan, X_buf, T, attn_ws, to_comm_read(post_mixer_r1),
+                        to_comm_read(post_mixer_r2));
                 } else {
                     if (is_moe) {
                         run_moe_routed_partial(L.moe, ws.norm_b, tx + mixer_elems, T, io.pass, s,
                                                io.positions);
                     }
-                    comm::launch_tp2_allreduce_wide_res(s, handle, mixer_slot, tx, X_buf, T, attn_ws,
-                                                        to_comm_read(post_mixer_r1),
-                                                        to_comm_read(post_mixer_r2),
-                                                        is_moe ? ws.y_lat_norm : nullptr,
-                                                        is_moe ? L.moe.latent_norm.data : nullptr);
+                    comm::launch_tp2_allreduce_wide_res(
+                        s, handle, mixer_slot, mixer_partial, X_buf, T, attn_ws,
+                        to_comm_read(post_mixer_r1), to_comm_read(post_mixer_r2),
+                        is_moe ? ws.y_lat_norm : nullptr,
+                        is_moe ? L.moe.latent_norm.data : nullptr,
+                        use_fp8_mixer ? ar_wire : comm::PrefillArWireMode::Bf16);
                 }
             }
         } else {
@@ -1331,22 +1424,120 @@ void Forward::run_trunk(const StepIo& io, cudaStream_t s, const k::HeadTiles* ti
         };
 
         if (tp > 1) {
+            const auto& handle           = ctx_.comm->device_handle();
             const std::uint32_t ffn_slot = pick_ar_slot(
                 static_cast<std::int32_t>(comm::trunk_ffn_slot(static_cast<std::uint32_t>(b))),
                 mixer_elems);
-            __nv_bfloat16* tx = ctx_.comm->device_handle().tx_buf_as<__nv_bfloat16>(ffn_slot);
-            if (L.spec.ffn_kind == FfnKind::Dense) {
-                run_dense_ffn(tx);
-            } else {
-                run_moe_finish(L.moe, b * 3 + 1, ws.norm_a, ws.y_lat, ws.out_a, T, can_overlap, s,
-                               prequant_a, tx, /*latent_norm_fused=*/true);
-            }
+            __nv_bfloat16* tx = handle.tx_buf_as<__nv_bfloat16>(ffn_slot);
             const comm::WideResWriteSpec ffn_ws{L.ffn_conn.write_logit.data,
                                                 L.ffn_conn.retention_logit.data,
                                                 kWideResMaxForget};
-            comm::launch_tp2_allreduce_wide_res(s, ctx_.comm->device_handle(), ffn_slot, tx,
-                                                X_buf, T, ffn_ws, to_comm_read(r1),
-                                                to_comm_read(r2));
+            const comm::PrefillArWireMode ar_wire = prefill_ar_wire_mode();
+            const bool can_large_opt = (ffn_slot >= comm::kSmallSlots && T >= 512);
+            const comm::PrefillArWireMode eff_wire =
+                can_large_opt ? ar_wire : comm::PrefillArWireMode::Bf16;
+
+            bool dispatched_tiled = false;
+            if (can_large_opt && T >= 1024 && (T % 256) == 0 && prequant_a) {
+                if (L.spec.ffn_kind == FfnKind::Moe && L.moe.shared_w1.is_mxfp8() &&
+                    !L.moe.shared_w1.reads_lowbit(T) && L.moe.shared_w2.is_mxfp8() &&
+                    !L.moe.shared_w2.reads_lowbit(T)) {
+                    // 4-quarter L2-resident MoE FFN tiling (T >= 2048; 2 halves at T = 1024):
+                    // keeps shared_w1/w2/up_proj (14.25 MiB) + h_codes (2 MiB) + tile_dst (6 MiB)
+                    // resident in GB10's 24 MiB L2 while overlapping 75% of FFN compute with RDMA!
+                    const std::int32_t n_tiles = (T >= 2048) ? 4 : 2;
+                    const std::int32_t tile_t  = T / n_tiles;
+                    std::uint8_t* h_codes      = nullptr;
+                    std::uint8_t* h_scales     = nullptr;
+                    if (split_mxfp8_scratch(ws.linear_ws, ws.linear_ws_bytes, tile_t,
+                                            L.moe.shared_w1.n, h_codes, h_scales)) {
+                        auto tile_plan = comm::make_prefill_ar_tile_plan(ffn_slot, eff_wire);
+                        const auto ep1 =
+                            k::linear_clamped_relu2_mxfp8(h_codes, h_scales, kClampedRelu2Max);
+                        for (std::int32_t q = 0; q < n_tiles; ++q) {
+                            const std::int32_t row0 = q * tile_t;
+                            __nv_bfloat16* tile_dst =
+                                (eff_wire == comm::PrefillArWireMode::Bf16)
+                                    ? (tx + static_cast<std::size_t>(row0) * kHidden)
+                                    : ws.out_a;
+                            ++paths_.dense_mxfp8;
+                            k::linear_mxfp8_prequantized(
+                                ws.norm_a_q + static_cast<std::size_t>(row0) * kHidden,
+                                ws.norm_a_s + static_cast<std::size_t>(row0) * (kHidden >> 5),
+                                tile_t, L.moe.shared_w1.mxfp8, ep1, s);
+                            ++paths_.dense_mxfp8;
+                            k::linear_mxfp8_prequantized(h_codes, h_scales, tile_t,
+                                                         L.moe.shared_w2.mxfp8,
+                                                         k::linear_store_bf16(tile_dst), s);
+                            dense_bf16(ws.y_lat_norm +
+                                           static_cast<std::size_t>(row0) * (kExpertLatent / tp),
+                                       tile_t, L.moe.up_proj, k::linear_add_bf16(tile_dst), s);
+                            // For 4-quarter tiling, Q0..Q2 WideRes (0.66ms) >> Q3 wire (0.27ms),
+                            // so sub_stripes=1 hides Q3 100% with zero extra launches/WQEs!
+                            const std::uint32_t subs =
+                                (n_tiles == 2 && q + 1 == n_tiles) ? 2u : 1u;
+                            comm::launch_tp2_publish_prefill_tile(
+                                s, handle, tile_plan, tile_dst, static_cast<std::uint32_t>(row0),
+                                static_cast<std::uint32_t>(tile_t), subs);
+                        }
+                        comm::launch_tp2_consume_prefill_tiles_wide_res(
+                            s, handle, tile_plan, X_buf, T, ffn_ws, to_comm_read(r1),
+                            to_comm_read(r2));
+                        dispatched_tiled = true;
+                    }
+                } else if (L.spec.ffn_kind == FfnKind::Dense && L.dense_ffn.w1.is_mxfp8() &&
+                           !L.dense_ffn.w1.reads_lowbit(T) && L.dense_ffn.w2.is_mxfp8() &&
+                           !L.dense_ffn.w2.reads_lowbit(T)) {
+                    // 3-tile [T/2, T/4, T/4] Dense FFN w2 overlap: Q0 (12 MiB) hides behind
+                    // Q1+Q2 w2, Q1 (6 MiB) hides behind Q2 w2, Q2 (6 MiB) hides behind Q0+Q1 WideRes!
+                    std::uint8_t* h_codes  = nullptr;
+                    std::uint8_t* h_scales = nullptr;
+                    if (split_mxfp8_scratch(ws.linear_ws, ws.linear_ws_bytes, T,
+                                            L.dense_ffn.w1.n, h_codes, h_scales)) {
+                        ++paths_.dense_mxfp8;
+                        k::linear_mxfp8_prequantized(
+                            ws.norm_a_q, ws.norm_a_s, T, L.dense_ffn.w1.mxfp8,
+                            k::linear_clamped_relu2_mxfp8(h_codes, h_scales, kClampedRelu2Max), s);
+                        const std::int32_t q_rows[3] = {T / 2, T / 4, T - T / 2 - T / 4};
+                        auto tile_plan = comm::make_prefill_ar_tile_plan(ffn_slot, eff_wire);
+                        std::int32_t row0 = 0;
+                        for (int q = 0; q < 3; ++q) {
+                            __nv_bfloat16* tile_dst =
+                                (eff_wire == comm::PrefillArWireMode::Bf16)
+                                    ? (tx + static_cast<std::size_t>(row0) * kHidden)
+                                    : ws.out_a;
+                            ++paths_.dense_mxfp8;
+                            k::linear_mxfp8_prequantized(
+                                h_codes + static_cast<std::size_t>(row0) * L.dense_ffn.w2.k,
+                                h_scales +
+                                    static_cast<std::size_t>(row0) * (L.dense_ffn.w2.k >> 5),
+                                q_rows[q], L.dense_ffn.w2.mxfp8, k::linear_store_bf16(tile_dst), s);
+                            comm::launch_tp2_publish_prefill_tile(
+                                s, handle, tile_plan, tile_dst, static_cast<std::uint32_t>(row0),
+                                static_cast<std::uint32_t>(q_rows[q]), 1u);
+                            row0 += q_rows[q];
+                        }
+                        comm::launch_tp2_consume_prefill_tiles_wide_res(
+                            s, handle, tile_plan, X_buf, T, ffn_ws, to_comm_read(r1),
+                            to_comm_read(r2));
+                        dispatched_tiled = true;
+                    }
+                }
+            }
+
+            if (!dispatched_tiled) {
+                __nv_bfloat16* ffn_partial =
+                    (eff_wire == comm::PrefillArWireMode::Bf16) ? tx : ws.out_a;
+                if (L.spec.ffn_kind == FfnKind::Dense) {
+                    run_dense_ffn(ffn_partial);
+                } else {
+                    run_moe_finish(L.moe, b * 3 + 1, ws.norm_a, ws.y_lat, ws.out_a, T, can_overlap,
+                                   s, prequant_a, ffn_partial, /*latent_norm_fused=*/true);
+                }
+                comm::launch_tp2_allreduce_wide_res(s, handle, ffn_slot, ffn_partial, X_buf, T,
+                                                    ffn_ws, to_comm_read(r1), to_comm_read(r2),
+                                                    nullptr, nullptr, eff_wire);
+            }
         } else {
             if (L.spec.ffn_kind == FfnKind::Dense) {
                 run_dense_ffn(ws.out_a);

@@ -225,6 +225,57 @@ struct WideResWriteSpec {
     float max_forget             = 0.5f;
 };
 
+// Prefill AllReduce wire format for T >= 512 large-slot hidden collectives (H = 3072).
+enum class PrefillArWireMode : std::uint8_t {
+    Bf16 = 0,  // 0.0000 KL exact BF16 (6144 B/row, default)
+    Fp8  = 1,  // Opt-in block-32 E4M3FN + FP16 scale (3264 B/row, -46.9% wire)
+};
+
+// Descriptor tracking producer-published row tiles in a large AR slot (128 or 129).
+struct PrefillArTilePlan {
+    static constexpr std::uint32_t kMaxStripes = 14u;
+    std::uint32_t slot                         = 0u;
+    std::uint32_t trailer_base                 = 0u;
+    std::uint32_t num_stripes                  = 0u;
+    PrefillArWireMode wire_mode                = PrefillArWireMode::Bf16;
+    std::uint32_t row_off[kMaxStripes]{};
+    std::uint32_t rows[kMaxStripes]{};
+    std::uint32_t wire_bytes[kMaxStripes]{};
+};
+
+PrefillArTilePlan make_prefill_ar_tile_plan(std::uint32_t slot,
+                                            PrefillArWireMode wire_mode) noexcept;
+
+// Append a tile's stripe layout to `plan` without launching kernels (matches the exact
+// sub-stripe decomposition of `launch_tp2_publish_prefill_tile`).
+void append_prefill_ar_tile(PrefillArTilePlan& plan,
+                            std::uint32_t row_off,
+                            std::uint32_t tile_rows,
+                            std::uint32_t sub_stripes = 1u);
+
+// Publish a producer-ready row tile `[row_off, row_off + tile_rows)` in `plan`.
+// - Bf16 mode: `bf16_src` MUST equal `handle.tx_buf_as<__nv_bfloat16>(plan.slot) + row_off * 3072`.
+// - Fp8 mode: quantizes `bf16_src` (`[tile_rows][3072]` BF16) into `handle.tx_buf(plan.slot)` at
+//   compressed row offset `row_off`, then signals `sub_stripes` contiguous RDMA stripes.
+void launch_tp2_publish_prefill_tile(cudaStream_t stream,
+                                     const DeviceCommHandle& handle,
+                                     PrefillArTilePlan& plan,
+                                     const __nv_bfloat16* bf16_src,
+                                     std::uint32_t row_off,
+                                     std::uint32_t tile_rows,
+                                     std::uint32_t sub_stripes = 1u);
+
+// Consume all published tiles in `plan` with PDL-chained fused WideRes write + read + norm
+// (+ optional MXFP8 pre-quantization + FP8 wire dequantization when wire_mode != Bf16).
+void launch_tp2_consume_prefill_tiles_wide_res(cudaStream_t stream,
+                                               const DeviceCommHandle& handle,
+                                               const PrefillArTilePlan& plan,
+                                               __nv_bfloat16* X,
+                                               std::int32_t T,
+                                               const WideResWriteSpec& write_spec,
+                                               const WideResReadSpec& r1,
+                                               const WideResReadSpec& r2 = {});
+
 // Fused TP=2 BF16 AllReduce + 3-stream WideRes write + 1-or-2 reads + RMSNorm (+ optional MXFP8 quant).
 // Payload in partial_in / slot TX buffer is:
 //   - When y_lat_out == nullptr: T * 3072 BF16 elements (mixer or FFN partial).
@@ -233,9 +284,9 @@ struct WideResWriteSpec {
 //   - When y_lat_out != nullptr && y_lat_norm_w != nullptr: fuses bit-exact moe_latent_rms_norm
 //     directly in registers and writes this rank's [T * (768 / world_size)] BF16 slice into
 //     y_lat_out (pass ws.y_lat_norm + L.moe.latent_norm.data to eliminate standalone norm + events).
-// Zero-copy TX when partial_in == handle.tx_buf(slot).
-// Uses PDL-enabled fused low-latency wait for T <= 32 (up to kSmallSlotBytes) and 4-stripe
-// row-pipelined prefill AllReduce + WideRes for T >= 512 (T % 4 == 0, large slots, no y_lat).
+// Zero-copy TX when partial_in == handle.tx_buf(slot) (in Bf16 mode).
+// Uses PDL-enabled fused low-latency wait (with dual-rail 1-WQE 64B BF) for T <= 32, and
+// 14-stripe minimax-optimal row-pipelined prefill AllReduce + WideRes for T >= 512 (large slots).
 // 100% CUDA-Graph-native. Supports both TP=2 and world_size <= 1.
 void launch_tp2_allreduce_wide_res(cudaStream_t stream,
                                    const DeviceCommHandle& handle,
@@ -247,7 +298,25 @@ void launch_tp2_allreduce_wide_res(cudaStream_t stream,
                                    const WideResReadSpec& r1,
                                    const WideResReadSpec& r2 = {},
                                    __nv_bfloat16* y_lat_out = nullptr,
-                                   const float* y_lat_norm_w = nullptr);
+                                   const float* y_lat_norm_w = nullptr,
+                                   PrefillArWireMode wire_mode = PrefillArWireMode::Bf16);
+
+// R1 pipelined MoE mixer consume (0.0000 KL):
+// Caller has already signaled [0, T*3072*2) on r1_trailer_mixer(slot) (seq_back=1) BEFORE routed
+// MoE prefill and [T*3072*2, T*3840*2) on r1_trailer_latent(slot) (seq_back=0) AFTER routed MoE
+// prefill. Runs streaming WideRes (fused wait on already-ready tr_mix) while y_lat finishes in
+// flight over RoCEv2, then overlaps a PDL-chained 96-thread/CTA y_lat reduce+norm kernel (fused
+// wait on tr_lat) with WideRes's tail wave!
+void launch_tp2_wide_res_r1_pipelined(cudaStream_t stream,
+                                      const DeviceCommHandle& handle,
+                                      std::uint32_t slot,
+                                      __nv_bfloat16* X,
+                                      std::int32_t T,
+                                      const WideResWriteSpec& write_spec,
+                                      const WideResReadSpec& r1,
+                                      const WideResReadSpec& r2,
+                                      __nv_bfloat16* y_lat_out,
+                                      const float* y_lat_norm_w);
 
 // Fused 3-stream WideRes write + dual read + RMSNorm + optional y_lat reduction (and optional
 // fused moe_latent_rms_norm when y_lat_norm_w != nullptr) for a slot whose TX/RX ranges have

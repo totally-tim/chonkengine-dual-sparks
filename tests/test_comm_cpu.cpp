@@ -392,6 +392,11 @@ void test_ring_slot_and_slab_math() {
     static_assert(offsetof(DeviceSeqState, abort) == 72);
     static_assert(offsetof(DeviceSeqState, wait_ns_accum) == 128);
     static_assert(offsetof(DeviceSeqState, wait_misses_accum) == 136);
+    static_assert(sizeof(TrailerTrapDiag) == 64);
+    static_assert(kTrailerTrapDiagOffset == 320);
+    static_assert(kSmallRxSlotStride == 1187840ULL);
+    static_assert(kSmallRxDualATrailerOff == 1183744ULL);
+    static_assert(kFp8WireRowBytes == 3264u && (kFp8WireRowBytes % 64u) == 0u);
     static_assert(sizeof(TopKPair) == 8);
     static_assert(sizeof(TopKRowStats) == 8);
     static_assert(verify_rdma_slot_map_disjoint());
@@ -488,8 +493,13 @@ void test_ring_slot_and_slab_math() {
         require(rx + slot_capacity(s) <= l.ring_offset, "slot rx in payload region");
         if (s < kSmallSlots) {
             require(rx + kSmallSlotBytes + sizeof(std::uint64_t) <=
+                        rx + kSmallSlotBytes + kSmallRxGuardBytes,
+                    "small slot guard page B holds inline trailer");
+            require(rx + kSmallRxDualATrailerOff + sizeof(std::uint64_t) <=
                         l.rx_small_offset + static_cast<std::size_t>(s + 1u) * kSmallRxSlotStride,
-                    "small slot dedicated inline trailer inside guard page");
+                    "small slot guard page A holds dual-rail Rail A inline trailer");
+            require((rx + kSmallRxDualATrailerOff) % kPageAlign == 0,
+                    "guard page A is page-aligned");
         }
         require(tx != rx, "slot tx != rx");
         require(ta % kCacheLineBytes == 0, "trailer_a cache-line aligned");
@@ -570,6 +580,28 @@ void test_dual_rail_split_alignment() {
         const auto dsa64 = compute_dual_rail_split(65536u, t, true);
         require(dsa64.use_dual_rail && dsa64.rail_a_bytes == 32768u && dsa64.rail_b_bytes == 32768u,
                 "64 KiB T=4 DSA exchange splits 32+32 KiB dual-rail");
+
+        // Dual-rail 1-WQE 64B BlueFlame bounds & alignment invariants (covers T=4..32 packed).
+        const std::uint32_t both_1wqe = kOneWqeSingleBit | kOneWqeDualBit;
+        require(can_use_one_wqe(both_1wqe, 0u, 7680u, false), "T=1 7.5 KiB uses single-rail 1-WQE");
+        require(!can_use_one_wqe(both_1wqe, 0u, 24576u, true), "single-rail 1-WQE rejects dual-rail");
+        require(can_use_dual_one_wqe(both_1wqe, 0u, 24576u, ar24),
+                "T=4 24 KiB uses dual-rail 1-WQE");
+        require(can_use_dual_one_wqe(both_1wqe, 0u, 30720u, ar30),
+                "T=4 packed 30 KiB uses dual-rail 1-WQE");
+        const auto ar240k = compute_dual_rail_split(245760u, t, true);
+        require(can_use_dual_one_wqe(both_1wqe, 0u, 245760u, ar240k),
+                "T=32 packed 240 KiB uses dual-rail 1-WQE");
+        const auto ar256k = compute_dual_rail_split(262144u, t, true);
+        require(can_use_dual_one_wqe(both_1wqe, 0u, 262144u, ar256k),
+                "256 KiB boundary uses dual-rail 1-WQE");
+        const auto ar256k_plus = compute_dual_rail_split(262160u, t, true);
+        require(!can_use_dual_one_wqe(both_1wqe, 0u, 262160u, ar256k_plus),
+                "above 256 KiB falls back to 2-WQE");
+        require(!can_use_dual_one_wqe(kOneWqeSingleBit, 0u, 24576u, ar24),
+                "dual-rail 1-WQE disabled when bit 1 clear");
+        require(!can_use_dual_one_wqe(both_1wqe, kSmallSlots, 24576u, ar24),
+                "large slot never uses dual-rail 1-WQE");
     }
 
     std::cout << "  dual_rail byte-split alignment math ok\n";

@@ -51,10 +51,11 @@ namespace chonkengine::comm {
 namespace {
 
 constexpr std::uint32_t kHandshakeMagic   = 0x51575450u; // "QWTP"
-constexpr std::uint32_t kHandshakeVersion = 6u;          // v6: Direct-WQE 1-WQE + fast RDMA control ring
+constexpr std::uint32_t kHandshakeVersion = 7u;          // v7: dual-rail 1-WQE 64B BF + guarded Rail-A RX
 constexpr std::uint32_t kBarrierMagic     = 0x51574252u; // "QWBR"
 constexpr std::uint32_t kCapFastCtrl      = 1u << 0;
 constexpr std::uint32_t kCapOneWqeBf      = 1u << 1;
+constexpr std::uint32_t kCapDualOneWqeBf  = 1u << 2;
 constexpr std::uint32_t kQpMaxSendWr      = 512u;
 constexpr std::uint32_t kQpMaxRecvWr      = 16u;
 constexpr std::uint32_t kCqSize           = 1024u;
@@ -927,6 +928,33 @@ inline void mlx5_ring_doorbell_bf64_cpp(std::uint64_t dbrec_snd_addr,
     mlx5_mmio_wmb();
 }
 
+inline void mlx5_ring_doorbell_dual_bf64_cpp(std::uint64_t dbrec_a,
+                                             std::uint32_t db_be_a,
+                                             std::uint64_t bf_a,
+                                             std::uint64_t wqe_a,
+                                             std::uint64_t dbrec_b,
+                                             std::uint32_t db_be_b,
+                                             std::uint64_t bf_b,
+                                             std::uint64_t wqe_b) noexcept {
+    mlx5_mmio_wmb();
+    *reinterpret_cast<volatile std::uint32_t*>(static_cast<std::uintptr_t>(dbrec_a)) = db_be_a;
+    *reinterpret_cast<volatile std::uint32_t*>(static_cast<std::uintptr_t>(dbrec_b)) = db_be_b;
+    mlx5_mmio_wmb();
+    const auto* sa = reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(wqe_a));
+    auto* da       = reinterpret_cast<volatile std::uint64_t*>(static_cast<std::uintptr_t>(bf_a));
+    const std::uint64_t a0 = sa[0], a1 = sa[1], a2 = sa[2], a3 = sa[3];
+    const std::uint64_t a4 = sa[4], a5 = sa[5], a6 = sa[6], a7 = sa[7];
+    da[0] = a0; da[1] = a1; da[2] = a2; da[3] = a3;
+    da[4] = a4; da[5] = a5; da[6] = a6; da[7] = a7;
+    const auto* sb = reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(wqe_b));
+    auto* db       = reinterpret_cast<volatile std::uint64_t*>(static_cast<std::uintptr_t>(bf_b));
+    const std::uint64_t b0 = sb[0], b1 = sb[1], b2 = sb[2], b3 = sb[3];
+    const std::uint64_t b4 = sb[4], b5 = sb[5], b6 = sb[6], b7 = sb[7];
+    db[0] = b0; db[1] = b1; db[2] = b2; db[3] = b3;
+    db[4] = b4; db[5] = b5; db[6] = b6; db[7] = b7;
+    mlx5_mmio_wmb();
+}
+
 inline std::uint64_t mlx5_write_wqe_pair_cpp(std::uint64_t sq_buf,
                                              std::uint32_t sq_mask,
                                              std::uint32_t pi0,
@@ -1422,6 +1450,33 @@ struct RdmaTransport::Impl {
             static_cast<std::uint8_t*>(slab_host) + layout.seq_state_offset);
     }
 
+    const TrailerTrapDiag* trailer_trap_diag() const noexcept {
+        return reinterpret_cast<const TrailerTrapDiag*>(
+            static_cast<const std::uint8_t*>(slab_host) + layout.seq_state_offset +
+            kTrailerTrapDiagOffset);
+    }
+
+    void log_trailer_trap_diag_if_set() const noexcept {
+        if (slab_host == nullptr) { return; }
+        const TrailerTrapDiag* d = trailer_trap_diag();
+        const std::uint64_t reason = __atomic_load_n(&d->reason, __ATOMIC_ACQUIRE);
+        if (reason == 0ull) { return; }
+        const char* kind = (reason == 1ull) ? "mismatch" : "timeout>=60s";
+        std::fprintf(stderr,
+                     "[chonkengine::comm] GPU RDMA trailer %s: exp=(seq=%llu bytes=%u dual=%d) "
+                     "obs=(seq=%llu bytes=%u dual=%d raw=0x%llx) ar_seq=%llu abort=%llu\n",
+                     kind,
+                     static_cast<unsigned long long>(trailer_tag_seq(d->expected_tag)),
+                     trailer_tag_bytes(d->expected_tag),
+                     trailer_tag_dual_rail(d->expected_tag) ? 1 : 0,
+                     static_cast<unsigned long long>(trailer_tag_seq(d->observed_tag)),
+                     trailer_tag_bytes(d->observed_tag),
+                     trailer_tag_dual_rail(d->observed_tag) ? 1 : 0,
+                     static_cast<unsigned long long>(d->observed_tag),
+                     static_cast<unsigned long long>(d->ar_seq),
+                     static_cast<unsigned long long>(d->abort_val));
+    }
+
     std::uint64_t* local_ctrl_credit_ptr() const noexcept {
         return reinterpret_cast<std::uint64_t*>(
             static_cast<std::uint8_t*>(slab_host) + layout.ctrl_credit_offset);
@@ -1767,13 +1822,21 @@ struct RdmaTransport::Impl {
         return true;
     }
 
-    bool post_direct_1wqe_bf64_cpp(Mlx5RailDescC& r,
-                                   std::size_t src_off,
-                                   std::size_t dst_off,
-                                   std::uint32_t bytes,
-                                   std::size_t tag_local_off,
-                                   std::uint32_t signal_mask,
-                                   std::uint64_t max_inflight) noexcept {
+    struct PreparedBf64Cpp {
+        std::uint32_t dbrec_be = 0;
+        std::uint64_t bf_addr  = 0;
+        std::uint64_t wqe_addr = 0;
+        std::uint64_t bf_val   = 0;
+    };
+
+    bool prepare_direct_1wqe_bf64_cpp(Mlx5RailDescC& r,
+                                      std::size_t src_off,
+                                      std::size_t dst_off,
+                                      std::uint32_t bytes,
+                                      std::size_t tag_local_off,
+                                      std::uint32_t signal_mask,
+                                      std::uint64_t max_inflight,
+                                      PreparedBf64Cpp& db_out) noexcept {
         const std::uint64_t ops_per_cqe = static_cast<std::uint64_t>(signal_mask) + 1ull;
         std::uint32_t credit_spins      = 0;
         while ((r.posted_ops - r.completed_ops) >= max_inflight) {
@@ -1790,8 +1853,10 @@ struct RdmaTransport::Impl {
         const std::uint32_t pi0      = r.sq_pi;
         const std::uint64_t wqe_addr = r.sq_buf + (static_cast<std::uint64_t>(pi0 & r.sq_mask) << 6);
         auto* w0 = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(wqe_addr));
-        w0[0]    = bswap32_be(((pi0 & 0xFFFFu) << 8) | kMlx5OpcodeRdmaWrite);
-        w0[1]    = bswap32_be((r.sqn << 8) | 4u);
+        const std::uint32_t c0_w0 = bswap32_be(((pi0 & 0xFFFFu) << 8) | kMlx5OpcodeRdmaWrite);
+        const std::uint32_t c0_w1 = bswap32_be((r.sqn << 8) | 4u);
+        w0[0]    = c0_w0;
+        w0[1]    = c0_w1;
         w0[2]    = sig ? kMlx5WqeCtrlCqUpdateLe : 0u;
         w0[3]    = 0u;
 
@@ -1813,18 +1878,35 @@ struct RdmaTransport::Impl {
         w0[14] = static_cast<std::uint32_t>(la1_be);
         w0[15] = static_cast<std::uint32_t>(la1_be >> 32);
 
-        const std::uint32_t new_pi   = pi0 + 1u;
-        const std::uint32_t dbrec_be = bswap32_be(new_pi & 0xFFFFu);
-        if (r.bf_size >= 64u) {
-            mlx5_ring_doorbell_bf64_cpp(r.dbrec_snd, dbrec_be, r.bf_reg + r.bf_offset, wqe_addr);
-        } else {
-            const std::uint64_t bf_val =
-                (static_cast<std::uint64_t>(w0[1]) << 32) | static_cast<std::uint64_t>(w0[0]);
-            mlx5_ring_doorbell_u64_cpp(r.dbrec_snd, dbrec_be, r.bf_reg + r.bf_offset, bf_val);
+        const std::uint32_t new_pi = pi0 + 1u;
+        db_out.dbrec_be            = bswap32_be(new_pi & 0xFFFFu);
+        db_out.bf_addr             = r.bf_reg + r.bf_offset;
+        db_out.wqe_addr            = wqe_addr;
+        db_out.bf_val =
+            (static_cast<std::uint64_t>(c0_w1) << 32) | static_cast<std::uint64_t>(c0_w0);
+        r.bf_offset               ^= r.bf_size;
+        r.sq_pi                    = new_pi;
+        r.posted_ops               = next_op;
+        return true;
+    }
+
+    bool post_direct_1wqe_bf64_cpp(Mlx5RailDescC& r,
+                                   std::size_t src_off,
+                                   std::size_t dst_off,
+                                   std::uint32_t bytes,
+                                   std::size_t tag_local_off,
+                                   std::uint32_t signal_mask,
+                                   std::uint64_t max_inflight) noexcept {
+        PreparedBf64Cpp db{};
+        if (!prepare_direct_1wqe_bf64_cpp(r, src_off, dst_off, bytes, tag_local_off, signal_mask,
+                                          max_inflight, db)) {
+            return false;
         }
-        r.bf_offset  ^= r.bf_size;
-        r.sq_pi       = new_pi;
-        r.posted_ops  = next_op;
+        if (r.bf_size >= 64u) {
+            mlx5_ring_doorbell_bf64_cpp(r.dbrec_snd, db.dbrec_be, db.bf_addr, db.wqe_addr);
+        } else {
+            mlx5_ring_doorbell_u64_cpp(r.dbrec_snd, db.dbrec_be, db.bf_addr, db.bf_val);
+        }
         return true;
     }
 
@@ -1902,23 +1984,62 @@ struct RdmaTransport::Impl {
                 } else {
                     const DualRailSplit split = compute_dual_rail_split(
                         bytes, static_cast<std::uint32_t>(config.dual_rail_threshold_bytes), true);
-                    const std::size_t trailer_b_off = layout.trailer_b_offset_for(t_slot);
-                    PreparedDoorbellCpp db_a{};
-                    PreparedDoorbellCpp db_b{};
-                    if (!prepare_direct_2wqe_cpp(dv_rail_a, tx_off, rx_off, split.rail_a_bytes,
-                                                 trailer_a_off, expected_tag, kSigMask,
-                                                 max_inflight, db_a)) {
-                        return;
+                    const bool dual_one_wqe =
+                        ((flags & kRingFlagOneWqe) != 0u) && !sub_stripe && slot < kSmallSlots &&
+                        bytes <= kDualOneWqeMaxBytes && (bytes & 15u) == 0u &&
+                        split.rail_a_bytes > 512u && split.rail_b_bytes > 512u &&
+                        static_cast<std::size_t>(split.rail_a_bytes) <= kSmallRxDualABytes;
+                    if (dual_one_wqe) {
+                        const std::size_t tag_local_off =
+                            layout.ring_offset + static_cast<std::size_t>(idx) * sizeof(RingCmd) +
+                            offsetof(RingCmd, trailer_tag);
+                        const std::size_t rx_a_right_off =
+                            rx_off + (kSmallRxDualATrailerOff -
+                                      static_cast<std::size_t>(split.rail_a_bytes));
+                        const std::size_t rx_b_right_off =
+                            rx_off + (kSmallSlotBytes -
+                                      static_cast<std::size_t>(split.rail_b_bytes));
+                        PreparedBf64Cpp db_a{};
+                        PreparedBf64Cpp db_b{};
+                        if (!prepare_direct_1wqe_bf64_cpp(dv_rail_a, tx_off, rx_a_right_off,
+                                                          split.rail_a_bytes, tag_local_off,
+                                                          kSigMask, max_inflight, db_a)) {
+                            return;
+                        }
+                        if (!prepare_direct_1wqe_bf64_cpp(dv_rail_b, tx_off + split.rail_b_offset,
+                                                          rx_b_right_off, split.rail_b_bytes,
+                                                          tag_local_off, kSigMask, max_inflight,
+                                                          db_b)) {
+                            return;
+                        }
+                        if (dv_rail_a.bf_size >= 64u && dv_rail_b.bf_size >= 64u) {
+                            mlx5_ring_doorbell_dual_bf64_cpp(
+                                dv_rail_a.dbrec_snd, db_a.dbrec_be, db_a.bf_addr, db_a.wqe_addr,
+                                dv_rail_b.dbrec_snd, db_b.dbrec_be, db_b.bf_addr, db_b.wqe_addr);
+                        } else {
+                            mlx5_ring_doorbell_dual_u64_cpp(
+                                dv_rail_a.dbrec_snd, db_a.dbrec_be, db_a.bf_addr, db_a.bf_val,
+                                dv_rail_b.dbrec_snd, db_b.dbrec_be, db_b.bf_addr, db_b.bf_val);
+                        }
+                    } else {
+                        const std::size_t trailer_b_off = layout.trailer_b_offset_for(t_slot);
+                        PreparedDoorbellCpp db_a{};
+                        PreparedDoorbellCpp db_b{};
+                        if (!prepare_direct_2wqe_cpp(dv_rail_a, tx_off, rx_off, split.rail_a_bytes,
+                                                     trailer_a_off, expected_tag, kSigMask,
+                                                     max_inflight, db_a)) {
+                            return;
+                        }
+                        if (!prepare_direct_2wqe_cpp(dv_rail_b, tx_off + split.rail_b_offset,
+                                                     rx_off + split.rail_b_offset,
+                                                     split.rail_b_bytes, trailer_b_off,
+                                                     expected_tag, kSigMask, max_inflight, db_b)) {
+                            return;
+                        }
+                        mlx5_ring_doorbell_dual_u64_cpp(
+                            dv_rail_a.dbrec_snd, db_a.dbrec_be, db_a.bf_addr, db_a.bf_val,
+                            dv_rail_b.dbrec_snd, db_b.dbrec_be, db_b.bf_addr, db_b.bf_val);
                     }
-                    if (!prepare_direct_2wqe_cpp(dv_rail_b, tx_off + split.rail_b_offset,
-                                                 rx_off + split.rail_b_offset, split.rail_b_bytes,
-                                                 trailer_b_off, expected_tag, kSigMask,
-                                                 max_inflight, db_b)) {
-                        return;
-                    }
-                    mlx5_ring_doorbell_dual_u64_cpp(
-                        dv_rail_a.dbrec_snd, db_a.dbrec_be, db_a.bf_addr, db_a.bf_val,
-                        dv_rail_b.dbrec_snd, db_b.dbrec_be, db_b.bf_addr, db_b.bf_val);
                 }
 
                 posted_proxy_seq.store(expected_seq, std::memory_order_release);
@@ -2369,7 +2490,8 @@ struct RdmaTransport::Impl {
         // Exchange post-rail-negotiation effective 1-WQE capability so both ranks always agree on
         // trailer placement even under asymmetric rail B fallback or CHONKENGINE_RDMA_ONE_WQE=0.
         const std::uint32_t local_eff_caps =
-            (allow_one_wqe && direct_wqe_active) ? kCapOneWqeBf : 0u;
+            ((allow_one_wqe && direct_wqe_active) ? kCapOneWqeBf : 0u) |
+            ((allow_one_wqe && direct_wqe_active && dual_rail_active) ? kCapDualOneWqeBf : 0u);
         std::uint32_t remote_eff_caps = 0u;
         if (config.rank == 0) {
             send_all(peer_fd, &local_eff_caps, sizeof(local_eff_caps));
@@ -2378,7 +2500,12 @@ struct RdmaTransport::Impl {
             recv_all(peer_fd, &remote_eff_caps, sizeof(remote_eff_caps));
             send_all(peer_fd, &local_eff_caps, sizeof(local_eff_caps));
         }
-        one_wqe_bf_active = ((local_eff_caps & remote_eff_caps & kCapOneWqeBf) != 0u);
+        const std::uint32_t eff_caps = local_eff_caps & remote_eff_caps;
+        const bool single_one_wqe    = (eff_caps & kCapOneWqeBf) != 0u;
+        const bool dual_one_wqe_ok   = (eff_caps & kCapDualOneWqeBf) != 0u;
+        one_wqe_bf_active            = single_one_wqe;
+        const std::uint32_t one_wqe_mask =
+            (single_one_wqe ? kOneWqeSingleBit : 0u) | (dual_one_wqe_ok ? kOneWqeDualBit : 0u);
 
         const timeval no_tv{0, 0};
         (void)::setsockopt(peer_fd, SOL_SOCKET, SO_RCVTIMEO, &no_tv, sizeof(no_tv));
@@ -2441,7 +2568,7 @@ struct RdmaTransport::Impl {
         handle.dual_rail_threshold_bytes = static_cast<std::uint32_t>(
             config.dual_rail_threshold_bytes);
         handle.dual_rail_active          = dual_rail_active ? 1u : 0u;
-        handle.one_wqe_bf_active         = one_wqe_bf_active ? 1u : 0u;
+        handle.one_wqe_bf_active         = one_wqe_mask;
         handle.rank                      = config.rank;
         handle.world_size                = config.world_size;
 
@@ -2450,9 +2577,9 @@ struct RdmaTransport::Impl {
 
         std::fprintf(stderr,
                      "[chonkengine::comm] info: RDMA rank %d ready (dual_rail=%d threshold=%d "
-                     "proxy=%s one_wqe_bf=%d fast_ctrl=%d)\n",
+                     "proxy=%s one_wqe_bf=0x%x fast_ctrl=%d)\n",
                      config.rank, dual_rail_active ? 1 : 0, config.dual_rail_threshold_bytes,
-                     proxy_backend_name(proxy_backend), one_wqe_bf_active ? 1 : 0,
+                     proxy_backend_name(proxy_backend), one_wqe_mask,
                      fast_ctrl_active ? 1 : 0);
 
         // 8. Spawn pinned proxy thread and wait until it enters polling loop or reports failure.
@@ -2494,6 +2621,7 @@ struct RdmaTransport::Impl {
 
         stop_flag.store(1u, std::memory_order_release);
         if (proxy_thread.joinable()) { proxy_thread.join(); }
+        log_trailer_trap_diag_if_set();
 
         {
             std::lock_guard lock(peer_close_mu);

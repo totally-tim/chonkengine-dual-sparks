@@ -9,6 +9,7 @@ Package {
             "mlx5_ring_doorbell_u64"
             "mlx5_ring_doorbell_dual_u64"
             "mlx5_ring_doorbell_bf64"
+            "mlx5_ring_doorbell_dual_bf64"
             "mlx5_cpu_yield"
             "mlx5_poll_peer_disconnected"
             "mlx5_test_sq_addr"
