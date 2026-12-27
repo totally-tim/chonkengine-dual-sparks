@@ -175,15 +175,16 @@ struct MoePrefillWorkspace {
     std::int32_t* counts       = nullptr;  // [512]
     std::int32_t* offsets      = nullptr;  // [513]
     std::int32_t* cursors      = nullptr;  // [512]
-    std::int32_t* tiles_n      = nullptr;  // [1]
-    int4* tiles                = nullptr;  // [max_tiles]: {expert, pair_begin, count, 0}
+    std::int32_t* batch_base   = nullptr;  // [32] starting tile index per L2 expert batch
+    std::int32_t* batch_tiles  = nullptr;  // [32] number of tiles per L2 expert batch
+    int4* tiles                = nullptr;  // [max_tiles]: {expert, pair_begin, count, act_begin}
     std::int32_t* pair_token   = nullptr;  // [T * 10]  -> original token index
-    std::int32_t* token_to_pair = nullptr; // [T * 10]  -> slot (t*10 + k) -> grouped pair index
+    std::int32_t* token_to_pair = nullptr; // [T * 10]  -> slot (t * 10 + k) -> grouped pair index
     std::uint8_t* x_q          = nullptr;  // [T][768] E4M3FN
     std::uint8_t* x_s          = nullptr;  // [T][24]  UE8M0
-    std::uint8_t* act_q        = nullptr;  // [T * 10][inter_dim] E4M3FN
+    std::uint8_t* act_q        = nullptr;  // [T * 10][inter_dim] E4M3FN (low batch range L2-hot)
     std::uint8_t* act_s        = nullptr;  // [T * 10][inter_dim/32] UE8M0
-    __nv_bfloat16* down        = nullptr;  // [T * 10][768] BF16
+    __nv_bfloat16* down        = nullptr;  // [T * 10][768] BF16 (contiguous expert-grouped)
 };
 
 std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens, std::int32_t tp_size = 1);

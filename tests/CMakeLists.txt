@@ -106,6 +106,17 @@ if(NOT CHONKENGINE_CPU_ONLY)
     add_test(NAME e2m3 COMMAND test_e2m3)
   endif()
 
+  if(TARGET chonkengine_kernels_moe AND TARGET chonkengine_kernels_linear)
+    add_executable(test_moe_prefill test_moe_prefill.cu)
+    chonkengine_internal_includes(test_moe_prefill)
+    target_link_libraries(test_moe_prefill PRIVATE
+      chonkengine_kernels_moe
+      chonkengine_kernels_linear
+      chonkengine_core
+      CUDA::cudart)
+    add_test(NAME moe_prefill COMMAND test_moe_prefill)
+  endif()
+
   if(TARGET chonkengine_model)
     add_executable(test_block_verify test_block_verify.cu)
     chonkengine_internal_includes(test_block_verify)
