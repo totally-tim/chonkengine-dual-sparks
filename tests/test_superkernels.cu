@@ -4605,6 +4605,60 @@ void test_gdp_anchor0_inplace_and_fused_prefill(cudaStream_t stream) {
         }
     }
     std::cout << "[PASS] Lane 2: Double-buffered GDP prefill + out_norm/MXFP8 & bit-identical In-Pass Checkpoints (single + packed, 0-diff!)\n";
+
+    // 7. Wave 2 Lane 4: Fused BF16 decay_beta + gating prefill kernel parity (TP=2 & TP=1, odd T)!
+    {
+        CublasLtContext cublas;
+        for (int tp_cur : {2, 1}) {
+            const int Hc = gdp_dims::heads(tp_cur);
+            const int N  = 4 * Hc;
+            const int K  = dims::kHidden;
+            const int Tt = 137;  // non-multiple of 32!
+            std::vector<__nv_bfloat16> hx(std::size_t(Tt) * K), hw(std::size_t(N) * K);
+            std::vector<float> hal(Hc), hdt(Hc);
+            for (auto& v : hx) v = f2bf(dist(rng) * 0.25f);
+            for (auto& v : hw) v = f2bf(dist(rng) * 0.25f);
+            for (auto& v : hal) v = dist(rng) * 0.5f;
+            for (auto& v : hdt) v = dist(rng) * 0.5f;
+
+            DeviceBuffer dx(hx.size() * 2), dw(hw.size() * 2), dal(Hc * 4), ddt(Hc * 4),
+                ddb(std::size_t(Tt) * N * 4), dg_ref(std::size_t(Tt) * Hc * 4),
+                db_ref(std::size_t(Tt) * 3 * Hc * 4), dg_got(std::size_t(Tt) * Hc * 4),
+                db_got(std::size_t(Tt) * 3 * Hc * 4),
+                dws(linear_bf16_workspace_bytes(N, K, LinearEpilogue::StoreF32, Tt));
+            CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), dx.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dw.p, hw.data(), dw.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dal.p, hal.data(), dal.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(ddt.p, hdt.data(), ddt.bytes, cudaMemcpyHostToDevice));
+
+            Bf16Weight wdb{static_cast<const __nv_bfloat16*>(dw.p), N, K};
+            linear_bf16(static_cast<const __nv_bfloat16*>(dx.p), Tt, wdb,
+                        linear_store_f32(static_cast<float*>(ddb.p)), &cublas, dws.p, dws.bytes,
+                        stream);
+            gdp_gating(static_cast<const float*>(ddb.p), static_cast<const float*>(dal.p),
+                       static_cast<const float*>(ddt.p), static_cast<float*>(dg_ref.p),
+                       static_cast<float*>(db_ref.p), Tt, stream, tp_cur);
+            gdp_decay_beta_gating_prefill(
+                static_cast<const __nv_bfloat16*>(dx.p), static_cast<const __nv_bfloat16*>(dw.p),
+                static_cast<const float*>(dal.p), static_cast<const float*>(ddt.p),
+                static_cast<float*>(dg_got.p), static_cast<float*>(db_got.p), Tt, K, stream,
+                tp_cur);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<float> gr(dg_ref.bytes / 4), gg(dg_got.bytes / 4),
+                br(db_ref.bytes / 4), bg(db_got.bytes / 4);
+            CUDA_CHECK(cudaMemcpy(gr.data(), dg_ref.p, dg_ref.bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(gg.data(), dg_got.p, dg_got.bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(br.data(), db_ref.p, db_ref.bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(bg.data(), db_got.p, db_got.bytes, cudaMemcpyDeviceToHost));
+            float max_dg = 0.0f, max_db = 0.0f;
+            for (std::size_t i = 0; i < gr.size(); ++i) max_dg = std::max(max_dg, std::abs(gr[i] - gg[i]));
+            for (std::size_t i = 0; i < br.size(); ++i) max_db = std::max(max_db, std::abs(br[i] - bg[i]));
+            CHECK(max_dg < 1e-4f && max_db < 1e-4f,
+                  "gdp_decay_beta_gating_prefill diverged from cuBLASLt + gdp_gating!");
+        }
+        std::cout << "[PASS] Wave 2 Lane 4: gdp_decay_beta_gating_prefill parity (TP=2 & TP=1, odd T=137)\n";
+    }
 }
 
 __global__ void qmma_sf_roof_kernel(float* sink, int iters) {
@@ -4752,7 +4806,21 @@ void bench_lane2(cudaStream_t stream) {
     }, cold_l2);
     GdpPrefillFusedNorm fn{static_cast<const float*>(d_ow.p), nullptr,
                            static_cast<std::uint8_t*>(d_mc.p), static_cast<std::uint8_t*>(d_ms.p)};
-    const double ms_new_fused = measure_ms_cold([&] {
+    const double ms_norm_only = measure_ms_cold([&] {
+        gdp_out_norm_mxfp8(static_cast<const __nv_bfloat16*>(d_core.p),
+                           static_cast<const __nv_bfloat16*>(d_qg.p), T,
+                           static_cast<const float*>(d_ow.p), static_cast<std::uint8_t*>(d_mc.p),
+                           static_cast<std::uint8_t*>(d_ms.p), stream, tp);
+    }, cold_l2);
+    const double ms_no_norm = measure_ms_cold([&] {
+        gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p),
+                          static_cast<const float*>(d_cw.p), static_cast<const float*>(d_g.p),
+                          static_cast<const float*>(d_b.p), nullptr, gdp_conv_state(pool, 0, 0),
+                          nullptr, gdp_recurrent_state(pool, 0, 0),
+                          static_cast<__nv_bfloat16*>(d_core.p), T, stream, tp, d_ws.p, d_ws.bytes,
+                          nullptr, nullptr);
+    }, cold_l2);
+    const double ms_with_norm = measure_ms_cold([&] {
         gdp_prefill_fused(static_cast<const __nv_bfloat16*>(d_qg.p),
                           static_cast<const float*>(d_cw.p), static_cast<const float*>(d_g.p),
                           static_cast<const float*>(d_b.p), nullptr, gdp_conv_state(pool, 0, 0),
@@ -4771,10 +4839,42 @@ void bench_lane2(cudaStream_t stream) {
                           nullptr, &fn, &mid);
     }, cold_l2);
     std::printf("  Unfused (conv + rec + norm_mx) x32:       %.2f ms\n", ms_unfused * 32.0);
-    std::printf("  DBuf Fused conv+WY + norm_mx   x32:       %.2f ms (delta vs unfused: %+.2f ms)\n",
-                ms_new_fused * 32.0, (ms_new_fused - ms_unfused) * 32.0);
-    std::printf("  DBuf Fused + mid4032 ckpt      x32:       %.2f ms (ckpt delta: %+.2f ms)\n",
-                ms_new_mid * 32.0, (ms_new_mid - ms_new_fused) * 32.0);
+    std::printf("  out_norm_mxfp8 only            x32:       %.2f ms\n", ms_norm_only * 32.0);
+    std::printf("  Fused panel128 (rec+conv)      x32:       %.2f ms | +norm_mx: %.2f ms (delta vs unfused: %+.2f ms)\n",
+                ms_no_norm * 32.0, ms_with_norm * 32.0, (ms_with_norm - ms_unfused) * 32.0);
+    std::printf("  Fused panel128 + mid4032 ckpt  x32:       %.2f ms (ckpt delta: %+.2f ms)\n",
+                ms_new_mid * 32.0, (ms_new_mid - ms_with_norm) * 32.0);
+
+    // Benchmark 02b_gdp_db_gating_x32: cuBLASLt + gdp_gating vs fused gdp_decay_beta_gating_prefill!
+    {
+        CublasLtContext cublas;
+        const int N = 4 * H, K = dims::kHidden;
+        DeviceBuffer dx(std::size_t(T) * K * 2), dw(std::size_t(N) * K * 2), dal(H * 4), ddt(H * 4),
+            ddb(std::size_t(T) * N * 4),
+            dbf_ws(linear_bf16_workspace_bytes(N, K, LinearEpilogue::StoreF32, T));
+        CUDA_CHECK(cudaMemset(dx.p, 0, dx.bytes));
+        CUDA_CHECK(cudaMemset(dw.p, 0, dw.bytes));
+        CUDA_CHECK(cudaMemset(dal.p, 0, dal.bytes));
+        CUDA_CHECK(cudaMemset(ddt.p, 0, ddt.bytes));
+        Bf16Weight wdb{static_cast<const __nv_bfloat16*>(dw.p), N, K};
+        const double ms_db_cublas = measure_ms_cold([&] {
+            linear_bf16(static_cast<const __nv_bfloat16*>(dx.p), T, wdb,
+                        linear_store_f32(static_cast<float*>(ddb.p)), &cublas, dbf_ws.p,
+                        dbf_ws.bytes, stream);
+            gdp_gating(static_cast<const float*>(ddb.p), static_cast<const float*>(dal.p),
+                       static_cast<const float*>(ddt.p), static_cast<float*>(d_g.p),
+                       static_cast<float*>(d_b.p), T, stream, tp);
+        }, cold_l2);
+        const double ms_db_fused = measure_ms_cold([&] {
+            gdp_decay_beta_gating_prefill(
+                static_cast<const __nv_bfloat16*>(dx.p), static_cast<const __nv_bfloat16*>(dw.p),
+                static_cast<const float*>(dal.p), static_cast<const float*>(ddt.p),
+                static_cast<float*>(d_g.p), static_cast<float*>(d_b.p), T, K, stream, tp);
+        }, cold_l2);
+        std::printf("  02b db_gating cuBLASLt+gating  x32:       %.2f ms\n", ms_db_cublas * 32.0);
+        std::printf("  02b db_gating fused TC         x32:       %.2f ms (delta: %+.2f ms)\n",
+                    ms_db_fused * 32.0, (ms_db_fused - ms_db_cublas) * 32.0);
+    }
 }
 
 

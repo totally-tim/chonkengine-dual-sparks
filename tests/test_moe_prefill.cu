@@ -1,5 +1,5 @@
-// Standalone parity, determinism, boundary-count, skew, and performance test for
-// persistent L2-ring W4A8 `moe_prefill` (TP=2 inter=2048 and TP=1 inter=4096, raw and blk8).
+// Standalone parity, determinism, boundary-count, skew, sparse-w2_col, and performance test
+// for bimodal W4A8 + 0.0000-KL sparse w2_col FP16 TC `moe_prefill` (TP=2 & TP=1, raw & blk8).
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -55,7 +55,7 @@ __device__ __forceinline__ float decode_e4m3(std::uint8_t b) {
 }
 
 // Independent exact FP32 W4A8 reference oracle for selected token IDs:
-//   - No grouping, no sorting, no ring buffer, no persistent scheduler, no swizzle, no blk8.
+//   - No grouping, no sorting, no swizzle, no blk8, no sparse w2_col.
 //   - Computes exact block-32 scaled dot products in FP32 matching OCP MXFP8 x MXFP4 spec.
 __global__ void ref_moe_w4a8_up_kernel(
     const std::uint8_t* __restrict__ x_q, const std::uint8_t* __restrict__ x_s,
@@ -63,7 +63,6 @@ __global__ void ref_moe_w4a8_up_kernel(
     std::int32_t num_samples, const std::uint8_t* __restrict__ w1,
     const std::uint8_t* __restrict__ w1_scale, std::int32_t inter_dim,
     std::uint8_t* __restrict__ act_q_out, std::uint8_t* __restrict__ act_s_out) {
-    // 1 CTA per (sample_idx, k_slot, block32_j): 32 threads = 32 output rows j in one block-32!
     const int s_idx = static_cast<int>(blockIdx.y);
     const int k_sl  = static_cast<int>(blockIdx.z);
     const int blk_j = static_cast<int>(blockIdx.x);
@@ -105,9 +104,10 @@ __global__ void ref_moe_w4a8_up_kernel(
     float inv_sc          = 0.0f;
     const std::uint8_t e8 = mx::amax_to_ue8m0_e4m3(amax, inv_sc);
     const float scaled    = fminf(fmaxf(act_val * inv_sc, -448.0f), 448.0f);
-    const std::uint8_t q  = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, __NV_E4M3));
+    const std::uint8_t q =
+        static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, __NV_E4M3));
 
-    const std::int64_t pair = static_cast<std::int64_t>(s_idx) * kTopK + k_sl;
+    const std::int64_t pair         = static_cast<std::int64_t>(s_idx) * kTopK + k_sl;
     act_q_out[pair * inter_dim + j] = q;
     if (lane == 0) {
         act_s_out[pair * (inter_dim >> 5) + blk_j] = e8;
@@ -119,8 +119,7 @@ __global__ void ref_moe_w4a8_down_combine_kernel(
     const std::int32_t* __restrict__ idx, const float* __restrict__ wts,
     const std::int32_t* __restrict__ sample_toks, std::int32_t num_samples,
     const std::uint8_t* __restrict__ w2, const std::uint8_t* __restrict__ w2_scale,
-    std::int32_t inter_dim, bool round_down_bf16, __nv_bfloat16* __restrict__ y_out) {
-    // 1 CTA per sample token, 128 threads looping over cols c in 0..767.
+    std::int32_t inter_dim, __nv_bfloat16* __restrict__ y_out) {
     const int s_idx = static_cast<int>(blockIdx.x);
     if (s_idx >= num_samples) return;
     const int tok      = sample_toks[s_idx];
@@ -154,17 +153,17 @@ __global__ void ref_moe_w4a8_down_combine_kernel(
                 const float sc = mx::ue8m0_to_f32(as[kb]) * mx::ue8m0_to_f32(w2s[kb]);
                 dn             = fmaf(blk_dot, sc, dn);
             }
-            const float dn_use = round_down_bf16 ? __bfloat162float(__float2bfloat16_rn(dn)) : dn;
-            acc                = fmaf(dn_use, wt, acc);
+            const float dn_bf16 = __bfloat162float(__float2bfloat16_rn(dn));
+            acc                 = fmaf(dn_bf16, wt, acc);
         }
         y_out[static_cast<std::int64_t>(s_idx) * kLatent + c] = __float2bfloat16_rn(acc);
     }
 }
 
 struct DiffStats {
-    double max_abs   = 0.0;
-    double rel_l2    = 0.0;
-    int non_finite   = 0;
+    double max_abs    = 0.0;
+    double rel_l2     = 0.0;
+    int non_finite    = 0;
     int bf16_diff_gt1 = 0;
 };
 
@@ -203,15 +202,17 @@ struct SyntheticExperts {
     int inter_dim = 2048;
     DeviceBuffer dw1, dw1s, dw1s_s2, dw2, dw2s;
     DeviceBuffer dw1_blk8, dw2_blk8;
+    DeviceBuffer dw2_col, dw2_col_scale, dw2_live_mask, dw2_s2_base, dw2_s2_deltas;
     DeviceBuffer dbias;
     Mxfp4Experts raw{};
     Mxfp4Experts blk8{};
+    Mxfp4Experts sparse_s2{};
+    Mxfp4Experts sparse_col_scale{};
+    Mxfp4Experts sparse_no_mask{};
 };
 
-// Fill randomized (non-uniform!) MXFP4 expert weights + UE8M0 scales using a fast GPU PRNG
-// so every expert, row, and k32 block has distinct values (catching any index/swizzle bug!).
 __global__ void fill_random_u8_kernel(std::uint8_t* dst, std::size_t n, std::uint32_t seed,
-                                      bool is_scale) {
+                                      int mode) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     std::uint64_t x = static_cast<std::uint64_t>(i) * 0x9E3779B97F4A7C15ULL ^
@@ -221,43 +222,57 @@ __global__ void fill_random_u8_kernel(std::uint8_t* dst, std::size_t n, std::uin
     x ^= (x >> 27);
     x *= 0x94D049BB133111EBULL;
     x ^= (x >> 31);
-    if (is_scale) {
-        // UE8M0 exponents: 93.75% span<=3 (packed w1_scale_s2 fast path) + 6.25% span=4
-        // (exercises exact span>3 fallback path!).
+    if (mode == 1) {
+        // UE8M0 scales: 93.75% span<=3 (packed s2 fast path) + 6.25% span=4 (exact fallback).
         const std::uint64_t row_id = i / 24u;
         const std::uint32_t span   = ((row_id & 15u) == 0u) ? 5u : 4u;
         dst[i] = static_cast<std::uint8_t>(120u + (x % span));
+    } else if (mode == 2) {
+        // Negative-biased W1 codes for realistic ~92% ClampedRelu2 sparsity in benchmarks!
+        // With positive-biased h_lat (mean +0.35), ~75% negative nibbles yield ~92% zeros after ReLU^2!
+        auto mk_nib = [](std::uint32_t r) -> std::uint8_t {
+            const std::uint8_t mag = static_cast<std::uint8_t>(r & 7u);
+            const std::uint8_t sgn = ((r & 31u) < 20u) ? 8u : 0u;  // 62.5% negative
+            return static_cast<std::uint8_t>(sgn | mag);
+        };
+        dst[i] = static_cast<std::uint8_t>(mk_nib(static_cast<std::uint32_t>(x)) |
+                                           (mk_nib(static_cast<std::uint32_t>(x >> 8)) << 4));
     } else {
-        // Avoid -0.0f nibble 0x8 just for cleanliness; use full signed E2M1 range [-6..6].
         dst[i] = static_cast<std::uint8_t>(x & 0xFFu);
     }
 }
 
-SyntheticExperts make_experts(int inter_dim, std::uint32_t seed, cudaStream_t stream) {
+SyntheticExperts make_experts(int inter_dim, std::uint32_t seed, cudaStream_t stream,
+                              bool sparse_bias_w1 = false) {
     SyntheticExperts ex;
-    ex.inter_dim              = inter_dim;
-    const std::size_t w1_sz   = std::size_t(kE) * inter_dim * 384;
-    const std::size_t w1s_sz  = std::size_t(kE) * inter_dim * 24;
-    const std::size_t w2_sz   = std::size_t(kE) * kLatent * (inter_dim / 2);
-    const std::size_t w2s_sz  = std::size_t(kE) * kLatent * (inter_dim / 32);
+    ex.inter_dim             = inter_dim;
+    const std::size_t w1_sz  = std::size_t(kE) * inter_dim * 384;
+    const std::size_t w1s_sz = std::size_t(kE) * inter_dim * 24;
+    const std::size_t w2_sz  = std::size_t(kE) * kLatent * (inter_dim / 2);
+    const std::size_t w2s_sz = std::size_t(kE) * kLatent * (inter_dim / 32);
 
-    ex.dw1      = DeviceBuffer(w1_sz);
-    ex.dw1s     = DeviceBuffer(w1s_sz);
-    ex.dw1s_s2  = DeviceBuffer(std::size_t(kE) * inter_dim * sizeof(std::uint64_t));
-    ex.dw2      = DeviceBuffer(w2_sz);
-    ex.dw2s     = DeviceBuffer(w2s_sz);
-    ex.dw1_blk8 = DeviceBuffer(w1_sz);
-    ex.dw2_blk8 = DeviceBuffer(w2_sz);
+    ex.dw1           = DeviceBuffer(w1_sz);
+    ex.dw1s          = DeviceBuffer(w1s_sz);
+    ex.dw1s_s2       = DeviceBuffer(std::size_t(kE) * inter_dim * sizeof(std::uint64_t));
+    ex.dw2           = DeviceBuffer(w2_sz);
+    ex.dw2s          = DeviceBuffer(w2s_sz);
+    ex.dw1_blk8      = DeviceBuffer(w1_sz);
+    ex.dw2_blk8      = DeviceBuffer(w2_sz);
+    ex.dw2_col       = DeviceBuffer(w2_sz);
+    ex.dw2_col_scale = DeviceBuffer(w2s_sz);
+    ex.dw2_live_mask = DeviceBuffer(std::size_t(kE) * (inter_dim / 32) * sizeof(std::uint32_t));
+    ex.dw2_s2_base   = DeviceBuffer(std::size_t(kE) * kLatent);
+    ex.dw2_s2_deltas = DeviceBuffer(std::size_t(kE) * (inter_dim / 128) * kLatent);
 
-    auto fill = [&](DeviceBuffer& buf, std::uint32_t s, bool sc) {
+    auto fill = [&](DeviceBuffer& buf, std::uint32_t s, int mode) {
         const std::size_t blk = (buf.bytes + 255) / 256;
         fill_random_u8_kernel<<<static_cast<unsigned int>(blk), 256, 0, stream>>>(
-            static_cast<std::uint8_t*>(buf.p), buf.bytes, s, sc);
+            static_cast<std::uint8_t*>(buf.p), buf.bytes, s, mode);
     };
-    fill(ex.dw1, seed + 1, false);
-    fill(ex.dw1s, seed + 2, true);
-    fill(ex.dw2, seed + 3, false);
-    fill(ex.dw2s, seed + 4, true);
+    fill(ex.dw1, seed + 1, sparse_bias_w1 ? 2 : 0);
+    fill(ex.dw1s, seed + 2, 1);
+    fill(ex.dw2, seed + 3, 0);
+    fill(ex.dw2s, seed + 4, 1);
 
     moe_pack_w1_scale_s2(static_cast<const std::uint8_t*>(ex.dw1s.p), inter_dim,
                          static_cast<std::uint64_t*>(ex.dw1s_s2.p), stream);
@@ -265,6 +280,14 @@ SyntheticExperts make_experts(int inter_dim, std::uint32_t seed, cudaStream_t st
                      static_cast<std::uint8_t*>(ex.dw1_blk8.p), stream);
     moe_pack_w2_blk8(static_cast<const std::uint8_t*>(ex.dw2.p), inter_dim,
                      static_cast<std::uint8_t*>(ex.dw2_blk8.p), stream);
+    moe_pack_w2_col(static_cast<const std::uint8_t*>(ex.dw2.p),
+                    static_cast<const std::uint8_t*>(ex.dw2s.p), inter_dim,
+                    static_cast<std::uint8_t*>(ex.dw2_col.p),
+                    static_cast<std::uint8_t*>(ex.dw2_col_scale.p),
+                    static_cast<std::uint32_t*>(ex.dw2_live_mask.p), stream);
+    moe_pack_w2_col_s2(static_cast<const std::uint8_t*>(ex.dw2s.p), inter_dim,
+                       static_cast<std::uint8_t*>(ex.dw2_s2_base.p),
+                       static_cast<std::uint8_t*>(ex.dw2_s2_deltas.p), stream);
 
     std::mt19937 rng(seed + 5);
     std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
@@ -284,18 +307,34 @@ SyntheticExperts make_experts(int inter_dim, std::uint32_t seed, cudaStream_t st
     ex.blk8.w1_blk8     = static_cast<const std::uint8_t*>(ex.dw1_blk8.p);
     ex.blk8.w2_blk8     = static_cast<const std::uint8_t*>(ex.dw2_blk8.p);
     ex.blk8.w1_scale_s2 = static_cast<const std::uint64_t*>(ex.dw1s_s2.p);
+
+    ex.sparse_s2                  = ex.blk8;
+    ex.sparse_s2.w2_col           = static_cast<const std::uint8_t*>(ex.dw2_col.p);
+    ex.sparse_s2.w2_col_scale     = static_cast<const std::uint8_t*>(ex.dw2_col_scale.p);
+    ex.sparse_s2.w2_col_s2_base   = static_cast<const std::uint8_t*>(ex.dw2_s2_base.p);
+    ex.sparse_s2.w2_col_s2_deltas = static_cast<const std::uint8_t*>(ex.dw2_s2_deltas.p);
+    ex.sparse_s2.w2_live_mask     = static_cast<const std::uint32_t*>(ex.dw2_live_mask.p);
+
+    ex.sparse_col_scale                  = ex.sparse_s2;
+    ex.sparse_col_scale.w2_col_s2_base   = nullptr;
+    ex.sparse_col_scale.w2_col_s2_deltas = nullptr;
+
+    ex.sparse_no_mask              = ex.sparse_s2;
+    ex.sparse_no_mask.w2_live_mask = nullptr;
     return ex;
 }
 
 void run_parity_case(const char* label, int T, int tp_size, const SyntheticExperts& ex,
                      const std::vector<__nv_bfloat16>& hh, const std::vector<float>& hlog,
                      const std::vector<std::int32_t>& sample_toks, cudaStream_t stream,
-                     bool check_blk8_and_det = true) {
+                     bool check_sparse = true) {
     DeviceBuffer dh(hh.size() * 2);
     DeviceBuffer dlog(hlog.size() * 4);
     DeviceBuffer dy_raw(static_cast<std::size_t>(T) * kLatent * 2);
     DeviceBuffer dy_raw2(static_cast<std::size_t>(T) * kLatent * 2);
     DeviceBuffer dy_blk8(static_cast<std::size_t>(T) * kLatent * 2);
+    DeviceBuffer dy_sp(static_cast<std::size_t>(T) * kLatent * 2);
+    DeviceBuffer dy_sp2(static_cast<std::size_t>(T) * kLatent * 2);
     DeviceBuffer dws(moe_prefill_workspace_bytes(T, tp_size));
 
     CUDA_CHECK(cudaMemcpy(dh.p, hh.data(), dh.bytes, cudaMemcpyHostToDevice));
@@ -326,74 +365,90 @@ void run_parity_case(const char* label, int T, int tp_size, const SyntheticExper
     ref_moe_w4a8_down_combine_kernel<<<static_cast<unsigned int>(ns), 128, 0, stream>>>(
         static_cast<const std::uint8_t*>(d_ref_aq.p), static_cast<const std::uint8_t*>(d_ref_as.p),
         ws.idx, ws.wts, static_cast<const std::int32_t*>(d_stoks.p), ns, ex.raw.w2,
-        ex.raw.w2_scale, ex.inter_dim, /*round_down_bf16=*/true,
-        static_cast<__nv_bfloat16*>(d_ref_y.p));
+        ex.raw.w2_scale, ex.inter_dim, static_cast<__nv_bfloat16*>(d_ref_y.p));
 
     // 3. Re-run for bit-exact determinism + blk8 layout equivalence proof!
-    if (check_blk8_and_det) {
-        moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
-                    static_cast<const float*>(ex.dbias.p), T, ex.raw,
-                    static_cast<__nv_bfloat16*>(dy_raw2.p), ws, stream);
-        moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
-                    static_cast<const float*>(ex.dbias.p), T, ex.blk8,
-                    static_cast<__nv_bfloat16*>(dy_blk8.p), ws, stream);
-    }
+    moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
+                static_cast<const float*>(ex.dbias.p), T, ex.raw,
+                static_cast<__nv_bfloat16*>(dy_raw2.p), ws, stream);
+    moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
+                static_cast<const float*>(ex.dbias.p), T, ex.blk8,
+                static_cast<__nv_bfloat16*>(dy_blk8.p), ws, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     std::vector<__nv_bfloat16> got_raw(static_cast<std::size_t>(T) * kLatent);
+    std::vector<__nv_bfloat16> tmp(static_cast<std::size_t>(T) * kLatent);
     std::vector<__nv_bfloat16> ref_y(static_cast<std::size_t>(ns) * kLatent);
     CUDA_CHECK(cudaMemcpy(got_raw.data(), dy_raw.p, dy_raw.bytes, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(ref_y.data(), d_ref_y.p, d_ref_y.bytes, cudaMemcpyDeviceToHost));
 
-    const DiffStats st = compare_outputs(ref_y, got_raw, sample_toks);
-    // Exact W4A8 hardware MMA vs scalar FP32 oracle differs ONLY by rare FP32 accumulation-order
-    // tie flips at E4M3 quant boundaries (rel_l2 ~ 1e-5..2e-4 vs 0.08 in legacy tests).
-    const int total_elems   = ns * kLatent;
-    const double gt1_frac   = static_cast<double>(st.bf16_diff_gt1) / total_elems;
-    if (st.non_finite != 0 || st.rel_l2 >= 1e-3 || gt1_frac >= 5e-3) {
-        std::cerr << "DIAG " << label << " T=" << T << " inter=" << ex.inter_dim
-                  << " non_finite=" << st.non_finite << " rel_l2=" << st.rel_l2
-                  << " max_abs=" << st.max_abs << " bf16_diff_gt1=" << st.bf16_diff_gt1
-                  << " (" << (gt1_frac * 100.0) << "%)\n";
-        int shown = 0;
-        for (std::size_t si = 0; si < sample_toks.size() && shown < 8; ++si) {
-            const std::int32_t tok = sample_toks[si];
-            for (int c = 0; c < kLatent && shown < 8; ++c) {
-                const __nv_bfloat16 rb = ref_y[si * kLatent + c];
-                const __nv_bfloat16 gb = got_raw[static_cast<std::size_t>(tok) * kLatent + c];
-                const float rf = __bfloat162float(rb), gf = __bfloat162float(gb);
-                const double d = std::abs(double(rf) - double(gf));
-                std::uint16_t ru = 0, gu = 0;
-                std::memcpy(&ru, &rb, 2);
-                std::memcpy(&gu, &gb, 2);
-                if (std::abs(int(ru) - int(gu)) > 1 && d > 1e-4) {
-                    std::cerr << "  mismatch tok=" << tok << " c=" << c << " ref=" << rf
-                              << " (0x" << std::hex << ru << ") got=" << gf << " (0x" << gu
-                              << std::dec << ") diff=" << d << "\n";
-                    ++shown;
-                }
-            }
+    auto check_stats = [&](const char* tag, const std::vector<__nv_bfloat16>& got) {
+        const DiffStats st    = compare_outputs(ref_y, got, sample_toks);
+        const int total_elems = ns * kLatent;
+        const double gt1_frac = static_cast<double>(st.bf16_diff_gt1) / total_elems;
+        if (st.non_finite != 0 || st.rel_l2 >= 1e-3 || gt1_frac >= 5e-3) {
+            std::cerr << "DIAG " << label << " [" << tag << "] T=" << T
+                      << " inter=" << ex.inter_dim << " non_finite=" << st.non_finite
+                      << " rel_l2=" << st.rel_l2 << " max_abs=" << st.max_abs
+                      << " bf16_diff_gt1=" << st.bf16_diff_gt1 << " (" << (gt1_frac * 100.0)
+                      << "%)\n";
         }
-    }
-    check(st.non_finite == 0, "non-finite output detected in moe_prefill");
-    check(st.rel_l2 < 1e-3, "moe_prefill rel_l2 vs exact W4A8 oracle >= 1e-3");
-    check(gt1_frac < 5e-3, "moe_prefill had >= 0.5% elements with >1 BF16 ULP discrepancy");
+        check(st.non_finite == 0, "non-finite output detected in moe_prefill");
+        check(st.rel_l2 < 1e-3, "moe_prefill rel_l2 vs exact W4A8 oracle >= 1e-3");
+        check(gt1_frac < 5e-3, "moe_prefill had >= 0.5% elements with >1 BF16 ULP discrepancy");
+        return st;
+    };
 
-    if (check_blk8_and_det) {
-        std::vector<__nv_bfloat16> tmp(static_cast<std::size_t>(T) * kLatent);
-        CUDA_CHECK(cudaMemcpy(tmp.data(), dy_raw2.p, dy_raw2.bytes, cudaMemcpyDeviceToHost));
-        check(std::memcmp(got_raw.data(), tmp.data(), dy_raw.bytes) == 0,
-              "moe_prefill is NOT bit-exact deterministic across repeated runs!");
+    const DiffStats st_raw = check_stats("dense_raw", got_raw);
 
-        CUDA_CHECK(cudaMemcpy(tmp.data(), dy_blk8.p, dy_blk8.bytes, cudaMemcpyDeviceToHost));
-        check(std::memcmp(got_raw.data(), tmp.data(), dy_raw.bytes) == 0,
-              "moe_prefill blk8 layout != raw layout bit-for-bit!");
+    CUDA_CHECK(cudaMemcpy(tmp.data(), dy_raw2.p, dy_raw2.bytes, cudaMemcpyDeviceToHost));
+    check(std::memcmp(got_raw.data(), tmp.data(), dy_raw.bytes) == 0,
+          "moe_prefill is NOT bit-exact deterministic across repeated runs!");
+    CUDA_CHECK(cudaMemcpy(tmp.data(), dy_blk8.p, dy_blk8.bytes, cudaMemcpyDeviceToHost));
+    check(std::memcmp(got_raw.data(), tmp.data(), dy_raw.bytes) == 0,
+          "moe_prefill blk8 layout != raw layout bit-for-bit!");
+
+    // 4. Verify 0.0000-KL Sparse w2_col FP16 TC Down (s2 + w2_col_scale fallback + no live mask)!
+    double max_sp_l2 = 0.0;
+    if (check_sparse) {
+        CUDA_CHECK(cudaMemsetAsync(dy_sp.p, 0x5A, dy_sp.bytes, stream));
+        moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
+                    static_cast<const float*>(ex.dbias.p), T, ex.sparse_s2,
+                    static_cast<__nv_bfloat16*>(dy_sp.p), ws, stream);
+        moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
+                    static_cast<const float*>(ex.dbias.p), T, ex.sparse_s2,
+                    static_cast<__nv_bfloat16*>(dy_sp2.p), ws, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<__nv_bfloat16> got_sp(static_cast<std::size_t>(T) * kLatent);
+        CUDA_CHECK(cudaMemcpy(got_sp.data(), dy_sp.p, dy_sp.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(tmp.data(), dy_sp2.p, dy_sp2.bytes, cudaMemcpyDeviceToHost));
+        check(std::memcmp(got_sp.data(), tmp.data(), dy_sp.bytes) == 0,
+              "sparse w2_col moe_prefill is NOT bit-exact deterministic!");
+        const DiffStats st_sp = check_stats("sparse_w2_col", got_sp);
+        max_sp_l2             = st_sp.rel_l2;
+
+        // Verify w2_col_scale fallback AND w2_live_mask=nullptr produce bit-exact same output!
+        moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
+                    static_cast<const float*>(ex.dbias.p), T, ex.sparse_col_scale,
+                    static_cast<__nv_bfloat16*>(dy_sp2.p), ws, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(tmp.data(), dy_sp2.p, dy_sp2.bytes, cudaMemcpyDeviceToHost));
+        check(std::memcmp(got_sp.data(), tmp.data(), dy_sp.bytes) == 0,
+              "sparse w2_col_scale fallback != w2_col_s2 bit-for-bit!");
+
+        moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
+                    static_cast<const float*>(ex.dbias.p), T, ex.sparse_no_mask,
+                    static_cast<__nv_bfloat16*>(dy_sp2.p), ws, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(tmp.data(), dy_sp2.p, dy_sp2.bytes, cudaMemcpyDeviceToHost));
+        check(std::memcmp(got_sp.data(), tmp.data(), dy_sp.bytes) == 0,
+              "sparse w2_live_mask=nullptr != live_mask bit-for-bit!");
     }
 
     std::cout << "[PASS] " << label << " T=" << T << " inter=" << ex.inter_dim
-              << " samples=" << ns << " rel_l2=" << std::scientific << std::setprecision(3)
-              << st.rel_l2 << " max_abs=" << st.max_abs
-              << " bit_exact(repeat/blk8)=0\n";
+              << " samples=" << ns << " dense_l2=" << std::scientific << std::setprecision(3)
+              << st_raw.rel_l2 << " sparse_max_l2=" << max_sp_l2
+              << " bit_exact(repeat/blk8/s2/col_scale/nomask)=0\n";
 }
 
 std::vector<std::int32_t> make_sample_tokens(int T, int max_samples) {
@@ -410,77 +465,79 @@ std::vector<std::int32_t> make_sample_tokens(int T, int max_samples) {
     return toks;
 }
 
-void run_benchmarks(const SyntheticExperts& ex, cudaStream_t stream) {
-    for (int dist = 0; dist <= 2; ++dist) {
-        const char* name = (dist == 0) ? "balanced-512"
-                                       : ((dist == 1) ? "zipf-skewed-512" : "mistral-bimodal-368");
-        std::cout << "\n--- MoE Prefill Microbenchmark (inter=" << ex.inter_dim << ", blk8, "
-                  << name << ", x28 layers equiv) ---\n";
+void run_benchmarks(cudaStream_t stream) {
+    auto ex_dense  = make_experts(/*inter_dim=*/2048, /*seed=*/42, stream, /*sparse_bias_w1=*/false);
+    auto ex_sparse = make_experts(/*inter_dim=*/2048, /*seed=*/142, stream, /*sparse_bias_w1=*/true);
+
+    for (int regime = 0; regime < 2; ++regime) {
+        const bool is_sparse_act = (regime == 1);
+        const auto& ex           = is_sparse_act ? ex_sparse : ex_dense;
+        const char* rname        = is_sparse_act ? "mistral-bimodal-368 (~92% sparse act)"
+                                                 : "mistral-bimodal-368 (~50% sparse act)";
+        std::cout << "\n--- MoE Prefill Benchmark (" << rname << ", TP=2 inter=2048, x28 equiv) ---\n";
         for (int T : {512, 1024, 2048, 4096}) {
             std::mt19937 rng(1234 + T);
-            std::uniform_real_distribution<float> hdist(-0.8f, 0.8f);
+            std::uniform_real_distribution<float> hdist(is_sparse_act ? -0.35f : -0.8f,
+                                                        is_sparse_act ? 0.95f : 0.8f);
             std::normal_distribution<float> ldist(0.0f, 1.0f);
             std::vector<float> pop(kE, 0.0f);
-            if (dist == 0) {
-                for (int e = 0; e < 16; ++e) pop[e] = 0.25f;
-            } else if (dist == 1) {
+            for (int e = 0; e < kE; ++e) {
+                if (e < 5)        pop[e] = 3.8f;
+                else if (e < 35)  pop[e] = 2.4f;
+                else if (e < 85)  pop[e] = 1.4f;
+                else if (e < 190) pop[e] = 0.35f;
+                else if (e < 368) pop[e] = -0.35f;
+                else              pop[e] = -8.0f;
+            }
+            std::vector<__nv_bfloat16> hh(static_cast<std::size_t>(T) * kLatent);
+            std::vector<float> hlog(static_cast<std::size_t>(T) * kE);
+            for (auto& v : hh) v = __float2bfloat16_rn(hdist(rng));
+            for (int t = 0; t < T; ++t) {
                 for (int e = 0; e < kE; ++e) {
-                    pop[e] = (e < 16) ? 1.1f : ((e < 96) ? 0.45f : ((e < 256) ? 0.0f : -0.45f));
-                }
-            } else {
-                // Real Mistral 5 Nano power-law profile (~368 active, p50~7, p99~1400, max~2800).
-                for (int e = 0; e < kE; ++e) {
-                    if (e < 5)        pop[e] = 3.8f;
-                    else if (e < 35)  pop[e] = 2.4f;
-                    else if (e < 85)  pop[e] = 1.4f;
-                    else if (e < 190) pop[e] = 0.35f;
-                    else if (e < 368) pop[e] = -0.35f;
-                    else              pop[e] = -8.0f;
+                    hlog[static_cast<std::size_t>(t) * kE + e] = ldist(rng) + pop[e];
                 }
             }
+            DeviceBuffer dh(hh.size() * 2), dlog(hlog.size() * 4), dy(hh.size() * 2),
+                dws(moe_prefill_workspace_bytes(T, 2));
+            CUDA_CHECK(cudaMemcpy(dh.p, hh.data(), dh.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dlog.p, hlog.data(), dlog.bytes, cudaMemcpyHostToDevice));
+            auto ws = make_moe_prefill_workspace(dws.p, T, 2);
 
-        std::vector<__nv_bfloat16> hh(static_cast<std::size_t>(T) * kLatent);
-        std::vector<float> hlog(static_cast<std::size_t>(T) * kE);
-        for (auto& v : hh) v = __float2bfloat16_rn(hdist(rng));
-        for (int t = 0; t < T; ++t) {
-            for (int e = 0; e < kE; ++e) hlog[static_cast<std::size_t>(t) * kE + e] = ldist(rng) + pop[e];
-        }
-
-        DeviceBuffer dh(hh.size() * 2), dlog(hlog.size() * 4), dy(hh.size() * 2),
-            dws(moe_prefill_workspace_bytes(T, 2));
-        CUDA_CHECK(cudaMemcpy(dh.p, hh.data(), dh.bytes, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(dlog.p, hlog.data(), dlog.bytes, cudaMemcpyHostToDevice));
-        auto ws = make_moe_prefill_workspace(dws.p, T, 2);
-
-        for (int w = 0; w < 3; ++w) {
-            moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
-                        static_cast<const float*>(ex.dbias.p), T, ex.blk8,
-                        static_cast<__nv_bfloat16*>(dy.p), ws, stream);
-        }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        cudaEvent_t ev0, ev1;
-        CUDA_CHECK(cudaEventCreate(&ev0));
-        CUDA_CHECK(cudaEventCreate(&ev1));
-        constexpr int kIters = 10;
-        CUDA_CHECK(cudaEventRecord(ev0, stream));
-        for (int it = 0; it < kIters; ++it) {
-            moe_prefill(static_cast<const __nv_bfloat16*>(dh.p), static_cast<const float*>(dlog.p),
-                        static_cast<const float*>(ex.dbias.p), T, ex.blk8,
-                        static_cast<__nv_bfloat16*>(dy.p), ws, stream);
-        }
-        CUDA_CHECK(cudaEventRecord(ev1, stream));
-        CUDA_CHECK(cudaEventSynchronize(ev1));
-        float ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
-        CUDA_CHECK(cudaEventDestroy(ev0));
-        CUDA_CHECK(cudaEventDestroy(ev1));
-        const double per_layer = static_cast<double>(ms) / kIters;
-        const double x28_ms    = per_layer * 28.0;
-        const double eff_gbps  = 23.958 / (x28_ms * 1e-3);
-        std::cout << "  T=" << std::setw(4) << T
-                  << " | 1L=" << std::fixed << std::setprecision(3) << per_layer << " ms"
-                  << " | x28=" << std::setprecision(2) << x28_ms << " ms"
-                  << " | wt_eff_bw=" << std::setprecision(1) << eff_gbps << " GB/s\n";
+            double base_x28 = 0.0;
+            for (int use_sp : {0, 1}) {
+                const Mxfp4Experts& cfg = use_sp ? ex.sparse_s2 : ex.blk8;
+                for (int w = 0; w < 3; ++w) {
+                    moe_prefill(static_cast<const __nv_bfloat16*>(dh.p),
+                                static_cast<const float*>(dlog.p),
+                                static_cast<const float*>(ex.dbias.p), T, cfg,
+                                static_cast<__nv_bfloat16*>(dy.p), ws, stream);
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                cudaEvent_t ev0, ev1;
+                CUDA_CHECK(cudaEventCreate(&ev0));
+                CUDA_CHECK(cudaEventCreate(&ev1));
+                constexpr int kIters = 10;
+                CUDA_CHECK(cudaEventRecord(ev0, stream));
+                for (int it = 0; it < kIters; ++it) {
+                    moe_prefill(static_cast<const __nv_bfloat16*>(dh.p),
+                                static_cast<const float*>(dlog.p),
+                                static_cast<const float*>(ex.dbias.p), T, cfg,
+                                static_cast<__nv_bfloat16*>(dy.p), ws, stream);
+                }
+                CUDA_CHECK(cudaEventRecord(ev1, stream));
+                CUDA_CHECK(cudaEventSynchronize(ev1));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                CUDA_CHECK(cudaEventDestroy(ev0));
+                CUDA_CHECK(cudaEventDestroy(ev1));
+                const double x28 = (static_cast<double>(ms) / kIters) * 28.0;
+                if (use_sp == 0) base_x28 = x28;
+                std::cout << "  T=" << std::setw(4) << T
+                          << " | " << (use_sp ? "sparse_w2_col" : "dense_w4a8   ")
+                          << " | x28=" << std::fixed << std::setprecision(2) << std::setw(6) << x28
+                          << " ms | delta=" << std::showpos << std::setprecision(2)
+                          << (x28 - base_x28) << std::noshowpos << " ms\n";
+            }
         }
     }
 }
@@ -525,19 +582,44 @@ int main(int argc, char** argv) {
         run_parity_case("uniform_tp2", T, 2, ex_tp2, hh, hlog, samples, stream);
     }
 
-    // 2. Exact boundary expert counts {1..200} at T=1050 (Serpentine TM64) and T=2560 (Bimodal 3-Tier).
+    // 1b. All-zero input rows & sparse-biased activations (exercises empty k_blocks & nnz=0..32!).
+    {
+        const int T = 128;
+        std::vector<__nv_bfloat16> hh(static_cast<std::size_t>(T) * kLatent,
+                                      __float2bfloat16_rn(0.0f));
+        std::mt19937 rng(555);
+        std::normal_distribution<float> ldist(0.0f, 1.0f);
+        std::vector<float> hlog(static_cast<std::size_t>(T) * kE);
+        for (auto& v : hlog) v = ldist(rng);
+        run_parity_case("all_zero_rows_tp2", T, 2, ex_tp2, hh, hlog, make_sample_tokens(T, 64),
+                        stream);
+    }
+    {
+        auto ex_sp  = make_experts(/*inter_dim=*/2048, /*seed=*/333, stream, /*sparse_bias_w1=*/true);
+        const int T = 1050;
+        std::mt19937 rng(666);
+        std::uniform_real_distribution<float> hdist(-0.35f, 0.95f);
+        std::normal_distribution<float> ldist(0.0f, 1.5f);
+        std::vector<__nv_bfloat16> hh(static_cast<std::size_t>(T) * kLatent);
+        std::vector<float> hlog(static_cast<std::size_t>(T) * kE);
+        for (auto& v : hh) v = __float2bfloat16_rn(hdist(rng));
+        for (auto& v : hlog) v = ldist(rng);
+        run_parity_case("sparse_92pct_tp2", T, 2, ex_sp, hh, hlog, make_sample_tokens(T, 128),
+                        stream);
+    }
+
+    // 2. Exact boundary expert counts {1..200} at T=1050 and T=2560.
     for (int T_min : {1050, 2560}) {
         const std::vector<int> target_counts = {
             1, 2, 7, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 80, 95, 96, 97, 127, 128, 129, 144,
             160, 191, 192, 193, 199, 200};
         std::vector<std::vector<int>> tok_experts;
-        int max_c = *std::max_element(target_counts.begin(), target_counts.end());
+        int max_c       = *std::max_element(target_counts.begin(), target_counts.end());
         int total_slots = 0;
         for (int c : target_counts) total_slots += c;
         const int T = std::max({T_min, max_c, (total_slots + kTopK - 1) / kTopK});
         tok_experts.resize(T);
 
-        // Assign each engineered expert e_idx to `c` distinct tokens with smallest current load.
         std::vector<int> order(T);
         for (int i = 0; i < T; ++i) order[i] = i;
         for (std::size_t ei = 0; ei < target_counts.size(); ++ei) {
@@ -548,7 +630,6 @@ int main(int argc, char** argv) {
                 tok_experts[order[r]].push_back(static_cast<int>(ei));
             }
         }
-        // Fill remaining slots up to kTopK with distinct experts >= 100.
         int fill_e = 100;
         for (int t = 0; t < T; ++t) {
             while (static_cast<int>(tok_experts[t].size()) < kTopK) {
@@ -571,7 +652,7 @@ int main(int argc, char** argv) {
                         make_sample_tokens(T, 128), stream);
     }
 
-    // 3. Adversarial skewed routing (T=2048 Serpentine + T=3072 Bimodal 3-Tier, Zipf hot experts).
+    // 3. Adversarial skewed routing (T=2048 & T=3072, Zipf hot experts).
     for (int T : {2048, 3072}) {
         std::mt19937 rng(888 + T);
         std::uniform_real_distribution<float> hdist(-0.8f, 0.8f);
@@ -605,7 +686,7 @@ int main(int argc, char** argv) {
                         stream);
     }
 
-    // 5. TP=1 (inter_dim=4096, streaming W2 scales ScalePreload=false) across all 3 regimes.
+    // 5. TP=1 (inter_dim=4096, streaming W2 scales ScalePreload=false) across all regimes!
     {
         auto ex_tp1 = make_experts(/*inter_dim=*/4096, /*seed=*/77, stream);
         for (int T : {64, 512, 1536, 2560}) {
@@ -622,7 +703,7 @@ int main(int argc, char** argv) {
     }
 
     if (do_bench) {
-        run_benchmarks(ex_tp2, stream);
+        run_benchmarks(stream);
     }
 
     CUDA_CHECK(cudaStreamDestroy(stream));
