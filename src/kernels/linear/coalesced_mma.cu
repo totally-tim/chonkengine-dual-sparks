@@ -1861,9 +1861,10 @@ void linear_mxfp8_plus_bf16_coalesced_mma(const std::uint8_t* a_mx_codes,
 }
 
 bool can_dispatch_coalesced_gate_down(std::int32_t tokens, const Bf16Weight& gate,
-                                      const Bf16Weight& down_proj) noexcept {
+                                      const Bf16Weight& down_proj,
+                                      bool allow_q8_small_t) noexcept {
     const std::int32_t min_tokens =
-        (down_proj.has_q8() && device_supports_sm120()) ? 1 : 9;
+        (allow_q8_small_t && down_proj.has_q8() && device_supports_sm120()) ? 1 : 9;
     if (tokens < min_tokens || tokens > 32) return false;
     if (gate.data == nullptr || down_proj.data == nullptr) return false;
     if (gate.k != down_proj.k || gate.k <= 0 || (gate.k & 255) != 0) return false;
@@ -1875,8 +1876,9 @@ bool can_dispatch_coalesced_gate_down(std::int32_t tokens, const Bf16Weight& gat
 
 void linear_bf16_gate_down_coalesced_mma(const __nv_bfloat16* x, std::int32_t tokens,
                                          const Bf16Weight& gate, const Bf16Weight& down_proj,
-                                         float* router, __nv_bfloat16* h_lat, cudaStream_t stream) {
-    if (!can_dispatch_coalesced_gate_down(tokens, gate, down_proj)) {
+                                         float* router, __nv_bfloat16* h_lat, cudaStream_t stream,
+                                         bool allow_q8_small_t) {
+    if (!can_dispatch_coalesced_gate_down(tokens, gate, down_proj, allow_q8_small_t)) {
         throw std::invalid_argument("linear_bf16_gate_down_coalesced_mma: unsupported shape");
     }
     const bool g_packed = gate.has_lbf12() && (gate.k & 31) == 0;

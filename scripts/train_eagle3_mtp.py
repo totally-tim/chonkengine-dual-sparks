@@ -251,15 +251,25 @@ def sample_epoch_chunks(
             resampled_by_cls[cid] = cls_out
         by_cls = resampled_by_cls
 
-    if max_cls_share <= 0.0 or max_cls_share >= 1.0:
+    if max_cls_share <= 0.0 or max_cls_share >= 1.0 or len(by_cls) <= 1:
         out = [ch for cid in sorted(by_cls) for ch in by_cls[cid]]
         rng.shuffle(out)
         return out
-    # Iterative fixed-point cap
-    cap = max(len(v) for v in by_cls.values())
-    for _ in range(8):
-        tot = sum(min(len(v), cap) for v in by_cls.values())
-        cap = max(32, int(round(tot * max_cls_share)))
+    # Largest feasible integer cap c >= 1 satisfying c <= max_cls_share * sum(min(len(v), c)).
+    # If max_cls_share < 1 / len(by_cls), no positive cap can satisfy the share constraint,
+    # so equalize all classes to the smallest class count (minimizing max class share).
+    counts = [len(v) for v in by_cls.values()]
+    lo, hi = 1, max(counts)
+    best_cap = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        tot = sum(min(n, mid) for n in counts)
+        if mid <= max_cls_share * tot + 1e-12:
+            best_cap = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    cap = best_cap if best_cap > 0 else max(1, min(counts))
     out = []
     for cid, lst in sorted(by_cls.items()):
         if len(lst) > cap:
@@ -1448,7 +1458,7 @@ def main() -> None:
     if args.init_overlay:
         apply_overlay_into_model(model, Path(args.init_overlay), device)
 
-    def _load_id_map(path_str: str) -> Optional[torch.Tensor]:
+    def _load_id_map(path_str: str, vocab_size: int) -> Optional[torch.Tensor]:
         if not path_str:
             return None
         p = Path(path_str)
@@ -1458,16 +1468,31 @@ def main() -> None:
         if len(raw_map) == 0 or (len(raw_map) % 4) != 0:
             raise ValueError(f"Invalid FR-Spec id map size ({len(raw_map)} bytes): {p}")
         ids_all = list(struct.unpack(f"<{len(raw_map) // 4}i", raw_map))
+        seen = set()
+        for tid in ids_all:
+            if tid < 0 or tid >= vocab_size:
+                raise ValueError(f"FR-Spec id map token {tid} out of [0, {vocab_size}): {p}")
+            if tid in seen:
+                raise ValueError(f"FR-Spec id map contains duplicate token id {tid}: {p}")
+            seen.add(tid)
         return torch.tensor(ids_all, dtype=torch.long, device=device)
 
-    frspec_ids = _load_id_map(args.frspec_id_map)
-    alt_frspec_ids = _load_id_map(args.alt_frspec_id_map)
+    vocab_size = int(lm_head_w.shape[0])
+    frspec_ids = _load_id_map(args.frspec_id_map, vocab_size)
+    alt_frspec_ids = _load_id_map(args.alt_frspec_id_map, vocab_size)
     if not args.eval_only:
+        for wname, wval in (
+            ("--full-kl-weight", args.full_kl_weight),
+            ("--fr-kl-weight", args.fr_kl_weight),
+            ("--lev-weight", args.lev_weight),
+        ):
+            if not math.isfinite(wval) or wval < 0.0:
+                raise ValueError(f"{wname} must be finite and >= 0 (got {wval})")
         if (args.fr_kl_weight > 0.0 or args.lev_weight > 0.0) and frspec_ids is None:
             raise ValueError(
                 "--fr-kl-weight / --lev-weight > 0 requires an existing --frspec-id-map file"
             )
-        if args.full_kl_weight <= 0.0 and args.fr_kl_weight <= 0.0 and args.lev_weight <= 0.0:
+        if (args.full_kl_weight + args.fr_kl_weight + args.lev_weight) <= 0.0:
             raise ValueError(
                 "At least one of --full-kl-weight, --fr-kl-weight, or --lev-weight must be > 0"
             )

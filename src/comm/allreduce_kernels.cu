@@ -4143,7 +4143,8 @@ void append_prefill_ar_tile(PrefillArTilePlan& plan,
                             std::uint32_t tile_rows,
                             std::uint32_t sub_stripes) {
     if (tile_rows == 0u) { return; }
-    if (sub_stripes < 1u || sub_stripes > PrefillArTilePlan::kMaxStripes - plan.num_stripes) {
+    if (sub_stripes < 1u || plan.num_stripes > PrefillArTilePlan::kMaxStripes ||
+        sub_stripes > PrefillArTilePlan::kMaxStripes - plan.num_stripes) {
         throw std::invalid_argument("append_prefill_ar_tile: stripe count exceeds kMaxStripes");
     }
     if (tile_rows < sub_stripes) {
@@ -4170,7 +4171,8 @@ void launch_tp2_publish_prefill_tile(cudaStream_t stream,
     if (plan.slot < kSmallSlots || plan.slot >= kSmallSlots + kLargeArSlots) {
         throw std::invalid_argument("launch_tp2_publish_prefill_tile: requires large AR slot 128/129");
     }
-    if (sub_stripes < 1u || sub_stripes > PrefillArTilePlan::kMaxStripes - plan.num_stripes) {
+    if (sub_stripes < 1u || plan.num_stripes > PrefillArTilePlan::kMaxStripes ||
+        sub_stripes > PrefillArTilePlan::kMaxStripes - plan.num_stripes) {
         throw std::invalid_argument("launch_tp2_publish_prefill_tile: stripe count exceeds kMaxStripes");
     }
     if (tile_rows < sub_stripes) {
