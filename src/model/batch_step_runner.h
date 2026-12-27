@@ -326,6 +326,7 @@ private:
     bool fused_verify_draft_              = false;
     bool fused_batch_verify_draft_        = false;
     bool cond_graph_                      = false;
+    bool lookup_graft_enabled_            = false;
     float early_exit_min_reach_           = 0.22f;
     int32_t spec_tree_max_m_              = 7;
     kernels::SpecTreeMode spec_tree_mode_ = kernels::SpecTreeMode::Off;

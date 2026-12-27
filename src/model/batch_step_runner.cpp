@@ -94,6 +94,7 @@ struct RunnerInitFlags {
     std::uint8_t spec_tree_mode           = 0u;
     std::uint8_t cond_graph               = 0u;
     std::uint8_t spec_tree_max_m          = 7u;
+    std::uint8_t lookup_graft_enabled     = 0u;
     float early_exit_min_reach            = 0.22f;
 };
 
@@ -197,6 +198,7 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
 #else
       cond_graph_(parse_env_bool("CHONKENGINE_COND_GRAPH", false)),
 #endif
+      lookup_graft_enabled_(parse_env_bool("CHONKENGINE_LOOKUP_GRAFT", false)),
       early_exit_min_reach_(parse_env_float("CHONKENGINE_MTP_EARLY_EXIT_THRESH", 0.22f, 0.0f, 0.95f)),
       spec_tree_max_m_(parse_env_int("CHONKENGINE_SPEC_TREE_MAX_M", 7, 4, 7)),
       spec_tree_mode_(parse_spec_tree_mode("CHONKENGINE_SPEC_TREE")),
@@ -213,6 +215,7 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
             .spec_tree_mode           = static_cast<std::uint8_t>(spec_tree_mode_),
             .cond_graph               = static_cast<std::uint8_t>(cond_graph_ ? 1u : 0u),
             .spec_tree_max_m          = static_cast<std::uint8_t>(spec_tree_max_m_),
+            .lookup_graft_enabled     = static_cast<std::uint8_t>(lookup_graft_enabled_ ? 1u : 0u),
             .early_exit_min_reach     = early_exit_min_reach_,
         };
         if (rt_.tp_rank() == 0) {
@@ -224,6 +227,7 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
             spec_tree_mode_           = static_cast<k::SpecTreeMode>(flags.spec_tree_mode);
             cond_graph_               = (flags.cond_graph != 0u);
             spec_tree_max_m_          = std::clamp<int32_t>(flags.spec_tree_max_m, 4, 7);
+            lookup_graft_enabled_     = (flags.lookup_graft_enabled != 0u);
             early_exit_min_reach_     = std::clamp(flags.early_exit_min_reach, 0.0f, 0.95f);
         }
     }
@@ -2636,9 +2640,7 @@ void BatchStepRunner::warmup_graphs() {
     }
 
     const bool warm_trees =
-        (spec_tree_mode_ != k::SpecTreeMode::Off) ||
-        (std::getenv("CHONKENGINE_LOOKUP_GRAFT") != nullptr &&
-         std::getenv("CHONKENGINE_LOOKUP_GRAFT")[0] == '1');
+        (spec_tree_mode_ != k::SpecTreeMode::Off) || lookup_graft_enabled_;
     const bool default_fused_head = can_fuse_mtp_head(k::SamplingConfig{});
     auto warm_cond_graphs = [&](int32_t max_keys) {
         if (!cond_graph_ || !rt_.has_mtp()) return;
@@ -2679,9 +2681,13 @@ void BatchStepRunner::warmup_graphs() {
                 (void)get_or_capture_mtp_graph(6, 5, max_keys, default_fused_head);
             }
             if (warm_trees) {
-                (void)get_or_capture_tree_graph(4, max_keys);
-                (void)get_or_capture_tree_graph(6, max_keys);
-                (void)get_or_capture_tree_graph(7, max_keys);
+                for (int32_t M : {3, 4, 5, 6, 7}) {
+                    if (M == 3 || M == 5) {
+                        if (lookup_graft_enabled_) (void)get_or_capture_tree_graph(M, max_keys);
+                    } else {
+                        (void)get_or_capture_tree_graph(M, max_keys);
+                    }
+                }
             }
             if (spec_tree_mode_ != k::SpecTreeMode::Off) {
                 (void)get_or_capture_mtp_pass0_graph(1, max_keys, default_fused_head);
@@ -2729,6 +2735,7 @@ void BatchStepRunner::warmup_graphs() {
             (void)get_or_capture_fused_graph(1, 3, dense_k, default_fused_head);
         }
         if (warm_trees) {
+            if (lookup_graft_enabled_) (void)get_or_capture_tree_graph(3, dense_k);
             for (int32_t M : {4, 5, 6, 7}) {
                 (void)get_or_capture_tree_graph(M, dense_k);
                 if (spec_tree_mode_ != k::SpecTreeMode::Off && M >= 5) {

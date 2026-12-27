@@ -376,8 +376,8 @@ inline void fill_row_from_logprobs(const float* logits, const ComputedLogprobs& 
 // Compute top-256 intersection + merged-tail lower-bound KL matching compare_decode_score.py.
 inline double compute_top256_kl(const float* lp_ref, const float* lp_test,
                                 std::vector<std::int32_t>& order_ref,
-                                std::vector<std::int32_t>& order_test) {
-    constexpr int V = dims::kVocab;
+                                std::vector<std::int32_t>& order_test,
+                                double norm_r = 0.0, double norm_q = 0.0) {
     auto top_k = [&](const float* lp, std::vector<std::int32_t>& ord) {
         std::iota(ord.begin(), ord.end(), 0);
         auto cmp = [&](std::int32_t a, std::int32_t b) {
@@ -389,36 +389,39 @@ inline double compute_top256_kl(const float* lp_ref, const float* lp_test,
     top_k(lp_ref, order_ref);
     top_k(lp_test, order_test);
 
-    std::unordered_map<std::int32_t, float> qmap;
+    std::unordered_map<std::int32_t, double> qmap;
     qmap.reserve(kTop * 2);
     double sum_q_top = 0.0;
     for (int i = 0; i < kTop; ++i) {
         const std::int32_t id = order_test[i];
-        qmap.emplace(id, lp_test[id]);
-        sum_q_top += std::exp(static_cast<double>(lp_test[id]));
+        const double lq       = static_cast<double>(lp_test[id]) - norm_q;
+        qmap.emplace(id, lq);
+        sum_q_top += std::exp(lq);
     }
     double sum_p_top = 0.0;
-    for (int i = 0; i < kTop; ++i) sum_p_top += std::exp(static_cast<double>(lp_ref[order_ref[i]]));
+    for (int i = 0; i < kTop; ++i) {
+        sum_p_top += std::exp(static_cast<double>(lp_ref[order_ref[i]]) - norm_r);
+    }
 
     double kl     = 0.0;
     double rest_p = std::max(0.0, 1.0 - sum_p_top);
     double rest_q = std::max(0.0, 1.0 - sum_q_top);
     for (int i = 0; i < kTop; ++i) {
         const std::int32_t id = order_ref[i];
-        const double lp       = static_cast<double>(lp_ref[id]);
+        const double lp       = static_cast<double>(lp_ref[id]) - norm_r;
         auto it               = qmap.find(id);
         if (it == qmap.end()) {
             rest_p += std::exp(lp);
         } else {
-            kl += std::exp(lp) * (lp - static_cast<double>(it->second));
+            kl += std::exp(lp) * (lp - it->second);
             qmap.erase(it);
         }
     }
-    for (const auto& [_, lq] : qmap) rest_q += std::exp(static_cast<double>(lq));
+    for (const auto& [_, lq] : qmap) rest_q += std::exp(lq);
     if (rest_p > 0.0) {
         kl += rest_p * std::log(rest_p / std::max(rest_q, 1e-30));
     }
-    return kl;
+    return std::max(0.0, kl);
 }
 
 // Tiny self-contained JSON scalar extractor for CHNKFUL1 header metadata.
@@ -1009,17 +1012,13 @@ inline int run(const Options& opt_in, const model::ModelWeights& weights, model:
                         }
                         const double norm_r = max_r + std::log(sum_r);
                         const double norm_q = max_q + std::log(sum_q);
-                        for (int v = 0; v < dims::kVocab; ++v) {
-                            lp_ref[static_cast<std::size_t>(v)] =
-                                static_cast<float>(static_cast<double>(lp_ref[static_cast<std::size_t>(v)]) - norm_r);
-                        }
 
                         double kl_exact = 0.0;
                         double max_ld   = 0.0;
                         double max_lpd  = 0.0;
                         const double rlse = static_cast<double>(rh.lse);
                         for (int v = 0; v < dims::kVocab; ++v) {
-                            const double lpr = static_cast<double>(lp_ref[static_cast<std::size_t>(v)]);
+                            const double lpr = static_cast<double>(lp_ref[static_cast<std::size_t>(v)]) - norm_r;
                             const double lpq = static_cast<double>(lp_test[static_cast<std::size_t>(v)]) - norm_q;
                             kl_exact += std::exp(lpr) * (lpr - lpq);
                             const double ref_logit = lpr + rlse;
@@ -1028,9 +1027,10 @@ inline int run(const Options& opt_in, const model::ModelWeights& weights, model:
                             if (ld > max_ld) max_ld = ld;
                             if (lpd > max_lpd) max_lpd = lpd;
                         }
-                        if (kl_exact < 0.0 && kl_exact > -1e-9) kl_exact = 0.0;
+                        if (kl_exact < 0.0) kl_exact = 0.0;
                         const double kl_t256 =
-                            compute_top256_kl(lp_ref.data(), lp_test.data(), order_ref, order);
+                            compute_top256_kl(lp_ref.data(), lp_test.data(), order_ref, order,
+                                              norm_r, norm_q);
                         const int top1_eq = (info.top1_id == rh.top1_id) ? 1 : 0;
 
                         ref_nll_sum += static_cast<double>(rh.nll);
@@ -1679,8 +1679,8 @@ inline int dump_eagle_features(const std::string& manifest_path, const std::stri
     for (auto& o : outs) {
         if (o.is_open()) {
             o.flush();
-            if (!o.good()) throw std::runtime_error("failed writing EAGLE-3 features to " + out_path);
             o.close();
+            if (!o) throw std::runtime_error("failed writing EAGLE-3 features to " + out_path);
         }
     }
     std::cout << "wrote EAGLE-3 features (" << mhdr.num_seqs << " seqs) to " << out_path << std::endl;

@@ -618,14 +618,21 @@ public:
             const int v = std::clamp(
                 verified_drafts >= 0 ? verified_drafts : std::max(0, drafted_depth),
                 0, kMaxVerifyDrafts);
-            const double frac_active = [&]() {
-                if (v <= 0 || bucket_b <= 1) return 1.0;
-                const int act = (active_verified_drafts >= 0)
-                                    ? active_verified_drafts
-                                    : (std::max(batch_size, 1) * v);
-                return std::clamp(
-                    static_cast<double>(act) / static_cast<double>(bucket_b * v), 0.0, 1.0);
-            }();
+            const int live_b = std::max(batch_size, 1);
+            const int act_rows = (v <= 0)
+                                     ? 0
+                                     : ((active_verified_drafts >= 0) ? active_verified_drafts
+                                                                      : (live_b * v));
+            const double frac_active =
+                (v <= 0 || bucket_b <= 1)
+                    ? 1.0
+                    : std::clamp(static_cast<double>(act_rows) / static_cast<double>(bucket_b * v),
+                                 0.0, 1.0);
+            const double live_frac_active =
+                (v <= 0 || live_b <= 1)
+                    ? 1.0
+                    : std::clamp(static_cast<double>(act_rows) / static_cast<double>(live_b * v),
+                                 0.0, 1.0);
             const double s_frac =
                 (v <= 0 || bucket_b <= 1)
                     ? 1.0
@@ -634,9 +641,10 @@ public:
             const double cliff = st.model.cliff_ms(v);
 
             // Direct per-width EMA (immune to non-linear cliffs such as B=2 M=4->M=6 or B=4 M=4->M=8).
-            // Only update full-width v>0 slots when >=75% of bucket draft rows are active so
-            // partial-batch / pruned steps never extrapolate inflated costs into width_verify_ms.
-            if (v == 0 || frac_active >= 0.75) {
+            // Only update full-width v>0 slots when >=75% of the live batch's draft rows are active
+            // so heavily pruned steps never extrapolate inflated costs into width_verify_ms, while
+            // non-power-of-two batches (e.g. B=17 in bucket 24) still refresh normally.
+            if (v == 0 || live_frac_active >= 0.75) {
                 const double base_ref =
                     (st.width_samples[0] > 0u) ? st.width_verify_ms[0] : st.model.verify_base_ms;
                 double full_v_ms = verify_ms;
@@ -714,7 +722,7 @@ public:
     }
 
     // Lightweight periodic width probe to ensure verify costs stay identifiable even when
-    // steady-state traffic runs at a constant depth. When trapped at d=0, probes d=1 after 24
+    // steady-state traffic runs at a constant depth. When trapped at d=0, probes d=1 after 16
     // rounds; once both d and its neighbor are directly observed, stretches maintenance to 128
     // rounds; at B=2/3 prefers probing >=1 widths instead of dropping to d=0.
     [[nodiscard]] int maybe_probe_depth(int batch_size, int ctx_bucket, int chosen_depth,
@@ -787,10 +795,10 @@ public:
     //   - Evaluates d = 0..max_batch_depth jointly across ALL slots maximizing
     //     `sum_b E[committed_b(d_b)] / T_round(B, d, active_draft_rows, ctx)`.
     //   - Shrinks fresh slots (rounds_observed() < 4) toward settled batch peers (blended with a
-    //     neutral 0.45 batch prior) so one fresh request's 0.60 prior never overrides settled peers.
+    //     neutral 0.48 batch prior) so one fresh request's 0.60 prior never overrides settled peers.
     //   - When `allow_uneven` is true (paired with filler-row expert masking), allows individual
     //     settled low-acceptance slots to drop to a smaller depth (including d_b = 0) when their
-    //     marginal MoE row cost exceeds their expected tokens, with periodic 16-step re-probing.
+    //     marginal MoE row cost exceeds their expected tokens, with periodic 24-step re-probing.
     [[nodiscard]] BatchDepthPlan choose_batch_plan(int batch_size, int ctx_bucket,
                                                    const BatchSlotSpecInput* slots, int num_slots,
                                                    int max_batch_depth = kMaxDepth,
@@ -921,7 +929,13 @@ public:
                         const double cand_tok   = total_tok - tok_before + tok_after;
                         const double cand_ms    = calc_ms(active_rows - 1);
                         const double cand_r     = (cand_ms > 0.0) ? (cand_tok / cand_ms) : 0.0;
-                        const double min_gain   = (slot_prev_d[u] >= d) ? 1.015 : (1.0 + 1e-6);
+                        // Scale anti-thrash hysteresis to the achievable per-slot marginal savings
+                        // (capped at 1.5%) so truly dead slots still re-prune cleanly after re-probe.
+                        const double hyst =
+                            std::min(0.015, 0.25 * (kFillerMoeSavingsFrac /
+                                                    static_cast<double>(std::max(bucket_b, 1))) *
+                                                0.25);
+                        const double min_gain = (slot_prev_d[u] >= d) ? (1.0 + hyst) : (1.0 + 1e-6);
                         const double ratio      = (cur_rate > 0.0) ? (cand_r / cur_rate) : 0.0;
                         if (ratio >= min_gain && ratio > best_drop_rat) {
                             best_drop_rat = ratio;

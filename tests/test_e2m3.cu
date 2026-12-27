@@ -359,6 +359,16 @@ void test_e2m3_quantizer_and_linear() {
             }
             const double mx_err = rel_l2(dq_out, bf_out);
             check(mx_err < 0.035, "E2M3 ClampedRelu2->MXFP8 mismatch err=" + std::to_string(mx_err));
+
+            // Guard check: requesting MXFP8 epilogue when MMA cannot run (e.g. null workspace at
+            // T=16) must throw std::invalid_argument instead of silently leaving outputs unwritten.
+            bool threw = false;
+            try {
+                linear_e2m3(static_cast<const Bf16*>(x_d.p), T, q.weight(), ep_mx, nullptr, 0, s);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, "linear_e2m3 must reject MXFP8 epilogue when scalar fallback is used");
         }
     }
 

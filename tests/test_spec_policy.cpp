@@ -452,6 +452,23 @@ int main() {
         const auto plan_reprobe = policy.choose_batch_plan(8, 4096, inputs.data(), 8, 1);
         CHECK(plan_reprobe.slot_depths[6] == 1);  // re-probed after 24 skipped rounds
         CHECK(plan_reprobe.slot_depths[7] == 0);
+        // Immediately after a failed re-probe (prev_depth=1, 0 accepted), slot 6 must still
+        // re-prune cleanly instead of being locked at d=1 by oversized hysteresis.
+        mixed_pols[6].observe(0, 1);
+        inputs[6].prev_depth = 1;
+        const auto plan_post_reprobe = policy.choose_batch_plan(8, 4096, inputs.data(), 8, 1);
+        CHECK(plan_post_reprobe.slot_depths[6] == 0);
+        inputs[6].prev_depth = -1;
+
+        // Non-power-of-two batch (B=17 in bucket 24): active_verified_drafts=17 (100% of live
+        // batch, 71% of bucket 24) still refreshes direct width_verify_ms[1] cleanly.
+        {
+            SpecPolicy b17_pol;
+            for (int i = 0; i < 20; ++i) {
+                b17_pol.observe_timing(17, 4096, 38.0, 2.0, 1, 1, 17);
+            }
+            CHECK(b17_pol.cost(17, 4096).verify_ms(1) > 30.0);
+        }
 
         // Regression test: B=1 with allow_zero=false NEVER drops to or probes d=0 even on 18% prose.
         {
