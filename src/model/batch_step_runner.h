@@ -156,6 +156,9 @@ public:
         return batched_fused_graphs_.size();
     }
     [[nodiscard]] std::size_t cached_cond_graphs() const noexcept { return cond_graphs_.size(); }
+    [[nodiscard]] std::size_t cached_cond_tree_graphs() const noexcept {
+        return cond_tree_graphs_.size();
+    }
     [[nodiscard]] std::size_t cached_tree_graphs() const noexcept { return tree_graphs_.size(); }
 
 private:
@@ -185,6 +188,7 @@ private:
     using FusedGraphKey       = std::tuple<int32_t, int32_t, int32_t, bool>;     // (verify_width, depth, max_keys_bucket, fused_head)
     using BatchedFusedGraphKey = std::tuple<int32_t, int32_t, int32_t, int32_t, bool>;  // (B_bucket, T_bucket, depth, max_keys_bucket, fused_head)
     using CondGraphKey        = std::tuple<int32_t, int32_t, int32_t, bool, bool>;  // (verify_width, depth, max_keys_bucket, allow_tree4, fused_head)
+    using CondTreeGraphKey    = std::tuple<int32_t, int32_t, int32_t, bool, bool>;  // (M, depth, max_keys_bucket, allow_tree4, fused_head)
     using TreeGraphKey        = std::tuple<int32_t, int32_t>;                    // (M, max_keys_bucket)
     using MtpPass0GraphKey    = std::tuple<int32_t, int32_t, bool>;              // (commit_count, max_keys_bucket, fused_head)
     using MtpTailLinGraphKey  = std::tuple<int32_t, int32_t, bool>;              // (depth, max_keys_bucket, fused_head)
@@ -212,6 +216,15 @@ private:
                                                 cudaStream_t s);
     CondGraphExecutable& get_or_build_cond_graph(int32_t W, int32_t depth, int32_t max_keys,
                                                  bool allow_tree4, bool fused_mtp_head);
+    CondGraphExecutable& get_or_build_cond_tree_graph(int32_t M, int32_t depth, int32_t max_keys,
+                                                      bool allow_tree4, bool fused_mtp_head);
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+    void append_cond_mtp_tail(
+        cudaGraph_t root, cudaGraphNode_t verify_node, int32_t max_commit, int32_t depth,
+        int32_t max_keys, bool allow_tree4, bool fused_mtp_head, const int32_t* eos_token_dev,
+        cudaGraphConditionalHandle switch_commit_h, cudaGraphConditionalHandle run_mtp_h,
+        const std::array<cudaGraphConditionalHandle, kMtpDrafts>& cont_h);
+#endif
     DecodeGraphExecutable& get_or_capture_tree_graph(int32_t M, int32_t max_keys);
     void enqueue_tree_step_graph(int32_t M, int32_t max_keys, cudaStream_t s);
     DecodeGraphExecutable& get_or_capture_mtp_pass0_graph(int32_t commit_count, int32_t max_keys,
@@ -329,7 +342,7 @@ private:
     bool lookup_graft_enabled_            = false;
     float early_exit_min_reach_           = 0.22f;
     int32_t spec_tree_max_m_              = 7;
-    kernels::SpecTreeMode spec_tree_mode_ = kernels::SpecTreeMode::Off;
+    kernels::SpecTreeMode spec_tree_mode_ = kernels::SpecTreeMode::Auto;
     int32_t max_running_                  = 1;
     cudaStream_t gdp_fold_stream_         = nullptr;
     cudaEvent_t gdp_fold_fork_ev_         = nullptr;
@@ -412,6 +425,7 @@ private:
     LruGraphCache<FusedGraphKey> fused_graphs_{kMaxCachedGraphs};
     LruGraphCache<BatchedFusedGraphKey> batched_fused_graphs_{kMaxCachedGraphs};
     LruGraphCache<CondGraphKey, CondGraphExecutable> cond_graphs_{kMaxCachedCondGraphs};
+    LruGraphCache<CondTreeGraphKey, CondGraphExecutable> cond_tree_graphs_{kMaxCachedCondGraphs};
     LruGraphCache<TreeGraphKey> tree_graphs_{kMaxCachedTreeGraphs};
     LruGraphCache<MtpPass0GraphKey> mtp_pass0_graphs_{kMaxCachedTreeGraphs};
     LruGraphCache<MtpTailLinGraphKey> mtp_tail_lin_graphs_{kMaxCachedTreeGraphs};

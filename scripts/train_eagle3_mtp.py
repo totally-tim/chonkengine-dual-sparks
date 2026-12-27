@@ -220,23 +220,46 @@ def sample_epoch_chunks(
     samples: Sequence[EagleSeqSample],
     max_cls_share: float,
     rng: random.Random,
+    cls_balance_power: float = 1.0,
+    max_cls_repeat: float = 3.0,
 ) -> List[Tuple[int, int, int, int]]:
-    """Optionally cap any dominant class to `max_cls_share` of an epoch (random subsample per epoch)."""
+    """Optionally balance domains per epoch via power-law upsampling (`cls_balance_power < 1`)
+    and/or dominant-class capping (`max_cls_share`)."""
+    by_cls: Dict[int, List[Tuple[int, int, int, int]]] = {}
+    for ch in all_chunks:
+        by_cls.setdefault(samples[ch[0]].cls_id, []).append(ch)
+
+    if 0.0 < cls_balance_power < 1.0 and len(by_cls) > 1:
+        raw_total = len(all_chunks)
+        weights = {cid: float(len(lst)) ** cls_balance_power for cid, lst in by_cls.items()}
+        w_sum = sum(weights.values())
+        out: List[Tuple[int, int, int, int]] = []
+        for cid, lst in sorted(by_cls.items()):
+            target = int(round(raw_total * (weights[cid] / w_sum)))
+            if max_cls_repeat > 0.0:
+                target = min(target, int(round(len(lst) * max_cls_repeat)))
+            target = max(1, target)
+            if target <= len(lst):
+                out.extend(rng.sample(lst, target))
+            else:
+                reps, rem = divmod(target, len(lst))
+                for _ in range(reps):
+                    out.extend(lst)
+                if rem > 0:
+                    out.extend(rng.sample(lst, rem))
+        rng.shuffle(out)
+        return out
+
     if max_cls_share <= 0.0 or max_cls_share >= 1.0:
         out = list(all_chunks)
         rng.shuffle(out)
         return out
-    by_cls: Dict[int, List[Tuple[int, int, int, int]]] = {}
-    for ch in all_chunks:
-        by_cls.setdefault(samples[ch[0]].cls_id, []).append(ch)
-    # Solve cap C so that largest classes don't exceed max_cls_share of retained total
-    other_sum = sum(len(v) for v in by_cls.values())
     # Iterative fixed-point cap
     cap = max(len(v) for v in by_cls.values())
     for _ in range(8):
         tot = sum(min(len(v), cap) for v in by_cls.values())
         cap = max(32, int(round(tot * max_cls_share)))
-    out: List[Tuple[int, int, int, int]] = []
+    out = []
     for cid, lst in sorted(by_cls.items()):
         if len(lst) > cap:
             out.extend(rng.sample(lst, cap))
@@ -303,6 +326,109 @@ if nn is not None:
             pt = pt * (1.0 - top1_alpha)
             pt[:, 0] = pt[:, 0] + top1_alpha
         return ExactVocabTopKKLFunction.apply(h, lm_head_w, top_ids, pt, sub_rows)
+
+    class ShortlistNvfp4HybridLossFunction(torch.autograd.Function):
+        """Exact memory-efficient shortlist KL + direct Leviathan (1 - sum min(p, q_sharp)) loss
+        computed through the actual NVFP4-quantized FR-Spec draft head."""
+
+        @staticmethod
+        def forward(
+            ctx,
+            h: torch.Tensor,
+            fr_head_w: torch.Tensor,
+            mapped_ids: torch.Tensor,
+            in_mask: torch.Tensor,
+            pt: torch.Tensor,
+            kl_weight: float,
+            lev_weight: float,
+            draft_sharp: float,
+            sub_rows: int = 64,
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            N = h.shape[0]
+            grad_h = torch.empty_like(h)
+            total_kl = torch.zeros((), device=h.device, dtype=torch.float32)
+            total_lev = torch.zeros((), device=h.device, dtype=torch.float32)
+
+            for r0 in range(0, N, sub_rows):
+                r1 = min(N, r0 + sub_rows)
+                hb = h[r0:r1]
+                mid_b = mapped_ids[r0:r1]
+                msk_b = in_mask[r0:r1]
+                pt_b = pt[r0:r1]
+                pt_in = torch.where(msk_b, pt_b, torch.zeros_like(pt_b))
+                pt_in_sum = pt_in.sum(dim=-1, keepdim=True)
+                pt_norm = pt_in / pt_in_sum.clamp(min=1e-12)
+                valid_row = (pt_in_sum > 1e-6).float()
+
+                logits = F.linear(hb, fr_head_w).float()
+                grad_logits = torch.zeros_like(logits)
+
+                if kl_weight > 0.0:
+                    log_p = logits - torch.logsumexp(logits, dim=-1, keepdim=True)
+                    sel_lp = log_p.gather(1, mid_b)
+                    log_pt = torch.log(pt_norm.clamp(min=1e-12))
+                    kl_row = (pt_norm * (log_pt - sel_lp)).sum(dim=-1, keepdim=True) * valid_row
+                    total_kl = total_kl + kl_row.sum()
+
+                    p_s = log_p.exp_()
+                    p_s.scatter_add_(1, mid_b, -pt_norm)
+                    grad_logits.add_(p_s * (valid_row * (kl_weight / float(N))))
+
+                if lev_weight > 0.0:
+                    ls = logits * draft_sharp
+                    q = torch.softmax(ls, dim=-1)
+                    q_sel = q.gather(1, mid_b)
+                    # Exact Leviathan rejection loss: sum_v max(0, p_t(v) - q_sharp(v))
+                    # (tokens outside shortlist have constant p_t(v), zero gradient w.r.t. q).
+                    diff = pt_in - q_sel
+                    active = (diff > 0.0) & msk_b
+                    total_lev = total_lev + (torch.clamp(diff, min=0.0).sum() + (pt_b - pt_in).sum())
+
+                    # d/d(ls) of sum_{v in active} (-q_v) = -q * (1_{active} - sum_{u in active} q_u)
+                    act_f = active.float()
+                    q_act_sum = (q_sel * act_f).sum(dim=-1, keepdim=True)
+                    # Build sparse indicator -1 on active shortlisted columns
+                    g_ls = q * q_act_sum
+                    g_ls.scatter_add_(1, mid_b, -(q_sel * act_f))
+                    grad_logits.add_(g_ls * (draft_sharp * lev_weight / float(N)))
+
+                grad_h[r0:r1] = (grad_logits.to(fr_head_w.dtype) @ fr_head_w).to(h.dtype)
+
+            ctx.save_for_backward(grad_h)
+            return total_kl / float(N), total_lev / float(N)
+
+        @staticmethod
+        def backward(ctx, grad_kl: torch.Tensor, grad_lev: torch.Tensor):
+            (grad_h,) = ctx.saved_tensors
+            # grad_h already incorporates kl_weight and lev_weight; scale by upstream scalar if any.
+            scale = grad_kl.to(grad_h.dtype)
+            return grad_h * scale, None, None, None, None, None, None, None, None
+
+    def shortlist_nvfp4_hybrid_loss(
+        h: torch.Tensor,
+        fr_head_w: torch.Tensor,
+        fr_inv: torch.Tensor,
+        top_ids: torch.Tensor,
+        top_p16: torch.Tensor,
+        kl_weight: float = 0.30,
+        lev_weight: float = 1.20,
+        draft_sharp: float = 1.5,
+        sub_rows: int = 64,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        pt = top_p16.float().clamp(min=0.0)
+        pt = pt / pt.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        mapped = fr_inv[top_ids]
+        in_mask = mapped >= 0
+        safe_idx = mapped.clamp(min=0)
+        kl_fr, lev_fr = ShortlistNvfp4HybridLossFunction.apply(
+            h, fr_head_w, safe_idx, in_mask, pt, kl_weight, lev_weight, draft_sharp, sub_rows
+        )
+        # Return combined weighted loss whose backward triggers exact grad_h (unit upstream grad).
+        # Use kl_fr + (lev_fr - lev_fr.detach())? No: backward only reads grad_kl, so pass
+        # combined = kl_fr + (lev_fr - lev_fr.detach()) * 0 + ... simply return a single scalar
+        # that preserves exact grad_h with upstream scale = 1.0:
+        combined = kl_fr + (kl_weight * kl_fr + lev_weight * lev_fr - kl_fr).detach()
+        return combined, kl_fr.detach(), lev_fr.detach()
 
     def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = RMS_EPS) -> torch.Tensor:
         xf = x.float()
@@ -416,10 +542,16 @@ if nn is not None:
             self.register_buffer("experts_w2", None, persistent=False)
             self._use_grouped_mm = False
 
-        def cache_qat_weights(self, use_46: bool = False) -> None:
-            for m in self.modules():
+        def cache_qat_weights(self, use_46: bool = False, tp2_shard: bool = False) -> None:
+            for name, m in self.named_modules():
                 if isinstance(m, QatLinear):
-                    m._cached_q = nvfp4_ste_weight(m.weight, use_46=use_46)
+                    if tp2_shard and name in ("mtp_linear", "attn_wo", "shared_w2"):
+                        k2 = m.weight.shape[1] // 2
+                        q0 = nvfp4_ste_weight(m.weight[:, :k2], use_46=use_46)
+                        q1 = nvfp4_ste_weight(m.weight[:, k2:], use_46=use_46)
+                        m._cached_q = torch.cat([q0, q1], dim=1)
+                    else:
+                        m._cached_q = nvfp4_ste_weight(m.weight, use_46=use_46)
 
         def clear_qat_cache(self) -> None:
             for m in self.modules():
@@ -610,12 +742,19 @@ if nn is not None:
         depth_weights: Sequence[float] = (1.0, 0.65, 0.40),
         qat: bool = False,
         use_46: bool = False,
+        tp2_qat: bool = False,
         stock_anchor: Optional[Dict[str, torch.Tensor]] = None,
         anchor_lambda: float = 5e-5,
         kl_sub_rows: int = 64,
         use_ckpt: bool = False,
         top1_alpha: float = 0.0,
         no_eagle3: bool = False,
+        fr_head_weight: Optional[torch.Tensor] = None,
+        fr_inv: Optional[torch.Tensor] = None,
+        full_kl_weight: float = 1.0,
+        fr_kl_weight: float = 0.0,
+        lev_weight: float = 0.0,
+        draft_sharp: float = 1.5,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         L = next_tokens.shape[0]
         if L - score_rel <= ttt_steps + 1:
@@ -625,9 +764,38 @@ if nn is not None:
         while len(dw) < ttt_steps:
             dw.append(dw[-1] * 0.7)
         w_sum = sum(dw)
+        use_fr_hybrid = (
+            fr_head_weight is not None
+            and fr_inv is not None
+            and (fr_kl_weight > 0.0 or lev_weight > 0.0)
+        )
+
+        def _depth_loss(
+            h_cur: torch.Tensor,
+            ids_cur: torch.Tensor,
+            p16_cur: torch.Tensor,
+            d_idx: int,
+        ) -> torch.Tensor:
+            d_loss = torch.zeros((), device=h_cur.device, dtype=torch.float32)
+            if full_kl_weight > 0.0:
+                kl_full = exact_vocab_kl_loss(
+                    h_cur, lm_head_weight, ids_cur, p16_cur,
+                    sub_rows=kl_sub_rows, top1_alpha=top1_alpha,
+                )
+                d_loss = d_loss + full_kl_weight * kl_full
+                metrics[f"kl_d{d_idx}"] = round(float(kl_full.detach().item()), 4)
+            if use_fr_hybrid:
+                comb_fr, kl_fr, lev_fr = shortlist_nvfp4_hybrid_loss(
+                    h_cur, fr_head_weight, fr_inv, ids_cur, p16_cur,
+                    kl_weight=fr_kl_weight, lev_weight=lev_weight,
+                    draft_sharp=draft_sharp, sub_rows=kl_sub_rows,
+                )
+                d_loss = d_loss + comb_fr
+                metrics[f"lev_d{d_idx}"] = round(1.0 - float(lev_fr.item()), 4)
+            return d_loss
 
         if qat:
-            model.cache_qat_weights(use_46=use_46)
+            model.cache_qat_weights(use_46=use_46, tp2_shard=tp2_qat)
         try:
             h_fused = h_final if no_eagle3 else model.fuse_taps(taps, h_final, qat=qat, use_46=use_46)
             total_loss = torch.zeros((), device=next_tokens.device, dtype=torch.float32)
@@ -644,12 +812,10 @@ if nn is not None:
                 h_out0, (k0, v0) = model.forward_step_hass(inp0, h_fused[:T0], qat=qat, use_46=use_46)
 
             h_assist0 = h_out0[score_rel:T0]
-            kl0 = exact_vocab_kl_loss(
-                h_assist0, lm_head_weight, top_ids[score_rel + 1 : T0 + 1], top_p16[score_rel + 1 : T0 + 1],
-                sub_rows=kl_sub_rows, top1_alpha=top1_alpha,
+            loss0 = _depth_loss(
+                h_assist0, top_ids[score_rel + 1 : T0 + 1], top_p16[score_rel + 1 : T0 + 1], 0
             )
-            total_loss = total_loss + (dw[0] / w_sum) * kl0
-            metrics["kl_d0"] = round(float(kl0.detach().item()), 4)
+            total_loss = total_loss + (dw[0] / w_sum) * loss0
 
             prefix_kv = (k0.detach(), v0.detach())
             chain_kvs: List[Tuple[torch.Tensor, torch.Tensor]] = []
@@ -678,11 +844,8 @@ if nn is not None:
 
                 tgt_ids = top_ids[score_rel + k + 1 : score_rel + k + 1 + Q_k]
                 tgt_p16 = top_p16[score_rel + k + 1 : score_rel + k + 1 + Q_k]
-                kl_k = exact_vocab_kl_loss(
-                    h_out_k, lm_head_weight, tgt_ids, tgt_p16, sub_rows=kl_sub_rows, top1_alpha=top1_alpha
-                )
-                total_loss = total_loss + (dw[k] / w_sum) * kl_k
-                metrics[f"kl_d{k}"] = round(float(kl_k.detach().item()), 4)
+                loss_k = _depth_loss(h_out_k, tgt_ids, tgt_p16, k)
+                total_loss = total_loss + (dw[k] / w_sum) * loss_k
                 cur_h_assist = h_out_k
         finally:
             if qat:
@@ -711,25 +874,94 @@ if nn is not None:
         ctx_prefix: int = 512,
         qat: bool = True,
         use_46: bool = False,
+        tp2_qat: bool = False,
+        nvfp4_draft_head: bool = False,
         draft_sharp: float = 1.5,
         no_eagle3: bool = False,
+        alt_frspec_ids: Optional[torch.Tensor] = None,
+        fr_head_prequant: Optional[torch.Tensor] = None,
+        alt_fr_head_prequant: Optional[torch.Tensor] = None,
     ) -> Dict[str, dict]:
         model.eval()
         if qat:
-            model.cache_qat_weights(use_46=use_46)
-        fr_head = lm_head_weight.index_select(0, frspec_ids) if frspec_ids is not None else None
-        fr_inv: Optional[torch.Tensor] = None
-        if frspec_ids is not None:
-            fr_inv = torch.full((lm_head_weight.shape[0],), -1, dtype=torch.long, device=device)
-            fr_inv[frspec_ids] = torch.arange(frspec_ids.shape[0], dtype=torch.long, device=device)
+            model.cache_qat_weights(use_46=use_46, tp2_shard=tp2_qat)
+
+        def _prep_fr(ids_t: Optional[torch.Tensor], preq: Optional[torch.Tensor]):
+            if ids_t is None:
+                return None, None
+            if preq is not None:
+                head = preq
+            else:
+                head = lm_head_weight.index_select(0, ids_t)
+                if nvfp4_draft_head:
+                    head = nvfp4_ste_weight(head, use_46=use_46).detach()
+            inv = torch.full((lm_head_weight.shape[0],), -1, dtype=torch.long, device=device)
+            inv[ids_t] = torch.arange(ids_t.shape[0], dtype=torch.long, device=device)
+            return head, inv
+
+        fr_head, fr_inv = _prep_fr(frspec_ids, fr_head_prequant)
+        alt_head, alt_inv = _prep_fr(alt_frspec_ids, alt_fr_head_prequant)
 
         by_cls_full: Dict[str, List[List[int]]] = {}
         by_cls_fr: Dict[str, List[List[int]]] = {}
+        by_cls_alt: Dict[str, List[List[int]]] = {}
         by_cls_kl: Dict[str, List[List[float]]] = {}
         by_cls_lev_full: Dict[str, List[List[float]]] = {}
         by_cls_lev_fr10: Dict[str, List[List[float]]] = {}
         by_cls_lev_fr15: Dict[str, List[List[float]]] = {}
+        by_cls_lev_alt10: Dict[str, List[List[float]]] = {}
+        by_cls_lev_alt15: Dict[str, List[List[float]]] = {}
         eval_chunks = build_prompt_aware_chunks(eval_samples, t_chunk=t_chunk, ctx_prefix=ctx_prefix, ttt_steps=max_depth)
+
+        def _eval_shortlist_step(
+            h_g: torch.Tensor,
+            h_t: torch.Tensor,
+            head_w: torch.Tensor,
+            ids_map: torch.Tensor,
+            inv_map: torch.Tensor,
+            tgt_top0: torch.Tensor,
+            tgt_ids_k: torch.Tensor,
+            tgt_p16_k: torch.Tensor,
+            alive: torch.Tensor,
+            cls_hits: List[int],
+            cls_l10: List[float],
+            cls_l15: List[float],
+            k_step: int,
+        ) -> torch.Tensor:
+            n_pos = h_g.shape[0]
+            lg_g = F.linear(h_g, head_w).float()
+            preds = ids_map[lg_g.argmax(dim=-1)]
+            hit = (preds == tgt_top0) & alive
+            cls_hits[0] += int(hit.sum().item())
+            cls_hits[1] += n_pos
+
+            lg_t = lg_g if k_step == 0 else F.linear(h_t, head_w).float()
+            pt_all = tgt_p16_k.float().clamp(min=0.0)
+            pt_all = pt_all / pt_all.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+            # Exact chonkengine runtime top-32 + min_p=0.005 evaluation!
+            tk_v, tk_i = torch.topk(lg_t, min(32, lg_t.shape[1]), dim=-1)
+            tk_gid = ids_map[tk_i]
+            ps10 = torch.softmax(tk_v, dim=-1)
+            ps10 = torch.where(ps10 >= 0.005 * ps10[:, :1], ps10, torch.zeros_like(ps10))
+            ps10 = ps10 / ps10.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+
+            ps15 = torch.softmax(tk_v * draft_sharp, dim=-1)
+            ps15 = torch.where(ps15 >= 0.005 * ps15[:, :1], ps15, torch.zeros_like(ps15))
+            ps15 = ps15 / ps15.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+
+            acc10 = 0.0
+            acc15 = 0.0
+            for r0 in range(0, n_pos, 128):
+                r1 = min(n_pos, r0 + 128)
+                eq = tk_gid[r0:r1].unsqueeze(2) == tgt_ids_k[r0:r1].unsqueeze(1)
+                p_on_d = (eq.float() * pt_all[r0:r1].unsqueeze(1)).sum(dim=2)
+                acc10 += float(torch.minimum(p_on_d, ps10[r0:r1]).sum().item())
+                acc15 += float(torch.minimum(p_on_d, ps15[r0:r1]).sum().item())
+            cls_l10[0] += acc10
+            cls_l10[1] += float(n_pos)
+            cls_l15[0] += acc15
+            cls_l15[1] += float(n_pos)
+            return hit
 
         try:
             for si, w0, w1, score_rel in eval_chunks:
@@ -738,10 +970,13 @@ if nn is not None:
                 if cname not in by_cls_full:
                     by_cls_full[cname] = [[0, 0] for _ in range(max_depth)]
                     by_cls_fr[cname] = [[0, 0] for _ in range(max_depth)]
+                    by_cls_alt[cname] = [[0, 0] for _ in range(max_depth)]
                     by_cls_kl[cname] = [[0.0, 0.0] for _ in range(max_depth)]
                     by_cls_lev_full[cname] = [[0.0, 0.0] for _ in range(max_depth)]
                     by_cls_lev_fr10[cname] = [[0.0, 0.0] for _ in range(max_depth)]
                     by_cls_lev_fr15[cname] = [[0.0, 0.0] for _ in range(max_depth)]
+                    by_cls_lev_alt10[cname] = [[0.0, 0.0] for _ in range(max_depth)]
+                    by_cls_lev_alt15[cname] = [[0.0, 0.0] for _ in range(max_depth)]
 
                 L = w1 - w0
                 n_pos = L - score_rel - max_depth - 1
@@ -767,6 +1002,7 @@ if nn is not None:
 
                 alive_full = torch.ones(n_pos, dtype=torch.bool, device=device)
                 alive_fr = torch.ones(n_pos, dtype=torch.bool, device=device)
+                alive_alt = torch.ones(n_pos, dtype=torch.bool, device=device)
                 chain_kvs_g: List[Tuple[torch.Tensor, torch.Tensor]] = []
                 chain_kvs_t: List[Tuple[torch.Tensor, torch.Tensor]] = []
                 cur_h_g = h_out0[score_rel:T0]
@@ -822,30 +1058,17 @@ if nn is not None:
                     alive_full = hit_full
 
                     if fr_head is not None and frspec_ids is not None and fr_inv is not None:
-                        lg_fr_g = F.linear(h_eval_g, fr_head).float()
-                        preds_fr = frspec_ids[lg_fr_g.argmax(dim=-1)]
-                        hit_fr = (preds_fr == tgt_top0) & alive_fr
-                        by_cls_fr[cname][k][0] += int(hit_fr.sum().item())
-                        by_cls_fr[cname][k][1] += n_pos
-                        alive_fr = hit_fr
-
-                        lg_fr_t = lg_fr_g if k == 0 else F.linear(h_eval_t, fr_head).float()
-                        pt_all = tgt_p16_k.float().clamp(min=0.0)
-                        pt_all = pt_all / pt_all.sum(dim=-1, keepdim=True).clamp(min=1e-12)
-                        mapped = fr_inv[tgt_ids_k]
-                        in_mask = mapped >= 0
-                        safe_idx = mapped.clamp(min=0)
-
-                        lp_10 = lg_fr_t - torch.logsumexp(lg_fr_t, dim=-1, keepdim=True)
-                        ps_10 = torch.where(in_mask, lp_10.gather(1, safe_idx).exp(), torch.zeros_like(pt_all))
-                        by_cls_lev_fr10[cname][k][0] += float(torch.minimum(pt_all, ps_10).sum().item())
-                        by_cls_lev_fr10[cname][k][1] += float(n_pos)
-
-                        lg_15 = lg_fr_t * draft_sharp
-                        lp_15 = lg_15 - torch.logsumexp(lg_15, dim=-1, keepdim=True)
-                        ps_15 = torch.where(in_mask, lp_15.gather(1, safe_idx).exp(), torch.zeros_like(pt_all))
-                        by_cls_lev_fr15[cname][k][0] += float(torch.minimum(pt_all, ps_15).sum().item())
-                        by_cls_lev_fr15[cname][k][1] += float(n_pos)
+                        alive_fr = _eval_shortlist_step(
+                            h_eval_g, h_eval_t, fr_head, frspec_ids, fr_inv,
+                            tgt_top0, tgt_ids_k, tgt_p16_k, alive_fr,
+                            by_cls_fr[cname][k], by_cls_lev_fr10[cname][k], by_cls_lev_fr15[cname][k], k,
+                        )
+                    if alt_head is not None and alt_frspec_ids is not None and alt_inv is not None:
+                        alive_alt = _eval_shortlist_step(
+                            h_eval_g, h_eval_t, alt_head, alt_frspec_ids, alt_inv,
+                            tgt_top0, tgt_ids_k, tgt_p16_k, alive_alt,
+                            by_cls_alt[cname][k], by_cls_lev_alt10[cname][k], by_cls_lev_alt15[cname][k], k,
+                        )
         finally:
             if qat:
                 model.clear_qat_cache()
@@ -882,6 +1105,7 @@ if nn is not None:
                 entry = {
                     "p_acc_ge_k": rates,
                     "E_tok_d3": round(1.0 + sum(rates[:3]), 3),
+                    "E_tok_all": round(1.0 + sum(rates), 3),
                     "kl_by_d": kls,
                     "lev_by_d": lvs,
                     "E_lev_d3": _expected_lev(lvs, 3),
@@ -894,6 +1118,7 @@ if nn is not None:
                         tot_ls[d][1] += lev_sharp_map[cname][d][1]
                     entry["lev_sharp15_by_d"] = lss
                     entry["E_lev_sharp15_d3"] = _expected_lev(lss, 3)
+                    entry["E_lev_sharp15_all"] = _expected_lev(lss, max_depth)
                 res[cname] = entry
 
             tot_rates = [round(h / max(n, 1), 4) for h, n in tot]
@@ -902,6 +1127,7 @@ if nn is not None:
             ov = {
                 "p_acc_ge_k": tot_rates,
                 "E_tok_d3": round(1.0 + sum(tot_rates[:3]), 3),
+                "E_tok_all": round(1.0 + sum(tot_rates), 3),
                 "kl_by_d": tot_kls,
                 "lev_by_d": tot_lvs,
                 "E_lev_d3": _expected_lev(tot_lvs, 3),
@@ -911,12 +1137,15 @@ if nn is not None:
                 tot_lss = [round(tot_ls[d][0] / max(tot_ls[d][1], 1.0), 4) for d in range(max_depth)]
                 ov["lev_sharp15_by_d"] = tot_lss
                 ov["E_lev_sharp15_d3"] = _expected_lev(tot_lss, 3)
+                ov["E_lev_sharp15_all"] = _expected_lev(tot_lss, max_depth)
             res["_overall"] = ov
             return res
 
         out = {"full_262k": _summarize(by_cls_full, by_cls_lev_full)}
         if fr_head is not None:
             out["frspec_32k"] = _summarize(by_cls_fr, by_cls_lev_fr10, by_cls_lev_fr15)
+        if alt_head is not None:
+            out["alt_frspec"] = _summarize(by_cls_alt, by_cls_lev_alt10, by_cls_lev_alt15)
         return out
 
 
@@ -1064,14 +1293,49 @@ def run_self_test() -> None:
         ntoks = torch.randint(0, V_t, (L,))
         t_ids = torch.stack([torch.randperm(V_t)[:8] for _ in range(L)])
         t_p = torch.softmax(torch.randn(L, 8), dim=-1).half()
+        fr_ids = torch.arange(0, 128, dtype=torch.long)
+        fr_inv = torch.full((V_t,), -1, dtype=torch.long)
+        fr_inv[fr_ids] = torch.arange(128, dtype=torch.long)
+        fr_w = nvfp4_ste_weight(w_lm.index_select(0, fr_ids)).detach()
+
+        # Verify analytic gradient of ShortlistNvfp4HybridLossFunction against autograd!
+        h_chk = torch.randn(6, HIDDEN, dtype=torch.float32, requires_grad=True)
+        w_chk = fr_w.float()
+        ids_chk = t_ids[:6]
+        p_chk = t_p[:6]
+        comb, _, _ = shortlist_nvfp4_hybrid_loss(
+            h_chk, w_chk, fr_inv, ids_chk, p_chk, kl_weight=0.35, lev_weight=1.25, draft_sharp=1.5, sub_rows=4
+        )
+        comb.backward()
+        g_custom = h_chk.grad.clone()
+
+        h_ref = h_chk.detach().clone().requires_grad_(True)
+        pt = p_chk.float().clamp(min=0.0)
+        pt = pt / pt.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        mapped = fr_inv[ids_chk]
+        in_m = mapped >= 0
+        sidx = mapped.clamp(min=0)
+        pt_in = torch.where(in_m, pt, torch.zeros_like(pt))
+        pt_in_s = pt_in.sum(dim=-1, keepdim=True)
+        pt_n = pt_in / pt_in_s.clamp(min=1e-12)
+        vrow = (pt_in_s > 1e-6).float()
+        lg = F.linear(h_ref, w_chk)
+        lp = lg - torch.logsumexp(lg, dim=-1, keepdim=True)
+        kl_ref = ((pt_n * (torch.log(pt_n.clamp(min=1e-12)) - lp.gather(1, sidx))).sum(dim=-1, keepdim=True) * vrow).mean()
+        q15 = torch.softmax(lg * 1.5, dim=-1)
+        lev_ref = (torch.clamp(pt_in - q15.gather(1, sidx), min=0.0).sum(dim=-1) + (pt - pt_in).sum(dim=-1)).mean()
+        (0.35 * kl_ref + 1.25 * lev_ref).backward()
+        max_gerr = (g_custom - h_ref.grad).abs().max().item()
+        assert max_gerr < 1e-5, f"ShortlistNvfp4HybridLossFunction grad mismatch: {max_gerr}"
+
         loss, metrics = train_chunk_prompt_aware(
             m, emb, w_lm, taps, h_fin, ntoks, t_ids, t_p,
-            score_rel=score_rel, ttt_steps=3, depth_weights=(1.0, 0.65, 0.40),
-            qat=True, use_46=False, kl_sub_rows=8, use_ckpt=False, top1_alpha=0.0,
+            score_rel=score_rel, ttt_steps=4, depth_weights=(1.0, 0.55, 0.32, 0.18),
+            qat=True, use_46=False, tp2_qat=True, kl_sub_rows=8, use_ckpt=False, top1_alpha=0.0,
+            fr_head_weight=fr_w, fr_inv=fr_inv, full_kl_weight=0.5, fr_kl_weight=0.3, lev_weight=1.2,
         )
         loss.backward()
-        assert math.isfinite(float(loss.item())) and "kl_d0" in metrics and "kl_d2" in metrics
-        fr_ids = torch.arange(0, 128, dtype=torch.long)
+        assert math.isfinite(float(loss.item())) and "kl_d0" in metrics and "lev_d3" in metrics
         smp = EagleSeqSample(
             seq_id=0, split=1, cls_id=8, prompt_len=11, dump_start=0, dump_len=L, assist_rel=10,
             tokens=ntoks, next_tokens=ntoks,
@@ -1080,13 +1344,13 @@ def run_self_test() -> None:
             top_ids=t_ids, top_p16=t_p, top_mass=torch.ones(L),
         )
         ev = evaluate_acceptance_prompt_aware(
-            m, [smp], emb, w_lm, torch.device("cpu"), frspec_ids=fr_ids, max_depth=3,
-            t_chunk=32, ctx_prefix=10, qat=True, use_46=False,
+            m, [smp], emb, w_lm, torch.device("cpu"), frspec_ids=fr_ids, max_depth=4,
+            t_chunk=32, ctx_prefix=10, qat=True, use_46=False, tp2_qat=True, nvfp4_draft_head=True,
         )
         assert "codegen" in ev["frspec_32k"] and "E_lev_sharp15_d3" in ev["frspec_32k"]["_overall"]
     finally:
         HIDDEN, DSA_HEADS, DSA_HEAD_DIM, SHARED_INTER, MOE_EXPERTS, MOE_TOPK, MOE_LATENT, MOE_INTER = orig
-    print("[train_eagle3_mtp --self-test] PASS: 11-domain balanced Pure-KL d=3 + QAT + EMA verified!")
+    print("[train_eagle3_mtp --self-test] PASS: depth-4 TP=2 QAT + NVFP4 hybrid Leviathan+KL (exact grad!) verified!")
 
 
 def main() -> None:
@@ -1098,12 +1362,15 @@ def main() -> None:
     ap.add_argument("--train-eag", type=str, default="")
     ap.add_argument("--eval-eag", type=str, default="")
     ap.add_argument("--frspec-id-map", type=str, default="")
+    ap.add_argument("--alt-frspec-id-map", type=str, default="", help="Optional secondary FR-Spec id map for side-by-side eval")
     ap.add_argument("--out-dir", type=str, default="./eagle3_v5_out")
     ap.add_argument("--ttt-steps", type=int, default=3)
     ap.add_argument("--depth-weights", type=str, default="1.0,0.65,0.40")
     ap.add_argument("--t-chunk", type=int, default=1024)
     ap.add_argument("--ctx-prefix", type=int, default=512)
     ap.add_argument("--max-cls-share", type=float, default=0.25, help="Cap dominant class share per epoch (0 disables)")
+    ap.add_argument("--cls-balance-power", type=float, default=1.0, help="Power-law domain balance exponent (<1 upsamples rare domains)")
+    ap.add_argument("--max-cls-repeat", type=float, default=3.0, help="Max per-epoch repeat factor for rare domains")
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--epochs", type=int, default=7)
     ap.add_argument("--warmup-epochs", type=float, default=0.25)
@@ -1113,6 +1380,12 @@ def main() -> None:
     ap.add_argument("--qat-start-frac", type=float, default=0.72)
     ap.add_argument("--ema-decay", type=float, default=0.992, help="QAT shadow EMA decay (0 disables)")
     ap.add_argument("--nvfp4-46", action="store_true")
+    ap.add_argument("--tp2-qat", action="store_true", help="Shard mtp_linear/attn_wo/shared_w2 at K/2 during NVFP4 QAT matching TP=2 runtime")
+    ap.add_argument("--nvfp4-draft-head", action="store_true", help="Quantize FR-Spec draft head to NVFP4 in training hybrid loss & eval")
+    ap.add_argument("--full-kl-weight", type=float, default=1.0)
+    ap.add_argument("--fr-kl-weight", type=float, default=0.0)
+    ap.add_argument("--lev-weight", type=float, default=0.0)
+    ap.add_argument("--draft-sharp", type=float, default=1.5)
     ap.add_argument("--freeze-mtp", action="store_true")
     ap.add_argument("--no-eagle3", action="store_true", help="Train zero-overhead MTP-only overlay without eagle3_fc_fuse")
     ap.add_argument("--embed-frspec-map", action="store_true", help="Embed mtp_id_map (int32) inside exported safetensors")
@@ -1142,11 +1415,28 @@ def main() -> None:
     if args.init_overlay:
         apply_overlay_into_model(model, Path(args.init_overlay), device)
 
-    frspec_ids = None
-    if args.frspec_id_map and Path(args.frspec_id_map).exists():
-        raw_map = Path(args.frspec_id_map).read_bytes()
-        ids_all = list(struct.unpack(f"<{len(raw_map) // 4}i", raw_map))
-        frspec_ids = torch.tensor(ids_all, dtype=torch.long, device=device)
+    def _load_id_map(path_str: str) -> Optional[torch.Tensor]:
+        if path_str and Path(path_str).exists():
+            raw_map = Path(path_str).read_bytes()
+            ids_all = list(struct.unpack(f"<{len(raw_map) // 4}i", raw_map))
+            return torch.tensor(ids_all, dtype=torch.long, device=device)
+        return None
+
+    frspec_ids = _load_id_map(args.frspec_id_map)
+    alt_frspec_ids = _load_id_map(args.alt_frspec_id_map)
+    fr_head_w = None
+    fr_inv = None
+    if frspec_ids is not None:
+        fr_head_w = lm_head_w.index_select(0, frspec_ids)
+        if args.nvfp4_draft_head:
+            fr_head_w = nvfp4_ste_weight(fr_head_w, use_46=args.nvfp4_46).detach()
+        fr_inv = torch.full((lm_head_w.shape[0],), -1, dtype=torch.long, device=device)
+        fr_inv[frspec_ids] = torch.arange(frspec_ids.shape[0], dtype=torch.long, device=device)
+    alt_fr_head_w = None
+    if alt_frspec_ids is not None:
+        alt_fr_head_w = lm_head_w.index_select(0, alt_frspec_ids)
+        if args.nvfp4_draft_head:
+            alt_fr_head_w = nvfp4_ste_weight(alt_fr_head_w, use_46=args.nvfp4_46).detach()
 
     eval_samples = load_eag_file(Path(args.eval_eag)) if args.eval_eag else []
 
@@ -1155,7 +1445,10 @@ def main() -> None:
         ev = evaluate_acceptance_prompt_aware(
             model, eval_samples, embed_w, lm_head_w, device,
             frspec_ids=frspec_ids, max_depth=args.ttt_steps, t_chunk=args.t_chunk,
-            ctx_prefix=args.ctx_prefix, qat=True, use_46=args.nvfp4_46, no_eagle3=args.no_eagle3,
+            ctx_prefix=args.ctx_prefix, qat=True, use_46=args.nvfp4_46, tp2_qat=args.tp2_qat,
+            nvfp4_draft_head=args.nvfp4_draft_head, draft_sharp=args.draft_sharp,
+            no_eagle3=args.no_eagle3, alt_frspec_ids=alt_frspec_ids,
+            fr_head_prequant=fr_head_w, alt_fr_head_prequant=alt_fr_head_w,
         )
         print(f"[train_eagle3_mtp] EVAL-ONLY ({time.time() - t_ev:.1f}s):", flush=True)
         print(json.dumps(ev, indent=2), flush=True)
@@ -1165,11 +1458,14 @@ def main() -> None:
     all_train_chunks = build_prompt_aware_chunks(
         train_samples, t_chunk=args.t_chunk, ctx_prefix=args.ctx_prefix, ttt_steps=args.ttt_steps
     )
-    ep0_chunks = sample_epoch_chunks(all_train_chunks, train_samples, args.max_cls_share, random.Random(args.seed))
+    ep0_chunks = sample_epoch_chunks(
+        all_train_chunks, train_samples, args.max_cls_share, random.Random(args.seed),
+        cls_balance_power=args.cls_balance_power, max_cls_repeat=args.max_cls_repeat,
+    )
     chunks_per_epoch = len(ep0_chunks)
 
     total_chunks = args.epochs * chunks_per_epoch
-    warmup_chunks = 0 if (args.freeze_mtp or args.no_eagle3 or args.init_overlay) else int(round(args.warmup_epochs * chunks_per_epoch))
+    warmup_chunks = 0 if (args.freeze_mtp or args.no_eagle3 or args.init_overlay or args.warmup_epochs <= 0.0) else int(round(args.warmup_epochs * chunks_per_epoch))
     qat_start_chunk = int(round(args.qat_start_frac * total_chunks))
     total_opt_steps = max(1, total_chunks // args.grad_accum)
 
@@ -1181,7 +1477,8 @@ def main() -> None:
     print(
         f"[train_eagle3_mtp] Balanced 11-Domain Dataset: train={len(train_samples)} seqs ({len(all_train_chunks)} raw -> {chunks_per_epoch}/ep), "
         f"eval={len(eval_samples)} seqs | t_chunk={args.t_chunk} ctx_prefix={args.ctx_prefix} max_cls_share={args.max_cls_share} "
-        f"ema_decay={args.ema_decay} | {total_opt_steps} opt steps\n"
+        f"cls_pow={args.cls_balance_power} tp2_qat={args.tp2_qat} nvfp4_head={args.nvfp4_draft_head} "
+        f"w=({args.full_kl_weight},{args.fr_kl_weight},{args.lev_weight}) ema_decay={args.ema_decay} | {total_opt_steps} opt steps\n"
         f"[train_eagle3_mtp] Epoch window mix: {json.dumps(dict(sorted(cls_counts.items())))}",
         flush=True,
     )
@@ -1197,7 +1494,10 @@ def main() -> None:
         base_eval = evaluate_acceptance_prompt_aware(
             model, eval_samples, embed_w, lm_head_w, device,
             frspec_ids=frspec_ids, max_depth=args.ttt_steps, t_chunk=args.t_chunk,
-            ctx_prefix=args.ctx_prefix, qat=True, use_46=args.nvfp4_46, no_eagle3=args.no_eagle3,
+            ctx_prefix=args.ctx_prefix, qat=True, use_46=args.nvfp4_46, tp2_qat=args.tp2_qat,
+            nvfp4_draft_head=args.nvfp4_draft_head, draft_sharp=args.draft_sharp,
+            no_eagle3=args.no_eagle3, alt_frspec_ids=alt_frspec_ids,
+            fr_head_prequant=fr_head_w, alt_fr_head_prequant=alt_fr_head_w,
         )
         print(f"[train_eagle3_mtp] STEP-0 BASELINE ({time.time() - t_ev:.1f}s):", flush=True)
         print(json.dumps(base_eval, indent=2), flush=True)
@@ -1269,7 +1569,10 @@ def main() -> None:
     ema_loss = None
 
     for epoch in range(args.epochs):
-        train_chunks = sample_epoch_chunks(all_train_chunks, train_samples, args.max_cls_share, rng)
+        train_chunks = sample_epoch_chunks(
+            all_train_chunks, train_samples, args.max_cls_share, rng,
+            cls_balance_power=args.cls_balance_power, max_cls_repeat=args.max_cls_repeat,
+        )
         for si, w0, w1, score_rel in train_chunks:
             in_warmup, qat_on = set_stage_mode(chunk_global)
             if (not args.freeze_mtp) and (not in_warmup) and (not saved_fusion_only) and warmup_chunks > 0:
@@ -1293,12 +1596,19 @@ def main() -> None:
                 depth_weights=depth_weights,
                 qat=qat_on,
                 use_46=args.nvfp4_46,
+                tp2_qat=args.tp2_qat,
                 stock_anchor=None if (in_warmup or args.freeze_mtp) else stock_anchor,
                 anchor_lambda=args.anchor_lambda,
                 kl_sub_rows=args.kl_sub_rows,
                 use_ckpt=not args.no_ckpt,
                 top1_alpha=args.top1_alpha,
                 no_eagle3=args.no_eagle3,
+                fr_head_weight=fr_head_w,
+                fr_inv=fr_inv,
+                full_kl_weight=args.full_kl_weight,
+                fr_kl_weight=args.fr_kl_weight,
+                lev_weight=args.lev_weight,
+                draft_sharp=args.draft_sharp,
             )
             (loss / float(args.grad_accum)).backward()
             accum_loss += float(loss.detach().item())
@@ -1342,7 +1652,10 @@ def main() -> None:
             ev_ep = evaluate_acceptance_prompt_aware(
                 model, eval_samples, embed_w, lm_head_w, device,
                 frspec_ids=frspec_ids, max_depth=args.ttt_steps, t_chunk=args.t_chunk,
-                ctx_prefix=args.ctx_prefix, qat=True, use_46=args.nvfp4_46, no_eagle3=args.no_eagle3,
+                ctx_prefix=args.ctx_prefix, qat=True, use_46=args.nvfp4_46, tp2_qat=args.tp2_qat,
+                nvfp4_draft_head=args.nvfp4_draft_head, draft_sharp=args.draft_sharp,
+                no_eagle3=args.no_eagle3, alt_frspec_ids=alt_frspec_ids,
+                fr_head_prequant=fr_head_w, alt_fr_head_prequant=alt_fr_head_w,
             )
             ov = ev_ep[key_track]["_overall"]
             sc_lev = ov[lev_metric]
@@ -1358,6 +1671,8 @@ def main() -> None:
             if sc_lev > best_lev:
                 best_lev = sc_lev
                 save_file(model.export_chonk_overlay(fusion_only=args.freeze_mtp, no_eagle3=args.no_eagle3, frspec_ids=embed_map_arg), str(out_dir / "eagle3_best_lev_overlay.safetensors"))
+                if alt_frspec_ids is not None and args.embed_frspec_map:
+                    save_file(model.export_chonk_overlay(fusion_only=args.freeze_mtp, no_eagle3=args.no_eagle3, frspec_ids=alt_frspec_ids), str(out_dir / "eagle3_best_lev_altmap_overlay.safetensors"))
                 print(f"  -> NEW BEST LEV saved (raw): {lev_metric}={best_lev:.4f}", flush=True)
             if sc_grd > best_greedy:
                 best_greedy = sc_grd
@@ -1373,7 +1688,10 @@ def main() -> None:
                 ev_em = evaluate_acceptance_prompt_aware(
                     model, eval_samples, embed_w, lm_head_w, device,
                     frspec_ids=frspec_ids, max_depth=args.ttt_steps, t_chunk=args.t_chunk,
-                    ctx_prefix=args.ctx_prefix, qat=True, use_46=args.nvfp4_46, no_eagle3=args.no_eagle3,
+                    ctx_prefix=args.ctx_prefix, qat=True, use_46=args.nvfp4_46, tp2_qat=args.tp2_qat,
+                    nvfp4_draft_head=args.nvfp4_draft_head, draft_sharp=args.draft_sharp,
+                    no_eagle3=args.no_eagle3, alt_frspec_ids=alt_frspec_ids,
+                    fr_head_prequant=fr_head_w, alt_fr_head_prequant=alt_fr_head_w,
                 )
                 ov_em = ev_em[key_track]["_overall"]
                 print(
@@ -1385,6 +1703,8 @@ def main() -> None:
                 if ov_em[lev_metric] > best_lev:
                     best_lev = ov_em[lev_metric]
                     save_file(model.export_chonk_overlay(fusion_only=args.freeze_mtp, no_eagle3=args.no_eagle3, frspec_ids=embed_map_arg), str(out_dir / "eagle3_best_lev_overlay.safetensors"))
+                    if alt_frspec_ids is not None and args.embed_frspec_map:
+                        save_file(model.export_chonk_overlay(fusion_only=args.freeze_mtp, no_eagle3=args.no_eagle3, frspec_ids=alt_frspec_ids), str(out_dir / "eagle3_best_lev_altmap_overlay.safetensors"))
                     print(f"  -> NEW BEST LEV saved (EMA): {lev_metric}={best_lev:.4f}", flush=True)
                 if ov_em["E_tok_d3"] > best_greedy:
                     best_greedy = ov_em["E_tok_d3"]
