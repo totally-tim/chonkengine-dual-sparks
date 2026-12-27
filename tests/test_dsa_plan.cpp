@@ -37,7 +37,7 @@ void test_k_slab_plan() {
         const std::size_t ws_215k = static_cast<std::size_t>(64) * 215040 * sizeof(float);  // 52.5 MiB
         const auto plan = dsa_score_plan(2048, 215040, ws_215k, /*single_sequence=*/true);
         CHECK(plan.k_slab_keys == kSeedKeys);
-        CHECK(plan.k_slab_q_chunk == 1024);
+        CHECK(plan.k_slab_q_chunk == kStreamMaxQChunk);
         CHECK(plan.mma_rows == 2048);
         CHECK(dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) <= ws_215k);
     }
@@ -64,10 +64,10 @@ void test_k_slab_plan() {
 
     // Short tail (< 16 rows) after streaming Q-chunk stays SIMT when flat capacity fits.
     {
-        const auto plan = dsa_score_plan(1032, 215040, 256 * kMiB, /*single_sequence=*/true);
+        const auto plan = dsa_score_plan(520, 215040, 256 * kMiB, /*single_sequence=*/true);
         CHECK(plan.k_slab_keys == kSeedKeys);
-        CHECK(plan.k_slab_q_chunk == 1024);
-        CHECK(plan.mma_rows == 1024);
+        CHECK(plan.k_slab_q_chunk == kStreamMaxQChunk);
+        CHECK(plan.mma_rows == 512);
         CHECK(plan.capacity >= 8);
     }
 
@@ -121,17 +121,27 @@ void test_k_slab_plan() {
 
     // Lowered P3.2 query-owned split-Q threshold covers 4K..215K.
     CHECK(kDsaSplitQMinKeys == 4096);
+    CHECK(kSlabMaxQChunk == 1024);
+    CHECK(kStreamMaxQChunk == 512);
+    CHECK(dsa_seed_eff_span(1616, 192) == 1615);
+    CHECK(dsa_seed_eff_span(449, 192) == 449);
+    CHECK(dsa_seed_eff_span(192, 192) == 192);
+    CHECK(dsa_wave_aligned_k_blocks(128, 4, 8) == 24);   // 4 * 24 = 96 CTAs (1 exact wave!)
+    CHECK(dsa_wave_aligned_k_blocks(128, 8, 32) == 12);  // 8 * 12 = 96 CTAs (1 exact wave!)
+    CHECK(dsa_wave_aligned_k_blocks(256, 8, 32) == 12);  // 8 * 12 = 96 CTAs (1 exact wave!)
+    CHECK(dsa_wave_aligned_k_blocks(512, 8, 32) == 24);  // 8 * 24 = 192 CTAs (2 exact waves!)
+    CHECK(dsa_wave_aligned_k_blocks(688, 8, 32) == 24);  // 8 * 24 = 192 CTAs (2 exact waves!)
 }
 
 void test_parallel_radix_plan() {
     constexpr std::size_t kMiB = std::size_t{1} << 20;
 
-    // With ample workspace at 215K, shard count fills 48 SMs across ceil(chunk / 4)
-    // head-packed MMA query tiles (S = 48 / ceil(chunk / 4) for chunk <= 32, 1 for chunk > 32).
+    // With ample workspace at 215K, shard count caps 12-bit high_partials <= 1.5-3.0 MiB:
+    // T=1..2 -> 48, T=3 -> 32, T=4 -> 24 (<= 96 CTAs / 1.5 MiB), T=5..32 -> 48 / m_tiles.
     CHECK(dsa_parallel_radix_shards(1, 215040, 64 * kMiB) == 48);
     CHECK(dsa_parallel_radix_shards(2, 215040, 64 * kMiB) == 48);
-    CHECK(dsa_parallel_radix_shards(3, 215040, 64 * kMiB) == 48);
-    CHECK(dsa_parallel_radix_shards(4, 215040, 64 * kMiB) == 48);
+    CHECK(dsa_parallel_radix_shards(3, 215040, 64 * kMiB) == 32);
+    CHECK(dsa_parallel_radix_shards(4, 215040, 64 * kMiB) == 24);
     CHECK(dsa_parallel_radix_shards(6, 215040, 64 * kMiB) == 24);
     CHECK(dsa_parallel_radix_shards(8, 215040, 64 * kMiB) == 24);
     CHECK(dsa_parallel_radix_shards(12, 215040, 64 * kMiB) == 16);
@@ -142,7 +152,9 @@ void test_parallel_radix_plan() {
     CHECK(dsa_parallel_radix_shards(48, 215040, 64 * kMiB) == 1);
     CHECK(dsa_parallel_radix_shards(64, 215040, 64 * kMiB) == 1);
     for (int chunk = 1; chunk <= 64; ++chunk) {
-        const int want = (chunk <= 32) ? (kParallelRadixMaxShards / ((chunk + 3) / 4)) : 1;
+        const int mt = (chunk + 3) / 4;
+        const int want =
+            (chunk <= 32) ? (mt == 1 ? ((chunk <= 2) ? 48 : (96 / chunk)) : (48 / mt)) : 1;
         CHECK(dsa_parallel_radix_shards(chunk, 215040, 64 * kMiB) == want);
     }
 
