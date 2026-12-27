@@ -86,6 +86,8 @@ struct PackedPrefillRequest {
     int32_t known_token = -1;
     bool cold_start = false;
     const uint32_t* local_logit_mask = nullptr;
+    int32_t in_pass_ckpt_offset = 0;
+    int32_t in_pass_ckpt_slot = -1;
 };
 
 class ModelRuntime {
@@ -152,7 +154,8 @@ public:
         const kernels::SamplingConfig* sample_cfg, uint64_t seed, int32_t* first_token_out,
         const VisionChunkInput* vision = nullptr, bool cold_start = false,
         const std::function<void(int32_t)>& on_first_token = {}, int32_t block_table_offset = 0,
-        const uint32_t* local_logit_mask = nullptr, int32_t known_token = -1);
+        const uint32_t* local_logit_mask = nullptr, int32_t known_token = -1,
+        int32_t in_pass_ckpt_offset = 0, int32_t in_pass_ckpt_slot = -1);
 
     // Packed multi-request short prefill (1 <= K <= 32 text-only requests, sum(T_k) <= prefill_chunk).
     void prefill_packed_batch(

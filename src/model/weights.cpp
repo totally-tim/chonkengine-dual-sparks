@@ -162,6 +162,10 @@ struct Bump {
             w.mxfp8.scales = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (col >> 5));
             w.mxfp8.n      = n;
             w.mxfp8.k      = col;
+            if ((col & 63) == 0) {
+                w.mxfp8.scales_kpanel =
+                    alloc<std::uint8_t>(k::mxfp8_scales_kpanel_bytes(n, col));
+            }
         } else {
             w.bf16 = alloc_bf16(n, col);
         }
@@ -375,6 +379,11 @@ void upload_dense_mat(const std::uint16_t* host_bf16, const float* host_qscale,
             static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), dst.n, dst.k,
             const_cast<std::uint8_t*>(dst.mxfp8.codes),
             const_cast<std::uint8_t*>(dst.mxfp8.scales), stream);
+    }
+    if (dst.mxfp8.scales_kpanel != nullptr) {
+        k::pack_mxfp8_scales_kpanel(
+            dst.mxfp8.scales, dst.n, dst.k,
+            const_cast<std::uint8_t*>(dst.mxfp8.scales_kpanel), stream);
     }
     if (dst.is_nvfp4()) {
         k::quantize_bf16_to_nvfp4_auto(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p),

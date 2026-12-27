@@ -1597,6 +1597,8 @@ private:
                 w.put_bytes(chunk_vpos.data(), chunk_vpos.size() * sizeof(int32_t));
             }
             w.put_mask(r1_mask);
+            w.put(static_cast<int32_t>(pf.in_pass_ckpt_offset));
+            w.put(pf.in_pass_ckpt_slot);
             send_frame(rt_->comm(), TpCmd::PrefillChunk, w);
         }
 
@@ -1604,7 +1606,9 @@ private:
                                  pf.is_final_chunk, &scfg, req.sampling.seed,
                                  pf.is_final_chunk ? &first_tok : nullptr,
                                  vchunk.vision_count > 0 ? &vchunk : nullptr, pf.start_pos == 0, {},
-                                 0, local_mask, forced_first);
+                                 0, local_mask, forced_first,
+                                 static_cast<int32_t>(pf.in_pass_ckpt_offset),
+                                 pf.in_pass_ckpt_slot);
 
         const double dt = seconds_between(t0, Clock::now());
         req.prefill_seconds += dt;
@@ -1715,10 +1719,12 @@ private:
             pr.sampling.token_counts   = pr.sampling.uses_token_counts()
                                              ? runner_->slot_token_counts_dev(item.active_slot)
                                              : nullptr;
-            pr.seed           = req.sampling.seed;
-            pr.enable_mtp     = rt_->has_mtp();
-            pr.is_final_chunk = item.is_final_chunk;
-            pr.cold_start     = (item.start_pos == 0);
+            pr.seed                = req.sampling.seed;
+            pr.enable_mtp          = rt_->has_mtp();
+            pr.is_final_chunk      = item.is_final_chunk;
+            pr.cold_start          = (item.start_pos == 0);
+            pr.in_pass_ckpt_offset = static_cast<int32_t>(item.in_pass_ckpt_offset);
+            pr.in_pass_ckpt_slot   = item.in_pass_ckpt_slot;
             if (item.is_final_chunk) {
                 pr.known_token = req.next_forced_token();
                 if (pr.known_token < 0) {
@@ -1744,6 +1750,8 @@ private:
                 w.put(nt);
                 w.put_bytes(pr.tokens.data(), pr.tokens.size() * sizeof(int32_t));
                 w.put_mask(r1_masks[i]);
+                w.put(pr.in_pass_ckpt_offset);
+                w.put(pr.in_pass_ckpt_slot);
             }
             send_frame(rt_->comm(), TpCmd::PrefillPacked, w);
         }
@@ -2320,6 +2328,8 @@ private:
                     vc.vision_count     = static_cast<int32_t>(nv);
                 }
                 const auto cm = rd.get_mask();
+                const auto mid_off  = rd.get<int32_t>();
+                const auto mid_slot = rd.get<int32_t>();
                 std::vector<std::uint32_t> local_mask;
                 const std::uint32_t* mask_ptr = nullptr;
                 if (cm.mode != text::CompactBitmask::Mode::Unconstrained) {
@@ -2331,7 +2341,7 @@ private:
                 rt_->prefill_paged_chunk(slot, toks, start_pos, {}, is_final, &scfg, seed,
                                          is_final ? &dummy_tok : nullptr,
                                          vc.vision_count > 0 ? &vc : nullptr, cold_start, {}, 0,
-                                         mask_ptr, forced);
+                                         mask_ptr, forced, mid_off, mid_slot);
                 break;
             }
             case TpCmd::PrefillPacked: {
@@ -2362,6 +2372,8 @@ private:
                         cm.decode_into(masks[i].data(), v_local_);
                         pr.local_logit_mask = masks[i].data();
                     }
+                    pr.in_pass_ckpt_offset = rd.get<int32_t>();
+                    pr.in_pass_ckpt_slot   = rd.get<int32_t>();
                 }
                 std::vector<int32_t> out_toks(K, -1);
                 rt_->prefill_packed_batch(preqs, out_toks);

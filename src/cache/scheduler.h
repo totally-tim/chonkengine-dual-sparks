@@ -107,6 +107,11 @@ struct StepPlan {
         TokenId forced_token = -1;
         TokenFilter token_filter;
         bool has_logit_mask = false;
+        // Optional in-pass GDP checkpoint inside this chunk (0 = disabled; multiple of kPageSize
+        // strictly in (0, tokens.size())). Saves bit-identical (rec_state, conv_state, last_hidden)
+        // at start_pos + in_pass_ckpt_offset directly into in_pass_ckpt_slot without splitting!
+        std::uint32_t in_pass_ckpt_offset = 0;
+        std::int32_t in_pass_ckpt_slot = -1;
 
         [[nodiscard]] bool operator==(const PrefillChunkPlan& other) const noexcept;
     };
@@ -370,6 +375,8 @@ private:
         // In-flight prefill chunk tracking.
         std::uint32_t in_flight_end_pos = 0;
         bool in_flight_final_chunk = false;
+        std::int32_t in_flight_mid_save_ckpt = -1;
+        std::uint32_t in_flight_mid_save_pos = 0;
         std::int32_t in_flight_save_ckpt = -1;
         std::uint32_t in_flight_save_pos = 0;
 

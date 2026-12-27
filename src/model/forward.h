@@ -57,6 +57,10 @@ struct StepIo {
     const std::int32_t* vision_chunk_pos = nullptr; // device [vision_count]
     std::int32_t vision_count           = 0;
 
+    // Optional in-pass GDP checkpoint inside a single-sequence prefill chunk (0 = disabled).
+    std::int32_t gdp_ckpt_save_offset        = 0;
+    std::int32_t gdp_ckpt_save_slot          = -1;
+
     // Output control:
     bool compute_logits                      = true;
     bool last_row_only                       = false;    // prefill: only compute lm_head for last row
