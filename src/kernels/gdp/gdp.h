@@ -170,6 +170,15 @@ void gdp_gating(const float* decay_beta, const float* A_log, const float* dt_bia
                 float* g_out, float* beta_out, std::int32_t T, cudaStream_t stream,
                 std::int32_t tp = 1);
 
+// Fused BF16 decay_beta projection + gating for prefill (T > 32, K % 64 == 0):
+//   g_out[T, H]      = -exp(A_log[h]) * softplus((x @ w_decay_beta^T)[t, h] + dt_bias[h])
+//   beta_out[T, 3*H] = sigmoid((x @ w_decay_beta^T)[t, H + 3*h + u])
+// Eliminates cuBLASLt tiny-N=48/96 GEMM, ws.gdp_decay_beta DRAM roundtrip, and gdp_gating launch.
+void gdp_decay_beta_gating_prefill(const __nv_bfloat16* x, const __nv_bfloat16* w_decay_beta,
+                                   const float* A_log, const float* dt_bias, float* g_out,
+                                   float* beta_out, std::int32_t T, std::int32_t K,
+                                   cudaStream_t stream, std::int32_t tp = 1);
+
 // Gated output norm (Mamba2 style: norm_before_gate=False):
 //   out[t, h, d] = bf16(rmsnorm_64(core[t, h] * silu(z[t, h])) * o_norm_w[h*64 + d]).
 void gdp_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* qkv_gate, std::int32_t T,

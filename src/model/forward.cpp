@@ -308,15 +308,18 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
     const std::int32_t T  = io.T;
     const std::int32_t tp = ctx_.tp_size;
 
-    dense_norm_a(T, w.wqkv_gate, k::linear_store_bf16(ws.gdp_qkv_gate), prequant_a, s);
     if (T <= k::kLinearBf16GemvMaxTokens) {
+        dense_norm_a(T, w.wqkv_gate, k::linear_store_bf16(ws.gdp_qkv_gate), prequant_a, s);
         k::linear_bf16_gdp_decay_beta_gating(ws.norm_a, T, w.w_decay_beta, w.A_log.data,
                                              w.dt_bias.data, ws.gdp_g, ws.gdp_beta, ctx_.cublas,
                                              ws.linear_ws, ws.linear_ws_bytes, s);
     } else {
-        dense_bf16(ws.norm_a, T, w.w_decay_beta, k::linear_store_f32(ws.gdp_decay_beta), s);
-        k::gdp_gating(ws.gdp_decay_beta, w.A_log.data, w.dt_bias.data, ws.gdp_g, ws.gdp_beta, T, s,
-                      tp);
+        // Run fused decay_beta + gating BEFORE wqkv_gate so ws.norm_a stays L2-warm after
+        // wide_res AND ws.gdp_qkv_gate stays L2-warm entering gdp_prefill_fused!
+        k::gdp_decay_beta_gating_prefill(ws.norm_a, w.w_decay_beta.data, w.A_log.data,
+                                         w.dt_bias.data, ws.gdp_g, ws.gdp_beta, T, w.w_decay_beta.k,
+                                         s, tp);
+        dense_norm_a(T, w.wqkv_gate, k::linear_store_bf16(ws.gdp_qkv_gate), prequant_a, s);
     }
 
     std::uint32_t ar_slot   = 0u;
