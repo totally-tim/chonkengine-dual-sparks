@@ -805,9 +805,7 @@ public:
     }
 
     void request_stop() {
-        stopping_.store(true, std::memory_order_release);
-        bool first_signal = false;
-        if (stop_signaled_.compare_exchange_strong(first_signal, true)) {
+        if (!stopping_.exchange(true, std::memory_order_acq_rel)) {
             {
                 std::lock_guard<std::mutex> lk(queue_mu_);
                 queue_cv_.notify_all();
@@ -2868,7 +2866,6 @@ private:
     std::mt19937_64 rng_{std::random_device{}()};
 
     std::atomic<bool> stopping_{false};
-    std::atomic<bool> stop_signaled_{false};
     std::mutex stop_mu_;
     std::atomic<bool> failed_{false};
     std::atomic<bool> worker_done_{false};

@@ -74,10 +74,11 @@ def evaluate_overlay_detailed(
     ctx_prefix: int = 512,
     tp2_qat: bool = True,
     nvfp4_draft_head: bool = True,
-    use_46: bool = True,
     no_eagle3: bool = True,
     min_p: float = 0.005,
     sharp_grid: Sequence[float] = SHARP_GRID,
+    *,
+    use_46: bool = True,
 ) -> Dict[str, object]:
     model.eval()
     model.cache_qat_weights(use_46=use_46, tp2_shard=tp2_qat)
@@ -314,6 +315,10 @@ def evaluate_overlay_detailed(
                 tot["lev_minp"][s][d] += st["lev_minp"][s][d]
 
     res = {cname: _pack_cls(st) for cname, st in sorted(by_cls.items())}
+    if tot["positions"][0] <= 0:
+        raise ValueError(
+            "evaluate_overlay_detailed: zero scored positions (all eval samples filtered or too short)"
+        )
     res["_overall"] = _pack_cls(tot)
 
     # Macro averages matching live benchmarks
