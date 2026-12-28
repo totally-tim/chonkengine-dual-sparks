@@ -331,9 +331,32 @@ priv fn encode_piece_stack(
     pos
 }
 
-/// SIMD 16-byte pure-ASCII verification (`(byte & 0x80) == 0` across entire slice).
+/// Result of streaming zero-allocation SIMD Tekken v15 ASCII prefix encoding.
+/// `stopped_reason`:
+///   0 = finished entire input or hit `max_tokens`
+///   1 = stopped before piece touching non-ASCII byte
+///   2 = stopped before piece exceeding 254-byte stack merge cap
+///   3 = stopped because `out` slice filled before reaching `max_tokens`
+///   4 = invalid inputs (empty rank table)
+@repr(C)
+@derive(Copy)
+pub struct BpePrefixOut {
+    pub bytes_consumed: u64
+    pub tokens_written: u64
+    pub stopped_reason: u32
+    pub pad: u32
+}
+
+priv const STOP_DONE: u32 = 0
+priv const STOP_NON_ASCII: u32 = 1
+priv const STOP_LONG_PIECE: u32 = 2
+priv const STOP_OUT_FULL: u32 = 3
+priv const STOP_INVALID: u32 = 4
+
+/// SIMD 32-byte unrolled scan for the first non-ASCII byte (`>= 0x80`).
+/// Returns `text.len()` if the entire slice is pure ASCII.
 @overflow(wrap)
-pub fn is_all_ascii_simd(text: [u8]) -> bool {
+pub fn find_first_non_ascii_simd(text: [u8]) -> u64 {
     let n = text.len()
     let i: u64 = 0
     let hi_bit = std.simd.u8x16.splat(0x80)
@@ -342,94 +365,121 @@ pub fn is_all_ascii_simd(text: [u8]) -> bool {
         let v0 = std.simd.u8x16.load(text, i)
         let v1 = std.simd.u8x16.load(text, i + 16)
         if std.simd.boolx16.any(((v0 | v1) & hi_bit) != zero16) {
-            return false
+            for k in 0..32u64 {
+                if text[i + k] >= 0x80 {
+                    return i + k
+                }
+            }
         }
         i += 32
     }
     while i < n {
-        if text[i] >= 0x80 { return false }
+        if text[i] >= 0x80 { return i }
         i += 1
     }
-    true
+    n
 }
 
-/// Zero-allocation SIMD Tekken v15 ASCII pre-tokenizer + BPE encoder!
-/// Streams pieces directly into `encode_piece_stack` with ZERO intermediate `CpInfo` or
-/// `PieceSpan` allocations (`@budget(max_heap_allocs: 0)`!).
-/// Returns `>= 0` (number of tokens written to `out`) on success, or `-1` if input contains
-/// non-ASCII bytes or a piece > 254 bytes (so caller falls back cleanly to full Unicode path).
+/// Zero-allocation streaming SIMD Tekken v15 ASCII prefix pre-tokenizer + BPE encoder!
+/// Encodes all Tekken pieces strictly unaffected by any trailing non-ASCII byte, stopping cleanly
+/// at exact piece boundaries before a non-ASCII boundary piece, a `>254B` unmerged piece, or a
+/// full output slice so the caller can handle just that local window and resume SIMD ASCII!
 @overflow(wrap)
-pub fn bpe_encode_ascii_impl(
+pub fn bpe_encode_ascii_prefix_impl(
     slots: [BpeRankSlot],
     arena: [u8],
     num_special: i32,
     text: [u8],
     mut out: [i32],
     max_tokens: u64,
-) -> i64 {
+) -> BpePrefixOut {
     let n = text.len()
-    if n == 0 || max_tokens == 0 { return 0 }
-    if slots.len() == 0 { return -1 }
-    if !is_all_ascii_simd(text) { return -1 }
+    if n == 0 || max_tokens == 0 {
+        return BpePrefixOut { bytes_consumed: 0, tokens_written: 0, stopped_reason: STOP_DONE, pad: 0 }
+    }
+    if slots.len() == 0 {
+        return BpePrefixOut { bytes_consumed: 0, tokens_written: 0, stopped_reason: STOP_INVALID, pad: 0 }
+    }
+    let hi_pos = find_first_non_ascii_simd(text)
+    let has_non_ascii = hi_pos < n
+    if hi_pos == 0 {
+        return BpePrefixOut { bytes_consumed: 0, tokens_written: 0, stopped_reason: STOP_NON_ASCII, pad: 0 }
+    }
 
     let limit = if max_tokens < out.len() { max_tokens } else { out.len() }
+    let truncate_at_limit = max_tokens <= out.len()
     let mask = slots.len() - 1
     let out_pos: u64 = 0
     let i: u64 = 0
 
-    while i < n && out_pos < limit {
+    while i < hi_pos && out_pos < limit {
         let c0 = text[i]
         let f0 = ASCII_TK[c0.to_u64()]
         let end: u64 = 0
+        let lookahead_end: u64 = 0
 
         // For ASCII, U (A-Z) and L (a-z) are disjoint, so:
         // Branch 1: [^\r\n\p{L}\p{N}]? U* L+
         // Branch 2: [^\r\n\p{L}\p{N}]? U+ L*
         // Both fuse cleanly: optional non-CR/LF/L/N prefix, then U* then L+ (or U+ then L*).
         let is_pref = c0 != '\r' && c0 != '\n' && ((f0 & (TK_LETTER | TK_NUMBER)) == 0)
-        if is_pref && i + 1 < n {
-            let f1 = ASCII_TK[text[i + 1].to_u64()]
-            if (f1 & TK_LETTER) != 0 {
-                let p = i + 1
-                while p < n && (ASCII_TK[text[p].to_u64()] & TK_UPPER) != 0 { p += 1 }
-                while p < n && (ASCII_TK[text[p].to_u64()] & TK_LOWER) != 0 { p += 1 }
-                end = p
+        if is_pref {
+            if i + 1 >= hi_pos {
+                if has_non_ascii {
+                    return BpePrefixOut {
+                        bytes_consumed: i,
+                        tokens_written: out_pos,
+                        stopped_reason: STOP_NON_ASCII,
+                        pad: 0,
+                    }
+                }
+            } else {
+                let f1 = ASCII_TK[text[i + 1].to_u64()]
+                if (f1 & TK_LETTER) != 0 {
+                    let p = i + 1
+                    while p < hi_pos && (ASCII_TK[text[p].to_u64()] & TK_UPPER) != 0 { p += 1 }
+                    while p < hi_pos && (ASCII_TK[text[p].to_u64()] & TK_LOWER) != 0 { p += 1 }
+                    end = p
+                    lookahead_end = p
+                }
             }
         }
         if end == 0 && (f0 & TK_LETTER) != 0 {
             let p = i
-            while p < n && (ASCII_TK[text[p].to_u64()] & TK_UPPER) != 0 { p += 1 }
-            while p < n && (ASCII_TK[text[p].to_u64()] & TK_LOWER) != 0 { p += 1 }
+            while p < hi_pos && (ASCII_TK[text[p].to_u64()] & TK_UPPER) != 0 { p += 1 }
+            while p < hi_pos && (ASCII_TK[text[p].to_u64()] & TK_LOWER) != 0 { p += 1 }
             end = p
+            lookahead_end = p
         }
 
         // Branch 3 & 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
         if end == 0 && (f0 & TK_NUMBER) != 0 {
             let run_end = i + 1
-            while run_end < n && (ASCII_TK[text[run_end].to_u64()] & TK_NUMBER) != 0 {
+            while run_end < hi_pos && (ASCII_TK[text[run_end].to_u64()] & TK_NUMBER) != 0 {
                 run_end += 1
             }
             let rlen = run_end - i
             let rem = rlen % 3
             let take = if rem == 0 { 3u64 } else { rem }
             end = i + take
+            lookahead_end = run_end
         }
 
         // Branch 5: ' '? [^\s\p{L}\p{N}]+ [\r\n/]*
         if end == 0 {
             let p_start = i
-            if c0 == ' ' && i + 1 < n {
+            if c0 == ' ' && i + 1 < hi_pos {
                 let f1 = ASCII_TK[text[i + 1].to_u64()]
                 if (f1 & (TK_SPACE | TK_LETTER | TK_NUMBER)) == 0 {
                     p_start = i + 1
                 }
             }
-            if p_start < n && (ASCII_TK[text[p_start].to_u64()] & (TK_SPACE | TK_LETTER | TK_NUMBER)) == 0 {
+            if p_start < hi_pos && (ASCII_TK[text[p_start].to_u64()] & (TK_SPACE | TK_LETTER | TK_NUMBER)) == 0 {
                 let p = p_start + 1
-                while p < n && (ASCII_TK[text[p].to_u64()] & (TK_SPACE | TK_LETTER | TK_NUMBER)) == 0 {
+                while p < hi_pos && (ASCII_TK[text[p].to_u64()] & (TK_SPACE | TK_LETTER | TK_NUMBER)) == 0 {
                     p += 1
                 }
-                while p < n {
+                while p < hi_pos {
                     let ch = text[p]
                     if ch == '\r' || ch == '\n' || ch == '/' {
                         p += 1
@@ -438,16 +488,17 @@ pub fn bpe_encode_ascii_impl(
                     }
                 }
                 end = p
+                lookahead_end = p
             }
         }
 
         // Branch 6, 7, 8: \s*[\r\n]+ | \s+(?!\S) | \s+
         if end == 0 && (f0 & TK_SPACE) != 0 {
             let ws_end = i + 1
-            while ws_end < n && (ASCII_TK[text[ws_end].to_u64()] & TK_SPACE) != 0 {
+            while ws_end < hi_pos && (ASCII_TK[text[ws_end].to_u64()] & TK_SPACE) != 0 {
                 ws_end += 1
             }
-            let last_nl = n
+            let last_nl = hi_pos
             let j = ws_end
             while j > i {
                 j -= 1
@@ -457,53 +508,89 @@ pub fn bpe_encode_ascii_impl(
                     break
                 }
             }
-            if last_nl != n {
+            if last_nl != hi_pos {
                 end = last_nl + 1
-            } else if ws_end == n {
+            } else if ws_end == hi_pos {
                 end = ws_end
             } else if ws_end - i >= 2 {
                 end = ws_end - 1
             } else {
                 end = ws_end
             }
+            lookahead_end = ws_end
         }
 
-        if end <= i { end = i + 1 }
+        if end <= i {
+            end = i + 1
+            if lookahead_end < end { lookahead_end = end }
+        }
+
+        if has_non_ascii && lookahead_end >= hi_pos {
+            return BpePrefixOut {
+                bytes_consumed: i,
+                tokens_written: out_pos,
+                stopped_reason: STOP_NON_ASCII,
+                pad: 0,
+            }
+        }
+
+        let piece_len = end - i
+        if piece_len <= 254 && !truncate_at_limit && out_pos + piece_len > limit {
+            return BpePrefixOut {
+                bytes_consumed: i,
+                tokens_written: out_pos,
+                stopped_reason: STOP_OUT_FULL,
+                pad: 0,
+            }
+        }
 
         let next_pos = encode_piece_stack(slots, arena, mask, num_special, text, i, end, mut out, out_pos, limit)
         if next_pos == 0xFFFF_FFFF_FFFF_FFFFu64 {
-            return -1
+            return BpePrefixOut {
+                bytes_consumed: i,
+                tokens_written: out_pos,
+                stopped_reason: STOP_LONG_PIECE,
+                pad: 0,
+            }
         }
         out_pos = next_pos
         i = end
     }
 
-    out_pos.to_i64()
+    if out_pos >= limit {
+        let reason = if truncate_at_limit || i == n { STOP_DONE } else { STOP_OUT_FULL }
+        return BpePrefixOut { bytes_consumed: i, tokens_written: out_pos, stopped_reason: reason, pad: 0 }
+    }
+    if i < n {
+        return BpePrefixOut { bytes_consumed: i, tokens_written: out_pos, stopped_reason: STOP_NON_ASCII, pad: 0 }
+    }
+    BpePrefixOut { bytes_consumed: i, tokens_written: out_pos, stopped_reason: STOP_DONE, pad: 0 }
 }
 
-@export("chonk_blood_bpe_encode_ascii")
-pub fn export_bpe_encode_ascii(
+@export("chonk_blood_bpe_encode_ascii_prefix")
+pub fn export_bpe_encode_ascii_prefix(
     slots: [BpeRankSlot],
     arena: [u8],
     num_special: i32,
     text: [u8],
     mut out: [i32],
     max_tokens: u64,
-) -> i64 {
-    bpe_encode_ascii_impl(slots, arena, num_special, text, mut out, max_tokens)
+) -> BpePrefixOut {
+    bpe_encode_ascii_prefix_impl(slots, arena, num_special, text, mut out, max_tokens)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_bpe_run(
+priv fn zero_alloc_bpe_prefix_run(
     slots: [BpeRankSlot],
     arena: [u8],
     text: [u8],
     mut out: [i32],
-) -> i64 {
-    bpe_encode_ascii_impl(slots, arena, 1000, text, mut out, out.len())
+    max_tokens: u64,
+) -> BpePrefixOut {
+    bpe_encode_ascii_prefix_impl(slots, arena, 1000, text, mut out, max_tokens)
 }
 
-test "BPE zero-alloc ASCII encode matches rank merge order" {
+test "BPE zero-alloc ASCII prefix encode matches rank merge order and mixed-UTF8 stops" {
     let empty = BpeRankSlot { key: 0, meta: 0, rank: -1 }
     let slots: Vec<BpeRankSlot> = Vec.filled<BpeRankSlot>(1024, empty)
     // Seed ranks 0..255 = single bytes, 256="he", 257="ll", 258="hello"
@@ -529,13 +616,58 @@ test "BPE zero-alloc ASCII encode matches rank merge order" {
     arena.push('o')
     bpe_table_insert_impl(mut slots, arena, o258, 5, 258)
 
-    let out: [i32; 16] = [0; 16]
-    let n = zero_alloc_bpe_run(slots, arena, b"hello", mut out)
-    assert n == 1
+    let out: [i32; 32] = [0; 32]
+    let r1 = zero_alloc_bpe_prefix_run(slots, arena, b"hello", mut out, 32)
+    assert r1.stopped_reason == STOP_DONE
+    assert r1.bytes_consumed == 5 && r1.tokens_written == 1
     assert out[0] == 1258
 
-    let n2 = zero_alloc_bpe_run(slots, arena, b"hell!", mut out)
+    let r2 = zero_alloc_bpe_prefix_run(slots, arena, b"hell!", mut out, 32)
     let bang: u8 = '!'
-    assert n2 == 3
+    assert r2.stopped_reason == STOP_DONE
+    assert r2.bytes_consumed == 5 && r2.tokens_written == 3
     assert out[0] == 1256 && out[1] == 1257 && out[2] == (1000 + bang.to_i32())
+
+    // Mixed UTF-8: "hello 1234\xc3\xa9" -> "hello" (5B) encoded; " 1234" touches non-ASCII?
+    // Wait: " " is prefix of nothing (next is '1'), so " " (1B) encoded, then "1234" run_end==hi_pos
+    // so stops BEFORE "1234" at byte 6!
+    let mixed: Vec<u8> = []
+    for b in b"hello 1234" { mixed.push(b) }
+    mixed.push(0xC3)
+    mixed.push(0xA9)
+    let r3 = zero_alloc_bpe_prefix_run(slots, arena, mixed, mut out, 32)
+    assert r3.stopped_reason == STOP_NON_ASCII
+    assert r3.bytes_consumed == 6
+    assert r3.tokens_written == 2
+    assert out[0] == 1258 && out[1] == (1000 + 32)
+
+    // Mixed UTF-8 with space prefix directly before non-ASCII letter: "hello \xc3\xa9" ->
+    // MUST stop BEFORE the space at byte 5 so Unicode can merge " é"!
+    let mixed2: Vec<u8> = []
+    for b in b"hello " { mixed2.push(b) }
+    mixed2.push(0xC3)
+    mixed2.push(0xA9)
+    let r4 = zero_alloc_bpe_prefix_run(slots, arena, mixed2, mut out, 32)
+    assert r4.stopped_reason == STOP_NON_ASCII
+    assert r4.bytes_consumed == 5
+    assert r4.tokens_written == 1
+    assert out[0] == 1258
+
+    // Long piece > 254 bytes: "hello " + 260 'a's -> encodes "hello" (5B), stops before " aaa..."!
+    let long_in: Vec<u8> = []
+    for b in b"hello " { long_in.push(b) }
+    for _ in 0..260u64 { long_in.push('a') }
+    let r5 = zero_alloc_bpe_prefix_run(slots, arena, long_in, mut out, 32)
+    assert r5.stopped_reason == STOP_LONG_PIECE
+    assert r5.bytes_consumed == 5
+    assert r5.tokens_written == 1
+    assert out[0] == 1258
+
+    // Small output slice (< max_tokens) stops cleanly before piece that might overflow `out`.
+    let tiny_out: [i32; 5] = [0; 5]
+    let r6 = zero_alloc_bpe_prefix_run(slots, arena, b"hello hell!", mut tiny_out, 100)
+    assert r6.stopped_reason == STOP_OUT_FULL
+    assert r6.bytes_consumed == 5
+    assert r6.tokens_written == 1
+    assert tiny_out[0] == 1258
 }

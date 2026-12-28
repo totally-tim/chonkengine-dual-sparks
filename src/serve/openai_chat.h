@@ -32,6 +32,8 @@ struct OpenAIChatRequest {
 
 OpenAIChatRequest parse_chat_completion_request(const RequestJson& body,
                                                 const RequestLimits& limits);
+OpenAIChatRequest parse_chat_completion_request_raw(std::string_view raw_json,
+                                                    const RequestLimits& limits);
 
 struct OpenAIChatResponseIdentity {
     std::string id;

@@ -13,6 +13,7 @@
 #include "text/tokenizer.h"
 #include "text/tool_call_parser.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -635,6 +636,118 @@ void test_wave_d0_text_api_fixes() {
     }
 }
 
+void test_fast_raw_chat_json_parity_and_4mb_speed() {
+    const RequestLimits limits{};
+
+    auto check_valid_parity = [&](std::string_view raw) {
+        const RequestJson dom       = RequestJson::parse(raw);
+        const OpenAIChatRequest ref = parse_chat_completion_request(dom, limits);
+        const OpenAIChatRequest got = parse_chat_completion_request_raw(raw, limits);
+        REQUIRE(got.model == ref.model);
+        REQUIRE(got.stream == ref.stream);
+        REQUIRE(got.include_usage == ref.include_usage);
+        REQUIRE(got.generation.max_tokens == ref.generation.max_tokens);
+        REQUIRE(got.generation.continue_final_message == ref.generation.continue_final_message);
+        REQUIRE(got.generation.messages.size() == ref.generation.messages.size());
+        for (std::size_t i = 0; i < ref.generation.messages.size(); ++i) {
+            const auto& a = ref.generation.messages[i];
+            const auto& b = got.generation.messages[i];
+            REQUIRE(a.role == b.role);
+            REQUIRE(a.tool_call_id == b.tool_call_id);
+            REQUIRE(a.reasoning_content == b.reasoning_content);
+            REQUIRE(a.tool_calls.size() == b.tool_calls.size());
+            REQUIRE(a.content.size() == b.content.size());
+            for (std::size_t j = 0; j < a.content.size(); ++j) {
+                REQUIRE(a.content[j].text == b.content[j].text);
+                REQUIRE(a.content[j].is_image == b.content[j].is_image);
+                REQUIRE(a.content[j].image_url == b.content[j].image_url);
+                REQUIRE(a.content[j].type_raw == b.content[j].type_raw);
+            }
+        }
+        // Also verify move-overload to_prompt_input produces identical PromptInput.
+        const ServeOptions srv{};
+        const auto sem  = resolve_prompt_semantics(got.generation, srv);
+        const auto p_cp = to_prompt_input(got.generation, sem);
+        GenerationRequest movable = got.generation;
+        const auto p_mv = to_prompt_input(std::move(movable), sem);
+        REQUIRE(p_cp.messages.size() == p_mv.messages.size());
+        for (std::size_t i = 0; i < p_cp.messages.size(); ++i) {
+            REQUIRE(p_cp.messages[i].content == p_mv.messages[i].content);
+            REQUIRE(p_cp.messages[i].reasoning_content == p_mv.messages[i].reasoning_content);
+        }
+    };
+
+    // 1. Escapes, UTF-8, surrogate pair emoji (\uD83D\uDE80), multi-part content, reversed key order,
+    //    duplicate keys (last wins), tools, assistant reasoning, prefix=true.
+    check_valid_parity(
+        R"({"model":"m5","messages":[{"content":"caf\u00E9 \uD83D\uDE80 \"hi\"\n\t\\end","role":"user"},)"
+        R"({"role":"assistant","reasoning_content":"step 1","content":[{"type":"text","text":"ans"}],"prefix":true}],)"
+        R"("stream":true,"max_tokens":64})");
+    check_valid_parity(
+        R"({"model":"m5","messages":[{"role":"user","content":"old","content":"new"},)"
+        R"({"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},)"
+        R"({"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"ok"}]}],)"
+        R"("tools":[{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object"}}}],)"
+        R"("temperature":0.7})");
+
+    // 2. Error parity (syntax, depth, non-object, invalid UTF-8, lone surrogate, schema errors).
+    auto check_rejected = [&](std::string_view raw, int want_status, std::string_view want_substr) {
+        bool threw = false;
+        try {
+            (void)parse_chat_completion_request_raw(raw, limits);
+        } catch (const ApiException& ex) {
+            threw = true;
+            REQUIRE(ex.error().status == want_status);
+            if (!want_substr.empty()) {
+                REQUIRE(ex.error().message.find(want_substr) != std::string::npos);
+            }
+        }
+        REQUIRE(threw);
+    };
+    check_rejected("", 400, "not valid JSON");
+    check_rejected("{bad", 400, "not valid JSON");
+    check_rejected("[]", 400, "JSON object");
+    check_rejected(R"({"model":"m5","messages":[{"role":"user","content":"\uD83D"}]})", 400, "not valid JSON");
+    check_rejected("{\"model\":\"m5\",\"messages\":[{\"role\":\"user\",\"content\":\"a\xFFz\"}]}", 400, "not valid JSON");
+    check_rejected(R"({"messages":[]})", 400, "model");  // model error precedes messages error!
+    check_rejected(R"({"model":"m5","messages":[]})", 400, "non-empty array");
+    check_rejected(R"({"model":"m5","messages":[{"content":[{"type":"refusal","refusal":"no"}],"role":"user"}]})",
+                   400, "refusal");
+    {
+        std::string deep;
+        for (int i = 0; i < 300; ++i) deep.push_back('[');
+        for (int i = 0; i < 300; ++i) deep.push_back(']');
+        check_rejected(deep, 400, "nested deeper");
+    }
+
+    // 3. 4 MB mixed-UTF8 JSON parse microbenchmark (fast raw vs nlohmann::ordered_json)!
+    std::string body_4mb;
+    body_4mb.reserve(4300000);
+    body_4mb.append(R"({"model":"m5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":")");
+    const std::string line =
+        "The quick brown fox jumps over 1234567 lazy dogs \xE2\x80\x94 café \xF0\x9F\x9A\x80.\\n";
+    while (body_4mb.size() < 4100000u) body_4mb.append(line);
+    body_4mb.append(R"("}]})");
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const OpenAIChatRequest fast_req = parse_chat_completion_request_raw(body_4mb, limits);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double raw_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    REQUIRE(fast_req.generation.messages.size() == 1u);
+    REQUIRE(fast_req.generation.messages[0].content.size() == 1u);
+    REQUIRE(fast_req.generation.messages[0].content[0].text.size() > 4000000u);
+
+    const auto t2 = std::chrono::steady_clock::now();
+    const OpenAIChatRequest dom_req =
+        parse_chat_completion_request(RequestJson::parse(body_4mb), limits);
+    const auto t3 = std::chrono::steady_clock::now();
+    const double dom_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    REQUIRE(fast_req.generation.messages[0].content[0].text ==
+            dom_req.generation.messages[0].content[0].text);
+    std::cout << "  [BENCH] 4 MB JSON parse: fast_raw=" << raw_ms << " ms vs ordered_json="
+              << dom_ms << " ms (" << (dom_ms / std::max(raw_ms, 0.01)) << "x speedup)\n";
+}
+
 } // namespace
 
 int main() {
@@ -642,6 +755,7 @@ int main() {
     test_strict_tools_and_parallel_tool_calls();
     test_mtp_overlay_cli_flag();
     test_wave_d0_text_api_fixes();
+    test_fast_raw_chat_json_parity_and_4mb_speed();
     const Translated with_auto     = translate(final_round_body("auto"));
     const Translated with_none     = translate(final_round_body("none"));
     const Translated without_tools = translate(final_round_body(nullptr));

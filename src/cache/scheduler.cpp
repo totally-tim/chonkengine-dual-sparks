@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -96,7 +97,8 @@ BatchSpecMode batch_spec_mode() noexcept {
     return mode;
 }
 
-int select_batch_spec_width(int active_dec, int default_spec_width) noexcept {
+int select_batch_spec_width(int active_dec, int default_spec_width,
+                            std::uint32_t max_ctx_pos = 0u) noexcept {
     if (default_spec_width <= 1) return 1;
     const auto& custom = custom_spec_schedule();
     if (!custom.empty()) {
@@ -114,9 +116,18 @@ int select_batch_spec_width(int active_dec, int default_spec_width) noexcept {
     case BatchSpecMode::V2Agg:
         // B=1 allows up to T=8 (7 drafts); B=2..4 caps at T=4 (3 drafts, kBlk=4 -> single SWA
         // q_half and tight MoE active-expert footprint) with causal BATCH_SPEC_CONF trimming below.
-        // B>=5 caps at T=2: on two Sparks at B=8, T=4 drafted 12 tokens/step at 36% acceptance
-        // for 37 ms steps, while T=2 kept tok/step within 5% at 34 ms.
-        width = (active_dec <= 1) ? 8 : (active_dec <= 4) ? 4 : 2;
+        // At short contexts (<64K), B>=5 caps at T=2 to keep B=8 4K MoE/head tight.
+        // At long contexts (>=64K), DSA KV/indexer latency lifts base V0 (~15-28 ms) while extra
+        // drafts share indexer K reads, so SpecPolicy safely unlocks B=5..8 -> T=4 and B=9..16 -> T=3.
+        if (active_dec <= 1) {
+            width = 8;
+        } else if (active_dec <= 4) {
+            width = 4;
+        } else if (max_ctx_pos >= 65536u) {
+            width = (active_dec <= 8) ? 4 : (active_dec <= 16) ? 3 : 2;
+        } else {
+            width = 2;
+        }
         break;
     case BatchSpecMode::V2T8Mid:
         width = (active_dec <= 4) ? 8 : 4;
@@ -606,6 +617,12 @@ Scheduler::Scheduler(SchedulerConfig config, KvBlockAllocator& kv_alloc,
     if (config_.layer_slice_budget_ms < 0.0f) {
         throw std::invalid_argument("Scheduler: layer_slice_budget_ms must be non-negative");
     }
+    if (config_.target_p95_itl_ms < 0.0f) {
+        throw std::invalid_argument("Scheduler: target_p95_itl_ms must be non-negative");
+    }
+    if (config_.mixed_decode_share < 0.0f || config_.mixed_decode_share > 0.95f) {
+        throw std::invalid_argument("Scheduler: mixed_decode_share must be in [0, 0.95]");
+    }
     if (config_.sliced_mixed_prefill_chunk_size < 0 ||
         (config_.sliced_mixed_prefill_chunk_size % kPageSize) != 0) {
         throw std::invalid_argument(
@@ -956,10 +973,24 @@ std::uint32_t Scheduler::effective_long_prefill_chunk_size() const noexcept {
     }
 
     // With block-boundary layer-sliced prefill enabled, keep an efficient chunk size (e.g. 1024)
-    // for MoE expert amortization instead of shrinking to 128-512; block slicing bounds decode ITL.
+    // for MoE expert amortization at short/mid contexts, and scale down to 512 at >=64K (256 at
+    // >=128K) when ITL-deadline budgeting is enabled so even a single deep-context DSA block fits
+    // cleanly inside a <=3 ms slice without stalling active decoders.
     if (config_.layer_sliced_prefill_blocks > 0 && config_.sliced_mixed_prefill_chunk_size > 0) {
-        return std::min<std::uint32_t>(
+        std::uint32_t sliced_cap = std::min<std::uint32_t>(
             limit, static_cast<std::uint32_t>(config_.sliced_mixed_prefill_chunk_size));
+        if (config_.target_p95_itl_ms > 0.0f && !prefilling_.empty()) {
+            const auto hit = running_.find(prefilling_.front());
+            if (hit != running_.end()) {
+                const std::uint32_t pos = hit->second.prefill_pos;
+                if (pos >= 131072u) {
+                    sliced_cap = std::min<std::uint32_t>(sliced_cap, 256u);
+                } else if (pos >= 65536u) {
+                    sliced_cap = std::min<std::uint32_t>(sliced_cap, 512u);
+                }
+            }
+        }
+        return sliced_cap;
     }
 
     bool interactive_vs_batch = false;
@@ -1051,23 +1082,39 @@ std::int32_t Scheduler::choose_slice_end(std::int32_t block_begin, std::uint32_t
     if (config_.layer_sliced_prefill_blocks <= 0 || decoding_.empty()) {
         return dims::kLayers;
     }
-    if (config_.layer_slice_budget_ms <= 0.0f) {
+    // Never layer-slice tiny short prompts (e.g., <=128 uncached tokens at short context):
+    // a single un-sliced 40-layer pass (~14 ms) beats splitting into 6+ slices that re-read
+    // 95B weights and stall multi-user admission by hundreds of milliseconds.
+    if (block_begin == 0 && config_.target_p95_itl_ms > 0.0f && chunk_len <= 128u &&
+        end_pos <= 4096u) {
+        return dims::kLayers;
+    }
+    if (config_.layer_slice_budget_ms <= 0.0f && config_.target_p95_itl_ms <= 0.0f) {
         return std::min<std::int32_t>(dims::kLayers,
                                       block_begin + config_.layer_sliced_prefill_blocks);
     }
-    const double budget_ms = static_cast<double>(config_.layer_slice_budget_ms);
-    const double scale     = prefill_chunk_time_scale(chunk_len);
-    const double ms_unit   = slice_ms_per_unit_ * scale;
+    double budget_ms = (config_.layer_slice_budget_ms > 0.0f)
+                           ? static_cast<double>(config_.layer_slice_budget_ms)
+                           : 10.0;
+    if (config_.target_p95_itl_ms > 0.0f) {
+        const double deadline_budget =
+            static_cast<double>(config_.target_p95_itl_ms) - ema_decode_step_ms_ - 0.5;
+        budget_ms = std::clamp(deadline_budget, 2.0, budget_ms);
+    }
+    const double scale       = prefill_chunk_time_scale(chunk_len);
+    const double other_unit  = slice_ms_per_unit_ * scale;
+    const double dsa_unit    = slice_dsa_ms_per_unit_ * scale;
 
     std::int32_t b_end = block_begin;
     double acc_ms      = 0.0;
     while (b_end < dims::kLayers) {
-        double w = prefill_block_weight(b_end, end_pos);
+        const double w   = prefill_block_weight(b_end, end_pos);
+        const bool is_dsa = dims::block_spec(b_end).is_dsa;
+        double next_ms   = w * (is_dsa ? dsa_unit : other_unit);
         // Account for MTP warmup / final readout + sampling overhead on the terminal block.
         if (b_end == dims::kLayers - 1) {
-            w += is_final_chunk ? 1.5 : 1.0;
+            next_ms += (is_final_chunk ? 1.5 : 1.0) * other_unit;
         }
-        const double next_ms = w * ms_unit;
         if (b_end > block_begin && acc_ms + next_ms > budget_ms) {
             break;
         }
@@ -1084,21 +1131,73 @@ void Scheduler::observe_slice_timing(std::int32_t block_begin, std::int32_t bloc
         block_end > dims::kLayers) {
         return;
     }
-    double total_w = 0.0;
+    double w_dsa   = 0.0;
+    double w_other = 0.0;
     for (std::int32_t b = block_begin; b < block_end; ++b) {
-        total_w += prefill_block_weight(b, end_pos);
+        const double w = prefill_block_weight(b, end_pos);
+        if (dims::block_spec(b).is_dsa) {
+            w_dsa += w;
+        } else {
+            w_other += w;
+        }
     }
     if (block_end == dims::kLayers) {
-        total_w += is_final_chunk ? 1.5 : 1.0;
+        w_other += is_final_chunk ? 1.5 : 1.0;
     }
-    const double denom = total_w * prefill_chunk_time_scale(chunk_len);
-    if (!(denom > 0.0)) return;
-    const double obs = std::clamp(elapsed_ms / denom, 0.5, 50.0);
-    if (!slice_ms_observed_) {
-        slice_ms_per_unit_ = obs;
-        slice_ms_observed_ = true;
+    const double scale = prefill_chunk_time_scale(chunk_len);
+    if (w_dsa <= 0.0 && w_other > 0.0) {
+        const double obs = std::clamp(elapsed_ms / (w_other * scale), 0.4, 50.0);
+        if (!slice_ms_observed_) {
+            slice_ms_per_unit_ = obs;
+            slice_ms_observed_ = true;
+        } else {
+            slice_ms_per_unit_ = 0.7 * slice_ms_per_unit_ + 0.3 * obs;
+        }
+    } else if (w_other <= 0.0 && w_dsa > 0.0) {
+        const double obs = std::clamp(elapsed_ms / (w_dsa * scale), 0.4, 50.0);
+        if (!slice_dsa_ms_observed_) {
+            slice_dsa_ms_per_unit_ = obs;
+            slice_dsa_ms_observed_ = true;
+        } else {
+            slice_dsa_ms_per_unit_ = 0.7 * slice_dsa_ms_per_unit_ + 0.3 * obs;
+        }
+    } else if (w_dsa + w_other > 0.0) {
+        const double denom = (w_dsa + w_other) * scale;
+        const double obs   = std::clamp(elapsed_ms / denom, 0.4, 50.0);
+        if (!slice_ms_observed_) {
+            slice_ms_per_unit_ = obs;
+            slice_ms_observed_ = true;
+        } else {
+            slice_ms_per_unit_ = 0.7 * slice_ms_per_unit_ + 0.3 * obs;
+        }
+        if (!slice_dsa_ms_observed_) {
+            slice_dsa_ms_per_unit_ = obs;
+            slice_dsa_ms_observed_ = true;
+        } else {
+            slice_dsa_ms_per_unit_ = 0.7 * slice_dsa_ms_per_unit_ + 0.3 * obs;
+        }
+    }
+    const bool was_sliced = (block_begin > 0 || block_end < dims::kLayers);
+    const bool is_heavy_prefill = was_sliced || chunk_len > 256u || end_pos > 4096u;
+    if (config_.mixed_decode_share > 0.0f && !decoding_.empty() && is_heavy_prefill) {
+        const double share =
+            std::clamp(static_cast<double>(config_.mixed_decode_share), 0.10, 0.95);
+        prefill_debt_ms_ =
+            std::min(160.0, prefill_debt_ms_ + elapsed_ms * (share / (1.0 - share)));
+    }
+}
+
+void Scheduler::observe_decode_timing(double decode_step_ms) noexcept {
+    if (!std::isfinite(decode_step_ms) || !(decode_step_ms > 0.0)) return;
+    const double ms = std::clamp(decode_step_ms, 1.0, 200.0);
+    if (!decode_ms_observed_) {
+        ema_decode_step_ms_ = ms;
+        decode_ms_observed_ = true;
     } else {
-        slice_ms_per_unit_ = 0.7 * slice_ms_per_unit_ + 0.3 * obs;
+        ema_decode_step_ms_ = 0.85 * ema_decode_step_ms_ + 0.15 * ms;
+    }
+    if (prefill_debt_ms_ > 0.0) {
+        prefill_debt_ms_ = std::max(0.0, prefill_debt_ms_ - ms);
     }
 }
 
@@ -1698,17 +1797,24 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
     }
 
     // Pack short text prompts and warm tails up to the active chunk budget (full 2048 when
-    // idle; skipped when layer-sliced prefill is active with live decoders so packed waves
-    // never cause an un-sliced 40-layer ITL stall).
-    if (config_.layer_sliced_prefill_blocks == 0 || decoding_.empty()) {
-        const std::uint32_t batch_token_cap = long_chunk_cap;
+    // idle; when layer-sliced prefill is active with live decoders, still allow packing tiny
+    // short-context bursts <=256 tokens so multi-user short arrivals join decode in one step
+    // instead of serializing behind per-slice decode bursts).
+    const bool sliced_active = (config_.layer_sliced_prefill_blocks > 0 && !decoding_.empty());
+    if (!sliced_active || config_.target_p95_itl_ms > 0.0f) {
+        const std::uint32_t batch_token_cap =
+            sliced_active ? std::min<std::uint32_t>(long_chunk_cap, 256u) : long_chunk_cap;
         const auto front_it = running_.find(prefilling_.front());
         if (front_it != running_.end()) {
             const ChunkBounds front_b = compute_bounds(front_it->second, batch_token_cap);
             // Only short requests may spend a whole packed chunk out of turn.
             const bool warm_turn = deferred_prefill_ != 0 &&
                                    front_it->second.prefill_class == PrefillClass::Warm;
-            if (!warm_turn && is_packable(front_it->second, front_b)) {
+            const bool front_short_ok =
+                !sliced_active ||
+                (front_it->second.prefill_class == PrefillClass::Short && front_b.is_final &&
+                 front_b.end_pos <= 4096u);
+            if (!warm_turn && front_short_ok && is_packable(front_it->second, front_b)) {
                 struct BatchCandidate {
                     std::uint64_t req_id = 0;
                     ChunkBounds bounds{};
@@ -1726,6 +1832,11 @@ StepPlan Scheduler::build_prefill_step(const NeedsVisionSlice& vision) {
                         cand_cap = deep_context_mixed_cap(cit->second.prefill_pos, cand_cap);
                     }
                     const ChunkBounds cb = compute_bounds(cit->second, cand_cap);
+                    if (sliced_active &&
+                        (cit->second.prefill_class != PrefillClass::Short || !cb.is_final ||
+                         cb.end_pos > 4096u)) {
+                        continue;
+                    }
                     if (!is_packable(cit->second, cb)) continue;
                     if (candidates.size() >= kPackedShortPrefillMaxReqs) break;
                     if (total_tokens + cb.chunk_len > cand_cap) {
@@ -1857,7 +1968,15 @@ StepPlan Scheduler::build_decode_step() {
     plan.step_id = ++step_id_;
 
     const int active_dec = static_cast<int>(decoding_.size());
-    const int batch_spec_width = select_batch_spec_width(active_dec, config_.default_spec_width);
+    std::uint32_t max_ctx_pos = 0u;
+    for (std::uint64_t req_id : decoding_) {
+        const auto it = running_.find(req_id);
+        if (it != running_.end() && it->second.is_decoding) {
+            max_ctx_pos = std::max(max_ctx_pos, it->second.pos);
+        }
+    }
+    const int batch_spec_width =
+        select_batch_spec_width(active_dec, config_.default_spec_width, max_ctx_pos);
     const std::uint32_t interval = static_cast<std::uint32_t>(config_.checkpoint_interval);
 
     // Snapshot candidate IDs because preemption may remove another request from decoding_.
@@ -2041,6 +2160,7 @@ StepPlan Scheduler::next_step(const NeedsVisionSlice& vision) {
         consecutive_decode_steps_ = 0;
         decode_due_ = false;
         deferred_prefill_ = 0;
+        prefill_debt_ms_ = 0.0;
         if (!decoding_.empty()) return build_decode_step();
         StepPlan idle;
         idle.kind = StepPlan::Kind::Idle;
@@ -2048,14 +2168,39 @@ StepPlan Scheduler::next_step(const NeedsVisionSlice& vision) {
         ++metrics_.idle_steps;
         return idle;
     }
+    if (decoding_.empty()) {
+        prefill_debt_ms_ = 0.0;
+    }
 
     const int dpr = effective_decode_priority_ratio();
+    const bool head_is_tiny_short = [&]() noexcept -> bool {
+        if (slice_owner_ != 0 || prefilling_.empty()) return false;
+        const auto it = running_.find(prefilling_.front());
+        if (it == running_.end()) return false;
+        const RunningRequest& h = it->second;
+        const std::size_t rem =
+            (h.prompt_tokens.size() > h.prefill_pos) ? (h.prompt_tokens.size() - h.prefill_pos) : 0u;
+        return h.prefill_class == PrefillClass::Short && rem <= 256u &&
+               h.prompt_tokens.size() <= 4096u;
+    }();
+    const auto need_decode_turn = [&]() noexcept -> bool {
+        if (decoding_.empty()) return false;
+        if (config_.mixed_decode_share > 0.0f && decode_ms_observed_ && !head_is_tiny_short) {
+            // Continuous ms-credit duty cycle + L2-amortized burst floor (>= 4 decode steps when
+            // layer slicing is active), capped at max_burst so prefill always makes bounded progress.
+            const int min_burst = (config_.layer_sliced_prefill_blocks > 0) ? std::max(dpr, 4) : dpr;
+            const int max_burst = std::max(dpr + 6, 12);
+            return (consecutive_decode_steps_ < max_burst) &&
+                   (consecutive_decode_steps_ < min_burst || prefill_debt_ms_ > 0.0);
+        }
+        return consecutive_decode_steps_ < dpr;
+    };
 
     // If a block-sliced prefill chunk is paused in PrefillSliceBuffer, interleave DecodeBatch
-    // freely for `dpr` turns, then resume `slice_owner_` (never letting another prefill clobber
-    // the shared slice buffer).
+    // according to the ms-credit duty cycle (or `dpr`), then resume `slice_owner_` (never letting
+    // another prefill clobber the shared slice buffer).
     if (slice_owner_ != 0) {
-        if (!decoding_.empty() && consecutive_decode_steps_ < dpr) {
+        if (need_decode_turn()) {
             ++consecutive_decode_steps_;
             decode_due_ = false;
             return build_decode_step();
@@ -2115,7 +2260,7 @@ StepPlan Scheduler::next_step(const NeedsVisionSlice& vision) {
         fast = next != prefilling_.end();
     }
 
-    if (!fast && !decoding_.empty() && consecutive_decode_steps_ < dpr) {
+    if (!fast && need_decode_turn()) {
         ++consecutive_decode_steps_;
         decode_due_ = false;
         return build_decode_step();
@@ -2506,8 +2651,8 @@ std::vector<CompletedRequestInfo> Scheduler::take_completed() {
     return out;
 }
 
-int Scheduler::batch_spec_width_for(int active_dec) const noexcept {
-    return select_batch_spec_width(active_dec, config_.default_spec_width);
+int Scheduler::batch_spec_width_for(int active_dec, std::uint32_t max_ctx_pos) const noexcept {
+    return select_batch_spec_width(active_dec, config_.default_spec_width, max_ctx_pos);
 }
 
 SchedulerMetrics Scheduler::metrics() const noexcept {

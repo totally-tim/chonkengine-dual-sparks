@@ -3,11 +3,17 @@
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "text/json_depth.h"
 #include "text/structured_output.h"
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#    include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -934,9 +940,907 @@ void parse_output_limit(const Json& body, const RequestLimits& limits, OpenAICha
     }
 }
 
-} // namespace
+struct StreamParsedMessages {
+    bool present = false;
+    bool not_array = false;
+    bool prefix_continue = false;
+    std::vector<ChatTurn> turns;
+    std::optional<ApiError> deferred_error;
+};
 
-OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestLimits& limits) {
+// Strict RFC-8259 streaming JSON scanner with NEON/SWAR string extraction for multi-MB chat
+// payloads. Eliminates nlohmann::ordered_json DOM allocation on `messages` while preserving exact
+// RFC-8259 syntax/UTF-8 validation, depth limits, duplicate-key semantics, and schema errors.
+class FastJsonScanner {
+public:
+    explicit FastJsonScanner(std::string_view input) : data_(input.data()), len_(input.size()) {
+        // Match nlohmann::json: ignore optional UTF-8 BOM at byte 0.
+        if (len_ >= 3u && static_cast<unsigned char>(data_[0]) == 0xEFu &&
+            static_cast<unsigned char>(data_[1]) == 0xBBu &&
+            static_cast<unsigned char>(data_[2]) == 0xBFu) {
+            pos_ = 3u;
+        }
+    }
+
+    [[noreturn]] static void throw_invalid_json() {
+        bad_request("request body is not valid JSON");
+    }
+
+    [[noreturn]] static void throw_too_deep() {
+        bad_request("request body is nested deeper than " +
+                    std::to_string(text::kMaxJsonDepth) + " levels");
+    }
+
+    std::size_t pos() const noexcept { return pos_; }
+    std::size_t size() const noexcept { return len_; }
+    std::string_view slice(std::size_t start, std::size_t end) const noexcept {
+        return std::string_view(data_ + start, end - start);
+    }
+
+    void skip_ws() noexcept {
+        while (pos_ < len_) {
+            const char c = data_[pos_];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                ++pos_;
+            } else {
+                break;
+            }
+        }
+    }
+
+    bool eof() const noexcept { return pos_ >= len_; }
+
+    char peek() const {
+        if (pos_ >= len_) throw_invalid_json();
+        return data_[pos_];
+    }
+
+    void expect(char ch) {
+        if (pos_ >= len_ || data_[pos_] != ch) throw_invalid_json();
+        ++pos_;
+    }
+
+    static std::size_t validate_utf8_seq(const char* p, std::size_t rem) {
+        const auto b0 = static_cast<unsigned char>(p[0]);
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (rem < 2u) throw_invalid_json();
+            const auto b1 = static_cast<unsigned char>(p[1]);
+            if ((b1 & 0xC0u) != 0x80u) throw_invalid_json();
+            return 2u;
+        }
+        if (b0 == 0xE0u) {
+            if (rem < 3u) throw_invalid_json();
+            const auto b1 = static_cast<unsigned char>(p[1]);
+            const auto b2 = static_cast<unsigned char>(p[2]);
+            if (b1 < 0xA0u || b1 > 0xBFu || (b2 & 0xC0u) != 0x80u) throw_invalid_json();
+            return 3u;
+        }
+        if ((b0 >= 0xE1u && b0 <= 0xECu) || (b0 >= 0xEEu && b0 <= 0xEFu)) {
+            if (rem < 3u) throw_invalid_json();
+            const auto b1 = static_cast<unsigned char>(p[1]);
+            const auto b2 = static_cast<unsigned char>(p[2]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) throw_invalid_json();
+            return 3u;
+        }
+        if (b0 == 0xEDu) {
+            if (rem < 3u) throw_invalid_json();
+            const auto b1 = static_cast<unsigned char>(p[1]);
+            const auto b2 = static_cast<unsigned char>(p[2]);
+            if (b1 < 0x80u || b1 > 0x9Fu || (b2 & 0xC0u) != 0x80u) throw_invalid_json();
+            return 3u;
+        }
+        if (b0 == 0xF0u) {
+            if (rem < 4u) throw_invalid_json();
+            const auto b1 = static_cast<unsigned char>(p[1]);
+            const auto b2 = static_cast<unsigned char>(p[2]);
+            const auto b3 = static_cast<unsigned char>(p[3]);
+            if (b1 < 0x90u || b1 > 0xBFu || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                throw_invalid_json();
+            }
+            return 4u;
+        }
+        if (b0 >= 0xF1u && b0 <= 0xF3u) {
+            if (rem < 4u) throw_invalid_json();
+            const auto b1 = static_cast<unsigned char>(p[1]);
+            const auto b2 = static_cast<unsigned char>(p[2]);
+            const auto b3 = static_cast<unsigned char>(p[3]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                throw_invalid_json();
+            }
+            return 4u;
+        }
+        if (b0 == 0xF4u) {
+            if (rem < 4u) throw_invalid_json();
+            const auto b1 = static_cast<unsigned char>(p[1]);
+            const auto b2 = static_cast<unsigned char>(p[2]);
+            const auto b3 = static_cast<unsigned char>(p[3]);
+            if (b1 < 0x80u || b1 > 0x8Fu || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                throw_invalid_json();
+            }
+            return 4u;
+        }
+        throw_invalid_json();
+    }
+
+    static std::uint32_t parse_hex4(const char* p) {
+        std::uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const auto c = static_cast<unsigned char>(p[i]);
+            v <<= 4u;
+            if (c >= '0' && c <= '9') v |= static_cast<std::uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= static_cast<std::uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= static_cast<std::uint32_t>(c - 'A' + 10);
+            else throw_invalid_json();
+        }
+        return v;
+    }
+
+    static void append_utf8_cp(std::string& out, std::uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+
+    // Fast SIMD/SWAR scan past printable ASCII string bytes (`0x20..0x7F` excluding `"` and `\`).
+    void advance_plain_ascii_string_run() noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        const uint8x16_t v_quote = vdupq_n_u8(static_cast<std::uint8_t>('"'));
+        const uint8x16_t v_bs    = vdupq_n_u8(static_cast<std::uint8_t>('\\'));
+        const uint8x16_t v_ctrl  = vdupq_n_u8(0x20u);
+        const uint8x16_t v_hi    = vdupq_n_u8(0x80u);
+        while (pos_ + 16u <= len_) {
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data_ + pos_));
+            const uint8x16_t hit =
+                vorrq_u8(vorrq_u8(vceqq_u8(v, v_quote), vceqq_u8(v, v_bs)),
+                         vorrq_u8(vcltq_u8(v, v_ctrl), vcgeq_u8(v, v_hi)));
+            if (vmaxvq_u8(hit) != 0u) break;
+            pos_ += 16u;
+        }
+#else
+        while (pos_ + 8u <= len_) {
+            std::uint64_t w = 0;
+            std::memcpy(&w, data_ + pos_, 8u);
+            if ((w & 0x8080808080808080ULL) != 0ULL) break;
+            // Check for any byte < 0x20, == '"', or == '\\' via SWAR has_zero.
+            const std::uint64_t q = w ^ 0x2222222222222222ULL;
+            const std::uint64_t b = w ^ 0x5C5C5C5C5C5C5C5CULL;
+            const std::uint64_t has_q = (q - 0x0101010101010101ULL) & ~q & 0x8080808080808080ULL;
+            const std::uint64_t has_b = (b - 0x0101010101010101ULL) & ~b & 0x8080808080808080ULL;
+            const std::uint64_t has_c = (w - 0x2020202020202020ULL) & ~w & 0x8080808080808080ULL;
+            if ((has_q | has_b | has_c) != 0ULL) break;
+            pos_ += 8u;
+        }
+#endif
+        while (pos_ < len_) {
+            const auto c = static_cast<unsigned char>(data_[pos_]);
+            if (c < 0x20u || c >= 0x80u || c == '"' || c == '\\') break;
+            ++pos_;
+        }
+    }
+
+    template <bool Capture>
+    void scan_string_impl(std::string* out) {
+        expect('"');
+        std::size_t run_start = pos_;
+        while (pos_ < len_) {
+            advance_plain_ascii_string_run();
+            if (pos_ >= len_) throw_invalid_json();
+            const auto c = static_cast<unsigned char>(data_[pos_]);
+            if (c == '"') {
+                if constexpr (Capture) {
+                    out->append(data_ + run_start, pos_ - run_start);
+                }
+                ++pos_;
+                return;
+            }
+            if (c >= 0x80u) {
+                const std::size_t seq = validate_utf8_seq(data_ + pos_, len_ - pos_);
+                pos_ += seq;
+                continue;
+            }
+            if (c < 0x20u) throw_invalid_json();
+            // Backslash escape.
+            if constexpr (Capture) {
+                out->append(data_ + run_start, pos_ - run_start);
+            }
+            ++pos_;
+            if (pos_ >= len_) throw_invalid_json();
+            const char esc = data_[pos_++];
+            switch (esc) {
+            case '"':  if constexpr (Capture) out->push_back('"'); break;
+            case '\\': if constexpr (Capture) out->push_back('\\'); break;
+            case '/':  if constexpr (Capture) out->push_back('/'); break;
+            case 'b':  if constexpr (Capture) out->push_back('\b'); break;
+            case 'f':  if constexpr (Capture) out->push_back('\f'); break;
+            case 'n':  if constexpr (Capture) out->push_back('\n'); break;
+            case 'r':  if constexpr (Capture) out->push_back('\r'); break;
+            case 't':  if constexpr (Capture) out->push_back('\t'); break;
+            case 'u': {
+                if (len_ - pos_ < 4u) throw_invalid_json();
+                std::uint32_t cp = parse_hex4(data_ + pos_);
+                pos_ += 4u;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    if (len_ - pos_ < 6u || data_[pos_] != '\\' || data_[pos_ + 1u] != 'u') {
+                        throw_invalid_json();
+                    }
+                    const std::uint32_t lo = parse_hex4(data_ + pos_ + 2u);
+                    if (lo < 0xDC00u || lo > 0xDFFFu) throw_invalid_json();
+                    pos_ += 6u;
+                    cp = 0x10000u + ((cp - 0xD800u) << 10u) + (lo - 0xDC00u);
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    throw_invalid_json();
+                }
+                if constexpr (Capture) append_utf8_cp(*out, cp);
+                break;
+            }
+            default:
+                throw_invalid_json();
+            }
+            run_start = pos_;
+        }
+        throw_invalid_json();
+    }
+
+    std::string read_string() {
+        std::string out;
+        scan_string_impl<true>(&out);
+        return out;
+    }
+
+    void skip_string() { scan_string_impl<false>(nullptr); }
+
+    bool consume_literal(std::string_view lit) {
+        if (len_ - pos_ < lit.size() || std::memcmp(data_ + pos_, lit.data(), lit.size()) != 0) {
+            return false;
+        }
+        pos_ += lit.size();
+        return true;
+    }
+
+    void skip_number() {
+        if (pos_ < len_ && data_[pos_] == '-') ++pos_;
+        if (pos_ >= len_) throw_invalid_json();
+        if (data_[pos_] == '0') {
+            ++pos_;
+        } else if (data_[pos_] >= '1' && data_[pos_] <= '9') {
+            ++pos_;
+            while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        } else {
+            throw_invalid_json();
+        }
+        if (pos_ < len_ && data_[pos_] == '.') {
+            ++pos_;
+            if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') throw_invalid_json();
+            while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        }
+        if (pos_ < len_ && (data_[pos_] == 'e' || data_[pos_] == 'E')) {
+            ++pos_;
+            if (pos_ < len_ && (data_[pos_] == '+' || data_[pos_] == '-')) ++pos_;
+            if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') throw_invalid_json();
+            while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        }
+    }
+
+    void skip_value(std::size_t depth) {
+        skip_ws();
+        const char c = peek();
+        if (c == '"') {
+            skip_string();
+        } else if (c == '{') {
+            if (depth + 1u > text::kMaxJsonDepth) throw_too_deep();
+            ++pos_;
+            skip_ws();
+            if (peek() == '}') {
+                ++pos_;
+                return;
+            }
+            while (true) {
+                skip_ws();
+                skip_string();
+                skip_ws();
+                expect(':');
+                skip_value(depth + 1u);
+                skip_ws();
+                const char sep = peek();
+                if (sep == ',') {
+                    ++pos_;
+                    continue;
+                }
+                if (sep == '}') {
+                    ++pos_;
+                    return;
+                }
+                throw_invalid_json();
+            }
+        } else if (c == '[') {
+            if (depth + 1u > text::kMaxJsonDepth) throw_too_deep();
+            ++pos_;
+            skip_ws();
+            if (peek() == ']') {
+                ++pos_;
+                return;
+            }
+            while (true) {
+                skip_value(depth + 1u);
+                skip_ws();
+                const char sep = peek();
+                if (sep == ',') {
+                    ++pos_;
+                    continue;
+                }
+                if (sep == ']') {
+                    ++pos_;
+                    return;
+                }
+                throw_invalid_json();
+            }
+        } else if (c == 't') {
+            if (!consume_literal("true")) throw_invalid_json();
+        } else if (c == 'f') {
+            if (!consume_literal("false")) throw_invalid_json();
+        } else if (c == 'n') {
+            if (!consume_literal("null")) throw_invalid_json();
+        } else if (c == '-' || (c >= '0' && c <= '9')) {
+            skip_number();
+        } else {
+            throw_invalid_json();
+        }
+    }
+
+    Json read_small_json_value(std::size_t depth) {
+        skip_ws();
+        const std::size_t start = pos_;
+        skip_value(depth);
+        const std::size_t end = pos_;
+        try {
+            return Json::parse(slice(start, end));
+        } catch (const std::exception&) {
+            throw_invalid_json();
+        }
+    }
+
+private:
+    const char* data_ = nullptr;
+    std::size_t len_  = 0;
+    std::size_t pos_  = 0;
+};
+
+enum class RawValKind : std::uint8_t { Missing, Null, Valid, WrongType };
+
+struct RawContentPart {
+    bool is_object = false;
+    RawValKind type_kind = RawValKind::Missing;
+    std::string type;
+    RawValKind text_kind = RawValKind::Missing;
+    std::string text;
+    RawValKind refusal_kind = RawValKind::Missing;
+    std::string refusal;
+    RawValKind image_url_kind = RawValKind::Missing;  // Valid if string or object w/ string url
+    std::string image_url;
+    RawValKind url_kind = RawValKind::Missing;
+    std::string url;
+    RawValKind image_kind = RawValKind::Missing;
+    std::string image;
+    RawValKind base64_kind = RawValKind::Missing;
+    std::string base64;
+};
+
+struct RawMessage {
+    bool is_object = false;
+    RawValKind role_kind = RawValKind::Missing;
+    std::string role;
+    RawValKind name_kind = RawValKind::Missing;
+    std::string name;
+    RawValKind content_kind = RawValKind::Missing;
+    bool content_is_array = false;
+    std::string content_str;
+    std::vector<RawContentPart> content_parts;
+    RawValKind tool_call_id_kind = RawValKind::Missing;
+    std::string tool_call_id;
+    RawValKind reasoning_kind = RawValKind::Missing;
+    std::string reasoning;
+    RawValKind reasoning_content_kind = RawValKind::Missing;
+    std::string reasoning_content;
+    RawValKind refusal_kind = RawValKind::Missing;
+    std::string refusal;
+    RawValKind prefix_kind = RawValKind::Missing;
+    bool prefix = false;
+    // Small auxiliary sub-objects (tool_calls / function_call / audio) delegated to RequestJson.
+    Json aux_fields = Json::object();
+};
+
+void read_optional_string_field(FastJsonScanner& s, std::size_t depth, RawValKind& kind,
+                                std::string& dst) {
+    s.skip_ws();
+    const char c = s.peek();
+    if (c == '"') {
+        dst  = s.read_string();
+        kind = RawValKind::Valid;
+    } else if (c == 'n') {
+        if (!s.consume_literal("null")) FastJsonScanner::throw_invalid_json();
+        dst.clear();
+        kind = RawValKind::Null;
+    } else {
+        s.skip_value(depth);
+        dst.clear();
+        kind = RawValKind::WrongType;
+    }
+}
+
+RawContentPart parse_raw_content_part(FastJsonScanner& s, std::size_t depth) {
+    s.skip_ws();
+    RawContentPart part;
+    if (s.peek() != '{') {
+        s.skip_value(depth);
+        return part;
+    }
+    if (depth + 1u > text::kMaxJsonDepth) FastJsonScanner::throw_too_deep();
+    part.is_object = true;
+    s.expect('{');
+    s.skip_ws();
+    if (s.peek() == '}') {
+        s.expect('}');
+        return part;
+    }
+    while (true) {
+        s.skip_ws();
+        const std::string key = s.read_string();
+        s.skip_ws();
+        s.expect(':');
+        s.skip_ws();
+        if (key == "type") {
+            read_optional_string_field(s, depth + 1u, part.type_kind, part.type);
+        } else if (key == "text") {
+            read_optional_string_field(s, depth + 1u, part.text_kind, part.text);
+        } else if (key == "refusal") {
+            read_optional_string_field(s, depth + 1u, part.refusal_kind, part.refusal);
+        } else if (key == "url") {
+            read_optional_string_field(s, depth + 1u, part.url_kind, part.url);
+        } else if (key == "image") {
+            read_optional_string_field(s, depth + 1u, part.image_kind, part.image);
+        } else if (key == "base64") {
+            read_optional_string_field(s, depth + 1u, part.base64_kind, part.base64);
+        } else if (key == "image_url") {
+            const char c = s.peek();
+            if (c == '"') {
+                part.image_url      = s.read_string();
+                part.image_url_kind = RawValKind::Valid;
+            } else if (c == '{') {
+                if (depth + 2u > text::kMaxJsonDepth) FastJsonScanner::throw_too_deep();
+                s.expect('{');
+                s.skip_ws();
+                RawValKind inner_url_kind = RawValKind::Missing;
+                std::string inner_url;
+                if (s.peek() != '}') {
+                    while (true) {
+                        s.skip_ws();
+                        const std::string ik = s.read_string();
+                        s.skip_ws();
+                        s.expect(':');
+                        s.skip_ws();
+                        if (ik == "url") {
+                            read_optional_string_field(s, depth + 2u, inner_url_kind, inner_url);
+                        } else {
+                            s.skip_value(depth + 2u);
+                        }
+                        s.skip_ws();
+                        if (s.peek() == ',') {
+                            s.expect(',');
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                s.expect('}');
+                if (inner_url_kind == RawValKind::Valid) {
+                    part.image_url      = std::move(inner_url);
+                    part.image_url_kind = RawValKind::Valid;
+                } else {
+                    part.image_url.clear();
+                    part.image_url_kind = RawValKind::WrongType;
+                }
+            } else {
+                s.skip_value(depth + 1u);
+                part.image_url.clear();
+                part.image_url_kind = RawValKind::WrongType;
+            }
+        } else {
+            s.skip_value(depth + 1u);
+        }
+        s.skip_ws();
+        if (s.peek() == ',') {
+            s.expect(',');
+            continue;
+        }
+        s.expect('}');
+        break;
+    }
+    return part;
+}
+
+RawMessage parse_raw_message(FastJsonScanner& s, std::size_t depth) {
+    s.skip_ws();
+    RawMessage m;
+    if (s.peek() != '{') {
+        s.skip_value(depth);
+        return m;
+    }
+    if (depth + 1u > text::kMaxJsonDepth) FastJsonScanner::throw_too_deep();
+    m.is_object = true;
+    s.expect('{');
+    s.skip_ws();
+    if (s.peek() == '}') {
+        s.expect('}');
+        return m;
+    }
+    while (true) {
+        s.skip_ws();
+        const std::string key = s.read_string();
+        s.skip_ws();
+        s.expect(':');
+        s.skip_ws();
+        if (key == "role") {
+            read_optional_string_field(s, depth + 1u, m.role_kind, m.role);
+        } else if (key == "name") {
+            read_optional_string_field(s, depth + 1u, m.name_kind, m.name);
+        } else if (key == "tool_call_id") {
+            read_optional_string_field(s, depth + 1u, m.tool_call_id_kind, m.tool_call_id);
+        } else if (key == "reasoning") {
+            read_optional_string_field(s, depth + 1u, m.reasoning_kind, m.reasoning);
+        } else if (key == "reasoning_content") {
+            read_optional_string_field(s, depth + 1u, m.reasoning_content_kind, m.reasoning_content);
+        } else if (key == "refusal") {
+            read_optional_string_field(s, depth + 1u, m.refusal_kind, m.refusal);
+        } else if (key == "prefix") {
+            const char c = s.peek();
+            if (c == 't') {
+                if (!s.consume_literal("true")) FastJsonScanner::throw_invalid_json();
+                m.prefix      = true;
+                m.prefix_kind = RawValKind::Valid;
+            } else if (c == 'f') {
+                if (!s.consume_literal("false")) FastJsonScanner::throw_invalid_json();
+                m.prefix      = false;
+                m.prefix_kind = RawValKind::Valid;
+            } else if (c == 'n') {
+                if (!s.consume_literal("null")) FastJsonScanner::throw_invalid_json();
+                m.prefix      = false;
+                m.prefix_kind = RawValKind::Null;
+            } else {
+                s.skip_value(depth + 1u);
+                m.prefix      = false;
+                m.prefix_kind = RawValKind::WrongType;
+            }
+        } else if (key == "content") {
+            m.content_str.clear();
+            m.content_parts.clear();
+            m.content_is_array = false;
+            const char c       = s.peek();
+            if (c == '"') {
+                m.content_str  = s.read_string();
+                m.content_kind = RawValKind::Valid;
+            } else if (c == '[') {
+                if (depth + 2u > text::kMaxJsonDepth) FastJsonScanner::throw_too_deep();
+                m.content_is_array = true;
+                m.content_kind     = RawValKind::Valid;
+                s.expect('[');
+                s.skip_ws();
+                if (s.peek() != ']') {
+                    while (true) {
+                        m.content_parts.push_back(parse_raw_content_part(s, depth + 2u));
+                        s.skip_ws();
+                        if (s.peek() == ',') {
+                            s.expect(',');
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                s.expect(']');
+            } else if (c == 'n') {
+                if (!s.consume_literal("null")) FastJsonScanner::throw_invalid_json();
+                m.content_kind = RawValKind::Null;
+            } else {
+                s.skip_value(depth + 1u);
+                m.content_kind = RawValKind::WrongType;
+            }
+        } else if (key == "tool_calls" || key == "function_call" || key == "audio") {
+            m.aux_fields[key] = s.read_small_json_value(depth + 1u);
+        } else {
+            s.skip_value(depth + 1u);
+        }
+        s.skip_ws();
+        if (s.peek() == ',') {
+            s.expect(',');
+            continue;
+        }
+        s.expect('}');
+        break;
+    }
+    return m;
+}
+
+void materialize_raw_content(RawMessage& m, ChatTurn& turn, std::size_t index) {
+    if (m.content_kind != RawValKind::Valid) {
+        bad_request("message " + std::to_string(index) + " content must be a string or array",
+                    "messages");
+    }
+    if (!m.content_is_array) {
+        turn.content.push_back(
+            ContentPart{.text = std::move(m.content_str), .type_raw = "text"});
+        return;
+    }
+    for (RawContentPart& part : m.content_parts) {
+        if (!part.is_object || part.type_kind != RawValKind::Valid) {
+            bad_request("message content parts must contain a string type", "messages");
+        }
+        ContentPart parsed;
+        parsed.type_raw = part.type;
+        if (part.type == "text") {
+            if (part.text_kind != RawValKind::Valid) {
+                bad_request("text content part must contain a string text", "messages");
+            }
+            parsed.text = std::move(part.text);
+        } else if (part.type == "refusal") {
+            if (turn.role != ChatRole::Assistant) {
+                bad_request("refusal content is only valid on assistant messages", "messages");
+            }
+            if (part.refusal_kind != RawValKind::Valid) {
+                bad_request("refusal content part must contain a string refusal", "messages");
+            }
+            parsed.text = std::move(part.refusal);
+        } else if (part.type == "image_url" || part.type == "image") {
+            std::string url;
+            if (part.image_url_kind != RawValKind::Missing) {
+                if (part.image_url_kind != RawValKind::Valid) {
+                    bad_request("image_url content part must contain a string image_url.url",
+                                "messages");
+                }
+                url = std::move(part.image_url);
+            } else if (part.url_kind == RawValKind::Valid) {
+                url = std::move(part.url);
+            } else if (part.image_kind == RawValKind::Valid) {
+                url = std::move(part.image);
+            } else if (part.base64_kind == RawValKind::Valid) {
+                url = "data:image/png;base64," + part.base64;
+            } else {
+                bad_request("image content part must contain image_url.url, url, image, or base64",
+                            "messages");
+            }
+            if (url.empty()) {
+                bad_request("image_url must not be empty", "messages");
+            }
+            parsed.is_image  = true;
+            parsed.image_url = std::move(url);
+        } else if (part.type == "video_url" || part.type == "input_audio") {
+            bad_request("content type '" + part.type +
+                            "' is not supported by chonkengine (supported: text, image_url)",
+                        "messages", "modality_not_supported");
+        } else {
+            bad_request("content type '" + part.type + "' is not supported", "messages",
+                        "modality_not_supported");
+        }
+        turn.content.push_back(std::move(parsed));
+    }
+}
+
+ChatTurn materialize_raw_message(RawMessage& m, std::size_t index) {
+    if (!m.is_object || m.role_kind != RawValKind::Valid) {
+        bad_request("message " + std::to_string(index) + " must be an object with a string role",
+                    "messages");
+    }
+    const bool legacy_function = (m.role == "function");
+    const ChatRole role        = legacy_function ? ChatRole::Tool : parse_message_role(m.role);
+
+    // validate_message_name
+    if (m.name_kind != RawValKind::Missing && m.name_kind != RawValKind::Null) {
+        if (m.name_kind != RawValKind::Valid) {
+            bad_request("message name must be a string", "messages");
+        }
+        if (!m.name.empty() && role != ChatRole::Tool) {
+            bad_request("a non-empty message name changes participant identity, which chonkengine's chat "
+                        "template cannot represent",
+                        "messages", "message_name_not_supported");
+        }
+    }
+    if (legacy_function) {
+        if (m.name_kind != RawValKind::Valid) {
+            bad_request("function name must be a string", "messages");
+        }
+        if (!valid_tool_name(m.name, 64)) {
+            bad_request("function name must match [A-Za-z0-9_-]{1,64}", "messages");
+        }
+    }
+
+    // validate_non_assistant_fields
+    if (role != ChatRole::Assistant) {
+        if (m.aux_fields.contains("function_call") && !m.aux_fields.at("function_call").is_null()) {
+            bad_request("function_call is only valid on assistant messages", "messages");
+        }
+        auto check_non_asst_reason = [&](RawValKind k, const std::string& v, const char* key) {
+            if (k == RawValKind::Missing || k == RawValKind::Null) return;
+            if (k != RawValKind::Valid) bad_request(std::string(key) + " must be a string", "messages");
+            if (!v.empty()) {
+                bad_request(std::string(key) + " is only valid on assistant messages", "messages");
+            }
+        };
+        check_non_asst_reason(m.reasoning_kind, m.reasoning, "reasoning");
+        check_non_asst_reason(m.reasoning_content_kind, m.reasoning_content, "reasoning_content");
+    }
+
+    if (role == ChatRole::Tool) {
+        if (m.aux_fields.contains("tool_calls") && !m.aux_fields.at("tool_calls").is_null()) {
+            if (!m.aux_fields.at("tool_calls").is_array()) {
+                bad_request("tool_calls must be an array", "messages");
+            }
+            if (!m.aux_fields.at("tool_calls").empty()) {
+                bad_request("tool messages cannot contain tool_calls", "messages");
+            }
+        }
+        if (!legacy_function && m.tool_call_id_kind != RawValKind::Valid) {
+            bad_request("tool messages must contain a string tool_call_id", "messages");
+        }
+        if (m.tool_call_id_kind == RawValKind::WrongType) {
+            bad_request("tool_call_id must be a string", "messages");
+        }
+        if (m.content_kind == RawValKind::Missing || m.content_kind == RawValKind::Null) {
+            bad_request("tool messages must contain content", "messages");
+        }
+        ChatTurn turn;
+        turn.role = ChatRole::Tool;
+        if (m.tool_call_id_kind == RawValKind::Valid) {
+            turn.tool_call_id = std::move(m.tool_call_id);
+        }
+        materialize_raw_content(m, turn, index);
+        return turn;
+    }
+
+    // validate_non_tool_call_id
+    if (m.tool_call_id_kind != RawValKind::Missing && m.tool_call_id_kind != RawValKind::Null) {
+        if (m.tool_call_id_kind != RawValKind::Valid) {
+            bad_request("tool_call_id must be a string", "messages");
+        }
+        if (!m.tool_call_id.empty()) {
+            bad_request("a non-empty tool_call_id is only valid on tool messages", "messages");
+        }
+    }
+
+    if (role == ChatRole::Assistant) {
+        if (m.aux_fields.contains("audio") && !m.aux_fields.at("audio").is_null()) {
+            bad_request("assistant audio history requires resolving a previous audio response, which "
+                        "chonkengine cannot provide",
+                        "messages", "assistant_history_not_supported");
+        }
+        ChatTurn turn;
+        turn.role       = ChatRole::Assistant;
+        turn.tool_calls = parse_assistant_tool_calls(m.aux_fields, index);
+        if (std::optional<ToolCall> legacy_call =
+                parse_legacy_assistant_function_call(m.aux_fields, index)) {
+            turn.tool_calls.insert(turn.tool_calls.begin(), std::move(*legacy_call));
+        }
+        auto check_asst_reason = [&](RawValKind k, std::string& v,
+                                     const char* key) -> std::optional<std::string> {
+            if (k == RawValKind::Missing || k == RawValKind::Null) return std::nullopt;
+            if (k != RawValKind::Valid) {
+                bad_request("assistant message " + std::to_string(index) + " " + key +
+                                " must be a string",
+                            "messages");
+            }
+            if (v.empty()) return std::nullopt;
+            return std::move(v);
+        };
+        std::optional<std::string> r_content =
+            check_asst_reason(m.reasoning_content_kind, m.reasoning_content, "reasoning_content");
+        std::optional<std::string> r_plain =
+            check_asst_reason(m.reasoning_kind, m.reasoning, "reasoning");
+        if (r_content && r_plain && *r_content != *r_plain) {
+            bad_request("conflicting assistant reasoning and reasoning_content values", "messages",
+                        "conflicting_template_option");
+        }
+        if (m.content_kind != RawValKind::Missing && m.content_kind != RawValKind::Null) {
+            materialize_raw_content(m, turn, index);
+        }
+        if (m.refusal_kind != RawValKind::Missing && m.refusal_kind != RawValKind::Null) {
+            if (m.refusal_kind != RawValKind::Valid) {
+                bad_request("assistant refusal must be a string", "messages");
+            }
+            if (!m.refusal.empty()) {
+                turn.content.push_back(
+                    ContentPart{.text = std::move(m.refusal), .type_raw = "refusal"});
+            }
+        }
+        if (r_plain) turn.reasoning_content = std::move(*r_plain);
+        else if (r_content) turn.reasoning_content = std::move(*r_content);
+        return turn;
+    }
+
+    // Regular message (System / Developer / User).
+    if (m.aux_fields.contains("tool_calls") && !m.aux_fields.at("tool_calls").is_null()) {
+        if (!m.aux_fields.at("tool_calls").is_array()) {
+            bad_request("tool_calls must be an array", "messages");
+        }
+        if (!m.aux_fields.at("tool_calls").empty()) {
+            bad_request("non-empty tool_calls are only valid on assistant messages", "messages");
+        }
+    }
+    if (m.content_kind == RawValKind::Missing || m.content_kind == RawValKind::Null) {
+        bad_request("message " + std::to_string(index) + " must have content", "messages");
+    }
+    ChatTurn turn;
+    turn.role = role;
+    materialize_raw_content(m, turn, index);
+    return turn;
+}
+
+StreamParsedMessages parse_messages_streaming(FastJsonScanner& s, std::size_t depth) {
+    StreamParsedMessages res;
+    res.present = true;
+    s.skip_ws();
+    if (s.peek() != '[') {
+        s.skip_value(depth);
+        res.not_array = true;
+        return res;
+    }
+    if (depth + 1u > text::kMaxJsonDepth) FastJsonScanner::throw_too_deep();
+    s.expect('[');
+    s.skip_ws();
+    std::vector<RawMessage> raw_msgs;
+    if (s.peek() != ']') {
+        while (true) {
+            raw_msgs.push_back(parse_raw_message(s, depth + 1u));
+            s.skip_ws();
+            if (s.peek() == ',') {
+                s.expect(',');
+                continue;
+            }
+            break;
+        }
+    }
+    s.expect(']');
+
+    if (raw_msgs.empty()) {
+        res.not_array = true;
+        return res;
+    }
+
+    try {
+        res.turns.reserve(raw_msgs.size());
+        for (std::size_t idx = 0; idx < raw_msgs.size(); ++idx) {
+            RawMessage& m = raw_msgs[idx];
+            ChatTurn turn = materialize_raw_message(m, idx);
+            if (m.prefix_kind != RawValKind::Missing && m.prefix_kind != RawValKind::Null) {
+                if (m.prefix_kind != RawValKind::Valid) {
+                    bad_request("message prefix must be a boolean", "messages");
+                }
+                if (m.prefix) {
+                    if (turn.role != ChatRole::Assistant || idx + 1u != raw_msgs.size()) {
+                        bad_request("prefix=true is only valid on the final assistant message",
+                                    "messages");
+                    }
+                    res.prefix_continue = true;
+                }
+            }
+            res.turns.push_back(std::move(turn));
+        }
+    } catch (const ApiException& ex) {
+        res.deferred_error = ex.error();
+    }
+    return res;
+}
+
+OpenAIChatRequest parse_chat_completion_envelope(const Json& body, const RequestLimits& limits,
+                                                 StreamParsedMessages* streamed_messages) {
     require_object(body, "request body must be a JSON object");
     validate_standard_output_controls(body);
     validate_constrained_decoding_extensions(body);
@@ -952,7 +1856,23 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_tools(body, output.generation);
     parse_tool_choice(body, output.generation);
     const bool allow_parallel_tool_calls = parse_parallel_tool_calls(body);
-    parse_messages(body, output.generation);
+    if (streamed_messages != nullptr) {
+        if (!streamed_messages->present) {
+            bad_request("missing required field: messages", "messages");
+        }
+        if (streamed_messages->not_array) {
+            bad_request("messages must be a non-empty array", "messages");
+        }
+        if (streamed_messages->deferred_error.has_value()) {
+            throw ApiException(*streamed_messages->deferred_error);
+        }
+        output.generation.messages = std::move(streamed_messages->turns);
+        if (streamed_messages->prefix_continue) {
+            output.generation.continue_final_message = true;
+        }
+    } else {
+        parse_messages(body, output.generation);
+    }
     if (get_bool(body, "continue_final_message", false)) {
         if (output.generation.messages.empty() ||
             output.generation.messages.back().role != ChatRole::Assistant) {
@@ -988,6 +1908,58 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
         output.generation.chat_template_kwargs_json = template_options.kwargs_json;
     }
     return output;
+}
+
+} // namespace
+
+OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestLimits& limits) {
+    return parse_chat_completion_envelope(body, limits, nullptr);
+}
+
+OpenAIChatRequest parse_chat_completion_request_raw(std::string_view raw_json,
+                                                    const RequestLimits& limits) {
+    FastJsonScanner scanner(raw_json);
+    scanner.skip_ws();
+    if (scanner.eof()) FastJsonScanner::throw_invalid_json();
+    if (scanner.peek() != '{') {
+        // Validate strict JSON + depth first so invalid JSON reports "not valid JSON" and valid
+        // non-objects report "request body must be a JSON object" (exact parity with DOM path).
+        scanner.skip_value(0u);
+        scanner.skip_ws();
+        if (!scanner.eof()) FastJsonScanner::throw_invalid_json();
+        bad_request("request body must be a JSON object");
+    }
+
+    scanner.expect('{');
+    scanner.skip_ws();
+
+    Json envelope = Json::object();
+    StreamParsedMessages streamed_messages;
+    if (scanner.peek() != '}') {
+        while (true) {
+            scanner.skip_ws();
+            const std::string key = scanner.read_string();
+            scanner.skip_ws();
+            scanner.expect(':');
+            scanner.skip_ws();
+            if (key == "messages") {
+                streamed_messages = parse_messages_streaming(scanner, 1u);
+            } else {
+                envelope[key] = scanner.read_small_json_value(1u);
+            }
+            scanner.skip_ws();
+            if (scanner.peek() == ',') {
+                scanner.expect(',');
+                continue;
+            }
+            break;
+        }
+    }
+    scanner.expect('}');
+    scanner.skip_ws();
+    if (!scanner.eof()) FastJsonScanner::throw_invalid_json();
+
+    return parse_chat_completion_envelope(envelope, limits, &streamed_messages);
 }
 
 } // namespace chonkengine::serve

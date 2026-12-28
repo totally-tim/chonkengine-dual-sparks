@@ -54,6 +54,12 @@ struct SchedulerConfig {
     int layer_sliced_prefill_blocks = 0;
     // Online ms/block target slice budget when layer_sliced_prefill_blocks > 0 (0 = fixed block count).
     float layer_slice_budget_ms = 0.0f;
+    // Optional ITL-deadline target (ms) for adaptive prefill slice budgeting while decoding_ is
+    // active (0 = fixed layer_slice_budget_ms). Keeps solo prefill (decoding_.empty()) untouched.
+    float target_p95_itl_ms = 0.0f;
+    // Optional continuous ms-credit decode share in (0, 0.95] when layer-sliced prefill is active
+    // alongside decoders (0 = legacy integer decode_priority_ratio).
+    float mixed_decode_share = 0.0f;
     // Mixed prefill chunk size when layer-sliced prefill is active (0 = fall back to mixed/prefill).
     // Keeping 1024-2048 tokens preserves MoE expert amortization while block slicing caps decode stalls.
     int sliced_mixed_prefill_chunk_size = 0;
@@ -300,7 +306,11 @@ public:
     [[nodiscard]] std::size_t prefilling_count() const noexcept { return prefilling_.size(); }
     [[nodiscard]] std::size_t decoding_count() const noexcept { return decoding_.size(); }
     [[nodiscard]] const SchedulerConfig& config() const noexcept { return config_; }
-    [[nodiscard]] int batch_spec_width_for(int active_dec) const noexcept;
+    [[nodiscard]] int batch_spec_width_for(int active_dec,
+                                           std::uint32_t max_ctx_pos = 0u) const noexcept;
+    // Feeds live decode step wall time (ms) into ITL-deadline slice budgeting and continuous
+    // ms-credit duty-cycle pacing. Safe to call after every DecodeBatch step.
+    void observe_decode_timing(double decode_step_ms) noexcept;
     [[nodiscard]] SchedulerMetrics metrics() const noexcept;
 
     // Verifies scheduler + allocator + radix invariants when idle or between steps.
@@ -467,8 +477,13 @@ private:
     std::deque<std::uint64_t> prefilling_;
     std::uint64_t vision_owner_ = 0;
     std::uint64_t slice_owner_ = 0;
-    double slice_ms_per_unit_ = 4.5;  // calibrated ms per unit block weight at T=1024
+    double slice_ms_per_unit_ = 1.8;      // calibrated ms per non-DSA block weight unit at T=1024
+    double slice_dsa_ms_per_unit_ = 1.8;  // calibrated ms per DSA block weight unit at T=1024
     bool slice_ms_observed_ = false;
+    bool slice_dsa_ms_observed_ = false;
+    double ema_decode_step_ms_ = 12.5;
+    bool decode_ms_observed_ = false;
+    double prefill_debt_ms_ = 0.0;
     std::vector<std::uint64_t> decoding_;
     std::vector<CompletedRequestInfo> completed_;
 

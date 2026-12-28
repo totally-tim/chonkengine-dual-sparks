@@ -187,7 +187,16 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
                                            std::function<bool()> is_cancelled,
                                            IngressGuard* ingress) const {
     return prepare_impl(request, consumer_mode, observation, std::move(is_cancelled),
-                        DeadlinePolicy::ClientPendingTimeout, ingress);
+                        DeadlinePolicy::ClientPendingTimeout, ingress, nullptr);
+}
+
+PreparedRequest GenerationService::prepare(GenerationRequest&& request,
+                                           GenerationConsumerMode consumer_mode,
+                                           chonkengine::GenerationObservationOptions observation,
+                                           std::function<bool()> is_cancelled,
+                                           IngressGuard* ingress) const {
+    return prepare_impl(request, consumer_mode, observation, std::move(is_cancelled),
+                        DeadlinePolicy::ClientPendingTimeout, ingress, &request);
 }
 
 PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request,
@@ -195,7 +204,8 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                                                 chonkengine::GenerationObservationOptions observation,
                                                 std::function<bool()> is_cancelled,
                                                 DeadlinePolicy deadline_policy,
-                                                IngressGuard* ingress) const {
+                                                IngressGuard* ingress,
+                                                GenerationRequest* movable_req) const {
     IngressGuard local_ingress =
         (ingress == nullptr) ? IngressGuard(engine_.get()) : IngressGuard{};
     IngressGuard* active_ingress = (ingress != nullptr) ? ingress : &local_ingress;
@@ -212,7 +222,9 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     prepared.lifetime          = acquire_request_lifetime(deadline_policy);
 
     try {
-        chonkengine::PromptInput input = to_prompt_input(request, semantics);
+        chonkengine::PromptInput input =
+            (movable_req != nullptr) ? to_prompt_input(std::move(*movable_req), semantics)
+                                     : to_prompt_input(request, semantics);
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
         const PreparationControl control{
             .deadline     = prepared.lifetime->deadline,

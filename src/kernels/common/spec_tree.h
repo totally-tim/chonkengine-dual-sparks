@@ -26,17 +26,17 @@ inline constexpr std::int32_t kSpecTreeMaxChildren    = 8;  // max children per 
 
 // Dispatch policy for B=1 lossless speculative tree verification (CHONKENGINE_SPEC_TREE=0|auto|1):
 //   Off  ("0"/"off") : disabled (always use linear SPEC_CONF path)
-//   Auto ("auto")    : tree on greedy/low-temp (temp <= 0.35) or confident PromptLookup (>=4 toks);
-//                      keeps linear SPEC_CONF on high-temp free prose where single-draw Leviathan
-//                      already spans the full support without extra unique-expert DRAM reads.
-//   All  ("1"/"all") : always use adaptive tree on B=1 (including temp=1.0 sampled SpecInfer).
+//   Auto ("auto")    : adaptive 0-KL tree up to T <= 1.20 (using unsharpened Pass-0 draft scale
+//                      at T > 0.35 so sibling b1 stays alive under residual r_1 = max(0, p-q))
+//                      or confident PromptLookup (>=3 toks).
+//   All  ("1"/"all") : always use adaptive tree on B=1 (all temperatures).
 enum class SpecTreeMode : std::uint8_t {
     Off  = 0,
     Auto = 1,
     All  = 2,
 };
 
-inline constexpr float kSpecTreeAutoMaxTemp = 0.35f;
+inline constexpr float kSpecTreeAutoMaxTemp = 1.20f;
 
 // 0-KL q_0 distribution-stat thresholds for dynamic B=1 speculative tree topology selection
 // and confidence-gated MTP early exit. All decisions depend strictly on fixed proposal
@@ -49,6 +49,31 @@ struct SpecTreeGateConfig {
     float tree7_min_top2_prob   = 0.26f;
     float early_exit_min_reach  = 0.22f;
 };
+
+// Context-calibrated OPT-Tree / DySpec break-even thresholds (0.0000 KL):
+// At 215K-1M context, DSA indexer+KV base latency V0 increases while extra tree nodes share
+// indexer K reads, lowering the marginal cost ratio c_node / V0 and expanding profitable tree width.
+QW_HD inline SpecTreeGateConfig spec_tree_gate_for_context(
+    std::int32_t max_keys, float base_early_exit_reach = 0.22f) noexcept {
+    SpecTreeGateConfig cfg{};
+    cfg.early_exit_min_reach = base_early_exit_reach;
+    if (max_keys >= 262144) {
+        cfg.early_exit_min_reach = base_early_exit_reach * 0.65f;
+        cfg.tree4_min_top2_prob  = 0.10f;
+        cfg.tree4_max_top1_prob  = 0.78f;
+        cfg.tree56_min_top2_prob = 0.15f;
+        cfg.tree56_max_top1_prob = 0.84f;
+        cfg.tree7_min_top2_prob  = 0.20f;
+    } else if (max_keys >= 65536) {
+        cfg.early_exit_min_reach = base_early_exit_reach * 0.78f;
+        cfg.tree4_min_top2_prob  = 0.12f;
+        cfg.tree4_max_top1_prob  = 0.72f;
+        cfg.tree56_min_top2_prob = 0.18f;
+        cfg.tree56_max_top1_prob = 0.80f;
+        cfg.tree7_min_top2_prob  = 0.23f;
+    }
+    return cfg;
+}
 
 // Selects lossless B=1 tree size M from Pass-0 distribution statistics `q_0`:
 //   0 : keep linear drafting (Lin-1..Lin-5)
@@ -85,11 +110,11 @@ QW_HD inline std::int32_t spec_tree_select_width_from_q0(
 }
 
 QW_HD inline bool spec_tree_should_dispatch(SpecTreeMode mode, float temperature,
-                                            bool lookup_confident,
-                                            std::int32_t lookup_count) noexcept {
+                                            bool lookup_confident, std::int32_t lookup_count,
+                                            float auto_max_temp = kSpecTreeAutoMaxTemp) noexcept {
     if (mode == SpecTreeMode::Off) return false;
     if (mode == SpecTreeMode::All) return true;
-    return (temperature <= kSpecTreeAutoMaxTemp) || (lookup_confident && lookup_count >= 3);
+    return (temperature <= auto_max_temp) || (lookup_confident && lookup_count >= 3);
 }
 
 // Per-sequence speculative tree descriptor.

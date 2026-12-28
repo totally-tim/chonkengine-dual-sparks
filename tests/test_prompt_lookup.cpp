@@ -730,6 +730,99 @@ void test_lookup_graft_policy_and_tree_wiring() {
     CHECK(choose_lookup_graft(1, 0.0f, 4, 0.30, sam_div0, mtp_ready, 3, false) == 0);
     CHECK(choose_lookup_graft(1, 0.0f, 4, 0.60, sam_div0, mtp_ready, /*max_valid_drafts=*/2, false) == 2);
     CHECK(choose_lookup_graft(1, 0.0f, 4, 0.60, sam_div0, {}, 3, false) == 0);
+
+    // 5. StepCostModel EV gate: high-confidence divergent SAM clears EV gate; weak match at
+    //    high MTP acceptance (0.88) is gated off to stay on linear 1-graph cond path!
+    StepCostModel cost{};
+    CHECK(choose_lookup_graft(1, 0.0f, 7, 0.85, sam_div0, mtp_ready, 3, false,
+                              LookupGraftPolicy{}, &cost, 0.60) == 3);
+    CHECK(choose_lookup_graft(1, 0.0f, 3, 0.46, sam_div0, mtp_ready, 3, false,
+                              LookupGraftPolicy{}, &cost, 0.88) == 0);
+}
+
+void test_full_1m_sharded_sam_snapshots_and_corpus() {
+    // 1. Build a 1,000,000-token context with 3 unique 12-token needles placed at:
+    //    - Early prompt (pos 500 -> previously DROPPED by 262K soft cap!)
+    //    - Exact 256K shard boundary (pos 262138..262150 -> tests 256-tok overlap!)
+    //    - Late prompt (pos 900000 -> shard 3)
+    constexpr std::size_t kLen = 1000000;
+    std::vector<TokenId> ctx(kLen);
+    std::uint64_t rng = 0x123456789ABCDEF0ULL;
+    for (std::size_t i = 0; i < kLen; ++i) {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        ctx[i] = static_cast<TokenId>(2000 + (rng >> 48) % 60000);
+    }
+
+    auto plant = [&](std::size_t pos, TokenId base) {
+        for (std::size_t i = 0; i < 20; ++i) ctx[pos + i] = base + static_cast<TokenId>(i);
+    };
+    plant(500, 110000);       // early shard 0
+    plant(262138, 111000);    // straddles 262,144 boundary!
+    plant(900000, 112000);    // late shard 3
+
+    SamSnapshotCache cache(4);
+    PromptLookup pl;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    pl.index_prompt(ctx, &cache);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double cold_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    CHECK(pl.frozen_shard_count() == 4);
+    CHECK(pl.covered_token_count() == kLen);
+    CHECK(cache.size() == 1);
+
+    // Verify all 3 needles (including pos 500 AND exact 256K boundary!) match accurately!
+    auto check_needle = [&](TokenId base) {
+        std::vector<TokenId> q = ctx;
+        for (int i = 0; i < 12; ++i) q.push_back(base + i);
+        std::array<TokenId, 6> out{};
+        const auto found = pl.propose(q, out);
+        CHECK(found == 6);
+        CHECK(pl.proposal_match_length() == 12);
+        for (int i = 0; i < 6; ++i) CHECK(out[static_cast<std::size_t>(i)] == base + 12 + i);
+        pl.observe({});
+    };
+    check_needle(110000);
+    check_needle(111000);
+    check_needle(112000);
+
+    // 2. Warm Turn-2 request: same 1,000,000-token prefix + 256 new tokens -> sub-millisecond attach!
+    std::vector<TokenId> turn2 = ctx;
+    for (int i = 0; i < 256; ++i) turn2.push_back(120000 + i);
+    PromptLookup pl2;
+    const auto t2 = std::chrono::steady_clock::now();
+    pl2.index_prompt(turn2, &cache);
+    const auto t3 = std::chrono::steady_clock::now();
+    const double warm_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    CHECK(pl2.frozen_shard_count() == 4);
+    CHECK(pl2.covered_token_count() == turn2.size());
+
+    // Early pos-500 needle STILL hits on warm Turn-2!
+    std::vector<TokenId> q2 = turn2;
+    for (int i = 0; i < 12; ++i) q2.push_back(110000 + i);
+    std::array<TokenId, 4> out2{};
+    const auto f2 = pl2.propose(q2, out2);
+    CHECK(f2 == 4);
+    CHECK(pl2.proposal_match_length() == 12);
+    CHECK(out2[0] == 110012 && out2[3] == 110015);
+
+    // 3. CrossRequestSamCorpus fallback drafts boilerplate absent from the current request!
+    CrossRequestSamCorpus corpus;
+    std::vector<TokenId> prev_req;
+    for (int i = 0; i < 128; ++i) prev_req.push_back(125000 + i);
+    corpus.ingest(prev_req);
+
+    PromptLookup fresh;
+    std::vector<TokenId> cur_ctx{1, 2, 3, 4, 5, 6, 7, 8};
+    for (int i = 40; i < 48; ++i) cur_ctx.push_back(125000 + i);
+    std::array<TokenId, 4> c_out{};
+    const auto cf = fresh.propose(cur_ctx, c_out, &corpus);
+    CHECK(cf == 4);
+    CHECK(fresh.proposal_match_length() == 8);
+    CHECK(c_out[0] == 125048 && c_out[3] == 125051);
+
+    std::printf("  [BENCH] 1M 4x256K Sharded SAM: cold_parallel=%.1f ms, warm_snapshot_attach=%.2f ms\n",
+                cold_ms, warm_ms);
 }
 
 }  // namespace
@@ -744,6 +837,7 @@ int main() {
     test_sam_200k_build_query_speed_and_memory();
     test_hybrid_sam_mtp_tree_grafting();
     test_lookup_graft_policy_and_tree_wiring();
+    test_full_1m_sharded_sam_snapshots_and_corpus();
     std::puts("[PASS] Online SAM + PromptLookup (deadlock-free EV, arbitrary longest-match, 200K <50ms build & <5us/step, hybrid SAM+MTP tree grafting + graft policy) + constrained_round invariants");
     return 0;
 }

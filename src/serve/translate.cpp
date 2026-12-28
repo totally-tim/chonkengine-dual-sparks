@@ -208,7 +208,14 @@ chonkengine::PromptInput to_prompt_input(const GenerationRequest& request,
             }
         } else {
             // Text parts concatenate in order (OpenAI content arrays carry no separators).
-            for (const ContentPart& part : turn.content) message.content += part.text;
+            if (turn.content.size() == 1u) {
+                message.content = turn.content[0].text;
+            } else {
+                std::size_t total = 0;
+                for (const ContentPart& part : turn.content) total += part.text.size();
+                message.content.reserve(total);
+                for (const ContentPart& part : turn.content) message.content.append(part.text);
+            }
         }
         input.messages.push_back(std::move(message));
     }
@@ -219,6 +226,67 @@ chonkengine::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.continue_final_message  = request.continue_final_message;
     input.options.response_format         = request.response_format;
     // Tools are rendered for tool_choice "none" too, so the prompt prefix matches the tool rounds.
+    input.options.tool_jsons.reserve(request.tools.size());
+    for (const ToolDefinition& tool : request.tools) {
+        input.options.tool_jsons.push_back(render_tool_definition(tool));
+    }
+    return input;
+}
+
+chonkengine::PromptInput to_prompt_input(GenerationRequest&& request,
+                                         const ResolvedPromptSemantics& semantics) {
+    chonkengine::PromptInput input;
+    input.messages.reserve(request.messages.size());
+    for (ChatTurn& turn : request.messages) {
+        chonkengine::ChatMessage message;
+        message.role              = turn.role;
+        message.reasoning_content = std::move(turn.reasoning_content);
+        message.tool_call_id      = std::move(turn.tool_call_id);
+        message.tool_calls.reserve(turn.tool_calls.size());
+        for (ToolCall& call : turn.tool_calls) {
+            message.tool_calls.push_back(chonkengine::ToolCall{
+                std::move(call.id), std::move(call.name), std::move(call.arguments_json)});
+        }
+
+        bool has_images = false;
+        for (const ContentPart& part : turn.content) {
+            if (part.is_image) {
+                has_images = true;
+                break;
+            }
+        }
+        if (has_images) {
+            message.parts.reserve(turn.content.size());
+            for (ContentPart& part : turn.content) {
+                if (part.is_image) {
+                    message.parts.push_back(chonkengine::MessagePart{
+                        .kind      = chonkengine::MessagePart::Kind::ImageUrl,
+                        .image_url = std::move(part.image_url),
+                    });
+                } else {
+                    message.parts.push_back(chonkengine::MessagePart{
+                        .kind = chonkengine::MessagePart::Kind::Text,
+                        .text = std::move(part.text),
+                    });
+                }
+            }
+        } else if (turn.content.size() == 1u) {
+            // Single text part (99.9% of OpenAI chat requests): zero-copy move of multi-MB prompt!
+            message.content = std::move(turn.content[0].text);
+        } else if (!turn.content.empty()) {
+            std::size_t total = 0;
+            for (const ContentPart& part : turn.content) total += part.text.size();
+            message.content.reserve(total);
+            for (const ContentPart& part : turn.content) message.content.append(part.text);
+        }
+        input.messages.push_back(std::move(message));
+    }
+
+    input.options.reasoning_effort        = semantics.reasoning_effort;
+    input.options.strict_reasoning_effort = semantics.strict_reasoning_effort;
+    input.options.preserve_thinking       = semantics.preserve_thinking.value_or(true);
+    input.options.continue_final_message  = request.continue_final_message;
+    input.options.response_format         = std::move(request.response_format);
     input.options.tool_jsons.reserve(request.tools.size());
     for (const ToolDefinition& tool : request.tools) {
         input.options.tool_jsons.push_back(render_tool_definition(tool));

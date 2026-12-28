@@ -32,12 +32,13 @@ ApiError internal_error(const std::string& message) {
     return error;
 }
 
-std::string request_summary(const OpenAIChatRequest& request, int prompt_tokens) {
-    return "chat stream=" + std::string(request.stream ? "true" : "false") +
-           " messages=" + std::to_string(request.generation.messages.size()) +
-           " tools=" + std::to_string(request.generation.tools.size()) +
+std::string request_summary(bool stream, std::size_t messages_count, std::size_t tools_count,
+                            int max_tokens, int prompt_tokens) {
+    return "chat stream=" + std::string(stream ? "true" : "false") +
+           " messages=" + std::to_string(messages_count) +
+           " tools=" + std::to_string(tools_count) +
            " prompt_tokens=" + std::to_string(prompt_tokens) +
-           " max_tokens=" + std::to_string(request.generation.max_tokens);
+           " max_tokens=" + std::to_string(max_tokens);
 }
 
 } // namespace
@@ -51,14 +52,17 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     try {
         RequestLimits limits;
         limits.default_max_tokens = options_.default_max_tokens;
-        request                   = parse_chat_completion_request(parse_json_body(req), limits);
+        request                   = parse_chat_completion_request_raw(req.body, limits);
         validate_openai_model(request.model, options_.model_id);
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
         return;
     }
 
-    const std::uint64_t req_id = ++request_seq_;
+    const std::size_t msg_count  = request.generation.messages.size();
+    const std::size_t tool_count = request.generation.tools.size();
+    const int req_max_tokens     = request.generation.max_tokens;
+    const std::uint64_t req_id   = ++request_seq_;
     PreparedRequest prepared;
     try {
         const chonkengine::GenerationObservationOptions observation{
@@ -66,7 +70,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             .live_timings    = request.stream && request.timings_per_token,
             .prompt_progress = request.stream && request.return_progress,
         };
-        prepared = service_->prepare(request.generation,
+        prepared = service_->prepare(std::move(request.generation),
                                      request.stream ? GenerationConsumerMode::Streaming
                                                     : GenerationConsumerMode::Aggregate,
                                      observation, [&req] { return client_disconnected(req); },
@@ -85,8 +89,10 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
 
     const OpenAIChatResponseIdentity identity = make_openai_chat_response_identity(request.model);
     auto lifecycle = std::make_shared<RequestLifecycle>(
-        *this, req_id, request_summary(request, prepared.prompt_tokens));
-    // The engine owns its prompt now. Drop parsed image data URIs before waiting for generation.
+        *this, req_id,
+        request_summary(request.stream, msg_count, tool_count, req_max_tokens,
+                        prepared.prompt_tokens));
+    // The engine owns its prompt now. Ensure any leftover message buffers are released.
     request.generation.messages.clear();
 
     if (!request.stream) {
