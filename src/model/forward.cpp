@@ -314,7 +314,7 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
                                              w.dt_bias.data, ws.gdp_g, ws.gdp_beta, ctx_.cublas,
                                              ws.linear_ws, ws.linear_ws_bytes, s);
     } else {
-        // Run fused decay_beta + gating BEFORE wqkv_gate so ws.norm_a stays L2-warm after
+        // Run fused BF16 decay_beta + gating BEFORE wqkv_gate so ws.norm_a stays L2-warm after
         // wide_res AND ws.gdp_qkv_gate stays L2-warm entering gdp_prefill_fused!
         k::gdp_decay_beta_gating_prefill(ws.norm_a, w.w_decay_beta.data, w.A_log.data,
                                          w.dt_bias.data, ws.gdp_g, ws.gdp_beta, T, w.w_decay_beta.k,
@@ -341,10 +341,9 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
                             wo_scales);
 
     const bool use_super_fused =
-        gdp_super_fused_enabled() &&
-        (io.pass == Pass::Decode || (io.pass == Pass::Verify && io.tree == nullptr));
+        gdp_super_fused_enabled() && (io.pass == Pass::Decode || io.pass == Pass::Verify);
 
-    // Keep GDP workspace (TURBO-3k / WY-16 / Prefill WY double-buffer) strictly after
+    // Keep GDP workspace (TURBO-3k / Tree-2k / WY-16 / Prefill WY ring) strictly after
     // wo_codes/wo_scales in ws.linear_ws.
     void* wy_ws             = ws.linear_ws;
     std::size_t wy_ws_bytes = ws.linear_ws_bytes;
@@ -377,7 +376,12 @@ void Forward::run_gdp(std::int32_t block_idx, const StepIo& io, cudaStream_t s,
                                     out_c, out_s, s, wy_ws, wy_ws_bytes);
             }
         } else {
-            if (io.batched) {
+            if (io.tree != nullptr) {
+                k::gdp_tree_verify_fused(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
+                                         w.o_norm.data, st.gdp_pool(), gi, io.tree,
+                                         st.gdp_records(), T, out_bf16, out_c, out_s, s, nullptr,
+                                         io.gdp_anchor0_in_place, wy_ws, wy_ws_bytes);
+            } else if (io.batched) {
                 k::gdp_record_fused_batched(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
                                             w.o_norm.data, st.gdp_pool(), gi, io.B, io.T_per_seq,
                                             io.active_slots, st.gdp_records(), out_bf16, out_c,
@@ -531,7 +535,11 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
     const std::int32_t small_slot = dsa_exchange_small_slot(cache_idx);
     constexpr std::size_t kRowPairBytes =
         static_cast<std::size_t>(kIndexerTopK) * sizeof(k::DsaScorePos);
-    constexpr std::int32_t kLargeChunkRows = k::kSlabMaxQChunk;  // 256 rows = 4 MiB <= 16 MiB large slot
+    // Match kStreamMaxQChunk (512 rows = 8 MiB <= 16 MiB slot 130) so multi-chunk prefill
+    // pipelines 7/8 chunks (87.5%) of RDMA top-2048 exchanges behind next-chunk FP8 scoring
+    // across a 3-slot ring {s0, 130, s2} (100% TX & RX race-free across NIC latency skew!).
+    constexpr std::int32_t kLargeChunkRows = k::kStreamMaxQChunk;  // 512 rows = 8 MiB
+    static_assert(static_cast<std::size_t>(kLargeChunkRows) * kRowPairBytes <= comm::kDsaPrefillSlotBytes);
     static_assert(static_cast<std::size_t>(kLargeChunkRows) * kRowPairBytes <= comm::kLargeSlotBytes);
 
     auto run_sharded_single = [&](const std::uint8_t* q_fp8, const float* w_eff,
@@ -540,12 +548,53 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
                                   std::int32_t* sel_out, std::int32_t* cnt_out,
                                   bool force_large = false,
                                   const k::SpecTreeDesc* seq_tree = nullptr) {
-        const auto handle       = ctx_.comm->device_handle();
-        const bool multi_chunk  = force_large || (rows > kLargeChunkRows);
-        for (std::int32_t base = 0; base < rows;) {
+        if (rows <= 0) return;
+        const auto handle      = ctx_.comm->device_handle();
+        const bool multi_chunk = force_large || (rows > kLargeChunkRows);
+        if (rows <= kLargeChunkRows) {
+            const std::size_t bytes  = static_cast<std::size_t>(rows) * kRowPairBytes;
+            const std::uint32_t slot = pick_exchange_slot(small_slot, bytes, multi_chunk);
+            auto* tx_pairs           = handle.tx_buf_as<k::DsaScorePos>(slot);
+            auto* rx_pairs           = handle.rx_buf_as<k::DsaScorePos>(slot);
+
+            k::dsa_indexer_score_topk_sharded(q_fp8, w_eff, idx_cache, pos_ptr, rows, seq_max_k,
+                                              tp_rank, ws.score_ws, ws.score_ws_bytes, tx_pairs, s,
+                                              bt, seq_tree);
+            comm::launch_tp2_exchange_bytes(s, handle, slot, tx_pairs, rx_pairs, bytes);
+
+            const k::DsaScorePos* even_pairs = (tp_rank == 0) ? tx_pairs : rx_pairs;
+            const k::DsaScorePos* odd_pairs  = (tp_rank == 0) ? rx_pairs : tx_pairs;
+            k::dsa_indexer_merge_topk_pairs(even_pairs, odd_pairs, pos_ptr, rows, sel_out, cnt_out,
+                                            s);
+            return;
+        }
+
+        // Single-stream 3-slot ping-pong {s0, 130, s2}:
+        // publish(c) -> score(c+1) [overlaps 100% with c's RDMA wire!] -> wait(c) -> merge(c).
+        // Slot s_c is reused only at c+3, strictly after wait(c+1) proves peer completed wait(c)
+        // & merge(c), guaranteeing BOTH local TX DMA and remote RX merge are done!
+        const std::uint32_t s0      = pick_exchange_slot(small_slot, kRowPairBytes, true);
+        const std::uint32_t s2      = pick_exchange_slot(small_slot, kRowPairBytes, true);
+        const std::uint32_t ring[3] = {s0, comm::kDsaPrefillExchangeSlot, s2};
+
+        std::int32_t prev_base  = 0;
+        std::int32_t prev_chunk = std::min<std::int32_t>(rows, kLargeChunkRows);
+        std::size_t prev_bytes  = static_cast<std::size_t>(prev_chunk) * kRowPairBytes;
+        std::uint32_t prev_slot = ring[0];
+        auto* prev_tx           = handle.tx_buf_as<k::DsaScorePos>(prev_slot);
+        auto* prev_rx           = handle.rx_buf_as<k::DsaScorePos>(prev_slot);
+
+        k::dsa_indexer_score_topk_sharded(q_fp8, w_eff, idx_cache, pos_ptr, prev_chunk, seq_max_k,
+                                          tp_rank, ws.score_ws, ws.score_ws_bytes, prev_tx, s, bt,
+                                          seq_tree);
+        comm::launch_tp2_exchange_publish(s, handle, prev_slot, prev_tx, prev_bytes);
+
+        int ring_idx = 1;
+        for (std::int32_t base = prev_chunk; base < rows;) {
             const std::int32_t chunk = std::min<std::int32_t>(rows - base, kLargeChunkRows);
             const std::size_t bytes  = static_cast<std::size_t>(chunk) * kRowPairBytes;
-            const std::uint32_t slot = pick_exchange_slot(small_slot, bytes, multi_chunk);
+            const std::uint32_t slot = ring[ring_idx];
+            ring_idx                 = (ring_idx == 2) ? 0 : (ring_idx + 1);
             auto* tx_pairs           = handle.tx_buf_as<k::DsaScorePos>(slot);
             auto* rx_pairs           = handle.rx_buf_as<k::DsaScorePos>(slot);
 
@@ -554,14 +603,34 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
                 w_eff + static_cast<std::int64_t>(base) * kIndexerHeads, idx_cache,
                 pos_ptr + base, chunk, seq_max_k, tp_rank, ws.score_ws, ws.score_ws_bytes,
                 tx_pairs, s, bt, seq_tree);
-            comm::launch_tp2_exchange_bytes(s, handle, slot, tx_pairs, rx_pairs, bytes);
 
-            const k::DsaScorePos* even_pairs = (tp_rank == 0) ? tx_pairs : rx_pairs;
-            const k::DsaScorePos* odd_pairs  = (tp_rank == 0) ? rx_pairs : tx_pairs;
-            k::dsa_indexer_merge_topk_pairs(even_pairs, odd_pairs, pos_ptr + base, chunk,
-                                            sel_out + static_cast<std::int64_t>(base) * kIndexerTopK,
-                                            cnt_out + base, s);
+            comm::launch_tp2_exchange_wait(s, handle, prev_slot, prev_rx, prev_bytes);
+            const k::DsaScorePos* even_pairs = (tp_rank == 0) ? prev_tx : prev_rx;
+            const k::DsaScorePos* odd_pairs  = (tp_rank == 0) ? prev_rx : prev_tx;
+            k::dsa_indexer_merge_topk_pairs(
+                even_pairs, odd_pairs, pos_ptr + prev_base, prev_chunk,
+                sel_out + static_cast<std::int64_t>(prev_base) * kIndexerTopK,
+                cnt_out + prev_base, s);
+
+            comm::launch_tp2_exchange_publish(s, handle, slot, tx_pairs, bytes);
+            prev_base  = base;
+            prev_chunk = chunk;
+            prev_bytes = bytes;
+            prev_slot  = slot;
+            prev_tx    = tx_pairs;
+            prev_rx    = rx_pairs;
             base += chunk;
+        }
+
+        comm::launch_tp2_exchange_wait(s, handle, prev_slot, prev_rx, prev_bytes);
+        const k::DsaScorePos* even_pairs = (tp_rank == 0) ? prev_tx : prev_rx;
+        const k::DsaScorePos* odd_pairs  = (tp_rank == 0) ? prev_rx : prev_tx;
+        k::dsa_indexer_merge_topk_pairs(
+            even_pairs, odd_pairs, pos_ptr + prev_base, prev_chunk,
+            sel_out + static_cast<std::int64_t>(prev_base) * kIndexerTopK,
+            cnt_out + prev_base, s);
+        if (prev_slot == s0) {
+            (void)pick_exchange_slot(small_slot, kRowPairBytes, true);
         }
     };
 
@@ -616,12 +685,50 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
         const auto handle       = ctx_.comm->device_handle();
         const std::int32_t max_b = std::max<std::int32_t>(1, kLargeChunkRows / T_per_seq);
         const bool batch_multi  = (B > max_b);
-        for (std::int32_t b0 = 0; b0 < B;) {
+        if (!batch_multi) {
+            const std::int32_t rows  = B * T_per_seq;
+            const std::size_t bytes  = static_cast<std::size_t>(rows) * kRowPairBytes;
+            const std::uint32_t slot = pick_exchange_slot(small_slot, bytes, false);
+            auto* tx_pairs           = handle.tx_buf_as<k::DsaScorePos>(slot);
+            auto* rx_pairs           = handle.rx_buf_as<k::DsaScorePos>(slot);
+
+            k::dsa_indexer_score_topk_sharded_batched(
+                ws.idx_q_fp8, ws.idx_w_eff, idx_cache, positions, block_tables, max_pages_per_seq,
+                B, T_per_seq, max_k, tp_rank, ws.score_ws, ws.score_ws_bytes, tx_pairs, s);
+            comm::launch_tp2_exchange_bytes(s, handle, slot, tx_pairs, rx_pairs, bytes);
+
+            const k::DsaScorePos* even_pairs = (tp_rank == 0) ? tx_pairs : rx_pairs;
+            const k::DsaScorePos* odd_pairs  = (tp_rank == 0) ? rx_pairs : tx_pairs;
+            k::dsa_indexer_merge_topk_pairs(even_pairs, odd_pairs, positions, rows,
+                                            ws.dsa_selected, ws.dsa_counts, s);
+            return;
+        }
+
+        const std::uint32_t s0      = pick_exchange_slot(small_slot, kRowPairBytes, true);
+        const std::uint32_t s2      = pick_exchange_slot(small_slot, kRowPairBytes, true);
+        const std::uint32_t ring[3] = {s0, comm::kDsaPrefillExchangeSlot, s2};
+
+        std::int32_t prev_b_cnt = std::min<std::int32_t>(B, max_b);
+        std::int32_t prev_row0  = 0;
+        std::int32_t prev_rows  = prev_b_cnt * T_per_seq;
+        std::size_t prev_bytes  = static_cast<std::size_t>(prev_rows) * kRowPairBytes;
+        std::uint32_t prev_slot = ring[0];
+        auto* prev_tx           = handle.tx_buf_as<k::DsaScorePos>(prev_slot);
+        auto* prev_rx           = handle.rx_buf_as<k::DsaScorePos>(prev_slot);
+
+        k::dsa_indexer_score_topk_sharded_batched(
+            ws.idx_q_fp8, ws.idx_w_eff, idx_cache, positions, block_tables, max_pages_per_seq,
+            prev_b_cnt, T_per_seq, max_k, tp_rank, ws.score_ws, ws.score_ws_bytes, prev_tx, s);
+        comm::launch_tp2_exchange_publish(s, handle, prev_slot, prev_tx, prev_bytes);
+
+        int ring_idx = 1;
+        for (std::int32_t b0 = prev_b_cnt; b0 < B;) {
             const std::int32_t b_cnt = std::min<std::int32_t>(B - b0, max_b);
             const std::int32_t row0  = b0 * T_per_seq;
             const std::int32_t rows  = b_cnt * T_per_seq;
             const std::size_t bytes  = static_cast<std::size_t>(rows) * kRowPairBytes;
-            const std::uint32_t slot = pick_exchange_slot(small_slot, bytes, batch_multi);
+            const std::uint32_t slot = ring[ring_idx];
+            ring_idx                 = (ring_idx == 2) ? 0 : (ring_idx + 1);
             auto* tx_pairs           = handle.tx_buf_as<k::DsaScorePos>(slot);
             auto* rx_pairs           = handle.rx_buf_as<k::DsaScorePos>(slot);
 
@@ -632,15 +739,34 @@ void Forward::run_dsa_score_topk(std::int32_t cache_idx, const k::DsaIndexerCach
                 block_tables + static_cast<std::int64_t>(b0) * max_pages_per_seq,
                 max_pages_per_seq, b_cnt, T_per_seq, max_k, tp_rank, ws.score_ws,
                 ws.score_ws_bytes, tx_pairs, s);
-            comm::launch_tp2_exchange_bytes(s, handle, slot, tx_pairs, rx_pairs, bytes);
 
-            const k::DsaScorePos* even_pairs = (tp_rank == 0) ? tx_pairs : rx_pairs;
-            const k::DsaScorePos* odd_pairs  = (tp_rank == 0) ? rx_pairs : tx_pairs;
+            comm::launch_tp2_exchange_wait(s, handle, prev_slot, prev_rx, prev_bytes);
+            const k::DsaScorePos* even_pairs = (tp_rank == 0) ? prev_tx : prev_rx;
+            const k::DsaScorePos* odd_pairs  = (tp_rank == 0) ? prev_rx : prev_tx;
             k::dsa_indexer_merge_topk_pairs(
-                even_pairs, odd_pairs, positions + row0, rows,
-                ws.dsa_selected + static_cast<std::int64_t>(row0) * kIndexerTopK,
-                ws.dsa_counts + row0, s);
+                even_pairs, odd_pairs, positions + prev_row0, prev_rows,
+                ws.dsa_selected + static_cast<std::int64_t>(prev_row0) * kIndexerTopK,
+                ws.dsa_counts + prev_row0, s);
+
+            comm::launch_tp2_exchange_publish(s, handle, slot, tx_pairs, bytes);
+            prev_row0  = row0;
+            prev_rows  = rows;
+            prev_bytes = bytes;
+            prev_slot  = slot;
+            prev_tx    = tx_pairs;
+            prev_rx    = rx_pairs;
             b0 += b_cnt;
+        }
+
+        comm::launch_tp2_exchange_wait(s, handle, prev_slot, prev_rx, prev_bytes);
+        const k::DsaScorePos* even_pairs = (tp_rank == 0) ? prev_tx : prev_rx;
+        const k::DsaScorePos* odd_pairs  = (tp_rank == 0) ? prev_rx : prev_tx;
+        k::dsa_indexer_merge_topk_pairs(
+            even_pairs, odd_pairs, positions + prev_row0, prev_rows,
+            ws.dsa_selected + static_cast<std::int64_t>(prev_row0) * kIndexerTopK,
+            ws.dsa_counts + prev_row0, s);
+        if (prev_slot == s0) {
+            (void)pick_exchange_slot(small_slot, kRowPairBytes, true);
         }
         return;
     }
@@ -767,15 +893,24 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
     //   5. Publish O-head sub-stripe, overlap w.wo on my T/2 rows, wait O-head trailer, CV-copy
     //      peer O-heads into ws.dsa_attn_out[peer_row0], and finish w.wo on peer T/2 rows!
     if (run_indexer && tp == 2 && q_heads == 8 && dsa_tp_shard_ && !io.packed && !io.batched &&
-        io.tree == nullptr && T >= 256 && (T & 1) == 0 &&
-        max_k >= std::max<std::int32_t>(k::kDsaSplitQMinKeys, T + kIndexerTopK)) {
-        const std::int32_t half_t      = T >> 1;
+        io.tree == nullptr && T >= 256 && (T & 1) == 0 && max_k >= k::kDsaSplitQMinKeys) {
+        const bool exact_prefill_pos  = (io.pass == Pass::Prefill && io.last_position >= 0);
+        const std::int32_t pos0_est   = exact_prefill_pos ? (io.last_position + 1 - T) : -1;
+        const std::int32_t dense_rows =
+            (max_k >= T + kIndexerTopK)
+                ? 0
+                : ((exact_prefill_pos && pos0_est >= 0)
+                       ? (std::clamp<std::int32_t>(kIndexerTopK - pos0_est, 0, T) & ~1)
+                       : -1);
+        const std::int32_t sparse_rows = (dense_rows >= 0) ? (T - dense_rows) : 0;
+        const std::int32_t half_t      = sparse_rows >> 1;
         const std::size_t half_q_bytes = static_cast<std::size_t>(half_t) *
                                          static_cast<std::size_t>(q_dim) * sizeof(__nv_bfloat16);
-        if (2u * half_q_bytes <= comm::kDsaPrefillSlotBytes) {
+        if (dense_rows >= 0 && sparse_rows >= 256 && (sparse_rows & 1) == 0 &&
+            2u * half_q_bytes <= comm::kDsaPrefillSlotBytes) {
             const auto handle            = ctx_.comm->device_handle();
-            const std::int32_t my_row0   = (ctx_.tp_rank == 0) ? 0 : half_t;
-            const std::int32_t peer_row0 = (ctx_.tp_rank == 0) ? half_t : 0;
+            const std::int32_t my_row0   = dense_rows + ((ctx_.tp_rank == 0) ? 0 : half_t);
+            const std::int32_t peer_row0 = dense_rows + ((ctx_.tp_rank == 0) ? half_t : 0);
             const std::int32_t qkv_ld    = q_dim + 2 * kDsaKvDim;
             const std::uint32_t o_tr =
                 static_cast<std::uint32_t>(dsa_exchange_small_slot(cache_idx));
@@ -793,6 +928,11 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
             comm::launch_tp2_exchange_publish(s, handle, comm::kDsaPrefillExchangeSlot, tx_q,
                                               half_q_bytes);
 
+            if (dense_rows > 0) {
+                k::dsa_attention(st.kv, ws.dsa_qkv, q_heads, io.positions, nullptr, nullptr,
+                                 dense_rows, ws.attn_ws, ws.attn_ws_bytes, ws.dsa_attn_out, s,
+                                 io.block_table);
+            }
             k::dsa_indexer_score_topk(
                 ws.idx_q_fp8 + static_cast<std::int64_t>(my_row0) * kIndexerQRows,
                 ws.idx_w_eff + static_cast<std::int64_t>(my_row0) * kIndexerHeads, st.indexer,
@@ -829,8 +969,16 @@ void Forward::run_dsa(const DsaWeights& w, std::int32_t cache_idx, std::int32_t 
                 do_ar    = true;
             }
 
-            dense(ws.dsa_attn_out + static_cast<std::int64_t>(my_row0) * q_dim, half_t, w.wo,
-                  k::linear_store_bf16(proj_dst + static_cast<std::int64_t>(my_row0) * kHidden), s);
+            if (dense_rows > 0 && my_row0 == dense_rows) {
+                dense(ws.dsa_attn_out, dense_rows + half_t, w.wo, k::linear_store_bf16(proj_dst), s);
+            } else {
+                if (dense_rows > 0) {
+                    dense(ws.dsa_attn_out, dense_rows, w.wo, k::linear_store_bf16(proj_dst), s);
+                }
+                dense(ws.dsa_attn_out + static_cast<std::int64_t>(my_row0) * q_dim, half_t, w.wo,
+                      k::linear_store_bf16(proj_dst + static_cast<std::int64_t>(my_row0) * kHidden),
+                      s);
+            }
 
             comm::launch_tp2_wait_stripe(s, handle, o_tr, /*seq_back_offset=*/0u,
                                          static_cast<std::uint32_t>(half_q_bytes));

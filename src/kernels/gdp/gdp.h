@@ -348,6 +348,16 @@ void gdp_tree_verify(const __nv_bfloat16* conv_out, const float* g, const float*
                      __nv_bfloat16* core_out, cudaStream_t stream,
                      const GdpStepControl* control = nullptr, bool anchor0_in_place = false);
 
+// Super-fused tree verify (conv4 + SiLU + L2-norm + FP32 Heavy-Child-Last DFS recurrence +
+// gated RMSNorm [+ optional MXFP8 quant]). Eliminates ws.gdp_conv_out round-trips & 32 launches/step.
+void gdp_tree_verify_fused(const __nv_bfloat16* qkv_gate, const float* conv_w, const float* g,
+                           const float* beta, const float* o_norm_w, const GdpStatePool& pool,
+                           std::int32_t layer, const SpecTreeDesc* tree, const GdpRecords& records,
+                           std::int32_t T, __nv_bfloat16* out_bf16, std::uint8_t* out_mx_codes,
+                           std::uint8_t* out_mx_scales, cudaStream_t stream,
+                           const GdpStepControl* control = nullptr, bool anchor0_in_place = false,
+                           void* workspace = nullptr, std::size_t workspace_bytes = 0);
+
 void gdp_tree_fold(const GdpStatePool& pool, const GdpRecords& records,
                    const SpecTreeCommit* commit, cudaStream_t stream,
                    const GdpStepControl* control = nullptr, bool anchor0_in_place = false);
