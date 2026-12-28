@@ -1,0 +1,62 @@
+.version 8.8
+.target sm_121a
+.address_size 64
+
+.visible .entry saxpy_step(
+    .param .u64 p_dst,
+    .param .u64 p_src,
+    .param .f32 p_alpha,
+    .param .u32 p_n
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .f32 %f<4>;
+    .reg .b64 %rd<6>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.s32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [p_n];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra DONE;
+
+    ld.param.u64 %rd0, [p_dst];
+    ld.param.u64 %rd1, [p_src];
+    ld.param.f32 %f0, [p_alpha];
+    mul.wide.u32 %rd2, %r3, 4;
+    add.s64 %rd3, %rd1, %rd2;
+    add.s64 %rd4, %rd0, %rd2;
+    ld.global.f32 %f1, [%rd3];
+    ld.global.f32 %f2, [%rd4];
+    fma.rn.f32 %f3, %f0, %f1, %f2;
+    st.global.f32 [%rd4], %f3;
+
+DONE:
+    ret;
+}
+
+.visible .entry noop_kernel(
+    .param .u64 p_sink,
+    .param .u32 p_val
+)
+{
+    .reg .pred %p0;
+    .reg .b32 %r<3>;
+    .reg .b64 %rd<2>;
+
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %ctaid.x;
+    or.b32 %r0, %r0, %r1;
+    setp.ne.u32 %p0, %r0, 0;
+    @%p0 bra EXIT;
+
+    ld.param.u64 %rd0, [p_sink];
+    ld.param.u32 %r2, [p_val];
+    cvt.u64.u32 %rd1, %r2;
+    st.global.u64 [%rd0], %rd1;
+
+EXIT:
+    ret;
+}

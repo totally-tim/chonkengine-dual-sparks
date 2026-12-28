@@ -1,0 +1,83 @@
+/// Direct FFI bindings to the NVIDIA CUDA Driver API (`libcuda.so`).
+/// Every versioned `_v2` symbol matches the exact LP64 ABI in CUDA 13.0 `cuda.h`
+/// so 64-bit `CUdeviceptr`, `size_t`, and handle widths cross with zero C/C++ shims.
+namespace chonk.cuda
+
+pub const CUDA_SUCCESS: i32 = 0
+
+pub const CU_CTX_SCHED_AUTO: u32 = 0
+pub const CU_CTX_SCHED_SPIN: u32 = 1
+pub const CU_CTX_SCHED_YIELD: u32 = 2
+pub const CU_CTX_SCHED_BLOCKING_SYNC: u32 = 4
+
+pub const CU_STREAM_DEFAULT: u32 = 0
+pub const CU_STREAM_NON_BLOCKING: u32 = 1
+
+pub const CU_STREAM_CAPTURE_MODE_GLOBAL: u32 = 0
+pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: u32 = 1
+pub const CU_STREAM_CAPTURE_MODE_RELAXED: u32 = 2
+
+pub const CU_EVENT_DEFAULT: u32 = 0
+pub const CU_EVENT_BLOCKING_SYNC: u32 = 1
+pub const CU_EVENT_DISABLE_TIMING: u32 = 2
+
+pub const CU_MEMHOSTALLOC_PORTABLE: u32 = 1
+pub const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 2
+
+pub extern service CudaDriver {
+    fn cuInit(flags: u32) -> i32 = "cuInit";
+    fn cuDeviceGet(mut dev: i32, ordinal: i32) -> i32 = "cuDeviceGet";
+    fn cuDeviceGetName(@ptr mut name: [u8], len: i32, dev: i32) -> i32 = "cuDeviceGetName";
+
+    fn cuCtxCreate_v2(mut ctx: u64, flags: u32, dev: i32) -> i32 = "cuCtxCreate_v2";
+    fn cuCtxDestroy_v2(ctx: u64) -> i32 = "cuCtxDestroy_v2";
+
+    fn cuModuleLoadData(mut module: u64, @ptr image: [u8]) -> i32 = "cuModuleLoadData";
+    fn cuModuleUnload(module: u64) -> i32 = "cuModuleUnload";
+    fn cuModuleGetFunction(mut func: u64, module: u64, name: std.ffi.CStr) -> i32 = "cuModuleGetFunction";
+
+    fn cuMemAlloc_v2(mut dptr: u64, bytesize: std.ffi.CSize) -> i32 = "cuMemAlloc_v2";
+    fn cuMemFree_v2(dptr: u64) -> i32 = "cuMemFree_v2";
+    fn cuMemAllocHost_v2(mut pp: u64, bytesize: std.ffi.CSize) -> i32 = "cuMemAllocHost_v2";
+    fn cuMemHostAlloc(mut pp: u64, bytesize: std.ffi.CSize, flags: u32) -> i32 = "cuMemHostAlloc";
+    fn cuMemHostGetDevicePointer_v2(mut pdptr: u64, p: u64, flags: u32) -> i32 = "cuMemHostGetDevicePointer_v2";
+    fn cuMemFreeHost(p: u64) -> i32 = "cuMemFreeHost";
+
+    fn cuMemcpyHtoD_v2(dst: u64, @ptr src: [u8], byte_count: std.ffi.CSize) -> i32 = "cuMemcpyHtoD_v2";
+    fn cuMemcpyDtoH_v2(@ptr mut dst: [u8], src: u64, byte_count: std.ffi.CSize) -> i32 = "cuMemcpyDtoH_v2";
+    fn cuMemcpyHtoDAsync_v2(dst: u64, @ptr src: [u8], byte_count: std.ffi.CSize, stream: u64) -> i32 = "cuMemcpyHtoDAsync_v2";
+    fn cuMemcpyDtoHAsync_v2(@ptr mut dst: [u8], src: u64, byte_count: std.ffi.CSize, stream: u64) -> i32 = "cuMemcpyDtoHAsync_v2";
+
+    fn cuLaunchKernel(
+        func: u64,
+        grid_x: u32,
+        grid_y: u32,
+        grid_z: u32,
+        block_x: u32,
+        block_y: u32,
+        block_z: u32,
+        shared_mem_bytes: u32,
+        stream: u64,
+        kernel_params: Option<std.ffi.Ptr<u64>>,
+        extra: Option<std.ffi.Ptr<u64>>,
+    ) -> i32 = "cuLaunchKernel";
+
+    fn cuStreamCreate(mut stream: u64, flags: u32) -> i32 = "cuStreamCreate";
+    fn cuStreamDestroy_v2(stream: u64) -> i32 = "cuStreamDestroy_v2";
+    fn cuStreamSynchronize(stream: u64) -> i32 = "cuStreamSynchronize";
+
+    fn cuStreamBeginCapture_v2(stream: u64, mode: u32) -> i32 = "cuStreamBeginCapture_v2";
+    fn cuStreamEndCapture(stream: u64, mut graph: u64) -> i32 = "cuStreamEndCapture";
+
+    fn cuGraphInstantiateWithFlags(mut graph_exec: u64, graph: u64, flags: u64) -> i32 = "cuGraphInstantiateWithFlags";
+    fn cuGraphUpload(graph_exec: u64, stream: u64) -> i32 = "cuGraphUpload";
+    fn cuGraphLaunch(graph_exec: u64, stream: u64) -> i32 = "cuGraphLaunch";
+    fn cuGraphExecDestroy(graph_exec: u64) -> i32 = "cuGraphExecDestroy";
+    fn cuGraphDestroy(graph: u64) -> i32 = "cuGraphDestroy";
+
+    fn cuEventCreate(mut evt: u64, flags: u32) -> i32 = "cuEventCreate";
+    fn cuEventRecord(evt: u64, stream: u64) -> i32 = "cuEventRecord";
+    fn cuEventSynchronize(evt: u64) -> i32 = "cuEventSynchronize";
+    fn cuEventElapsedTime(mut ms: f32, start: u64, end: u64) -> i32 = "cuEventElapsedTime";
+    fn cuEventDestroy_v2(evt: u64) -> i32 = "cuEventDestroy_v2";
+}

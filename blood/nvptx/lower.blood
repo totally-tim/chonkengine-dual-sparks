@@ -1,0 +1,698 @@
+namespace blood_nvptx
+
+pub struct LowerError {
+    pub message: str
+}
+
+impl std.Show for LowerError {
+    fn show(e: Self, mut s: str) {
+        s.push("blood-nvptx lower error: ")
+        s.push(e.message)
+    }
+}
+
+@derive(Copy)
+pub struct LowerOptions {
+    pub default_maxntidx: u32 = 256
+    pub smem_floats: u32 = 256
+}
+
+pub struct KernelInfo {
+    pub name: str
+    pub mangled: str
+    pub maxntidx: u32
+}
+
+pub struct LowerResult {
+    pub ir: str
+    pub kernels: Vec<KernelInfo>
+    pub helpers: Vec<str>
+    pub intrinsics: Vec<str>
+    pub trap_rewrites: u64
+}
+
+priv struct RawFn {
+    mangled: str
+    header: str
+    body: Vec<str>
+}
+
+priv fn parse_symbol_after_at(line: str, at_pos: u64) -> str {
+    let start: u64 = at_pos + 1
+    let n: u64 = line.len()
+    let end: u64 = loop (i: u64 = start) {
+        if i >= n { break i }
+        let c: u8 = line.byte(i)
+        if c == '(' || c == ' ' || c == ',' || c == ')' || c == '\r' || c == '\n' {
+            break i
+        }
+        continue(i + 1)
+    }
+    let slice: view str = line[start..end]
+    slice.to_owned()
+}
+
+priv fn extract_export_target(body: Vec<str>) -> Option<str> {
+    for line in body {
+        if line.contains("call fastcc") && line.contains("@blood$") {
+            let pos = (try line.find("@blood$")).ok()
+            if pos is .Some(p) {
+                return .Some(parse_symbol_after_at(line, p))
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_launch_bounds(body: Vec<str>) -> Option<u32> {
+    for line in body {
+        if line.contains("@gpu_launch_bounds(") {
+            let pos = (try line.find("@gpu_launch_bounds(")).ok()
+            if pos is .Some(p) {
+                let tail: view str = line[(p + 19)..]
+                let i32_pos = (try tail.find("i32 ")).ok()
+                if i32_pos is .Some(ip) {
+                    let num_start: u64 = ip + 4
+                    let n: u64 = tail.len()
+                    let num_end: u64 = loop (i: u64 = num_start) {
+                        if i >= n { break i }
+                        let c: u8 = tail.byte(i)
+                        if c < '0' || c > '9' { break i }
+                        continue(i + 1)
+                    }
+                    if num_end > num_start {
+                        let num_s: view str = tail[num_start..num_end]
+                        let parsed = (try std.num.parse_u64(num_s)).ok()
+                        if parsed is .Some(v) {
+                            return .Some(v.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_param_list(header: str) -> str fails { LowerError } {
+    let open = (try header.find("(")).ok()
+    let .Some(lp) = open else {
+        fail LowerError { message: "missing '(' in function header: $header" }
+    }
+    let n: u64 = header.len()
+    let close: u64 = loop (i: u64 = lp, depth: u64 = 0) {
+        if i >= n { break n }
+        let c: u8 = header.byte(i)
+        if c == '(' {
+            continue(i + 1, depth + 1)
+        } else if c == ')' {
+            if depth <= 1 { break i }
+            continue(i + 1, depth - 1)
+        } else {
+            continue(i + 1, depth)
+        }
+    }
+    if close >= n {
+        fail LowerError { message: "unclosed '(' in function header: $header" }
+    }
+    let params: view str = header[(lp + 1)..close]
+    params.to_owned()
+}
+
+priv fn rewrite_helper_header(header: str) -> str fails { LowerError } {
+    let at_opt = (try header.find("@blood$")).ok()
+    let .Some(at_pos) = at_opt else {
+        fail LowerError { message: "expected @blood$ in helper header: $header" }
+    }
+    let sym: str = parse_symbol_after_at(header, at_pos)
+    let params: str = extract_param_list(header)?
+    let before_at: view str = header[0..at_pos]
+    let ret_type: str = if before_at.contains("fastcc ") {
+        let fc = (try before_at.find("fastcc ")).ok()
+        if fc is .Some(fp) {
+            let rt: view str = before_at[(fp + 7)..]
+            rt.trim()
+        } else {
+            "i8"
+        }
+    } else {
+        "i8"
+    }
+    "define internal fastcc $ret_type @$sym($params) alwaysinline nounwind {"
+}
+
+priv fn collect_refs_in_lines(lines: Vec<str>, mut blood_refs: Set<str>, mut gpu_refs: Set<str>, mut llvm_refs: Set<str>) {
+    for line in lines {
+        let n: u64 = line.len()
+        loop (pos: u64 = 0) {
+            if pos >= n { break }
+            let rest: view str = line[pos..]
+            let at_rel = (try rest.find("@")).ok()
+            let .Some(rel) = at_rel else { break }
+            let at_idx: u64 = pos + rel
+            let sym: str = parse_symbol_after_at(line, at_idx)
+            if sym.starts_with("blood$") {
+                let _ = blood_refs.insert(sym.clone())
+            } else if sym.starts_with("gpu_") {
+                let _ = gpu_refs.insert(sym.clone())
+            } else if sym.starts_with("llvm.") {
+                let _ = llvm_refs.insert(sym.clone())
+            }
+            continue(at_idx + 1 + sym.len())
+        }
+    }
+}
+
+priv fn strip_prof_md(line: str) -> str {
+    let s1: str = line.replace(", !prof !0", "")
+    s1.replace(", !prof !1", "")
+}
+
+priv fn push_rewritten_body_line(line: str, is_kernel: bool, mut trap_rewrites: u64, mut out: std.bytes.Bytes) {
+    let cleaned: str = strip_prof_md(line)
+    if cleaned.contains("@__blood_trap_") {
+        trap_rewrites += 1
+        out.push_str("  call void @llvm.trap()\n")
+        return
+    }
+    if is_kernel {
+        let trimmed: str = cleaned.trim()
+        if trimmed.starts_with("ret i8 ") || trimmed == "ret i8 0" {
+            out.push_str("  ret void\n")
+            return
+        }
+    }
+    out.push_str(cleaned)
+    out.push_byte('\n')
+}
+
+priv fn emit_gpu_intrinsic(name: str, smem_floats: u32, mut needed_nvvm: Set<str>) -> str fails { LowerError } {
+    if name == "gpu_tid_x" {
+        let _ = needed_nvvm.insert("llvm.nvvm.read.ptx.sreg.tid.x")
+        return "define internal i32 @gpu_tid_x() alwaysinline nounwind {\n  %r = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_tid_y" {
+        let _ = needed_nvvm.insert("llvm.nvvm.read.ptx.sreg.tid.y")
+        return "define internal i32 @gpu_tid_y() alwaysinline nounwind {\n  %r = call i32 @llvm.nvvm.read.ptx.sreg.tid.y()\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_bid_x" {
+        let _ = needed_nvvm.insert("llvm.nvvm.read.ptx.sreg.ctaid.x")
+        return "define internal i32 @gpu_bid_x() alwaysinline nounwind {\n  %r = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_bid_y" {
+        let _ = needed_nvvm.insert("llvm.nvvm.read.ptx.sreg.ctaid.y")
+        return "define internal i32 @gpu_bid_y() alwaysinline nounwind {\n  %r = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.y()\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_bdim_x" {
+        let _ = needed_nvvm.insert("llvm.nvvm.read.ptx.sreg.ntid.x")
+        return "define internal i32 @gpu_bdim_x() alwaysinline nounwind {\n  %r = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_gdim_x" {
+        let _ = needed_nvvm.insert("llvm.nvvm.read.ptx.sreg.nctaid.x")
+        return "define internal i32 @gpu_gdim_x() alwaysinline nounwind {\n  %r = call i32 @llvm.nvvm.read.ptx.sreg.nctaid.x()\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_launch_bounds" {
+        return "define internal void @gpu_launch_bounds(i32 %n) alwaysinline nounwind {\n  ret void\n}\n"
+    }
+    if name == "gpu_bar_sync" {
+        let _ = needed_nvvm.insert("llvm.nvvm.barrier0")
+        return "define internal void @gpu_bar_sync() alwaysinline nounwind {\n  call void @llvm.nvvm.barrier0()\n  ret void\n}\n"
+    }
+    if name == "gpu_shfl_down_f32" {
+        return "define internal float @gpu_shfl_down_f32(float %v, i32 %d) alwaysinline nounwind {\n  %r = call float asm sideeffect \"shfl.sync.down.b32 $0, $1, $2, 0x1f, 0xffffffff;\", \"=f,f,r\"(float %v, i32 %d)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_shfl_xor_f32" {
+        return "define internal float @gpu_shfl_xor_f32(float %v, i32 %m) alwaysinline nounwind {\n  %r = call float asm sideeffect \"shfl.sync.bfly.b32 $0, $1, $2, 0x1f, 0xffffffff;\", \"=f,f,r\"(float %v, i32 %m)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_shfl_xor_u32" {
+        return "define internal i32 @gpu_shfl_xor_u32(i32 %v, i32 %m) alwaysinline nounwind {\n  %r = call i32 asm sideeffect \"shfl.sync.bfly.b32 $0, $1, $2, 0x1f, 0xffffffff;\", \"=r,r,r\"(i32 %v, i32 %m)\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_pdl_wait" {
+        return "define internal void @gpu_pdl_wait() alwaysinline nounwind {\n  call void asm sideeffect \"griddepcontrol.wait;\", \"~{memory}\"()\n  ret void\n}\n"
+    }
+    if name == "gpu_pdl_trigger" {
+        return "define internal void @gpu_pdl_trigger() alwaysinline nounwind {\n  call void asm sideeffect \"griddepcontrol.launch_dependents;\", \"\"()\n  ret void\n}\n"
+    }
+    if name == "gpu_pdl_coherent" {
+        return "define internal i64 @gpu_pdl_coherent(i64 %p) alwaysinline nounwind {\n  %r = call i64 asm \"\", \"=l,0\"(i64 %p)\n  ret i64 %r\n}\n"
+    }
+    if name == "gpu_fma_f32" {
+        return "define internal float @gpu_fma_f32(float %a, float %b, float %c) alwaysinline nounwind {\n  %r = call float asm \"fma.rn.f32 $0, $1, $2, $3;\", \"=f,f,f,f\"(float %a, float %b, float %c)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_rsqrt_f32" {
+        return "define internal float @gpu_rsqrt_f32(float %x) alwaysinline nounwind {\n  %r = call float asm \"rsqrt.approx.ftz.f32 $0, $1;\", \"=f,f\"(float %x)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_exp_approx_f32" {
+        return "define internal float @gpu_exp_approx_f32(float %x) alwaysinline nounwind {\n  %l2e = bitcast i32 1069066811 to float\n  %s = fmul float %x, %l2e\n  %r = call float asm \"ex2.approx.ftz.f32 $0, $1;\", \"=f,f\"(float %s)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_tanh_approx_f32" {
+        return "define internal float @gpu_tanh_approx_f32(float %x) alwaysinline nounwind {\n  %r = call float asm \"tanh.approx.f32 $0, $1;\", \"=f,f\"(float %x)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_fabs_f32" {
+        return "define internal float @gpu_fabs_f32(float %x) alwaysinline nounwind {\n  %r = call float asm \"abs.f32 $0, $1;\", \"=f,f\"(float %x)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_fmax_f32" {
+        return "define internal float @gpu_fmax_f32(float %a, float %b) alwaysinline nounwind {\n  %r = call float asm \"max.f32 $0, $1, $2;\", \"=f,f,f\"(float %a, float %b)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_fmin_f32" {
+        return "define internal float @gpu_fmin_f32(float %a, float %b) alwaysinline nounwind {\n  %r = call float asm \"min.f32 $0, $1, $2;\", \"=f,f,f\"(float %a, float %b)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_f32_to_bits" {
+        return "define internal i32 @gpu_f32_to_bits(float %x) alwaysinline nounwind {\n  %r = bitcast float %x to i32\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_bits_to_f32" {
+        return "define internal float @gpu_bits_to_f32(i32 %x) alwaysinline nounwind {\n  %r = bitcast i32 %x to float\n  ret float %r\n}\n"
+    }
+    if name == "gpu_bf16_to_f32" {
+        return "define internal float @gpu_bf16_to_f32(i32 %h) alwaysinline nounwind {\n  %s = shl i32 %h, 16\n  %r = bitcast i32 %s to float\n  ret float %r\n}\n"
+    }
+    if name == "gpu_bf16x2_lo_to_f32" {
+        return "define internal float @gpu_bf16x2_lo_to_f32(i32 %h2) alwaysinline nounwind {\n  %s = shl i32 %h2, 16\n  %r = bitcast i32 %s to float\n  ret float %r\n}\n"
+    }
+    if name == "gpu_bf16x2_hi_to_f32" {
+        return "define internal float @gpu_bf16x2_hi_to_f32(i32 %h2) alwaysinline nounwind {\n  %s = and i32 %h2, -65536\n  %r = bitcast i32 %s to float\n  ret float %r\n}\n"
+    }
+    if name == "gpu_f32_to_bf16" {
+        return "define internal i32 @gpu_f32_to_bf16(float %x) alwaysinline nounwind {\n  %r16 = call i16 asm \"cvt.rn.bf16.f32 $0, $1;\", \"=h,f\"(float %x)\n  %r = zext i16 %r16 to i32\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_f32x2_to_bf16x2" {
+        return "define internal i32 @gpu_f32x2_to_bf16x2(float %lo, float %hi) alwaysinline nounwind {\n  %r = call i32 asm \"cvt.rn.bf16x2.f32 $0, $1, $2;\", \"=r,f,f\"(float %hi, float %lo)\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_f32x2_to_e4m3x2" {
+        return "define internal i32 @gpu_f32x2_to_e4m3x2(float %lo, float %hi) alwaysinline nounwind {\n  %r16 = call i16 asm \"cvt.rn.satfinite.e4m3x2.f32 $0, $1, $2;\", \"=h,f,f\"(float %hi, float %lo)\n  %r = zext i16 %r16 to i32\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_e4m3x2_to_f16x2" {
+        return "define internal i32 @gpu_e4m3x2_to_f16x2(i32 %v) alwaysinline nounwind {\n  %v16 = trunc i32 %v to i16\n  %r = call i32 asm \"cvt.rn.f16x2.e4m3x2 $0, $1;\", \"=r,h\"(i16 %v16)\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_f16x2_lo_to_f32" {
+        return "define internal float @gpu_f16x2_lo_to_f32(i32 %v) alwaysinline nounwind {\n  %v16 = trunc i32 %v to i16\n  %r = call float asm \"cvt.f32.f16 $0, $1;\", \"=f,h\"(i16 %v16)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_f16x2_hi_to_f32" {
+        return "define internal float @gpu_f16x2_hi_to_f32(i32 %v) alwaysinline nounwind {\n  %hi = lshr i32 %v, 16\n  %v16 = trunc i32 %hi to i16\n  %r = call float asm \"cvt.f32.f16 $0, $1;\", \"=f,h\"(i16 %v16)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_f32x2_to_f16x2" {
+        return "define internal i32 @gpu_f32x2_to_f16x2(float %lo, float %hi) alwaysinline nounwind {\n  %r = call i32 asm \"cvt.rn.f16x2.f32 $0, $1, $2;\", \"=r,f,f\"(float %hi, float %lo)\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_fma_f16x2" {
+        return "define internal i32 @gpu_fma_f16x2(i32 %a, i32 %b, i32 %c) alwaysinline nounwind {\n  %r = call i32 asm \"fma.rn.f16x2 $0, $1, $2, $3;\", \"=r,r,r,r\"(i32 %a, i32 %b, i32 %c)\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_add_f16x2" {
+        return "define internal i32 @gpu_add_f16x2(i32 %a, i32 %b) alwaysinline nounwind {\n  %r = call i32 asm \"add.rn.f16x2 $0, $1, $2;\", \"=r,r,r\"(i32 %a, i32 %b)\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_l2_evict_first" {
+        return "define internal i64 @gpu_l2_evict_first() alwaysinline nounwind {\n  %r = call i64 asm \"createpolicy.fractional.L2::evict_first.b64 $0, 1.0;\", \"=l\"()\n  ret i64 %r\n}\n"
+    }
+    if name == "gpu_ld_u8" {
+        return "define internal i32 @gpu_ld_u8(i64 %addr) alwaysinline nounwind {\n  %p = inttoptr i64 %addr to ptr addrspace(1)\n  %v = load i8, ptr addrspace(1) %p, align 1\n  %r = zext i8 %v to i32\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_ld_u16" {
+        return "define internal i32 @gpu_ld_u16(i64 %addr) alwaysinline nounwind {\n  %p = inttoptr i64 %addr to ptr addrspace(1)\n  %v = load i16, ptr addrspace(1) %p, align 2\n  %r = zext i16 %v to i32\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_ld_u32" {
+        return "define internal i32 @gpu_ld_u32(i64 %addr) alwaysinline nounwind {\n  %p = inttoptr i64 %addr to ptr addrspace(1)\n  %v = load i32, ptr addrspace(1) %p, align 4\n  ret i32 %v\n}\n"
+    }
+    if name == "gpu_ld_f32" {
+        return "define internal float @gpu_ld_f32(i64 %addr) alwaysinline nounwind {\n  %p = inttoptr i64 %addr to ptr addrspace(1)\n  %v = load float, ptr addrspace(1) %p, align 4\n  ret float %v\n}\n"
+    }
+    if name == "gpu_ld_u64" {
+        return "define internal i64 @gpu_ld_u64(i64 %addr) alwaysinline nounwind {\n  %p = inttoptr i64 %addr to ptr addrspace(1)\n  %v = load i64, ptr addrspace(1) %p, align 8\n  ret i64 %v\n}\n"
+    }
+    if name == "gpu_ld_nc_u8" {
+        return "define internal i32 @gpu_ld_nc_u8(i64 %addr) alwaysinline nounwind {\n  %v16 = call i16 asm sideeffect \"ld.global.nc.u8 $0, [$1];\", \"=h,l\"(i64 %addr)\n  %r = zext i16 %v16 to i32\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_ld_nc_u32" {
+        return "define internal i32 @gpu_ld_nc_u32(i64 %addr) alwaysinline nounwind {\n  %r = call i32 asm sideeffect \"ld.global.nc.u32 $0, [$1];\", \"=r,l\"(i64 %addr)\n  ret i32 %r\n}\n"
+    }
+    if name == "gpu_ld_nc_f32" {
+        return "define internal float @gpu_ld_nc_f32(i64 %addr) alwaysinline nounwind {\n  %r = call float asm sideeffect \"ld.global.nc.f32 $0, [$1];\", \"=f,l\"(i64 %addr)\n  ret float %r\n}\n"
+    }
+    if name == "gpu_ld_u32x4" {
+        return emit_vec4_load("gpu_ld_u32x4", "ld.global.v4.u32 {$0,$1,$2,$3}, [$4];", false)
+    }
+    if name == "gpu_ld_nc_u32x4" {
+        return emit_vec4_load("gpu_ld_nc_u32x4", "ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {$0,$1,$2,$3}, [$4];", false)
+    }
+    if name == "gpu_ld_nc_ef_u32x4" {
+        return emit_vec4_load("gpu_ld_nc_ef_u32x4", "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {$0,$1,$2,$3}, [$4], $5;", true)
+    }
+    if name == "gpu_st_u8" {
+        return "define internal void @gpu_st_u8(i64 %addr, i32 %val) alwaysinline nounwind {\n  %p = inttoptr i64 %addr to ptr addrspace(1)\n  %v = trunc i32 %val to i8\n  store i8 %v, ptr addrspace(1) %p, align 1\n  ret void\n}\n"
+    }
+    if name == "gpu_st_u16" {
+        return "define internal void @gpu_st_u16(i64 %addr, i32 %val) alwaysinline nounwind {\n  %p = inttoptr i64 %addr to ptr addrspace(1)\n  %v = trunc i32 %val to i16\n  store i16 %v, ptr addrspace(1) %p, align 2\n  ret void\n}\n"
+    }
+    if name == "gpu_st_u32" {
+        return "define internal void @gpu_st_u32(i64 %addr, i32 %val) alwaysinline nounwind {\n  %p = inttoptr i64 %addr to ptr addrspace(1)\n  store i32 %val, ptr addrspace(1) %p, align 4\n  ret void\n}\n"
+    }
+    if name == "gpu_st_f32" {
+        return "define internal void @gpu_st_f32(i64 %addr, float %val) alwaysinline nounwind {\n  %p = inttoptr i64 %addr to ptr addrspace(1)\n  store float %val, ptr addrspace(1) %p, align 4\n  ret void\n}\n"
+    }
+    if name == "gpu_st_u32x2" {
+        return "define internal void @gpu_st_u32x2(i64 %addr, i32 %x, i32 %y) alwaysinline nounwind {\n  call void asm sideeffect \"st.global.v2.u32 [$0], {$1,$2};\", \"l,r,r\"(i64 %addr, i32 %x, i32 %y)\n  ret void\n}\n"
+    }
+    if name == "gpu_st_u32x4" {
+        return "define internal void @gpu_st_u32x4(i64 %addr, i32 %x, i32 %y, i32 %z, i32 %w) alwaysinline nounwind {\n  call void asm sideeffect \"st.global.v4.u32 [$0], {$1,$2,$3,$4};\", \"l,r,r,r,r\"(i64 %addr, i32 %x, i32 %y, i32 %z, i32 %w)\n  ret void\n}\n"
+    }
+    if name == "gpu_smem_f32_ptr" {
+        return "define internal i64 @gpu_smem_f32_ptr() alwaysinline nounwind {\n  %p = addrspacecast ptr addrspace(3) @__blood_smem_f32 to ptr\n  %i = ptrtoint ptr %p to i64\n  ret i64 %i\n}\n"
+    }
+    if name == "gpu_smem_ld_f32" {
+        let sf: u64 = smem_floats.to_u64()
+        return "define internal float @gpu_smem_ld_f32(i32 %idx) alwaysinline nounwind {\n  %i64 = zext i32 %idx to i64\n  %p = getelementptr inbounds [$sf x float], ptr addrspace(3) @__blood_smem_f32, i64 0, i64 %i64\n  %v = load float, ptr addrspace(3) %p, align 4\n  ret float %v\n}\n"
+    }
+    if name == "gpu_smem_st_f32" {
+        let sf: u64 = smem_floats.to_u64()
+        return "define internal void @gpu_smem_st_f32(i32 %idx, float %val) alwaysinline nounwind {\n  %i64 = zext i32 %idx to i64\n  %p = getelementptr inbounds [$sf x float], ptr addrspace(3) @__blood_smem_f32, i64 0, i64 %i64\n  store float %val, ptr addrspace(3) %p, align 4\n  ret void\n}\n"
+    }
+    fail LowerError { message: "unknown @gpu_* intrinsic: $name" }
+}
+
+priv fn emit_vec4_load(fn_name: str, asm_str: str, with_policy: bool) -> str {
+    let sig: str = if with_policy { "(i64 %addr, i64 %pol)" } else { "(i64 %addr)" }
+    let constraints: str = if with_policy { "=r,=r,=r,=r,l,l" } else { "=r,=r,=r,=r,l" }
+    let args: str = if with_policy { "(i64 %addr, i64 %pol)" } else { "(i64 %addr)" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    b.push_str("define internal [2 x i64] @")
+    b.push_str(fn_name)
+    b.push_str(sig)
+    b.push_str(" alwaysinline nounwind {\n")
+    b.push_str("  %res = call { i32, i32, i32, i32 } asm sideeffect \"")
+    b.push_str(asm_str)
+    b.push_str("\", \"")
+    b.push_str(constraints)
+    b.push_str("\"")
+    b.push_str(args)
+    b.push_str("\n")
+    b.push_str("  %x = extractvalue { i32, i32, i32, i32 } %res, 0\n")
+    b.push_str("  %y = extractvalue { i32, i32, i32, i32 } %res, 1\n")
+    b.push_str("  %z = extractvalue { i32, i32, i32, i32 } %res, 2\n")
+    b.push_str("  %w = extractvalue { i32, i32, i32, i32 } %res, 3\n")
+    b.push_str("  %x64 = zext i32 %x to i64\n")
+    b.push_str("  %y64 = zext i32 %y to i64\n")
+    b.push_str("  %ys = shl i64 %y64, 32\n")
+    b.push_str("  %lo = or i64 %x64, %ys\n")
+    b.push_str("  %z64 = zext i32 %z to i64\n")
+    b.push_str("  %w64 = zext i32 %w to i64\n")
+    b.push_str("  %ws = shl i64 %w64, 32\n")
+    b.push_str("  %hi = or i64 %z64, %ws\n")
+    b.push_str("  %a0 = insertvalue [2 x i64] poison, i64 %lo, 0\n")
+    b.push_str("  %a1 = insertvalue [2 x i64] %a0, i64 %hi, 1\n")
+    b.push_str("  ret [2 x i64] %a1\n}\n")
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn emit_nvvm_decl(name: str) -> str {
+    if name == "llvm.nvvm.barrier0" {
+        "declare void @llvm.nvvm.barrier0() nounwind\n"
+    } else {
+        "declare i32 @$name() nounwind readnone\n"
+    }
+}
+
+priv fn is_allowed_llvm_decl(line: str) -> bool {
+    if !line.starts_with("declare ") { return false }
+    if !line.contains("@llvm.") { return false }
+    if line.contains("@llvm.threadlocal.") { return false }
+    if line.contains("@llvm.trap(") { return false }
+    true
+}
+
+/// Lower one or more Blood user-shard LLVM 19 IR texts into a self-contained NVPTX64 LLVM IR module.
+pub fn lower_ir_shards(shards: Vec<str>, opts: LowerOptions) -> LowerResult fails { LowerError } {
+    let type_defs: Vec<str> = []
+    let seen_types: Set<str> = Set.new()
+    let llvm_decls: Map<str, str> = Map.new()
+    let export_map: Map<str, str> = Map.new()
+    let fns_by_name: Map<str, RawFn> = Map.new()
+    let fn_order: Vec<str> = []
+
+    for shard in shards {
+        let lines: Vec<str> = shard.lines()
+        let num_lines: u64 = lines.len()
+        loop (i: u64 = 0) {
+            if i >= num_lines { break }
+            let line: str = lines[i].clone()
+            if line.starts_with("%") && line.contains(" = type ") {
+                let eq = (try line.find(" = type ")).ok()
+                if eq is .Some(ep) {
+                    let tname: view str = line[0..ep]
+                    if seen_types.insert(tname.to_owned()) {
+                        type_defs.push(line.clone())
+                    }
+                }
+                continue(i + 1)
+            }
+            if is_allowed_llvm_decl(line) {
+                let at_opt = (try line.find("@llvm.")).ok()
+                if at_opt is .Some(ap) {
+                    let sym: str = parse_symbol_after_at(line, ap)
+                    if !llvm_decls.contains(sym) {
+                        llvm_decls.insert(move sym, line.clone())
+                    }
+                }
+                continue(i + 1)
+            }
+            if line.starts_with("define ") {
+                let body: Vec<str> = []
+                let next_i: u64 = loop (j: u64 = i + 1) {
+                    if j >= num_lines { break j }
+                    let bl: str = lines[j].clone()
+                    if bl == "}" { break j + 1 }
+                    body.push(move bl)
+                    continue(j + 1)
+                }
+                if line.contains("@blood$") {
+                    let at_opt = (try line.find("@blood$")).ok()
+                    if at_opt is .Some(ap) {
+                        let mangled: str = parse_symbol_after_at(line, ap)
+                        if !mangled.contains(".main$") && !fns_by_name.contains(mangled) {
+                            fn_order.push(mangled.clone())
+                            fns_by_name.insert(mangled.clone(), RawFn {
+                                mangled: move mangled,
+                                header: line.clone(),
+                                body: move body,
+                            })
+                        }
+                    }
+                } else if line.starts_with("define ccc void @") {
+                    let at_opt = (try line.find("@")).ok()
+                    if at_opt is .Some(ap) {
+                        let exp_name: str = parse_symbol_after_at(line, ap)
+                        if !exp_name.starts_with("__blood") {
+                            let target = extract_export_target(body)
+                            if target is .Some(mangled) {
+                                export_map.insert(move mangled, move exp_name)
+                            }
+                        }
+                    }
+                }
+                continue(next_i)
+            }
+            continue(i + 1)
+        }
+    }
+
+    if export_map.len() == 0 {
+        fail LowerError { message: "no @export GPU kernels found in emitted IR shards" }
+    }
+
+    // BFS reachability from exported kernels to keep only needed helpers & intrinsics.
+    let work: Vec<str> = []
+    let reachable: Set<str> = Set.new()
+    let gpu_refs: Set<str> = Set.new()
+    let llvm_refs: Set<str> = Set.new()
+
+    for mangled in fn_order {
+        if export_map.contains(mangled) {
+            if reachable.insert(mangled.clone()) {
+                work.push(mangled.clone())
+            }
+        }
+    }
+
+    loop (wi: u64 = 0) {
+        if wi >= work.len() { break }
+        let cur: str = work[wi].clone()
+        if fns_by_name.get_view(cur) is .Some(rf) {
+            let child_blood: Set<str> = Set.new()
+            collect_refs_in_lines(rf.body, mut child_blood, mut gpu_refs, mut llvm_refs)
+            for dep in child_blood.items_view() {
+                if fns_by_name.contains(dep) && reachable.insert(dep.clone()) {
+                    work.push(dep.clone())
+                }
+            }
+        }
+        continue(wi + 1)
+    }
+
+    let uses_smem: bool = gpu_refs.contains("gpu_smem_f32_ptr")
+        || gpu_refs.contains("gpu_smem_ld_f32")
+        || gpu_refs.contains("gpu_smem_st_f32")
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384)
+    out.push_str("; Generated by blood-nvptx (Blood v0.0.24 -> NVPTX64 Blackwell sm_121a)\n")
+    out.push_str("target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-v128:128:128-n16:32:64\"\n")
+    out.push_str("target triple = \"nvptx64-nvidia-cuda\"\n\n")
+
+    for td in type_defs {
+        out.push_str(td)
+        out.push_byte('\n')
+    }
+    if type_defs.len() > 0 {
+        out.push_byte('\n')
+    }
+
+    if uses_smem {
+        let sf: u64 = opts.smem_floats.to_u64()
+        out.push_str("@__blood_smem_f32 = internal addrspace(3) global [")
+        out.push_u64(sf)
+        out.push_str(" x float] undef, align 16\n\n")
+    }
+
+    let kernels: Vec<KernelInfo> = []
+    let helpers: Vec<str> = []
+    let trap_rewrites: u64 = 0
+
+    // Emit device helpers first, then entry kernels.
+    for mangled in fn_order {
+        if !reachable.contains(mangled) { continue }
+        if export_map.contains(mangled) { continue }
+        if fns_by_name.get_view(mangled) is .Some(rf) {
+            let hdr: str = rewrite_helper_header(rf.header)?
+            out.push_str(hdr)
+            out.push_byte('\n')
+            for bl in rf.body {
+                push_rewritten_body_line(bl, false, mut trap_rewrites, mut out)
+            }
+            out.push_str("}\n\n")
+            helpers.push(mangled.clone())
+        }
+    }
+
+    for mangled in fn_order {
+        if !export_map.contains(mangled) { continue }
+        if fns_by_name.get_view(mangled) is .Some(rf) {
+            let exp_name: str = match export_map.get_view(mangled) {
+                .Some(n) => n.to_owned(),
+                .None => continue,
+            }
+            let params: str = extract_param_list(rf.header)?
+            let maxntidx: u32 = extract_launch_bounds(rf.body) ?? opts.default_maxntidx
+            out.push_str("define ptx_kernel void @")
+            out.push_str(exp_name)
+            out.push_byte('(')
+            out.push_str(params)
+            out.push_str(") nounwind {\n")
+            for bl in rf.body {
+                push_rewritten_body_line(bl, true, mut trap_rewrites, mut out)
+            }
+            out.push_str("}\n\n")
+            kernels.push(KernelInfo {
+                name: move exp_name,
+                mangled: mangled.clone(),
+                maxntidx: maxntidx,
+            })
+        }
+    }
+
+    // Emit @gpu_* intrinsic definitions.
+    let needed_nvvm: Set<str> = Set.new()
+    let intrinsic_names: Vec<str> = []
+    for gname in gpu_refs.items_view() {
+        intrinsic_names.push(gname.clone())
+    }
+    intrinsic_names.sort()
+    for gname in intrinsic_names {
+        let def: str = emit_gpu_intrinsic(gname, opts.smem_floats, mut needed_nvvm)?
+        out.push_str(def)
+        out.push_byte('\n')
+    }
+
+    // Emit needed @llvm.nvvm.* declarations.
+    let nvvm_list: Vec<str> = []
+    for nv in needed_nvvm.items_view() {
+        nvvm_list.push(nv.clone())
+    }
+    nvvm_list.sort()
+    for nv in nvvm_list {
+        out.push_str(emit_nvvm_decl(nv))
+    }
+
+    // Emit needed standard @llvm.* declarations.
+    let llvm_list: Vec<str> = []
+    for ln in llvm_refs.items_view() {
+        if llvm_decls.contains(ln) {
+            llvm_list.push(ln.clone())
+        }
+    }
+    llvm_list.sort()
+    for ln in llvm_list {
+        if llvm_decls.get_view(ln) is .Some(decl_line) {
+            out.push_str(decl_line)
+            out.push_byte('\n')
+        }
+    }
+    if trap_rewrites > 0 {
+        out.push_str("declare void @llvm.trap() noreturn nounwind\n")
+    }
+
+    out.push_str("\nattributes #0 = { nounwind }\n")
+    out.push_str("attributes #1 = { cold noreturn nounwind }\n\n")
+
+    // Emit !nvvm.annotations for every kernel (kernel=1 + maxntidx).
+    out.push_str("!nvvm.annotations = !{")
+    let num_k: u64 = kernels.len()
+    for ki in 0..num_k {
+        if ki > 0 { out.push_str(", ") }
+        let id0: u64 = ki * 2
+        let id1: u64 = ki * 2 + 1
+        out.push_byte('!')
+        out.push_u64(id0)
+        out.push_str(", !")
+        out.push_u64(id1)
+    }
+    out.push_str("}\n")
+    for ki in 0..num_k {
+        let id0: u64 = ki * 2
+        let id1: u64 = ki * 2 + 1
+        let kname: view str = kernels[ki].name
+        let nt: u64 = kernels[ki].maxntidx.to_u64()
+        out.push_byte('!')
+        out.push_u64(id0)
+        out.push_str(" = !{ptr @")
+        out.push_str(kname)
+        out.push_str(", !\"kernel\", i32 1}\n")
+        out.push_byte('!')
+        out.push_u64(id1)
+        out.push_str(" = !{ptr @")
+        out.push_str(kname)
+        out.push_str(", !\"maxntidx\", i32 ")
+        out.push_u64(nt)
+        out.push_str("}\n")
+    }
+
+    let ir_str: str = (try out.to_str()).ok() ?? ""
+    LowerResult {
+        ir: move ir_str,
+        kernels: move kernels,
+        helpers: move helpers,
+        intrinsics: move intrinsic_names,
+        trap_rewrites: trap_rewrites,
+    }
+}
+
+/// Patch llc-19 PTX 8.5 / sm_90 header to Blackwell PTX 8.8 / sm_121a.
+pub fn patch_ptx_blackwell(ptx: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ptx.len() + 32)
+    for line in ptx.lines() {
+        if line.starts_with(".version ") {
+            out.push_str(".version 8.8\n")
+        } else if line.starts_with(".target ") {
+            out.push_str(".target sm_121a\n")
+        } else {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}

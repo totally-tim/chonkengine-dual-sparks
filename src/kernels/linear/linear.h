@@ -17,10 +17,11 @@
 namespace chonkengine::kernels {
 
 struct Mxfp8Weight {
-    const std::uint8_t* codes  = nullptr;  // E4M3FN [n][k], 16-byte aligned
-    const std::uint8_t* scales = nullptr;  // UE8M0  [n][k/32], 4-byte aligned
-    std::int32_t n             = 0;
-    std::int32_t k             = 0;
+    const std::uint8_t* codes         = nullptr;  // E4M3FN [n][k], 16-byte aligned
+    const std::uint8_t* scales        = nullptr;  // UE8M0  [n][k/32], 4-byte aligned
+    std::int32_t n                    = 0;
+    std::int32_t k                    = 0;
+    const std::uint8_t* scales_kpanel = nullptr;  // optional coalesced UE8M0 [k/64][align8(n)][2]
 };
 
 struct Bf16Weight {
@@ -30,7 +31,13 @@ struct Bf16Weight {
     const std::uint8_t* lbf12_sm    = nullptr;  // optional bit-exact LBF12 (sign<<7|mant7) [n][k]
     const std::uint8_t* lbf12_ec    = nullptr;  // optional bit-exact LBF12 4-bit exp delta [n][k/2]
     const std::uint8_t* lbf12_ebase = nullptr;  // optional bit-exact LBF12 blk-32 exp [n][k/32]
+    const std::int8_t* q8_codes     = nullptr;  // optional block-32 symmetric INT8 [-127..127] [n][k]
+    const std::uint8_t* q8_scales   = nullptr;  // optional block-32 FP8 E4M3FN scales [n][k/32]
+    const float* q8_row_scales      = nullptr;  // optional FP32 per-row global scale [n]
     [[nodiscard]] bool has_lbf12() const noexcept { return lbf12_sm != nullptr; }
+    [[nodiscard]] bool has_q8() const noexcept {
+        return q8_codes != nullptr && q8_scales != nullptr && q8_row_scales != nullptr;
+    }
 };
 
 enum class LinearEpilogue : std::uint8_t {
@@ -166,13 +173,25 @@ void quantize_bf16_to_mxfp8_auto(const __nv_bfloat16* src, std::int32_t n, std::
                                  std::uint8_t* codes_out, std::uint8_t* scales_out,
                                  cudaStream_t stream);
 
+// Quantize unscaled BF16 weight [n][k] into block-32 symmetric INT8 + FP8 E4M3FN scales + FP32 row_scales (8.25 bpw).
+void quantize_bf16_to_q8(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                         std::int8_t* codes_out, std::uint8_t* scales_out,
+                         float* row_scales_out, cudaStream_t stream);
+
+// Byte size and load-time permutation of MXFP8 weight scales [n][k/32] -> [k/64][align8(n)][2]
+// so prefill MXFP8 GEMMs stream B scales with 100% coalesced 16B cp.async bursts (16x fewer sectors).
+[[nodiscard]] std::size_t mxfp8_scales_kpanel_bytes(std::int32_t n, std::int32_t k) noexcept;
+void pack_mxfp8_scales_kpanel(const std::uint8_t* scales_rowmajor, std::int32_t n, std::int32_t k,
+                              std::uint8_t* scales_kpanel_out, cudaStream_t stream);
+
 
 struct Nvfp4Weight {
-    const std::uint8_t* codes  = nullptr;  // [n][k/2] packed E2M1x2 (low nibble = even col)
-    const std::uint8_t* scales = nullptr;  // [n][k/16] FP8 E4M3FN block-16 scales
-    const float* row_scales    = nullptr;  // [n] FP32 per-row global scale
-    std::int32_t n             = 0;
-    std::int32_t k             = 0;
+    const std::uint8_t* codes   = nullptr;  // [n][k/2] packed E2M1x2 (low nibble = even col)
+    const std::uint8_t* scales  = nullptr;  // [n][k/16] FP8 E4M3FN block-16 scales
+    const float* row_scales     = nullptr;  // [n] FP32 per-row global scale
+    std::int32_t n              = 0;
+    std::int32_t k              = 0;
+    std::uint8_t hadamard_block = 0;        // 0 = none, 32/64/128 = block-diagonal D*H_b rotation
 };
 
 void linear_nvfp4(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight& weight,
@@ -181,7 +200,7 @@ void linear_nvfp4(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight
 void quantize_bf16_to_nvfp4_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                                  std::uint8_t* codes_out, std::uint8_t* scales_out,
                                  float* row_scales_out, cudaStream_t stream,
-                                 bool use_four_over_six = false);
+                                 bool use_four_over_six = false, std::uint8_t hadamard_block = 0);
 
 // Block-32 symmetric INT6, 6.25 bits per weight: w = (code - 32) * scale * row_scale.
 struct Q6Weight {
@@ -212,6 +231,48 @@ void linear_q5(const __nv_bfloat16* x, std::int32_t tokens, const Q5Weight& weig
                const LinearEpilogueParams& epilogue, cudaStream_t stream);
 
 void quantize_bf16_to_q5(const __nv_bfloat16* src, const Q5Weight& dst, cudaStream_t stream);
+
+// OCP MXFP6 E2M3 (6.25 bpw, block-32 UE8M0 with 2-candidate MSE scale search {E_ceil, E_ceil-1}).
+// Planar 16-element half-block layout (zero padding for any K % 32 == 0):
+//   lo4:    [n][k/2]  u32 pairs {loA, loB}: byte j = lo(j) | (lo(j+4) << 4)
+//   hi2:    [n][k/4]  u32: byte j = (hi(j+8)<<0) | (hi(j+12)<<2) | (hi(j)<<4) | (hi(j+4)<<6)
+//   scales: [n][k/32] UE8M0 block-32 scales
+struct E2m3Weight {
+    const std::uint8_t* lo4    = nullptr;
+    const std::uint8_t* hi2    = nullptr;
+    const std::uint8_t* scales = nullptr;
+    std::int32_t n             = 0;
+    std::int32_t k             = 0;
+    [[nodiscard]] bool valid() const noexcept {
+        return lo4 != nullptr && hi2 != nullptr && scales != nullptr;
+    }
+};
+
+void quantize_bf16_to_e2m3(const __nv_bfloat16* src, const E2m3Weight& dst, cudaStream_t stream);
+
+void linear_e2m3(const __nv_bfloat16* x, std::int32_t tokens, const E2m3Weight& weight,
+                 const LinearEpilogueParams& epilogue, void* workspace,
+                 std::size_t workspace_bytes, cudaStream_t stream);
+
+void linear_e2m3_plus_bf16(const __nv_bfloat16* x_e2m3, const E2m3Weight& w_e2m3,
+                           const __nv_bfloat16* x_bf16, const Bf16Weight& w_bf16,
+                           std::int32_t tokens, __nv_bfloat16* out, CublasLtContext* cublas,
+                           void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+
+bool can_dispatch_e2m3_prequantized(std::int32_t tokens, const E2m3Weight& weight,
+                                    const LinearEpilogueParams& epilogue) noexcept;
+
+void linear_e2m3_prequantized(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
+                              std::int32_t tokens, const E2m3Weight& weight,
+                              const LinearEpilogueParams& epilogue, cudaStream_t stream);
+
+bool can_dispatch_e2m3_plus_bf16_prequantized(std::int32_t tokens, const E2m3Weight& w_e2m3,
+                                              const Bf16Weight& w_bf16) noexcept;
+
+void linear_e2m3_plus_bf16_prequantized(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
+                                        const E2m3Weight& w_e2m3, const __nv_bfloat16* x_bf16,
+                                        const Bf16Weight& w_bf16, std::int32_t tokens,
+                                        __nv_bfloat16* out, cudaStream_t stream);
 
 // Zero-extra-VRAM split-plane block-32 Q6 (6.25 bits/wt, signed E4M3 block-32 scales).
 // Uses additive separable 64-level encoding [-28..+35] (sign-flipped via E4M3 bit 7 when the

@@ -253,8 +253,16 @@ double compare(const Quantized& q, const std::vector<float>& deq, const std::vec
             double tol     = 1e-6 * mag + 1e-37;
             if (kind == LinearEpilogue::AddBf16) ref += 0.5;
             if (kind == LinearEpilogue::ClampedRelu2) {
-                ref = relu2(float(ref));
-                tol = 1e-2 * ref + 1e-4;  // BF16 rounding before and after the square
+                const double dot_tol = tol + 4e-6 * std::abs(ref) + 1e-6;
+                const double r_lo    = bf(relu2(float(ref - dot_tol)));
+                const double r_hi    = bf(relu2(float(ref + dot_tol)));
+                const double lo      = std::min(r_lo, r_hi);
+                const double hi      = std::max(r_lo, r_hi);
+                const double dist    = (g < lo) ? (lo - g) : ((g > hi) ? (g - hi) : 0.0);
+                const double rtol    = std::ldexp(std::max(std::abs(lo), std::abs(hi)), -7) + 1e-6;
+                check(std::isfinite(g), "non-finite output");
+                worst = std::max(worst, dist / rtol);
+                continue;
             } else if (!f32) {
                 tol += std::ldexp(std::abs(ref), -8);
             }
@@ -296,7 +304,7 @@ void test_format(Format f, int n, int k, cudaStream_t s) {
     const DeviceBuffer dx = upload(hx);
     const auto* x         = static_cast<const Bf16*>(dx.p);
     double worst          = 0;
-    for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 32}) {
+    for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17, 32}) {
         for (auto kind : {LinearEpilogue::StoreF32, LinearEpilogue::StoreBf16,
                           LinearEpilogue::ClampedRelu2, LinearEpilogue::AddBf16}) {
             const double v = compare(q, deq, hx, x, T, kind, s);

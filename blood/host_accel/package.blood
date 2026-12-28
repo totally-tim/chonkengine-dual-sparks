@@ -1,0 +1,15 @@
+/// `libchonk_blood`: Zero-allocation, NEON SIMD-accelerated Blood v0.0.24 host CPU
+/// static library (`--emit staticlib --emit-header --rt-prefix chonk_host`) for
+/// ChonkEngine's measured top CPU hot paths on Grace ARM64 (Cortex-X925):
+///   1. StructuredOutput Vocab Bitmask Engine (`CompactBitmask` encode/decode, fused
+///      OR+popcount, `HeadTiles::select`, `filter_mask`) — per-step JSON/tool-call hot path.
+///   2. Online Suffix Automaton (`extend_batch`, `match_anchor_and_draft`, `match_and_draft`)
+///      with SoA 64-bit hash keys & direct root transition table — 200K-context TTFT hot path.
+///   3. Tekken v15 BPE Tokenizer (`encode_ascii_fast` + `split_tekken_ascii` + zero-alloc
+///      stack BPE merge) — prompt tokenization TTFT hot path.
+Package {
+    name: "chonk_blood"
+    ffi: Ffi {
+        symbols: ["chonk_blood_*"]
+    }
+}

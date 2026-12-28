@@ -36,6 +36,14 @@ add_executable(test_dsa_plan test_dsa_plan.cpp)
 chonkengine_internal_includes(test_dsa_plan)
 add_test(NAME dsa_plan COMMAND test_dsa_plan)
 
+find_program(CHONKENGINE_PYTHON3 python3)
+if(CHONKENGINE_PYTHON3)
+  add_test(
+    NAME compare_decode_score_self_test
+    COMMAND "${CHONKENGINE_PYTHON3}" "${PROJECT_SOURCE_DIR}/scripts/compare_decode_score.py" --self-test
+  )
+endif()
+
 if(TARGET chonkengine_constrained_round)
   add_executable(test_constrained_round test_constrained_round.cpp)
   chonkengine_internal_includes(test_constrained_round)
@@ -83,6 +91,40 @@ if(NOT CHONKENGINE_CPU_ONLY)
     chonkengine_internal_includes(test_lowbit)
     target_link_libraries(test_lowbit PRIVATE chonkengine_kernels_linear chonkengine_core CUDA::cudart)
     add_test(NAME lowbit COMMAND test_lowbit)
+  endif()
+
+  if(TARGET chonkengine_kernels_linear AND TARGET chonkengine_kernels_gdp AND TARGET chonkengine_kernels_moe)
+    add_executable(test_e2m3 test_e2m3.cu)
+    chonkengine_internal_includes(test_e2m3)
+    target_link_libraries(test_e2m3 PRIVATE
+      chonkengine_kernels_linear
+      chonkengine_kernels_gdp
+      chonkengine_kernels_moe
+      chonkengine_kernels_head
+      chonkengine_core
+      CUDA::cudart)
+    add_test(NAME e2m3 COMMAND test_e2m3)
+  endif()
+
+  if(TARGET chonkengine_kernels_moe AND TARGET chonkengine_kernels_linear)
+    add_executable(test_moe_prefill test_moe_prefill.cu)
+    chonkengine_internal_includes(test_moe_prefill)
+    target_link_libraries(test_moe_prefill PRIVATE
+      chonkengine_kernels_moe
+      chonkengine_kernels_linear
+      chonkengine_core
+      CUDA::cudart)
+    add_test(NAME moe_prefill COMMAND test_moe_prefill)
+  endif()
+
+  if(TARGET chonkengine_kernels_gdp)
+    add_executable(test_gdp_wave3 test_gdp_wave3.cu)
+    chonkengine_internal_includes(test_gdp_wave3)
+    target_link_libraries(test_gdp_wave3 PRIVATE
+      chonkengine_kernels_gdp
+      chonkengine_core
+      CUDA::cudart)
+    add_test(NAME gdp_wave3 COMMAND test_gdp_wave3)
   endif()
 
   if(TARGET chonkengine_model)

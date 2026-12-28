@@ -4,6 +4,10 @@
 
 #include "core/model_dims.h"
 
+#if defined(CHONKENGINE_HAVE_BLOOD_HOST) && !defined(__CUDA_ARCH__)
+#include "chonk_blood_runtime.h"
+#endif
+
 #include <algorithm>
 #include <cstdint>
 
@@ -41,7 +45,19 @@ struct HeadTiles {
         std::fill_n(bits, kWords, masks ? 0 : -1);
         force_exact    = masks ? 1 : 0;
         exact_row_mask = masks ? 0xFFFFFFFFu : 0u;
-        if (!masks) return;
+        if (!masks || count <= 0) return;
+#if defined(CHONKENGINE_HAVE_BLOOD_HOST) && !defined(__CUDA_ARCH__)
+        if (chonkengine::blood_host::ensure_thread_registered()) {
+            chonk_blood_head_tiles_select(masks, static_cast<std::size_t>(count) * kTiles,
+                                          static_cast<std::uint64_t>(count),
+                                          static_cast<std::uint64_t>(kTiles),
+                                          bits, static_cast<std::size_t>(kWords));
+            if (chonk_host_last_trap_code() == 0) {
+                return;
+            }
+            std::fill_n(bits, kWords, 0);
+        }
+#endif
         for (int i = 0; i < count; ++i, masks += kTiles) {
             for (int w = 0; w < kWords; ++w) {
                 std::uint32_t active = 0;

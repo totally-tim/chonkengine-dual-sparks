@@ -6,13 +6,13 @@
 //   - Scaled trunk/MTP dense weights (qscale_weight): OCP MXFP8 (E4M3FN + UE8M0 block-32) on GPU
 //   - Unscaled BF16 weights (32 GDP layers, latent projections, router, lm_head): BF16 by default,
 //     with opt-in OCP MXFP8 quantization for GDP (`fp8_gdp`) and/or lm_head (`fp8_lm_head`).
-//   - Token embedding (262144 x 3072 BF16, 1.61 GB): host-mapped pinned memory (zero extra VRAM).
+//   - Token embedding (262144 x 3072 BF16, 1.61 GB): 2 MiB-paged cudaMalloc device memory (embed_dev_).
 
 #include "core/arena.h"
-#include "core/host_memory.h"
 #include "core/model_dims.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/q5_q6_v5.h"
 #include "kernels/moe/moe.h"
 
 #include <cuda_bf16.h>
@@ -26,10 +26,10 @@
 namespace chonkengine::model {
 
 // Format a projection is read in on narrow decode steps. Fp8 means no copy beside the base weight.
-enum class WeightFormat : std::int32_t { Fp8, Q6, Nvfp4, Q5 };
+enum class WeightFormat : std::int32_t { Fp8, Q6, Nvfp4, Q5, E2m3 };
 
-// Widest step for which the 4-bit GEMV of the draft head and MTP layer beats MXFP8.
-inline constexpr std::int32_t kDraftLowbitMaxT = 8;
+// Widest step for which the 4-bit NVFP4 kernels of the draft head and MTP layer beat MXFP8.
+inline constexpr std::int32_t kDraftLowbitMaxT = 16;
 
 // A dense projection stored either in OCP MXFP8 (mxfp8.codes != nullptr) or BF16 (bf16.data != nullptr).
 struct DenseWeight {
@@ -41,16 +41,24 @@ struct DenseWeight {
     // Optional low-bit copy, at most one active, read instead of the base for T <= lowbit_max_t.
     kernels::Nvfp4Weight nvfp4{};
     kernels::Q5Weight q5{};
+    kernels::Q5Aligned8x16Weight q5_aligned8x16{};
+    kernels::E2m3Weight e2m3{};
     kernels::Q6Weight q6{};
     kernels::Q6SplitWeight q6_split{};
+    kernels::Q6SplitPackedV3Weight q6_split_v3{};
     std::int32_t lowbit_max_t = 0;
     [[nodiscard]] bool is_mxfp8() const noexcept { return mxfp8.codes != nullptr; }
     [[nodiscard]] bool is_nvfp4() const noexcept { return nvfp4.codes != nullptr; }
     [[nodiscard]] bool is_q5() const noexcept { return q5.lo4 != nullptr; }
+    [[nodiscard]] bool is_q5_aligned8x16() const noexcept { return q5_aligned8x16.valid(); }
+    [[nodiscard]] bool is_e2m3() const noexcept { return e2m3.valid(); }
     [[nodiscard]] bool is_q6() const noexcept { return q6.lo4 != nullptr; }
     [[nodiscard]] bool is_q6_split() const noexcept { return q6_split.valid(); }
+    [[nodiscard]] bool is_q6_split_v3() const noexcept { return q6_split_v3.valid(); }
     [[nodiscard]] bool reads_lowbit(std::int32_t T) const noexcept {
-        return (is_nvfp4() || is_q5() || is_q6() || is_q6_split()) && T <= lowbit_max_t;
+        return (is_nvfp4() || is_q5() || is_q5_aligned8x16() || is_e2m3() || is_q6() ||
+                is_q6_split()) &&
+               T <= lowbit_max_t;
     }
     [[nodiscard]] bool valid() const noexcept { return mxfp8.codes != nullptr || bf16.data != nullptr; }
 };
@@ -97,7 +105,7 @@ struct MoeWeights {
     F32Weight shortcut_norm;       // [3072]
     kernels::Bf16Weight gate;      // [512, 3072]
     F32Weight router_biases;       // [512]
-    kernels::Bf16Weight down_proj; // [768, 3072]
+    kernels::Bf16Weight down_proj; // [768, 3072] (optional Q8 8.25 bpw decode copy attached)
     F32Weight latent_norm;         // [768]
     kernels::Bf16Weight up_proj;   // [3072, 768]
     DenseWeight shared_w1;         // [4096 / tp, 3072]
@@ -162,9 +170,12 @@ struct WeightSwitches {
     std::int32_t screened_head;     // CHONKENGINE_SCREENED_HEAD, 1 = 2-stage hi3 screened Q6 lm_head
     std::int32_t trunk_lowbit_max_t;  // CHONKENGINE_TRUNK_LOWBIT_MAX_T, 1..32, widest step reading them
     std::int32_t nvfp4_46;          // CHONKENGINE_NVFP4_46, 1 = 4/6 NVFP4 block scale search
+    std::int32_t nvfp4_hadamard;    // CHONKENGINE_NVFP4_HADAMARD, 0/32/64/128 block-diagonal D*H_b
     std::uint32_t gdp_qkv_nvfp4_mask;  // CHONKENGINE_GDP_QKV_LAYERS, bitmask of GDP layers [0..31] in NVFP4
-    std::uint32_t reserved_pad;     // explicit zero padding for deterministic TCP/RDMA control exchange
-    std::uint64_t mtp_id_map_hash;  // FNV-1a hash of CHONKENGINE_MTP_ID_MAP (0 = contiguous)
+    std::uint32_t shared_nvfp4_mask;   // CHONKENGINE_SHARED_NVFP4_LAYERS, bitmask of MoE layers [0..27] in NVFP4
+    std::int32_t q8_moe_down;       // CHONKENGINE_Q8_MOE_DOWN, 1 = block-32 INT8 Q8 MoE down_proj (T <= 32)
+    std::uint32_t moe_v5;              // CHONKENGINE_MOE_V5, 1 = in-place w1_blk8/w2_blk8 + fused V5 decode
+    std::uint64_t mtp_id_map_hash;     // FNV-1a hash of CHONKENGINE_MTP_ID_MAP (0 = contiguous)
 
     static WeightSwitches from_env();
     [[nodiscard]] std::string describe() const;
@@ -227,14 +238,13 @@ public:
     [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
         return dense_.bytes + experts_.bytes + embed_dev_.bytes;
     }
-    [[nodiscard]] std::uint64_t host_bytes() const noexcept { return embed_.size(); }
+    [[nodiscard]] std::uint64_t host_bytes() const noexcept { return 0u; }
     [[nodiscard]] const WeightsLoadStats& stats() const noexcept { return stats_; }
 
 private:
     DeviceBuffer dense_;
     DeviceBuffer experts_;
     DeviceBuffer embed_dev_;
-    HostRegion embed_;
     std::array<BlockWeights, dims::kLayers> layers_{};
     F32Weight readout_logit_;
     F32Weight final_norm_;

@@ -11,7 +11,10 @@
 #include "kernels/dsa/dsa_plan.h"
 #include "kernels/gdp/gdp.h"
 #include "kernels/head/head.h"
+#include "kernels/linear/blood_ptx_kernels.h"
+#include "kernels/linear/coalesced_mma.h"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/q5_q6_v5.h"
 #include "kernels/moe/moe.h"
 #include "kernels/mtp/mtp.h"
 #include "kernels/wide_res/wide_res.h"
@@ -81,34 +84,87 @@ void profile_dsa_score_topk(model::ModelRuntime& rt,
 
     constexpr std::size_t kRowPairBytes =
         static_cast<std::size_t>(kIndexerTopK) * sizeof(k::DsaScorePos);
-    constexpr int32_t kChunkRows = k::kSlabMaxQChunk;
+    constexpr int32_t kChunkRows = k::kStreamMaxQChunk;
     const auto handle            = comm->device_handle();
     const uint32_t small_slot =
         comm::dsa_exchange_small_slot(static_cast<uint32_t>(dsa_idx));
-    const bool multi_chunk = (T > kChunkRows);
+    if (T <= kChunkRows) {
+        const std::size_t bytes = static_cast<std::size_t>(T) * kRowPairBytes;
+        const uint32_t slot     = (bytes <= comm::kSmallSlotBytes) ? small_slot
+                                                                   : comm->alloc_large_ar_slot();
+        auto* tx_pairs          = handle.tx_buf_as<k::DsaScorePos>(slot);
+        auto* rx_pairs          = handle.rx_buf_as<k::DsaScorePos>(slot);
 
-    for (int32_t base = 0; base < T;) {
+        k::dsa_indexer_score_topk_sharded(ws.idx_q_fp8, ws.idx_w_eff, idx_cache, ws.positions, T,
+                                          max_k, rank, ws.score_ws, ws.score_ws_bytes, tx_pairs, s,
+                                          bt);
+        comm::launch_tp2_exchange_bytes(s, handle, slot, tx_pairs, rx_pairs, bytes);
+
+        const k::DsaScorePos* even_pairs = (rank == 0) ? tx_pairs : rx_pairs;
+        const k::DsaScorePos* odd_pairs  = (rank == 0) ? rx_pairs : tx_pairs;
+        k::dsa_indexer_merge_topk_pairs(even_pairs, odd_pairs, ws.positions, T, ws.dsa_selected,
+                                        ws.dsa_counts, s);
+        return;
+    }
+
+    const uint32_t s0      = comm->alloc_large_ar_slot();
+    const uint32_t s2      = comm->alloc_large_ar_slot();
+    const uint32_t ring[3] = {s0, comm::kDsaPrefillExchangeSlot, s2};
+
+    int32_t prev_base      = 0;
+    int32_t prev_chunk     = std::min<int32_t>(T, kChunkRows);
+    std::size_t prev_bytes = static_cast<std::size_t>(prev_chunk) * kRowPairBytes;
+    uint32_t prev_slot     = ring[0];
+    auto* prev_tx          = handle.tx_buf_as<k::DsaScorePos>(prev_slot);
+    auto* prev_rx          = handle.rx_buf_as<k::DsaScorePos>(prev_slot);
+
+    k::dsa_indexer_score_topk_sharded(ws.idx_q_fp8, ws.idx_w_eff, idx_cache, ws.positions,
+                                      prev_chunk, max_k, rank, ws.score_ws, ws.score_ws_bytes,
+                                      prev_tx, s, bt);
+    comm::launch_tp2_exchange_publish(s, handle, prev_slot, prev_tx, prev_bytes);
+
+    int ring_idx = 1;
+    for (int32_t base = prev_chunk; base < T;) {
         const int32_t chunk     = std::min<int32_t>(T - base, kChunkRows);
         const std::size_t bytes = static_cast<std::size_t>(chunk) * kRowPairBytes;
-        const uint32_t slot =
-            (!multi_chunk && bytes <= comm::kSmallSlotBytes) ? small_slot
-                                                             : comm->alloc_large_ar_slot();
-        auto* tx_pairs = handle.tx_buf_as<k::DsaScorePos>(slot);
-        auto* rx_pairs = handle.rx_buf_as<k::DsaScorePos>(slot);
+        const uint32_t slot     = ring[ring_idx];
+        ring_idx                = (ring_idx == 2) ? 0 : (ring_idx + 1);
+        auto* tx_pairs          = handle.tx_buf_as<k::DsaScorePos>(slot);
+        auto* rx_pairs          = handle.rx_buf_as<k::DsaScorePos>(slot);
 
         k::dsa_indexer_score_topk_sharded(
             ws.idx_q_fp8 + static_cast<int64_t>(base) * kIndexerQRows,
             ws.idx_w_eff + static_cast<int64_t>(base) * kIndexerHeads, idx_cache,
             ws.positions + base, chunk, max_k, rank, ws.score_ws, ws.score_ws_bytes, tx_pairs, s,
             bt);
-        comm::launch_tp2_exchange_bytes(s, handle, slot, tx_pairs, rx_pairs, bytes);
 
-        const k::DsaScorePos* even_pairs = (rank == 0) ? tx_pairs : rx_pairs;
-        const k::DsaScorePos* odd_pairs  = (rank == 0) ? rx_pairs : tx_pairs;
-        k::dsa_indexer_merge_topk_pairs(even_pairs, odd_pairs, ws.positions + base, chunk,
-                                        ws.dsa_selected + static_cast<int64_t>(base) * kIndexerTopK,
-                                        ws.dsa_counts + base, s);
+        comm::launch_tp2_exchange_wait(s, handle, prev_slot, prev_rx, prev_bytes);
+        const k::DsaScorePos* even_pairs = (rank == 0) ? prev_tx : prev_rx;
+        const k::DsaScorePos* odd_pairs  = (rank == 0) ? prev_rx : prev_tx;
+        k::dsa_indexer_merge_topk_pairs(
+            even_pairs, odd_pairs, ws.positions + prev_base, prev_chunk,
+            ws.dsa_selected + static_cast<int64_t>(prev_base) * kIndexerTopK,
+            ws.dsa_counts + prev_base, s);
+
+        comm::launch_tp2_exchange_publish(s, handle, slot, tx_pairs, bytes);
+        prev_base  = base;
+        prev_chunk = chunk;
+        prev_bytes = bytes;
+        prev_slot  = slot;
+        prev_tx    = tx_pairs;
+        prev_rx    = rx_pairs;
         base += chunk;
+    }
+
+    comm::launch_tp2_exchange_wait(s, handle, prev_slot, prev_rx, prev_bytes);
+    const k::DsaScorePos* even_pairs = (rank == 0) ? prev_tx : prev_rx;
+    const k::DsaScorePos* odd_pairs  = (rank == 0) ? prev_rx : prev_tx;
+    k::dsa_indexer_merge_topk_pairs(
+        even_pairs, odd_pairs, ws.positions + prev_base, prev_chunk,
+        ws.dsa_selected + static_cast<int64_t>(prev_base) * kIndexerTopK,
+        ws.dsa_counts + prev_base, s);
+    if (prev_slot == s0) {
+        (void)comm->alloc_large_ar_slot();
     }
 }
 
@@ -133,8 +189,23 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 k::linear_q6_split(x, rows, w.q6_split, ep, s);
             } else if (w.is_q6()) {
                 k::linear_q6(x, rows, w.q6, ep, s);
+            } else if (w.is_q5_aligned8x16()) {
+                static const bool use_blood_ptx = []() {
+                    const char* e = std::getenv("CHONKENGINE_BLOOD_PTX");
+                    return e == nullptr || std::strcmp(e, "0") != 0;
+                }();
+                if (use_blood_ptx && ep.kind == k::LinearEpilogue::StoreBf16 && rows <= 4 &&
+                    blood_ptx::can_dispatch_q5_aligned8x16(rows, w.q5_aligned8x16.n, w.q5_aligned8x16.k)) {
+                    CUDA_CHECK(blood_ptx::launch_q5_aligned8x16(
+                        x, w.q5_aligned8x16.data, w.q5_aligned8x16.row_scales, ep.out, rows,
+                        w.q5_aligned8x16.n, w.q5_aligned8x16.k, false, s, true));
+                } else {
+                    k::linear_q5_aligned8x16(x, rows, w.q5_aligned8x16, ep, s);
+                }
             } else if (w.is_q5()) {
                 k::linear_q5(x, rows, w.q5, ep, s);
+            } else if (w.is_e2m3()) {
+                k::linear_e2m3(x, rows, w.e2m3, ep, ws.linear_ws, ws.linear_ws_bytes, s);
             } else {
                 k::linear_nvfp4(x, rows, w.nvfp4, ep, s);
             }
@@ -214,25 +285,23 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                     dense(ws.norm_a, T, w.wqkv_gate, k::linear_store_bf16(ws.gdp_qkv_gate));
                 });
                 us["02b_gdp_db_x32"] += tm.measure_us(s, [&] {
-                    dense_bf16(ws.norm_a, T, w.w_decay_beta, k::linear_store_f32(ws.gdp_decay_beta));
+                    k::linear_bf16_gdp_decay_beta_gating(ws.norm_a, T, w.w_decay_beta, w.A_log.data,
+                                                         w.dt_bias.data, ws.gdp_g, ws.gdp_beta,
+                                                         &cublas_ctx, ws.linear_ws,
+                                                         ws.linear_ws_bytes, s);
                 });
                 us["02c_gdp_conv_rec_norm_x32"] += tm.measure_us(s, [&] {
-                    k::gdp_gating(ws.gdp_decay_beta, w.A_log.data, w.dt_bias.data, ws.gdp_g,
-                                  ws.gdp_beta, T, s, tp);
                     if (T == 1) {
-                        k::gdp_conv_decode(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi,
-                                           st.gdp_control(), ws.gdp_conv_out, s);
-                        k::gdp_recurrent_decode(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta,
-                                                st.gdp_pool(), gi, st.gdp_control(), ws.gdp_core, s);
+                        k::gdp_decode_fused(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
+                                            w.o_norm.data, st.gdp_pool(), gi, st.gdp_control(),
+                                            ws.gdp_normed, nullptr, nullptr, s, ws.linear_ws,
+                                            ws.linear_ws_bytes);
                     } else {
-                        k::gdp_conv_record(ws.gdp_qkv_gate, w.conv.data, st.gdp_pool(), gi,
-                                           st.gdp_control(), st.gdp_records(), T, ws.gdp_conv_out, s);
-                        k::gdp_recurrent_record(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta,
-                                                st.gdp_pool(), gi, st.gdp_control(),
-                                                st.gdp_records(), T, ws.gdp_core, s);
+                        k::gdp_record_fused(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
+                                            w.o_norm.data, st.gdp_pool(), gi, st.gdp_control(),
+                                            st.gdp_records(), T, ws.gdp_normed, nullptr, nullptr, s,
+                                            ws.linear_ws, ws.linear_ws_bytes);
                     }
-                    k::gdp_out_norm(ws.gdp_core, ws.gdp_qkv_gate, T, w.o_norm.data, ws.gdp_normed,
-                                    s, tp);
                 });
                 us["02d_gdp_wo_x32"] += tm.measure_us(s, [&] {
                     dense(ws.gdp_normed, T, w.wo, k::linear_store_bf16(tx));
@@ -269,21 +338,37 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 __nv_bfloat16* lat_dst =
                     pack_ar ? (tx + static_cast<std::size_t>(T) * kHidden) : ws.y_lat;
                 us["05a_moe_gate_down_x28"] += tm.measure_us(s, [&] {
-                    dense_bf16(ws.norm_b, T, L.moe.gate, k::linear_store_f32(ws.router));
-                    dense_bf16(ws.norm_b, T, L.moe.down_proj, k::linear_store_bf16(ws.h_lat));
+                    if (k::can_dispatch_coalesced_gate_down(T, L.moe.gate, L.moe.down_proj)) {
+                        k::linear_bf16_gate_down_coalesced_mma(ws.norm_b, T, L.moe.gate,
+                                                               L.moe.down_proj, ws.router, ws.h_lat,
+                                                               s);
+                    } else {
+                        k::linear_bf16_gate_down(ws.norm_b, T, L.moe.gate, L.moe.down_proj,
+                                                 ws.router, ws.h_lat, &cublas_ctx, ws.linear_ws,
+                                                 ws.linear_ws_bytes, s);
+                    }
                 });
-                us["05b_moe_route_up_x28"] += tm.measure_us(s, [&] {
-                    k::moe_route(ws.router, L.moe.router_biases.data, T, ws.moe_decode.idx,
-                                 ws.moe_decode.wts, s);
-                    if (T >= 2) k::moe_group_decode(ws.moe_decode.idx, T, ws.moe_decode, s);
-                    k::moe_up_decode(ws.h_lat, T, ws.moe_decode.idx, L.moe.experts,
-                                     ws.moe_decode.act, s, &ws.moe_decode);
-                });
-                us["05c_moe_down_comb_x28"] += tm.measure_us(s, [&] {
-                    k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx,
-                                               ws.moe_decode.wts, L.moe.experts, lat_dst, s,
-                                               &ws.moe_decode);
-                });
+                if (L.moe.experts.has_v5_decode()) {
+                    us["05b_moe_fused_v5_x28"] += tm.measure_us(s, [&] {
+                        k::moe_route(ws.router, L.moe.router_biases.data, T, ws.moe_decode.idx,
+                                     ws.moe_decode.wts, s);
+                        k::moe_decode_fused_v5(ws.h_lat, T, L.moe.experts, lat_dst, ws.moe_decode,
+                                               s);
+                    });
+                } else {
+                    us["05b_moe_route_up_x28"] += tm.measure_us(s, [&] {
+                        k::moe_route(ws.router, L.moe.router_biases.data, T, ws.moe_decode.idx,
+                                     ws.moe_decode.wts, s);
+                        if (T >= 2) k::moe_group_decode(ws.moe_decode.idx, T, ws.moe_decode, s);
+                        k::moe_up_decode(ws.h_lat, T, ws.moe_decode.idx, L.moe.experts,
+                                         ws.moe_decode.act, s, &ws.moe_decode);
+                    });
+                    us["05c_moe_down_comb_x28"] += tm.measure_us(s, [&] {
+                        k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                                   ws.moe_decode.wts, L.moe.experts, lat_dst, s,
+                                                   &ws.moe_decode);
+                    });
+                }
             }
 
             if (tp > 1) {
@@ -315,6 +400,10 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 k::WideResWriteParams aw{mixer_out, nullptr, L.attn_conn.write_logit.data,
                                          L.attn_conn.retention_logit.data, kWideResMaxForget};
                 k::WideResReadParams fr{L.ffn_conn.read_logit.data, L.ffn_norm.data, ws.norm_a};
+                if (T > 8) {
+                    fr.out_mx_codes  = ws.norm_a_q;
+                    fr.out_mx_scales = ws.norm_a_s;
+                }
                 k::wide_res_write_read_norm(ws.X, T, aw, fr, {}, s);
             });
 
@@ -338,10 +427,70 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                                            rt.tp_rank());
                 });
                 us["05e_moe_shared_x28"] += tm.measure_us(s, [&] {
-                    dense(ws.norm_a, T, L.moe.shared_w1,
-                          k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
-                    dense(ws.ffn_h, T, L.moe.shared_w2, k::linear_store_bf16(ftx));
-                    dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_add_bf16(ftx));
+                    auto align256 = [](std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255u}; };
+                    const std::size_t hc_bytes =
+                        align256(static_cast<std::size_t>(T) * static_cast<std::size_t>(L.moe.shared_w1.n));
+                    const std::size_t hs_bytes =
+                        align256(static_cast<std::size_t>(T) * static_cast<std::size_t>(L.moe.shared_w1.n >> 5));
+                    if (T > 8 && L.moe.shared_w1.is_e2m3() && L.moe.shared_w1.reads_lowbit(T) &&
+                        L.moe.shared_w2.is_e2m3() && L.moe.shared_w2.reads_lowbit(T) &&
+                        hc_bytes + hs_bytes <= ws.linear_ws_bytes &&
+                        k::can_dispatch_e2m3_prequantized(
+                            T, L.moe.shared_w1.e2m3,
+                            k::linear_clamped_relu2_mxfp8(nullptr, nullptr, kClampedRelu2Max))) {
+                        auto* h_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
+                        auto* h_scales = h_codes + hc_bytes;
+                        const auto ep1 = k::linear_clamped_relu2_mxfp8(h_codes, h_scales, kClampedRelu2Max);
+                        k::linear_e2m3_prequantized(ws.norm_a_q, ws.norm_a_s, T,
+                                                    L.moe.shared_w1.e2m3, ep1, s);
+                        if (k::can_dispatch_e2m3_plus_bf16_prequantized(T, L.moe.shared_w2.e2m3,
+                                                                        L.moe.up_proj)) {
+                            k::linear_e2m3_plus_bf16_prequantized(
+                                h_codes, h_scales, L.moe.shared_w2.e2m3, ws.y_lat_norm,
+                                L.moe.up_proj, T, ftx, s);
+                        } else {
+                            k::linear_e2m3_prequantized(h_codes, h_scales, T, L.moe.shared_w2.e2m3,
+                                                        k::linear_store_bf16(ftx), s);
+                            dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_add_bf16(ftx));
+                        }
+                    } else if (T > 8 && L.moe.shared_w1.is_mxfp8() && !L.moe.shared_w1.reads_lowbit(T) &&
+                        L.moe.shared_w2.is_mxfp8() && !L.moe.shared_w2.reads_lowbit(T) &&
+                        hc_bytes + hs_bytes <= ws.linear_ws_bytes) {
+                        auto* h_codes  = static_cast<std::uint8_t*>(ws.linear_ws);
+                        auto* h_scales = h_codes + hc_bytes;
+                        const auto ep1 = k::linear_clamped_relu2_mxfp8(h_codes, h_scales, kClampedRelu2Max);
+                        if (k::can_dispatch_coalesced_mma_mxfp8(T, L.moe.shared_w1.mxfp8, ep1)) {
+                            k::linear_mxfp8_coalesced_mma(ws.norm_a_q, ws.norm_a_s, T,
+                                                          L.moe.shared_w1.mxfp8, ep1, s);
+                        } else {
+                            k::linear_mxfp8_prequantized(ws.norm_a_q, ws.norm_a_s, T,
+                                                         L.moe.shared_w1.mxfp8, ep1, s);
+                        }
+                        if (k::can_dispatch_coalesced_w2_plus_up(T, L.moe.shared_w2.mxfp8, L.moe.up_proj)) {
+                            k::linear_mxfp8_plus_bf16_coalesced_mma(
+                                h_codes, h_scales, L.moe.shared_w2.mxfp8, ws.y_lat_norm,
+                                L.moe.up_proj, T, ftx, s);
+                        } else {
+                            k::linear_mxfp8_prequantized(h_codes, h_scales, T, L.moe.shared_w2.mxfp8,
+                                                         k::linear_store_bf16(ftx), s);
+                            dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_add_bf16(ftx));
+                        }
+                    } else {
+                        dense(ws.norm_a, T, L.moe.shared_w1,
+                              k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
+                        if (T <= 8 && L.moe.shared_w2.is_e2m3() && L.moe.shared_w2.reads_lowbit(T)) {
+                            k::linear_e2m3_plus_bf16(ws.ffn_h, L.moe.shared_w2.e2m3, ws.y_lat_norm,
+                                                     L.moe.up_proj, T, ftx, &cublas_ctx, ws.linear_ws,
+                                                     ws.linear_ws_bytes, s);
+                        } else if (T <= 8 && L.moe.shared_w2.is_mxfp8() && !L.moe.shared_w2.reads_lowbit(T)) {
+                            k::linear_mxfp8_plus_bf16(ws.ffn_h, L.moe.shared_w2.mxfp8, ws.y_lat_norm,
+                                                      L.moe.up_proj, T, ftx, &cublas_ctx, ws.linear_ws,
+                                                      ws.linear_ws_bytes, s);
+                        } else {
+                            dense(ws.ffn_h, T, L.moe.shared_w2, k::linear_store_bf16(ftx));
+                            dense_bf16(ws.y_lat_norm, T, L.moe.up_proj, k::linear_add_bf16(ftx));
+                        }
+                    }
                 });
                 if (tp > 1) {
                     us["06_allreduce_all"] += tm.measure_us(
@@ -403,6 +552,112 @@ void run_stage_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
     }
 }
 
+void run_tree_verify_breakdown(model::ModelRuntime& rt, int32_t pos0) {
+    using namespace dims;
+    namespace k = chonkengine::kernels;
+
+    cudaStream_t s  = rt.stream();
+    auto& ws        = rt.ws();
+    auto& st        = rt.state();
+    const auto& wts = rt.weights();
+    const int tp    = rt.tp_size();
+    auto* comm      = rt.comm();
+
+    constexpr int32_t T = 4;  // Tree-4(2+1): [root=0, a1=1->a2=2, b1=3]
+    const int32_t br_a[2] = {1042, 1088};
+    const int32_t br_b[1] = {2077};
+    k::SpecTreeDesc h_tree = k::spec_tree_make_depth1_top2(1000, br_a, 2, br_b, 1, /*point_mass=*/true);
+    h_tree.active_slot     = 0;
+    h_tree.pos0            = pos0;
+    k::SpecTreeCommit h_cm{};
+    h_cm.count       = 3;
+    h_cm.active_slot = 0;
+    h_cm.pos0        = pos0;
+    h_cm.path[0]     = 0;
+    h_cm.path[1]     = 1;
+    h_cm.path[2]     = 2;
+
+    DeviceBuffer d_tree(sizeof(h_tree)), d_cm(sizeof(h_cm));
+    CUDA_CHECK(cudaMemcpyAsync(d_tree.p, &h_tree, sizeof(h_tree), cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaMemcpyAsync(d_cm.p, &h_cm, sizeof(h_cm), cudaMemcpyHostToDevice, s));
+
+    int32_t h_pos[T] = {pos0, pos0 + 1, pos0 + 2, pos0 + 1};
+    CUDA_CHECK(cudaMemcpyAsync(ws.tokens, h_tree.tokens, T * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaMemcpyAsync(ws.positions, h_pos, T * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    model::StepIo warm{};
+    warm.pass                 = model::Pass::Verify;
+    warm.T                    = T;
+    warm.tokens               = ws.tokens;
+    warm.positions            = ws.positions;
+    warm.block_table          = st.block_table_slot(0);
+    warm.last_position        = pos0 + T - 1;
+    warm.tree                 = static_cast<const k::SpecTreeDesc*>(d_tree.p);
+    warm.gdp_anchor0_in_place = true;
+    warm.compute_logits       = true;
+    rt.forward().run_trunk(warm, s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    EventTimer tm;
+    constexpr int kReps = 5;
+    if (tp > 1 && comm != nullptr) comm->reset_comm_wait_stats();
+    const uint64_t ar_seq_before = (tp > 1 && comm != nullptr) ? comm->device_ar_seq() : 0ull;
+    double fused_tree_us = 0.0;
+    for (int rep = 0; rep < kReps; ++rep) {
+        fused_tree_us += tm.measure_us(s, [&] { rt.forward().run_trunk(warm, s); });
+    }
+    const comm::CommWaitStats fused_wait =
+        (tp > 1 && comm != nullptr) ? comm->comm_wait_stats() : comm::CommWaitStats{};
+    const uint64_t fused_ar_ops =
+        (tp > 1 && comm != nullptr) ? (fused_wait.ar_ops - ar_seq_before) : 0ull;
+
+    double gdp_tree_us = 0.0;
+    double gdp_fold_us = 0.0;
+    for (int rep = 0; rep < kReps; ++rep) {
+        for (int b = 0; b < kLayers; ++b) {
+            const auto& L = wts.layer(b);
+            if (L.spec.is_dsa) continue;
+            const auto& w = L.gdp;
+            const int gi  = L.spec.gdp_idx;
+            gdp_tree_us += tm.measure_us(s, [&] {
+                k::gdp_tree_verify_fused(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
+                                         w.o_norm.data, st.gdp_pool(), gi,
+                                         static_cast<const k::SpecTreeDesc*>(d_tree.p),
+                                         st.gdp_records(), T, ws.gdp_normed, nullptr, nullptr, s,
+                                         nullptr, /*anchor0_in_place=*/true, ws.linear_ws,
+                                         ws.linear_ws_bytes);
+            });
+        }
+        gdp_fold_us += tm.measure_us(s, [&] {
+            k::gdp_tree_fold(st.gdp_pool(), st.gdp_records(),
+                             static_cast<const k::SpecTreeCommit*>(d_cm.p), s, nullptr,
+                             /*anchor0_in_place=*/true);
+        });
+    }
+
+    if (rt.tp_rank() == 0) {
+        std::cout << std::fixed << std::setprecision(2)
+                  << "\n=== TREE_VERIFY BREAKDOWN (Tree-4(2+1), M=4, pos0=" << pos0
+                  << ", tp=" << tp << ") ===\n"
+                  << "  " << std::left << std::setw(28) << "02c_gdp_tree_fused_x32" << std::right
+                  << std::setw(7) << ((gdp_tree_us / kReps) / 1000.0) << " ms\n"
+                  << "  " << std::left << std::setw(28) << "08_gdp_tree_fold_a0" << std::right
+                  << std::setw(7) << ((gdp_fold_us / kReps) / 1000.0) << " ms\n"
+                  << "  " << std::left << std::setw(28) << "FUSED_RUN_TRUNK_TREE4" << std::right
+                  << std::setw(7) << ((fused_tree_us / kReps) / 1000.0) << " ms\n";
+        if (tp > 1) {
+            const double wait_ms = (static_cast<double>(fused_wait.wait_ns) / kReps) / 1e6;
+            std::cout << "  " << std::left << std::setw(28) << "RDMA_TRAILER_WAIT" << std::right
+                      << std::setw(7) << wait_ms << " ms (misses="
+                      << (fused_wait.wait_misses / kReps) << "/" << (fused_ar_ops / kReps)
+                      << " ops/step)\n";
+        }
+    }
+}
+
 void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     using namespace dims;
     namespace k = chonkengine::kernels;
@@ -424,8 +679,16 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
                 k::linear_q6_split(x, rows, w.q6_split, ep, s);
             } else if (w.is_q6()) {
                 k::linear_q6(x, rows, w.q6, ep, s);
+            } else if (w.is_q5_aligned8x16()) {
+                k::linear_q5_aligned8x16(x, rows, w.q5_aligned8x16, ep, s);
             } else if (w.is_q5()) {
                 k::linear_q5(x, rows, w.q5, ep, s);
+            } else if (w.is_e2m3()) {
+                k::linear_e2m3(x, rows, w.e2m3, ep, ws.linear_ws, ws.linear_ws_bytes, s);
+            } else if (rows <= 8 &&
+                       (ep.kind == k::LinearEpilogue::StoreBf16 ||
+                        ep.kind == k::LinearEpilogue::ClampedRelu2)) {
+                k::mtp_nvfp4_cached_gemv(x, rows, w.nvfp4, ep, s);
             } else {
                 k::linear_nvfp4(x, rows, w.nvfp4, ep, s);
             }
@@ -467,14 +730,23 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     std::map<std::string, double> us;
     constexpr int kReps = 10;
     double full_step_us = 0.0;
+    const bool use_fused_mtp_head =
+        wts.mtp_lm_head().is_nvfp4() && wts.mtp_lm_head().reads_lowbit(1) &&
+        ws.sample_ws_bytes >= k::mtp_lm_head_topk32_workspace_bytes();
     for (int rep = 0; rep < kReps; ++rep) {
         full_step_us += tm.measure_us(s, [&] {
             rt.forward().run_mtp_step(ws.tokens, ws.mtp_trunk_hidden(), ws.positions, 1,
                                       st.block_table_slot(0), pos0 + 1, false, 1, 1, nullptr, 0, s);
-            rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
-            k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
-                                static_cast<const k::SamplingConfig*>(d_cfg.p),
-                                ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
+            if (use_fused_mtp_head) {
+                k::mtp_lm_head_nvfp4_local_topk32(ws.mtp_hid, wts.mtp_lm_head().nvfp4, v_off,
+                                                  wts.mtp_id_map(), ws.local_topk, ws.sample_ws,
+                                                  ws.sample_ws_bytes, s);
+            } else {
+                rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
+                k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
+                                    static_cast<const k::SamplingConfig*>(d_cfg.p),
+                                    ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
+            }
             if (tp == 2) {
                 comm::launch_tp2_exchange_topk(
                     s, comm->device_handle(), 127u,
@@ -489,9 +761,9 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
     const auto& dst     = st.dsa(model::kMtpCache);
     for (int rep = 0; rep < kReps; ++rep) {
         us["01_embed_prep_linear"] += tm.measure_us(s, [&] {
-            k::wide_res_embed_gather(wts.embedding().device, ws.tokens, 1, nullptr, ws.mtp_emb, s);
-            k::mtp_prepare_input(ws.mtp_emb, ws.mtp_trunk_hidden(), mw.norm_e.data, mw.norm_h.data,
-                                 1, tp, rt.tp_rank(), ws.mtp_in, s);
+            k::mtp_embed_gather_prepare_input(wts.embedding().device, ws.tokens,
+                                              ws.mtp_trunk_hidden(), mw.norm_e.data, mw.norm_h.data,
+                                              1, tp, rt.tp_rank(), ws.mtp_in, s);
             __nv_bfloat16* dst0 =
                 (tp > 1) ? comm->device_handle().tx_buf_as<__nv_bfloat16>(121u) : ws.mtp_res;
             dense(ws.mtp_in, 1, mw.mtp_linear, k::linear_store_bf16(dst0));
@@ -517,12 +789,16 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
         });
         us["04_moe_routed"] += tm.measure_us(s, [&] {
             __nv_bfloat16* lat_dst = (tp > 1) ? (tx2 + kHidden) : ws.y_lat;
-            dense_bf16(ws.norm_b, 1, mw.moe.gate, k::linear_store_f32(ws.router));
-            dense_bf16(ws.norm_b, 1, mw.moe.down_proj, k::linear_store_bf16(ws.h_lat));
+            k::linear_bf16_gate_down(ws.norm_b, 1, mw.moe.gate, mw.moe.down_proj, ws.router,
+                                     ws.h_lat, &cublas_ctx, ws.linear_ws, ws.linear_ws_bytes, s);
             k::moe_route(ws.router, mw.moe.router_biases.data, 1, ws.moe_decode.idx, ws.moe_decode.wts, s);
-            k::moe_up_decode(ws.h_lat, 1, ws.moe_decode.idx, mw.moe.experts, ws.moe_decode.act, s, &ws.moe_decode);
-            k::moe_down_combine_decode(ws.moe_decode.act, 1, ws.moe_decode.idx, ws.moe_decode.wts,
-                                       mw.moe.experts, lat_dst, s, &ws.moe_decode);
+            if (mw.moe.experts.has_v5_decode()) {
+                k::moe_decode_fused_v5(ws.h_lat, 1, mw.moe.experts, lat_dst, ws.moe_decode, s);
+            } else {
+                k::moe_up_decode(ws.h_lat, 1, ws.moe_decode.idx, mw.moe.experts, ws.moe_decode.act, s, &ws.moe_decode);
+                k::moe_down_combine_decode(ws.moe_decode.act, 1, ws.moe_decode.idx, ws.moe_decode.wts,
+                                           mw.moe.experts, lat_dst, s, &ws.moe_decode);
+            }
         });
         us["05_ar2_plus_addnorm"] += tm.measure_us(s, [&] {
             if (tp > 1) ar(122u, tx2, ws.ar_pack, kHidden + kExpertLatent);
@@ -535,21 +811,34 @@ void run_mtp_breakdown(model::ModelRuntime& rt, int32_t pos0) {
             const __nv_bfloat16* y_lat = (tp > 1) ? (ws.ar_pack + kHidden) : ws.y_lat;
             k::moe_latent_rms_norm(y_lat, mw.moe.latent_norm.data, 1, ws.y_lat_norm, s, tp, rt.tp_rank());
             dense(ws.norm_a, 1, mw.moe.shared_w1, k::linear_clamped_relu2(ws.ffn_h, kClampedRelu2Max));
-            dense(ws.ffn_h, 1, mw.moe.shared_w2, k::linear_store_bf16(tx3));
-            dense_bf16(ws.y_lat_norm, 1, mw.moe.up_proj, k::linear_add_bf16(tx3));
+            if (mw.moe.shared_w2.is_nvfp4() && mw.moe.shared_w2.reads_lowbit(1)) {
+                k::mtp_nvfp4_plus_bf16_gemv(ws.ffn_h, mw.moe.shared_w2.nvfp4, ws.y_lat_norm,
+                                            mw.moe.up_proj, 1, tx3, s);
+            } else {
+                dense(ws.ffn_h, 1, mw.moe.shared_w2, k::linear_store_bf16(tx3));
+                dense_bf16(ws.y_lat_norm, 1, mw.moe.up_proj, k::linear_add_bf16(tx3));
+            }
         });
         us["07_ar3_plus_finalnorm"] += tm.measure_us(s, [&] {
             if (tp > 1) ar(123u, tx3, ws.out_a, kHidden);
             k::mtp_add_rms_norm(ws.mtp_res, ws.out_a, nullptr, mw.final_norm.data, 1, ws.mtp_hid, s);
         });
-        us["08_lm_head"] += tm.measure_us(s, [&] {
-            rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
-        });
-        us["09_local_topk"] += tm.measure_us(s, [&] {
-            k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
-                                static_cast<const k::SamplingConfig*>(d_cfg.p),
-                                ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
-        });
+        if (use_fused_mtp_head) {
+            us["08_lm_head_topk32_fused"] += tm.measure_us(s, [&] {
+                k::mtp_lm_head_nvfp4_local_topk32(ws.mtp_hid, wts.mtp_lm_head().nvfp4, v_off,
+                                                  wts.mtp_id_map(), ws.local_topk, ws.sample_ws,
+                                                  ws.sample_ws_bytes, s);
+            });
+        } else {
+            us["08_lm_head"] += tm.measure_us(s, [&] {
+                rt.forward().mtp_lm_head(ws.mtp_hid, 1, ws.logits, s);
+            });
+            us["09_local_topk"] += tm.measure_us(s, [&] {
+                k::head_verify_topk(ws.logits, 1, v_local, v_off, k::kDraftSupport,
+                                    static_cast<const k::SamplingConfig*>(d_cfg.p),
+                                    ws.local_topk, ws.sample_ws, ws.sample_ws_bytes, s, nullptr);
+            });
+        }
         if (tp == 2) {
             us["10_exchange_topk"] += tm.measure_us(s, [&] {
                 comm::launch_tp2_exchange_topk(
@@ -736,6 +1025,7 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
         (tp > 1 && comm != nullptr) ? (fused_wait.ar_ops - ar_seq_before) : 0ull;
 
     const bool need_sparse = (pos0 + T > kIndexerTopK);
+    auto align256 = [](std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255u}; };
     std::map<std::string, double> us;
     for (int rep = 0; rep < kReps; ++rep) {
         us["01_embed_wideres"] += tm.measure_us(s, [&] {
@@ -761,29 +1051,49 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
                 const int gi  = L.spec.gdp_idx;
                 __nv_bfloat16* conv_dst = st.gdp_conv(gi, 0);
                 float* rec_dst          = st.gdp_recurrent(gi, 0);
+                us["02b_gdp_db_gating_x32"] += tm.measure_us(s, [&] {
+                    if (T > 32) {
+                        k::gdp_decay_beta_gating_prefill(
+                            ws.norm_a, w.w_decay_beta.data, w.A_log.data, w.dt_bias.data, ws.gdp_g,
+                            ws.gdp_beta, T, w.w_decay_beta.k, s, tp);
+                    } else {
+                        dense_bf16(ws.norm_a, T, w.w_decay_beta,
+                                   k::linear_store_f32(ws.gdp_decay_beta));
+                        k::gdp_gating(ws.gdp_decay_beta, w.A_log.data, w.dt_bias.data, ws.gdp_g,
+                                      ws.gdp_beta, T, s, tp);
+                    }
+                });
                 us["02a_gdp_qkvg_x32"] += tm.measure_us(s, [&] {
                     dense_norm_a(T, w.wqkv_gate, k::linear_store_bf16(ws.gdp_qkv_gate));
                 });
-                us["02b_gdp_db_gating_x32"] += tm.measure_us(s, [&] {
-                    dense_bf16(ws.norm_a, T, w.w_decay_beta, k::linear_store_f32(ws.gdp_decay_beta));
-                    k::gdp_gating(ws.gdp_decay_beta, w.A_log.data, w.dt_bias.data, ws.gdp_g,
-                                  ws.gdp_beta, T, s, tp);
-                });
-                us["02c_gdp_conv_x32"] += tm.measure_us(s, [&] {
-                    k::gdp_conv_prefill(ws.gdp_qkv_gate, w.conv.data, pos0 == 0 ? nullptr : conv_dst,
-                                        conv_dst, ws.gdp_conv_out, T, s, tp);
-                });
-                us["02d_gdp_rec_prefill_x32"] += tm.measure_us(s, [&] {
-                    k::gdp_recurrent_prefill(ws.gdp_conv_out, ws.gdp_g, ws.gdp_beta,
-                                             pos0 == 0 ? nullptr : rec_dst, rec_dst, ws.gdp_core,
-                                             T, s, tp, ws.linear_ws, ws.linear_ws_bytes);
-                });
-                us["02e_gdp_out_norm_x32"] += tm.measure_us(s, [&] {
-                    k::gdp_out_norm(ws.gdp_core, ws.gdp_qkv_gate, T, w.o_norm.data, ws.gdp_normed,
-                                    s, tp);
+                const std::size_t wo_k    = static_cast<std::size_t>(kGdpOutDim / tp);
+                const std::size_t c_bytes = align256(static_cast<std::size_t>(T) * wo_k);
+                const std::size_t s_bytes = align256(static_cast<std::size_t>(T) * (wo_k >> 5));
+                const bool wo_prequant    = w.wo.is_mxfp8() && !w.wo.reads_lowbit(T) &&
+                                            (c_bytes + s_bytes < ws.linear_ws_bytes);
+                auto* wo_codes  = wo_prequant ? static_cast<std::uint8_t*>(ws.linear_ws) : nullptr;
+                auto* wo_scales = wo_prequant ? (wo_codes + c_bytes) : nullptr;
+                void* wy_ws     = wo_prequant ? (wo_scales + s_bytes) : ws.linear_ws;
+                const std::size_t wy_ws_bytes =
+                    wo_prequant ? (ws.linear_ws_bytes - c_bytes - s_bytes) : ws.linear_ws_bytes;
+                k::GdpPrefillFusedNorm fused_norm{};
+                fused_norm.o_norm_w      = w.o_norm.data;
+                fused_norm.out_bf16      = wo_prequant ? nullptr : ws.gdp_normed;
+                fused_norm.out_mx_codes  = wo_codes;
+                fused_norm.out_mx_scales = wo_scales;
+                us["02c_gdp_prefill_fused_x32"] += tm.measure_us(s, [&] {
+                    k::gdp_prefill_fused(ws.gdp_qkv_gate, w.conv.data, ws.gdp_g, ws.gdp_beta,
+                                         pos0 == 0 ? nullptr : conv_dst, conv_dst,
+                                         pos0 == 0 ? nullptr : rec_dst, rec_dst, ws.gdp_core, T, s,
+                                         tp, wy_ws, wy_ws_bytes, ws.gdp_conv_out, &fused_norm);
                 });
                 us["02f_gdp_wo_x32"] += tm.measure_us(s, [&] {
-                    dense(ws.gdp_normed, T, w.wo, k::linear_store_bf16(tx));
+                    if (wo_prequant) {
+                        k::linear_mxfp8_prequantized(wo_codes, wo_scales, T, w.wo.mxfp8,
+                                                     k::linear_store_bf16(tx), s);
+                    } else {
+                        dense(ws.gdp_normed, T, w.wo, k::linear_store_bf16(tx));
+                    }
                 });
             } else {
                 const auto& w       = L.dsa;
@@ -864,7 +1174,11 @@ void run_prefill_breakdown(model::ModelRuntime& rt, int32_t T, int32_t pos0) {
             us["01_embed_wideres"] += tm.measure_us(s, [&] {
                 k::WideResWriteParams aw{mixer_out, nullptr, L.attn_conn.write_logit.data,
                                          L.attn_conn.retention_logit.data, kWideResMaxForget};
-                k::WideResReadParams fr{L.ffn_conn.read_logit.data, L.ffn_norm.data, ws.norm_a};
+                const bool skip_ffn_bf16 =
+                    (L.spec.ffn_kind == FfnKind::Dense ? L.dense_ffn.w1 : L.moe.shared_w1)
+                        .is_mxfp8();
+                k::WideResReadParams fr{L.ffn_conn.read_logit.data, L.ffn_norm.data,
+                                        skip_ffn_bf16 ? nullptr : ws.norm_a};
                 attach_q(fr);
                 k::wide_res_write_read_norm(ws.X, T, aw, fr, {}, s);
             });
@@ -977,10 +1291,12 @@ bool run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runne
     };
 
     const bool saved_fused = runner.fused_verify_draft_enabled();
+    const bool saved_cond  = runner.cond_graph_enabled();
     const auto saved_tree  = runner.spec_tree_mode();
     runner.set_spec_tree_mode(kernels::SpecTreeMode::Off);
-    auto run_mode = [&](bool fused) -> BenchModeResult {
+    auto run_mode = [&](bool fused, bool cond) -> BenchModeResult {
         runner.set_fused_verify_draft(fused);
+        runner.set_cond_graph(cond);
         rt.state().clear_active_slot(0, rt.stream());
         runner.reset_slot(0);
         int32_t anchor = 1000;
@@ -1036,9 +1352,10 @@ bool run_fused_step_bench(model::ModelRuntime& rt, model::BatchStepRunner& runne
         return res;
     };
 
-    const BenchModeResult two_g = run_mode(false);
-    const BenchModeResult one_g = run_mode(true);
+    const BenchModeResult two_g = run_mode(false, false);
+    const BenchModeResult one_g = run_mode(true, false);
     runner.set_fused_verify_draft(saved_fused);
+    runner.set_cond_graph(saved_cond);
     runner.set_spec_tree_mode(saved_tree);
 
     if (rt.tp_rank() == 0) {
@@ -1242,6 +1559,7 @@ int main(int argc, char** argv) {
         run_stage_breakdown(rt, 1, bd_pos0);
         run_stage_breakdown(rt, 3, bd_pos0);
         run_stage_breakdown(rt, 4, bd_pos0);
+        run_tree_verify_breakdown(rt, bd_pos0);
         run_stage_breakdown(rt, 16, bd_pos0);
         run_mtp_breakdown(rt, bd_pos0);
         return 0;

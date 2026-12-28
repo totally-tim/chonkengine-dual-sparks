@@ -137,7 +137,7 @@ struct alignas(16) MtpStepInDev {
 struct alignas(16) MtpStepOutDev {
     int32_t drafts[kMtpDrafts];
     int32_t actual_depth;  // drafted depth written by conditional early-exit (0 if unused)
-    int32_t choose_tree4;  // 1 if Tree-4(2+1) selected at Pass 0 (0 otherwise)
+    int32_t choose_tree4;  // 0=linear, 1=Tree-3/4 (depth 1/2), 5/6/7=Tree-5/6/7
     int32_t b1;            // Pass-0 without-replacement second token (-1 if unavailable)
 };
 
@@ -152,6 +152,8 @@ void step_mtp_prep(const MtpStepInDev* in_mapped, MtpStepInDev* in_dev,
                    kernels::SamplingConfig* mtp_cfg_out, cudaStream_t s,
                    int32_t cfg_copies = 1);
 
+struct MtpTreeTailOutDev;
+
 void step_mtp_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
                      const MtpStepInDev* in_dev, kernels::DraftDistribution* slot_dists_pool,
                      MtpStepOutDev* out_mapped, cudaStream_t s,
@@ -159,7 +161,12 @@ void step_mtp_finish(const int32_t* drafts_dev, const kernels::DraftDistribution
                      const int32_t* actual_depth_dev = nullptr,
                      const int32_t* choose_tree4_dev = nullptr,
                      const int32_t* b1_dev = nullptr,
-                     kernels::DraftDistribution* slot_tree_dists_pool = nullptr);
+                     kernels::DraftDistribution* slot_tree_dists_pool = nullptr,
+                     const int32_t* tail_p1_toks = nullptr,
+                     const int32_t* tail_p2_toks = nullptr,
+                     const kernels::DraftDistribution* tail_p1_dists = nullptr,
+                     const kernels::DraftDistribution* tail_p2_dists = nullptr,
+                     MtpTreeTailOutDev* tail_out_mapped = nullptr);
 
 // Single-CTA GPU bridge from B=1 trunk verify-accept output directly into MTP draft inputs
 // inside a unified CUDA graph (eliminating the inter-graph host sync and CPU round-trip).
@@ -197,6 +204,7 @@ struct alignas(16) MtpBatchInDev {
 
 struct alignas(16) MtpBatchOutDev {
     int32_t drafts[kMtpDrafts][kMaxBatchSeqs];
+    int32_t actual_depth[kMaxBatchSeqs];
 };
 
 static_assert(sizeof(MtpBatchInDev) % 16 == 0, "MtpBatchInDev must be 16B-aligned");
@@ -219,7 +227,24 @@ void step_mtp_batch_prep(const MtpBatchInDev* in_mapped, MtpBatchInDev* in_dev, 
 void step_mtp_batch_finish(const int32_t* drafts_dev, const kernels::DraftDistribution* tmp_dists,
                            const MtpBatchInDev* in_dev, int32_t B_bucket, int32_t max_depth,
                            kernels::DraftDistribution* slot_dists_pool, MtpBatchOutDev* out_mapped,
-                           cudaStream_t s);
+                           cudaStream_t s, FusedStepTimingDev* timing_mapped = nullptr,
+                           const int32_t* actual_depth_dev = nullptr);
+
+// Batched device-side bridge from B >= 2 trunk verify-accept output directly into batched MTP
+// inputs inside a single CUDA graph (eliminates mid-step host sync and overlaps gdp_fold_batched).
+// Reads requested per-slot `depth[b]`, `copy_pages[b]` (valid KV pages), and `draw_ctr[b]` from
+// `mtp_batch_in_mapped`, handles EOS / remaining-token / page-bound / padded-slot masking on GPU,
+// and copies right-aligned committed hidden rows directly from `trunk_hidden` into
+// `mtp_commit_h_out` (T_bucket > 1) or `mtp_prev_h_out` (T_bucket == 1).
+void step_batched_verify_to_mtp_bridge(
+    const BatchStepInDev* batch_in_dev, const BatchStepOutDev* batch_out_dev,
+    const kernels::SamplingConfig* seq_cfgs, const __nv_bfloat16* trunk_hidden,
+    const int32_t* state_block_tables, int32_t max_pages_per_seq, int32_t B_bucket,
+    int32_t T_bucket, int32_t max_depth, int32_t eos_token, int32_t capacity,
+    const MtpBatchInDev* mtp_batch_in_mapped, MtpBatchInDev* mtp_batch_in_dev,
+    int32_t* mtp_btable_out, __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* mtp_prev_h_out,
+    kernels::SamplingConfig* mtp_cfg_out, FusedStepTimingDev* timing_mapped, cudaStream_t s,
+    float* batch_cum_reach_dev = nullptr, int32_t* batch_actual_depth_dev = nullptr);
 
 // -----------------------------------------------------------------------------
 // Lossless B=1 Speculative Tree Verification & Parallel T=2 MTP Tree Drafting.
@@ -230,7 +255,8 @@ struct alignas(16) TreeStepInDev {
     kernels::SamplingConfig cfg;
     uint32_t seq_step;
     int32_t eos_token;
-    int32_t pad[2];
+    int32_t force_exact;       // non-zero => force exact full-vocab lm_head (penalties/allowlist/full-Z)
+    int32_t remaining_tokens;  // 0 = unbounded (used by conditional 1-graph tree bridge)
 };
 static_assert(sizeof(TreeStepInDev) % 16 == 0, "TreeStepInDev must be 16B-aligned");
 
@@ -267,7 +293,8 @@ struct alignas(16) MtpTreeTailOutDev {
 };
 static_assert(sizeof(MtpTreeTailOutDev) % 16 == 0, "MtpTreeTailOutDev must be 16B-aligned");
 
-void step_copy_tree_in(TreeStepInDev* dst, const TreeStepInDev* src, cudaStream_t s);
+void step_copy_tree_in(TreeStepInDev* dst, const TreeStepInDev* src, cudaStream_t s,
+                       FusedStepTimingDev* timing_mapped = nullptr);
 
 void step_tree_prep(const TreeStepInDev* in, int32_t* slot_token_counts,
                     const int32_t* state_block_tables, int32_t max_pages_per_seq,
@@ -324,18 +351,56 @@ void step_mtp_tree_tail_finish(const MtpTreeTailInDev* in_dev, const int32_t* pa
 // -----------------------------------------------------------------------------
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
 struct CondMtpEarlyExitParams {
-    cudaGraphConditionalHandle cont_handle  = 0;        // IF handle gating depth d+1 (0 = unused)
+    cudaGraphConditionalHandle cont_handle  = 0;        // IF/SWITCH handle gating depth d+1 (0 = unused)
     cudaGraphConditionalHandle tree4_handle = 0;        // optional IF handle for Tree-4(2+1) flag
     float* cum_reach_dev                    = nullptr;  // device [1] running R_d (init 1.0f at bridge)
+    float* top2_prob_dev                    = nullptr;  // device [1] q_0 top2_prob for Tree-7 reach_b
     int32_t* actual_depth_dev               = nullptr;  // device [1] drafted depth (0..max_depth)
-    int32_t* choose_tree4_dev               = nullptr;  // device [1] 1 if Tree-4(2+1) selected at d=0
+    int32_t* choose_tree4_dev               = nullptr;  // device [1] 0=lin, 3=Tree3, 4=Tree4, 5..7=Tree5..7
     int32_t* out_b1_dev                     = nullptr;  // device [1] without-replacement b1 from d=0
+    const int32_t* eos_token_dev            = nullptr;  // optional device [1] per-request EOS token
     float min_reach_prob                    = 0.21f;    // continue d->d+1 iff R_d * top1_prob >= thresh
-    float tree4_min_top2_prob               = 0.20f;    // Tree-4(2+1) iff top2 >= min && top1 < max
-    float tree4_max_top1_prob               = 0.72f;
-    int32_t allow_tree4                     = 0;        // 1 if Tree-4(2+1) is legal this step
+    float tree4_min_top2_prob               = 0.16f;    // Tree-4(2+1) iff top2 >= min && top1 < max
+    float tree4_max_top1_prob               = 0.65f;
+    float tree56_min_top2_prob              = 0.22f;    // Tree-5/6/7 Pass-1 T=2 dual-branch gate
+    float tree56_max_top1_prob              = 0.78f;
+    float tree_draft_temp_scale             = 0.0f;     // >0: Pass-0 scale override on T>0.35 tree steps (1.0=unsharpened)
+    int32_t allow_tree4                     = 0;        // 1 if Tree-4(2+1) / Tree-3(1+1) is legal this step
+    int32_t allow_tree3                     = 0;        // 1: Tree-3 on top1<min_reach; 2: force Tree-3 (depth==2)
+    int32_t tree_max_m                      = 4;        // max dynamic tree width (4 or 5..7)
     int32_t max_depth                       = 1;        // configured max depth (1..kMtpDrafts)
 };
+
+// Device-side prep inside CUDA 13.0 conditional Pass-1 T=2 dual-branch node (Tree-5/6/7):
+// replicates h_0 into mtp_prev_h_out[0..1], replicates dsa_selected[0..2048) if needed,
+// and populates mtp_tail_in_dev + p1_in_toks directly from device state (zero host sync).
+void step_cond_tree_prep_pass1(const MtpStepInDev* mtp_in_dev, const int32_t* a1_dev,
+                               const int32_t* b1_dev, const __nv_bfloat16* mtp_hid_in,
+                               __nv_bfloat16* mtp_prev_h_out, int32_t* dsa_selected,
+                               int32_t max_keys, MtpTreeTailInDev* tail_in_dev,
+                               int32_t* p1_in_toks_out, cudaStream_t s);
+
+// Conditional T=2 Pass-1 dual-branch sampler inside 1-graph cond_graph/cond_tree_graph:
+// samples a2 & b2, stores distributions into p1_dists[0..1], and sets pass2_switch_handle
+// (0=Tree-5, 1=Tree-6 [a2], 2=Tree-7 [a2,b2]) strictly from q_0/q_1 stats (0.0000 KL).
+void step_mtp_sample_tree_pass1_cond(
+    const kernels::LocalTopKEntry* local_topk, const kernels::LocalTopKEntry* peer_topk, int32_t K,
+    const kernels::SamplingConfig* seq_cfgs, const MtpTreeTailInDev* tail_in_dev,
+    int32_t* p1_out_toks, kernels::DraftDistribution* p1_out_dists, int32_t* lin_a2_dev,
+    kernels::DraftDistribution* lin_d1_dev, const CondMtpEarlyExitParams& cond, cudaStream_t s);
+
+// Batched (B >= 2) conditional early-exit MTP sampler for Pass d (0..max_depth-1):
+// runs in 1 single CTA (8 warps, 3 KiB SMEM) over B_bucket <= 32 slots, updates per-slot
+// cum_reach_dev[b] & actual_depth_dev[b], masks out dpos[d+1..max_depth-1][b] = -1 for
+// early-exiting slots (skipping their MoE!), and sets cont_handle = 1 iff >= 1 slot continues
+// to Pass d+1 (strictly 0.0000 KL, bit-identical across TP=2 ranks!).
+void step_mtp_sample_from_topk_cond_batched(
+    const kernels::LocalTopKEntry* local_topk, const kernels::LocalTopKEntry* peer_topk,
+    int32_t B_bucket, int32_t K, const kernels::SamplingConfig* seq_cfgs,
+    MtpBatchInDev* in_dev, int32_t draft_idx, int32_t max_depth, float min_reach_prob,
+    int32_t eos_token, int32_t* out_tokens, kernels::DraftDistribution* out_dists,
+    float* batch_cum_reach_dev, int32_t* batch_actual_depth_dev,
+    cudaGraphConditionalHandle cont_handle, cudaStream_t s);
 
 // Left-aligns committed `[0..cnt)` tokens, positions, and hidden states into `mtp_in_dev` and
 // `mtp_commit_h_out` for a CUDA 13.0 SWITCH(0..W) Pass-0 node, setting `switch_commit_handle`
@@ -348,6 +413,24 @@ void step_verify_to_mtp_bridge_cond(
     const int32_t* state_block_tables, int32_t max_pages_per_seq, int32_t W, int32_t depth,
     int32_t eos_token, int32_t max_context, const uint32_t* draw_ctr_mapped,
     MtpStepInDev* mtp_in_dev, int32_t* mtp_btable_out, __nv_bfloat16* mtp_commit_h_out,
+    kernels::SamplingConfig* mtp_cfg_out,
+    cudaGraphConditionalHandle switch_commit_handle,
+    cudaGraphConditionalHandle run_mtp_handle,
+    float* cum_reach_dev, int32_t* actual_depth_dev, int32_t* choose_tree4_dev,
+    int32_t* out_b1_dev, FusedStepTimingDev* timing_mapped, cudaStream_t s);
+
+// Tree-verify equivalent of step_verify_to_mtp_bridge_cond: gathers winning-path hidden states
+// `trunk_hidden[commit->path[0..cnt)]` into BOTH `slot_hidden_pool` (even on EOS for page-boundary
+// checkpoints) and left-aligned `mtp_commit_h_out`, populates `mtp_in_dev` + `mtp_btable_out`,
+// records `timing_mapped->t_mid_ns`, and sets `switch_commit_handle` (`0` or `cnt` in
+// `1..max_commit`) + `run_mtp_handle` inside a single CUDA 13.0 conditional tree graph.
+void step_tree_verify_to_mtp_bridge_cond(
+    const TreeStepInDev* tree_in_dev, const BatchStepOutDev* batch_out_dev,
+    const kernels::SpecTreeCommit* commit, const kernels::SamplingConfig* seq_cfg,
+    const __nv_bfloat16* trunk_hidden, const int32_t* state_block_tables,
+    int32_t max_pages_per_seq, int32_t max_commit, int32_t depth, int32_t max_context,
+    const uint32_t* draw_ctr_mapped, MtpStepInDev* mtp_in_dev, int32_t* mtp_btable_out,
+    __nv_bfloat16* mtp_commit_h_out, __nv_bfloat16* slot_hidden_pool,
     kernels::SamplingConfig* mtp_cfg_out,
     cudaGraphConditionalHandle switch_commit_handle,
     cudaGraphConditionalHandle run_mtp_handle,

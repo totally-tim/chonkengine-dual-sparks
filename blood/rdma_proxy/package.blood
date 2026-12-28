@@ -1,0 +1,26 @@
+Package {
+    name: "blood_rdma_proxy"
+    ffi: Ffi {
+        symbols: [
+            "mlx5_load_acq_u64"
+            "mlx5_load_acq_u32"
+            "mlx5_store_rel_u64"
+            "mlx5_store_rel_u32"
+            "mlx5_ring_doorbell_u64"
+            "mlx5_ring_doorbell_dual_u64"
+            "mlx5_ring_doorbell_bf64"
+            "mlx5_ring_doorbell_dual_bf64"
+            "mlx5_cpu_yield"
+            "mlx5_poll_peer_disconnected"
+            "mlx5_test_sq_addr"
+            "blood_mlx5_direct_proxy_run"
+            "blood_rdma_ctrl_ring_send"
+            "blood_rdma_ctrl_ring_recv"
+            "blood_rdma_ctrl_send_credit"
+        ]
+        linux: Link {
+            c_sources: ["csrc/mlx5_mmio.c"]
+            c_flags: ["-O3"]
+        }
+    }
+}

@@ -2,6 +2,10 @@
 
 #include "chonkengine/types.h"
 
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+#include "chonk_blood.h"
+#endif
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -57,18 +61,45 @@ public:
                                            std::span<TokenId> out,
                                            std::size_t min_match_len = kDefaultMinMatch);
 
+    // Flushes any deferred endpos propagation so the automaton is safe for lock-free concurrent
+    // read-only queries (`match_and_draft_readonly`).
+    void finalize_endpos();
+
+    // Thread-safe read-only longest-suffix query on a finalized (immutable) automaton.
+    // If `out` is non-empty, writes up to `out.size()` continuation tokens from this automaton's
+    // internal token buffer; if `out` is empty, returns exact `{match_len, last_endpos, 0}` only.
+    [[nodiscard]] SamMatch match_and_draft_readonly(std::span<const TokenId> recent_tail,
+                                                    std::span<TokenId> out,
+                                                    std::size_t min_match_len = kDefaultMinMatch) const noexcept;
+
     // Convenience overload returning up to `max_drafts` drafted tokens in a vector.
     [[nodiscard]] std::vector<TokenId> match_and_draft(std::span<const TokenId> recent_tail,
                                                        int max_drafts,
                                                        SamMatch* out_meta = nullptr,
                                                        std::size_t min_match_len = kDefaultMinMatch);
 
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+    [[nodiscard]] std::size_t size() const noexcept {
+        return static_cast<std::size_t>(blood_meta_.num_tokens);
+    }
+    [[nodiscard]] bool empty() const noexcept { return blood_meta_.num_tokens == 0; }
+    [[nodiscard]] std::size_t num_states() const noexcept {
+        return static_cast<std::size_t>(blood_meta_.num_states);
+    }
+    [[nodiscard]] std::size_t max_tokens() const noexcept { return max_tokens_; }
+    [[nodiscard]] std::size_t memory_bytes() const noexcept;
+    [[nodiscard]] std::span<const TokenId> tokens() const noexcept {
+        return std::span<const TokenId>(blood_tokens_.data(),
+                                        static_cast<std::size_t>(blood_meta_.num_tokens));
+    }
+#else
     [[nodiscard]] std::size_t size() const noexcept { return tokens_.size(); }
     [[nodiscard]] bool empty() const noexcept { return tokens_.empty(); }
     [[nodiscard]] std::size_t num_states() const noexcept { return states_.size(); }
     [[nodiscard]] std::size_t max_tokens() const noexcept { return max_tokens_; }
     [[nodiscard]] std::size_t memory_bytes() const noexcept;
     [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return tokens_; }
+#endif
 
 private:
     static constexpr std::uint32_t kLenMask      = 0x00FFFFFFu;
@@ -131,6 +162,26 @@ private:
     void propagate_all_endpos();
 
     std::size_t max_tokens_     = kDefaultMaxTokens;
+#ifdef CHONKENGINE_HAVE_BLOOD_HOST
+    static constexpr std::size_t kBloodRootVocab   = 262144;
+    static constexpr std::size_t kBloodRootTouched = 65536;
+
+    void blood_ensure_initialized(std::size_t expected_tokens);
+    void blood_rehash_hot(std::size_t new_cap);
+    [[nodiscard]] std::int32_t blood_get_trans(std::int32_t state, TokenId tok) const noexcept;
+    void blood_ensure_endpos_valid(std::int32_t state);
+    void blood_propagate_all_endpos();
+
+    chonk_host_SamMeta blood_meta_{};
+    std::vector<TokenId> blood_tokens_;
+    std::vector<chonk_host_SamState> blood_states_;
+    std::vector<chonk_host_SamEdge> blood_edges_;
+    std::vector<std::int32_t> blood_root_trans_;
+    std::vector<std::int32_t> blood_root_touched_;
+    std::vector<std::uint64_t> blood_hot_keys_;
+    std::vector<std::int32_t> blood_hot_vals_;
+    std::vector<std::uint32_t> blood_hot_touched_;
+#else
     std::int32_t last_          = 0;
     std::int32_t dirty_max_len_ = 0;  // states with len > dirty_max_len_ have exact last_endpos
     std::size_t hot_size_       = 0;
@@ -140,6 +191,7 @@ private:
     std::vector<State> states_;
     std::vector<EdgeNode> edges_;
     std::vector<HotSlot> hot_table_;
+#endif
 };
 
 }  // namespace chonkengine::text

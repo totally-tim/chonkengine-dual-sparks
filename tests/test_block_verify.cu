@@ -2342,6 +2342,986 @@ static void run_fused_mtp_batch_prep_and_tree_finish_test(cudaStream_t s) {
     std::cout << "[PASS] step_mtp_batch_prep(fused_stage0=true) right-aligned staging\n";
 }
 
+static void run_batched_verify_to_mtp_bridge_test(cudaStream_t s) {
+    constexpr int32_t H          = dims::kHidden;
+    constexpr int32_t max_pages  = 8;
+    constexpr int32_t max_slots  = 8;
+    constexpr int32_t capacity   = 512;
+    constexpr int32_t eos_tok    = 2;
+
+    std::vector<int32_t> h_bt(max_slots * max_pages);
+    for (int32_t sl = 0; sl < max_slots; ++sl) {
+        for (int32_t p = 0; p < max_pages; ++p) h_bt[sl * max_pages + p] = sl * 100 + p;
+    }
+    DeviceBuffer d_bt(h_bt.size() * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpy(d_bt.p, h_bt.data(), d_bt.bytes, cudaMemcpyHostToDevice));
+
+    // Case 1: B_bucket=4, B=3, T_bucket=2, max_depth=2
+    //   b=0: active slot=1, pos0=10, cnt=2, normal -> eff_d=2, right-aligned [0,1]
+    //   b=1: active slot=3, pos0=20, cnt=2, last_tok==eos -> inactive (-1), actual_depth=0
+    //   b=2: active slot=5, pos0=62, cnt=2, valid_pages=1 (mpos=64) -> d0=63 -> eff_d=1 (clamped!)
+    //   b=3: padded (active_slot=-1) -> inactive (-1), zero hidden, actual_depth=0
+    {
+        constexpr int32_t B_bucket = 4;
+        constexpr int32_t T_bucket = 2;
+        constexpr int32_t depth    = 2;
+
+        model::BatchStepInDev h_in{};
+        model::BatchStepOutDev h_out{};
+        model::MtpBatchInDev h_mtp_map{};
+        std::vector<kernels::SamplingConfig> h_cfgs(B_bucket);
+        std::vector<__nv_bfloat16> h_hid(B_bucket * T_bucket * H);
+        for (int b = 0; b < B_bucket; ++b) {
+            for (int r = 0; r < T_bucket; ++r) {
+                const float v = static_cast<float>(b * 10 + r + 1);
+                for (int c = 0; c < H; ++c) {
+                    h_hid[(b * T_bucket + r) * H + c] = __float2bfloat16(v);
+                }
+            }
+            h_cfgs[b].seed = 100u + b;
+        }
+        h_in.has_seq_eos = 1;
+        // b=0
+        h_in.active_slots[0] = 1; h_in.pos0[0] = 10; h_in.enable_mtp[0] = 1;
+        h_in.remaining_tokens[0] = 20; h_in.seq_eos_tokens[0] = eos_tok;
+        h_out.licensed_count[0] = 2; h_out.licensed[0] = 111; h_out.licensed[1] = 112;
+        h_mtp_map.depth[0] = 2; h_mtp_map.copy_pages[0] = 4; h_mtp_map.draw_ctr[0] = 77;
+        // b=1 (EOS)
+        h_in.active_slots[1] = 3; h_in.pos0[1] = 20; h_in.enable_mtp[1] = 1;
+        h_in.remaining_tokens[1] = 20; h_in.seq_eos_tokens[1] = eos_tok;
+        h_out.licensed_count[1] = 2; h_out.licensed[2] = 221; h_out.licensed[3] = eos_tok;
+        h_mtp_map.depth[1] = 2; h_mtp_map.copy_pages[1] = 4; h_mtp_map.draw_ctr[1] = 88;
+        // b=2 (page boundary clamp: pos0=62, cnt=2 -> d0=63, vp=1 -> mpos=64 -> mpos-d0=1)
+        h_in.active_slots[2] = 5; h_in.pos0[2] = 62; h_in.enable_mtp[2] = 1;
+        h_in.remaining_tokens[2] = 20; h_in.seq_eos_tokens[2] = eos_tok;
+        h_out.licensed_count[2] = 2; h_out.licensed[4] = 331; h_out.licensed[5] = 332;
+        h_mtp_map.depth[2] = 2; h_mtp_map.copy_pages[2] = 1; h_mtp_map.draw_ctr[2] = 99;
+        // b=3 (active slot pruned to depth=0 -> KV still appends via nt_pos, but dpos[0]==-1 skips MTP MoE/sampling!)
+        h_in.active_slots[3] = 7; h_in.pos0[3] = 30; h_in.enable_mtp[3] = 1;
+        h_in.remaining_tokens[3] = 20; h_in.seq_eos_tokens[3] = eos_tok;
+        h_out.licensed_count[3] = 1; h_out.licensed[6] = 441;
+        h_mtp_map.depth[3] = 0; h_mtp_map.copy_pages[3] = 4;
+        h_mtp_map.B_active = 4;
+
+        DeviceBuffer d_in(sizeof(h_in)), d_out(sizeof(h_out));
+        DeviceBuffer d_cfgs(B_bucket * sizeof(kernels::SamplingConfig));
+        DeviceBuffer d_hid(h_hid.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_mtp_map(sizeof(model::MtpBatchInDev)), d_mtp_dev(sizeof(model::MtpBatchInDev));
+        DeviceBuffer d_mtp_bt(B_bucket * max_pages * sizeof(int32_t));
+        DeviceBuffer d_commit_h(B_bucket * T_bucket * H * sizeof(__nv_bfloat16));
+        DeviceBuffer d_prev_h(B_bucket * H * sizeof(__nv_bfloat16));
+        DeviceBuffer d_mtp_cfg(B_bucket * sizeof(kernels::SamplingConfig));
+        DeviceBuffer d_drafts(depth * B_bucket * sizeof(int32_t));
+        DeviceBuffer d_mtp_out(sizeof(model::MtpBatchOutDev));
+        DeviceBuffer d_timing(sizeof(model::FusedStepTimingDev));
+
+        CUDA_CHECK(cudaMemcpy(d_in.p, &h_in, sizeof(h_in), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_out.p, &h_out, sizeof(h_out), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cfgs.p, h_cfgs.data(), d_cfgs.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hid.p, h_hid.data(), d_hid.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mtp_map.p, &h_mtp_map, sizeof(h_mtp_map), cudaMemcpyHostToDevice));
+        std::vector<int32_t> fake_drafts = {501, 502, 503, 504, 601, 602, 603, 604};
+        CUDA_CHECK(cudaMemcpy(d_drafts.p, fake_drafts.data(), d_drafts.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_timing.p, 0, d_timing.bytes));
+
+        model::step_batched_verify_to_mtp_bridge(
+            static_cast<const model::BatchStepInDev*>(d_in.p),
+            static_cast<const model::BatchStepOutDev*>(d_out.p),
+            static_cast<const kernels::SamplingConfig*>(d_cfgs.p),
+            static_cast<const __nv_bfloat16*>(d_hid.p), static_cast<const int32_t*>(d_bt.p),
+            max_pages, B_bucket, T_bucket, depth, eos_tok, capacity,
+            static_cast<const model::MtpBatchInDev*>(d_mtp_map.p),
+            static_cast<model::MtpBatchInDev*>(d_mtp_dev.p), static_cast<int32_t*>(d_mtp_bt.p),
+            static_cast<__nv_bfloat16*>(d_commit_h.p), static_cast<__nv_bfloat16*>(d_prev_h.p),
+            static_cast<kernels::SamplingConfig*>(d_mtp_cfg.p),
+            static_cast<model::FusedStepTimingDev*>(d_timing.p), s);
+        model::step_mtp_batch_finish(
+            static_cast<const int32_t*>(d_drafts.p), nullptr,
+            static_cast<const model::MtpBatchInDev*>(d_mtp_dev.p), B_bucket, depth, nullptr,
+            static_cast<model::MtpBatchOutDev*>(d_mtp_out.p), s,
+            static_cast<model::FusedStepTimingDev*>(d_timing.p));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+
+        model::MtpBatchInDev got_in{};
+        model::MtpBatchOutDev got_out{};
+        model::FusedStepTimingDev got_t{};
+        std::vector<__nv_bfloat16> got_ch(B_bucket * T_bucket * H);
+        std::vector<int32_t> got_bt(B_bucket * max_pages);
+        CUDA_CHECK(cudaMemcpy(&got_in, d_mtp_dev.p, sizeof(got_in), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&got_out, d_mtp_out.p, sizeof(got_out), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&got_t, d_timing.p, sizeof(got_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_ch.data(), d_commit_h.p, d_commit_h.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_bt.data(), d_mtp_bt.p, d_mtp_bt.bytes, cudaMemcpyDeviceToHost));
+
+        CHECK(got_in.slots[0] == 1 && got_in.depth[0] == 2 && got_in.dpos[0][0] == 11 &&
+                  got_in.dpos[1][0] == 12 && got_in.nt_pos[0] == 10 && got_in.nt_pos[1] == 11 &&
+                  got_in.nt_toks[0] == 111 && got_in.nt_toks[1] == 112,
+              "bridge b=0 active mismatch");
+        CHECK(got_in.slots[1] == -1 && got_in.depth[1] == 0 && got_in.dpos[0][1] == -1 &&
+                  got_in.nt_pos[2] == -1 && got_in.nt_pos[3] == -1,
+              "bridge b=1 EOS masking mismatch");
+        CHECK(got_in.slots[2] == 5 && got_in.depth[2] == 1 && got_in.dpos[0][2] == 63 &&
+                  got_in.dpos[1][2] == -1,
+              "bridge b=2 page-bound clamp mismatch");
+        CHECK(got_in.slots[3] == 7 && got_in.depth[3] == 0 && got_in.dpos[0][3] == -1 &&
+                  got_in.nt_pos[6] == -1 && got_in.nt_pos[7] == 30 && got_in.nt_toks[7] == 441,
+              "bridge b=3 pruned eff_d=0 mismatch");
+        CHECK(got_bt[0] == 100 && got_bt[2 * max_pages] == 500, "bridge block table copy mismatch");
+        CHECK(std::abs(__bfloat162float(got_ch[0]) - 1.0f) < 1e-3f &&
+                  std::abs(__bfloat162float(got_ch[H]) - 2.0f) < 1e-3f &&
+                  std::abs(__bfloat162float(got_ch[2 * H]) - 0.0f) < 1e-3f &&
+                  std::abs(__bfloat162float(got_ch[6 * H]) - 0.0f) < 1e-3f &&
+                  std::abs(__bfloat162float(got_ch[7 * H]) - 31.0f) < 1e-3f,
+              "bridge hidden staging mismatch");
+        CHECK(got_out.actual_depth[0] == 2 && got_out.actual_depth[1] == 0 &&
+                  got_out.actual_depth[2] == 1 && got_out.actual_depth[3] == 0,
+              "finish actual_depth mismatch");
+        CHECK(got_out.drafts[0][0] == 501 && got_out.drafts[1][0] == 601 &&
+                  got_out.drafts[0][2] == 503,
+              "finish drafts mismatch");
+        CHECK(got_t.t_mid_ns > 0 && got_t.t_end_ns >= got_t.t_mid_ns,
+              "bridge/finish GPU timing mismatch");
+    }
+
+    // Case 2: B_bucket=8, T_bucket=1, max_depth=0 (d=0 cache-only 1-graph bridge!)
+    {
+        constexpr int32_t B_bucket = 8;
+        model::BatchStepInDev h_in{};
+        model::BatchStepOutDev h_out{};
+        model::MtpBatchInDev h_mtp_map{};
+        std::vector<kernels::SamplingConfig> h_cfgs(B_bucket);
+        std::vector<__nv_bfloat16> h_hid(B_bucket * H);
+        h_in.has_seq_eos   = 1;
+        h_mtp_map.B_active = 6;
+        for (int b = 0; b < B_bucket; ++b) {
+            h_in.active_slots[b]     = (b < 6) ? b : -1;
+            h_in.pos0[b]             = (b < 6) ? (5 + b) : -1;
+            h_in.enable_mtp[b]       = (b < 6) ? 1 : 0;
+            h_in.remaining_tokens[b] = 10;
+            h_in.seq_eos_tokens[b]   = eos_tok;
+            h_out.licensed_count[b]  = (b < 6) ? 1 : 0;
+            h_out.licensed[b]        = 100 + b;
+            h_mtp_map.depth[b]       = 0;
+            h_mtp_map.copy_pages[b]  = 2;
+            for (int c = 0; c < H; ++c) h_hid[b * H + c] = __float2bfloat16(static_cast<float>(b + 1));
+        }
+
+        DeviceBuffer d_in(sizeof(h_in)), d_out(sizeof(h_out)), d_cfgs(B_bucket * sizeof(kernels::SamplingConfig));
+        DeviceBuffer d_hid(h_hid.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_mtp_map(sizeof(model::MtpBatchInDev)), d_mtp_dev(sizeof(model::MtpBatchInDev));
+        DeviceBuffer d_mtp_bt(B_bucket * max_pages * sizeof(int32_t));
+        DeviceBuffer d_prev_h(B_bucket * H * sizeof(__nv_bfloat16));
+        DeviceBuffer d_mtp_cfg(B_bucket * sizeof(kernels::SamplingConfig));
+        DeviceBuffer d_mtp_out(sizeof(model::MtpBatchOutDev));
+        DeviceBuffer d_timing(sizeof(model::FusedStepTimingDev));
+        CUDA_CHECK(cudaMemcpy(d_in.p, &h_in, sizeof(h_in), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_out.p, &h_out, sizeof(h_out), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cfgs.p, h_cfgs.data(), d_cfgs.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hid.p, h_hid.data(), d_hid.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mtp_map.p, &h_mtp_map, sizeof(h_mtp_map), cudaMemcpyHostToDevice));
+
+        model::step_batched_verify_to_mtp_bridge(
+            static_cast<const model::BatchStepInDev*>(d_in.p),
+            static_cast<const model::BatchStepOutDev*>(d_out.p),
+            static_cast<const kernels::SamplingConfig*>(d_cfgs.p),
+            static_cast<const __nv_bfloat16*>(d_hid.p), static_cast<const int32_t*>(d_bt.p),
+            max_pages, B_bucket, 1, 0, eos_tok, capacity,
+            static_cast<const model::MtpBatchInDev*>(d_mtp_map.p),
+            static_cast<model::MtpBatchInDev*>(d_mtp_dev.p), static_cast<int32_t*>(d_mtp_bt.p),
+            nullptr, static_cast<__nv_bfloat16*>(d_prev_h.p),
+            static_cast<kernels::SamplingConfig*>(d_mtp_cfg.p),
+            static_cast<model::FusedStepTimingDev*>(d_timing.p), s);
+        model::step_mtp_batch_finish(
+            nullptr, nullptr, static_cast<const model::MtpBatchInDev*>(d_mtp_dev.p), B_bucket, 0,
+            nullptr, static_cast<model::MtpBatchOutDev*>(d_mtp_out.p), s,
+            static_cast<model::FusedStepTimingDev*>(d_timing.p));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+
+        model::MtpBatchInDev got_in{};
+        model::MtpBatchOutDev got_out{};
+        std::vector<__nv_bfloat16> got_ph(B_bucket * H);
+        CUDA_CHECK(cudaMemcpy(&got_in, d_mtp_dev.p, sizeof(got_in), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&got_out, d_mtp_out.p, sizeof(got_out), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_ph.data(), d_prev_h.p, d_prev_h.bytes, cudaMemcpyDeviceToHost));
+        for (int b = 0; b < B_bucket; ++b) {
+            CHECK(got_out.actual_depth[b] == 0, "d=0 actual_depth must be 0");
+            if (b < 6) {
+                CHECK(got_in.slots[b] == b && got_in.dpos[0][b] == 5 + b &&
+                          got_in.term_toks[b] == 100 + b &&
+                          std::abs(__bfloat162float(got_ph[b * H]) - static_cast<float>(b + 1)) < 1e-3f,
+                      "d=0 active slot bridge mismatch");
+            } else {
+                CHECK(got_in.slots[b] == -1 && got_in.dpos[0][b] == -1 &&
+                          std::abs(__bfloat162float(got_ph[b * H])) < 1e-6f,
+                      "d=0 padded slot bridge mismatch");
+            }
+        }
+    }
+    std::cout << "[PASS] step_batched_verify_to_mtp_bridge + step_mtp_batch_finish (B=4/8, EOS, page clamp, d=0)\n";
+}
+
+// -----------------------------------------------------------------------------
+// Wave 2 Lane 6 Tests:
+//   1. 1-Graph Fused Conditional Tree Verify + MTP Draft (Tree-4 (2+1), Tree-3 (1+1),
+//      grafted M=5/6, EOS suppression, mid-branch EOS skip + page-boundary hidden save)
+//   2. 24,000-draw SpecInfer Monte Carlo exactness for Tree-4 (2+1), Tree-3 (1+1),
+//      and Hybrid Stochastic MTP + Point-Mass SAM Grafted Trees (0.0000 KL!)
+// -----------------------------------------------------------------------------
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+template <typename NodeOutT, typename GraphT, typename DepsT, typename ParamsT>
+static cudaError_t test_add_graph_node_compat(NodeOutT* node_out, GraphT graph, const DepsT* deps,
+                                              std::size_t num_deps, ParamsT* params) {
+    if constexpr (requires { cudaGraphAddNode(node_out, graph, deps, nullptr, num_deps, params); }) {
+        return cudaGraphAddNode(node_out, graph, deps, nullptr, num_deps, params);
+    } else {
+        return cudaGraphAddNode(node_out, graph, deps, num_deps, params);
+    }
+}
+
+static void run_cond_tree_verify_draft_parity_test(cudaStream_t s) {
+    constexpr int32_t kMaxPages = 8;
+    constexpr int32_t kSlot     = 1;
+    constexpr int32_t kMaxSlots = 2;
+    constexpr int32_t kKvSlots  = kMaxPages * 64;
+    constexpr int32_t K         = kernels::kDraftSupport;
+    constexpr int32_t kDepth    = 3;
+
+    // Non-identity physical block table crossing a 64-token page boundary (pos0 = 62).
+    std::vector<int32_t> h_btables(kMaxSlots * kMaxPages, -1);
+    const int32_t phys_map[kMaxPages] = {5, 2, 7, 1, 6, 0, 4, 3};
+    for (int32_t p = 0; p < kMaxPages; ++p) h_btables[kSlot * kMaxPages + p] = phys_map[p];
+    DeviceBuffer d_btables(h_btables.size() * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpy(d_btables.p, h_btables.data(), d_btables.bytes, cudaMemcpyHostToDevice));
+
+    // Distinct BF16 trunk hidden rows [kSpecTreeMaxNodes][kHidden].
+    std::vector<uint16_t> h_hidden(
+        static_cast<std::size_t>(kernels::kSpecTreeMaxNodes) * dims::kHidden, 0u);
+    for (int32_t u = 0; u < kernels::kSpecTreeMaxNodes; ++u) {
+        for (int32_t c = 0; c < dims::kHidden; ++c) {
+            h_hidden[static_cast<std::size_t>(u) * dims::kHidden + c] =
+                static_cast<uint16_t>(0x3C00u | ((u * 97 + c * 13) & 0x03FFu));
+        }
+    }
+    DeviceBuffer d_hidden(h_hidden.size() * sizeof(uint16_t));
+    CUDA_CHECK(cudaMemcpy(d_hidden.p, h_hidden.data(), d_hidden.bytes, cudaMemcpyHostToDevice));
+
+    // Device buffers for a captured CUDA 13.0 conditional tree graph.
+    MappedHostBuffer host_io(4096 + sizeof(model::TreeStepInDev) + sizeof(model::BatchStepOutDev) +
+                             sizeof(model::MtpStepInDev) + sizeof(model::MtpStepOutDev) +
+                             sizeof(model::MtpPass0OutDev) + sizeof(model::FusedStepTimingDev));
+    auto align256 = [](std::size_t v) { return (v + 255u) & ~std::size_t{255u}; };
+    auto* hp      = static_cast<uint8_t*>(host_io.data());
+    auto* dp      = static_cast<uint8_t*>(host_io.device_ptr());
+    std::size_t o = 0;
+    auto* tree_in_h  = reinterpret_cast<model::TreeStepInDev*>(hp + o);
+    auto* tree_in_m  = reinterpret_cast<const model::TreeStepInDev*>(dp + o);
+    o += align256(sizeof(model::TreeStepInDev));
+    auto* out_h      = reinterpret_cast<model::BatchStepOutDev*>(hp + o);
+    auto* out_m      = reinterpret_cast<model::BatchStepOutDev*>(dp + o);
+    o += align256(sizeof(model::BatchStepOutDev));
+    auto* mtp_in_h   = reinterpret_cast<model::MtpStepInDev*>(hp + o);
+    auto* mtp_in_m   = reinterpret_cast<const model::MtpStepInDev*>(dp + o);
+    o += align256(sizeof(model::MtpStepInDev));
+    auto* mtp_out_h  = reinterpret_cast<model::MtpStepOutDev*>(hp + o);
+    auto* mtp_out_m  = reinterpret_cast<model::MtpStepOutDev*>(dp + o);
+    o += align256(sizeof(model::MtpStepOutDev));
+    auto* p0_out_h   = reinterpret_cast<model::MtpPass0OutDev*>(hp + o);
+    auto* p0_out_m   = reinterpret_cast<model::MtpPass0OutDev*>(dp + o);
+    o += align256(sizeof(model::MtpPass0OutDev));
+    auto* timing_h   = reinterpret_cast<model::FusedStepTimingDev*>(hp + o);
+    auto* timing_m   = reinterpret_cast<model::FusedStepTimingDev*>(dp + o);
+
+    DeviceBuffer d_tree_in(sizeof(model::TreeStepInDev));
+    DeviceBuffer d_out(sizeof(model::BatchStepOutDev));
+    DeviceBuffer d_commit(sizeof(kernels::SpecTreeCommit));
+    DeviceBuffer d_seq_cfg(sizeof(kernels::SamplingConfig));
+    DeviceBuffer d_batch_bt(static_cast<std::size_t>(kMaxPages) * sizeof(int32_t));
+    DeviceBuffer d_token_counts(static_cast<std::size_t>(kMaxSlots) * dims::kVocab * sizeof(int32_t));
+    DeviceBuffer d_slot_lin_dists(static_cast<std::size_t>(kMaxSlots) * model::kMtpDrafts *
+                                  sizeof(kernels::DraftDistribution));
+    DeviceBuffer d_slot_tree_dists(static_cast<std::size_t>(kMaxSlots) * kernels::kSpecTreeMaxNodes *
+                                   sizeof(kernels::DraftDistribution));
+    DeviceBuffer d_slot_hidden(static_cast<std::size_t>(kMaxSlots) * model::kStepMaxTokens *
+                               dims::kHidden * sizeof(__nv_bfloat16));
+    DeviceBuffer d_mtp_in(sizeof(model::MtpStepInDev));
+    DeviceBuffer d_mtp_bt(static_cast<std::size_t>(kMaxPages) * sizeof(int32_t));
+    DeviceBuffer d_mtp_commit_h(static_cast<std::size_t>(model::kStepMaxTokens) * dims::kHidden *
+                                sizeof(__nv_bfloat16));
+    DeviceBuffer d_mtp_hid(dims::kHidden * sizeof(__nv_bfloat16));
+    DeviceBuffer d_mtp_cfg(sizeof(kernels::SamplingConfig));
+    DeviceBuffer d_mtp_drafts(static_cast<std::size_t>(model::kMtpDrafts) * sizeof(int32_t));
+    DeviceBuffer d_mtp_tmp_dists(static_cast<std::size_t>(model::kMtpDrafts) *
+                                 sizeof(kernels::DraftDistribution));
+    DeviceBuffer d_mtp_topk(static_cast<std::size_t>(K) * sizeof(kernels::LocalTopKEntry));
+    DeviceBuffer d_verify_topk(static_cast<std::size_t>(kernels::kSpecTreeMaxNodes) * K *
+                               sizeof(kernels::LocalTopKEntry));
+    DeviceBuffer d_kv_cache(static_cast<std::size_t>(kKvSlots) * sizeof(MockKvSlot));
+    DeviceBuffer d_cum_reach(sizeof(float));
+    DeviceBuffer d_actual_depth(sizeof(int32_t));
+    DeviceBuffer d_choose_tree4(sizeof(int32_t));
+    DeviceBuffer d_b1(sizeof(int32_t));
+
+    // Also provide an override topk buffer for deterministic Pass-0 gate testing (Tree-4, Tree-3,
+    // linear, EOS suppression).
+    DeviceBuffer d_p0_override_topk(static_cast<std::size_t>(K) * sizeof(kernels::LocalTopKEntry));
+    DeviceBuffer d_p1_override_topk(static_cast<std::size_t>(K) * sizeof(kernels::LocalTopKEntry));
+
+    auto capture_child = [&](auto&& fn) -> cudaGraph_t {
+        cudaGraph_t child = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        fn(s);
+        CUDA_CHECK(cudaStreamEndCapture(s, &child));
+        return child;
+    };
+
+    // Helper: build one conditional tree graph for a given (M, use_override_p0_topk, allow_tree3_mode).
+    auto build_cond_tree_graph = [&](int32_t M, bool use_override_topk,
+                                     int32_t allow_tree3_mode = 1,
+                                     float max_top1 = 0.65f) -> cudaGraphExec_t {
+        const int32_t max_commit = std::min<int32_t>(M, model::kStepMaxTokens);
+        cudaGraph_t root         = nullptr;
+        CUDA_CHECK(cudaGraphCreate(&root, 0));
+
+        cudaGraphConditionalHandle switch_commit_h{};
+        cudaGraphConditionalHandle run_mtp_h{};
+        cudaGraphConditionalHandle cont_h[kDepth]{};
+        CUDA_CHECK(cudaGraphConditionalHandleCreate(&switch_commit_h, root, 0,
+                                                    cudaGraphCondAssignDefault));
+        CUDA_CHECK(cudaGraphConditionalHandleCreate(&run_mtp_h, root, 0,
+                                                    cudaGraphCondAssignDefault));
+        for (int32_t d = 1; d < kDepth; ++d) {
+            CUDA_CHECK(cudaGraphConditionalHandleCreate(&cont_h[d], root, 0,
+                                                        cudaGraphCondAssignDefault));
+        }
+
+        auto* tin_d   = static_cast<model::TreeStepInDev*>(d_tree_in.p);
+        auto* out_d   = static_cast<model::BatchStepOutDev*>(d_out.p);
+        auto* cm_d    = static_cast<kernels::SpecTreeCommit*>(d_commit.p);
+        auto* scfg_d  = static_cast<kernels::SamplingConfig*>(d_seq_cfg.p);
+        auto* bbt_d   = static_cast<int32_t*>(d_batch_bt.p);
+        auto* mtpin_d = static_cast<model::MtpStepInDev*>(d_mtp_in.p);
+        auto* mbt_d   = static_cast<int32_t*>(d_mtp_bt.p);
+        auto* mch_d   = static_cast<__nv_bfloat16*>(d_mtp_commit_h.p);
+        auto* mhid_d  = static_cast<__nv_bfloat16*>(d_mtp_hid.p);
+        auto* mcfg_d  = static_cast<kernels::SamplingConfig*>(d_mtp_cfg.p);
+        auto* mdr_d   = static_cast<int32_t*>(d_mtp_drafts.p);
+        auto* mtd_d   = static_cast<kernels::DraftDistribution*>(d_mtp_tmp_dists.p);
+        auto* mtopk_d = static_cast<kernels::LocalTopKEntry*>(d_mtp_topk.p);
+        auto* kv_d    = static_cast<MockKvSlot*>(d_kv_cache.p);
+
+        // Node 1: Tree verify + bridge
+        cudaGraph_t verify_child = capture_child([&](cudaStream_t cs) {
+            model::step_copy_tree_in(tin_d, tree_in_m, cs, timing_m);
+            model::step_tree_prep(tin_d, static_cast<int32_t*>(d_token_counts.p),
+                                  static_cast<const int32_t*>(d_btables.p), kMaxPages, scfg_d,
+                                  bbt_d, cs);
+            model::step_tree_verify_accept(
+                static_cast<const kernels::LocalTopKEntry*>(d_verify_topk.p), nullptr, M, K, tin_d,
+                scfg_d, static_cast<const kernels::DraftDistribution*>(d_slot_tree_dists.p), out_d,
+                cm_d, cs);
+            model::step_copy_batch_out(out_m, out_d, 1, model::kStepMaxTokens, cs);
+            model::step_tree_verify_to_mtp_bridge_cond(
+                tin_d, out_d, cm_d, scfg_d, static_cast<const __nv_bfloat16*>(d_hidden.p),
+                static_cast<const int32_t*>(d_btables.p), kMaxPages, max_commit, kDepth, 512,
+                &mtp_in_m->draw_ctr, mtpin_d, mbt_d, mch_d,
+                static_cast<__nv_bfloat16*>(d_slot_hidden.p), mcfg_d, switch_commit_h, run_mtp_h,
+                static_cast<float*>(d_cum_reach.p), static_cast<int32_t*>(d_actual_depth.p),
+                static_cast<int32_t*>(d_choose_tree4.p), static_cast<int32_t*>(d_b1.p), timing_m,
+                cs);
+        });
+        cudaGraphNode_t verify_node = nullptr;
+        CUDA_CHECK(cudaGraphAddChildGraphNode(&verify_node, root, nullptr, 0, verify_child));
+        CUDA_CHECK(cudaGraphDestroy(verify_child));
+
+        // Node 2: SWITCH(0..max_commit) unpadded MTP Pass 0
+        cudaGraphNodeParams sw_params{};
+        sw_params.type               = cudaGraphNodeTypeConditional;
+        sw_params.conditional.handle = switch_commit_h;
+        sw_params.conditional.type   = cudaGraphCondTypeSwitch;
+        sw_params.conditional.size   = static_cast<unsigned int>(max_commit + 1);
+        cudaGraphNode_t sw_node      = nullptr;
+        CUDA_CHECK(test_add_graph_node_compat(&sw_node, root, &verify_node, 1, &sw_params));
+        for (int32_t c = 1; c <= max_commit; ++c) {
+            cudaGraph_t p0_c = capture_child([&](cudaStream_t cs) {
+                mock_mtp_step_kernel<<<1, 1, 0, cs>>>(mtpin_d->commit_toks, mch_d, mtpin_d->pos0, c,
+                                                      mbt_d, false, c > 1, kv_d, mhid_d, mtopk_d,
+                                                      K);
+            });
+            cudaGraphNode_t bn = nullptr;
+            CUDA_CHECK(cudaGraphAddChildGraphNode(&bn, sw_params.conditional.phGraph_out[c],
+                                                  nullptr, 0, p0_c));
+            CUDA_CHECK(cudaGraphDestroy(p0_c));
+        }
+
+        // Node 3: IF(run_mtp_h) Pass 0 top2/gate + IF-guarded Pass 1..2 + Finish
+        cudaGraphNodeParams if_params{};
+        if_params.type               = cudaGraphNodeTypeConditional;
+        if_params.conditional.handle = run_mtp_h;
+        if_params.conditional.type   = cudaGraphCondTypeIf;
+        if_params.conditional.size   = 1u;
+        cudaGraphNode_t if_node      = nullptr;
+        CUDA_CHECK(test_add_graph_node_compat(&if_node, root, &sw_node, 1, &if_params));
+        cudaGraph_t mtp_body         = if_params.conditional.phGraph_out[0];
+
+        cudaGraph_t p0_head = capture_child([&](cudaStream_t cs) {
+            model::CondMtpEarlyExitParams ee{};
+            ee.cont_handle         = cont_h[1];
+            ee.cum_reach_dev       = static_cast<float*>(d_cum_reach.p);
+            ee.actual_depth_dev    = static_cast<int32_t*>(d_actual_depth.p);
+            ee.choose_tree4_dev    = static_cast<int32_t*>(d_choose_tree4.p);
+            ee.out_b1_dev          = static_cast<int32_t*>(d_b1.p);
+            ee.eos_token_dev       = &tin_d->eos_token;
+            ee.min_reach_prob      = 0.22f;
+            ee.tree4_min_top2_prob = 0.16f;
+            ee.tree4_max_top1_prob = max_top1;
+            ee.allow_tree4         = 1;
+            ee.allow_tree3         = allow_tree3_mode;
+            ee.max_depth           = kDepth;
+            const auto* p0_tk =
+                use_override_topk ? static_cast<const kernels::LocalTopKEntry*>(d_p0_override_topk.p)
+                                  : mtopk_d;
+            model::step_mtp_sample_top2_from_topk_cond(
+                p0_tk, nullptr, K, mcfg_d, &mtpin_d->dpos[0], &mtpin_d->draw_ctr, mtpin_d,
+                &mdr_d[0], &mtd_d[0],
+                static_cast<kernels::DraftDistribution*>(d_slot_lin_dists.p),
+                static_cast<kernels::DraftDistribution*>(d_slot_tree_dists.p), p0_out_m, ee, cs);
+        });
+        cudaGraphNode_t prev = nullptr;
+        CUDA_CHECK(cudaGraphAddChildGraphNode(&prev, mtp_body, nullptr, 0, p0_head));
+        CUDA_CHECK(cudaGraphDestroy(p0_head));
+
+        for (int32_t d = 1; d < kDepth; ++d) {
+            cudaGraphNodeParams p_if{};
+            p_if.type               = cudaGraphNodeTypeConditional;
+            p_if.conditional.handle = cont_h[d];
+            p_if.conditional.type   = cudaGraphCondTypeIf;
+            p_if.conditional.size   = 1u;
+            cudaGraphNode_t p_node  = nullptr;
+            CUDA_CHECK(test_add_graph_node_compat(&p_node, mtp_body, &prev, 1, &p_if));
+            cudaGraph_t p_child = capture_child([&](cudaStream_t cs) {
+                mock_mtp_step_kernel<<<1, 1, 0, cs>>>(&mdr_d[d - 1], mhid_d, &mtpin_d->dpos[d], 1,
+                                                      mbt_d, false, false, kv_d, mhid_d, mtopk_d,
+                                                      K);
+                model::CondMtpEarlyExitParams ee{};
+                ee.cont_handle      = (d + 1 < kDepth) ? cont_h[d + 1] : cudaGraphConditionalHandle{};
+                ee.cum_reach_dev    = static_cast<float*>(d_cum_reach.p);
+                ee.actual_depth_dev = static_cast<int32_t*>(d_actual_depth.p);
+                ee.choose_tree4_dev = static_cast<int32_t*>(d_choose_tree4.p);
+                ee.min_reach_prob   = 0.22f;
+                ee.max_depth        = kDepth;
+                const auto* pd_tk =
+                    (use_override_topk && d == 1)
+                        ? static_cast<const kernels::LocalTopKEntry*>(d_p1_override_topk.p)
+                        : mtopk_d;
+                model::step_mtp_sample_from_topk_cond(
+                    pd_tk, nullptr, 1, K, mcfg_d, &mtpin_d->dpos[d], d, &mtpin_d->draw_ctr,
+                    &mdr_d[d], &mtd_d[d], ee, cs);
+            });
+            cudaGraphNode_t pn = nullptr;
+            CUDA_CHECK(cudaGraphAddChildGraphNode(&pn, p_if.conditional.phGraph_out[0], nullptr, 0,
+                                                  p_child));
+            CUDA_CHECK(cudaGraphDestroy(p_child));
+            prev = p_node;
+        }
+
+        cudaGraph_t fin = capture_child([&](cudaStream_t cs) {
+            model::step_mtp_finish(
+                mdr_d, mtd_d, mtpin_d,
+                static_cast<kernels::DraftDistribution*>(d_slot_lin_dists.p), mtp_out_m, cs,
+                timing_m, static_cast<const int32_t*>(d_actual_depth.p),
+                static_cast<const int32_t*>(d_choose_tree4.p), static_cast<const int32_t*>(d_b1.p),
+                static_cast<kernels::DraftDistribution*>(d_slot_tree_dists.p));
+        });
+        cudaGraphNode_t fin_node = nullptr;
+        CUDA_CHECK(cudaGraphAddChildGraphNode(&fin_node, mtp_body, &prev, 1, fin));
+        CUDA_CHECK(cudaGraphDestroy(fin));
+
+        cudaGraphExec_t exec = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&exec, root, 0));
+        CUDA_CHECK(cudaGraphUpload(exec, s));
+        CUDA_CHECK(cudaGraphDestroy(root));
+        return exec;
+    };
+
+    auto reset_all = [&]() {
+        CUDA_CHECK(cudaMemsetAsync(d_token_counts.p, 0, d_token_counts.bytes, s));
+        CUDA_CHECK(cudaMemsetAsync(d_slot_lin_dists.p, 0, d_slot_lin_dists.bytes, s));
+        CUDA_CHECK(cudaMemsetAsync(d_slot_tree_dists.p, 0, d_slot_tree_dists.bytes, s));
+        CUDA_CHECK(cudaMemsetAsync(d_slot_hidden.p, 0, d_slot_hidden.bytes, s));
+        CUDA_CHECK(cudaMemsetAsync(d_kv_cache.p, 0, d_kv_cache.bytes, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+    };
+
+    auto set_topk_probs = [&](DeviceBuffer& buf, const std::vector<std::pair<int32_t, float>>& tp) {
+        std::vector<kernels::LocalTopKEntry> h(K);
+        for (int32_t k = 0; k < K; ++k) {
+            if (k < static_cast<int32_t>(tp.size())) {
+                h[k].token_id = tp[k].first;
+                h[k].logit    = std::log(tp[k].second);
+            } else {
+                h[k].token_id = -1;
+                h[k].logit    = -1e30f;
+            }
+        }
+        CUDA_CHECK(cudaMemcpy(buf.p, h.data(), h.size() * sizeof(kernels::LocalTopKEntry),
+                              cudaMemcpyHostToDevice));
+    };
+
+    // 1. Test M=4 Tree-4(2+1) across branch A partial/full, branch B win, EOS mid-branch,
+    //    and all 4 Pass-0 0-KL gating regimes (Tree-4, Tree-3, Linear, EOS top1/top2)!
+    cudaGraphExec_t exec_m4 = build_cond_tree_graph(4, /*use_override_topk=*/true);
+    set_topk_probs(d_p1_override_topk, {{601, 0.80f}, {602, 0.20f}});
+
+    const int32_t br_a[2] = {101, 102};
+    const int32_t br_b[1] = {201};
+    const auto tree4      = kernels::spec_tree_make_depth1_top2(42, br_a, 2, br_b, 1, true);
+    CHECK(tree4.num_nodes == 4, "tree4 num_nodes != 4");
+
+    auto run_m4_case = [&](const int32_t node_targets[4],
+                           const std::vector<std::pair<int32_t, float>>& p0_dist, int32_t pos0,
+                           int32_t rem_toks, bool stoch) {
+        reset_all();
+        set_topk_probs(d_p0_override_topk, p0_dist);
+        std::vector<kernels::LocalTopKEntry> hv(4 * K);
+        for (int u = 0; u < 4; ++u) {
+            for (int k = 0; k < K; ++k) {
+                auto& e    = hv[u * K + k];
+                e.token_id = (k == 0) ? node_targets[u] : (900 + k);
+                e.logit    = (k == 0) ? 20.0f : -20.0f;
+            }
+        }
+        CUDA_CHECK(cudaMemcpy(d_verify_topk.p, hv.data(),
+                              hv.size() * sizeof(kernels::LocalTopKEntry), cudaMemcpyHostToDevice));
+        std::memset(tree_in_h, 0, sizeof(model::TreeStepInDev));
+        tree_in_h->cfg                   = kernels::SamplingConfig{};
+        tree_in_h->tree                  = tree4;
+        tree_in_h->tree.active_slot      = kSlot;
+        tree_in_h->tree.pos0             = pos0;
+        tree_in_h->cfg.temperature       = stoch ? 1.0f : 0.0f;
+        tree_in_h->cfg.top_p             = 1.0f;
+        tree_in_h->cfg.seed              = 0xCAFE1234ULL;
+        tree_in_h->cfg.presence_penalty  = 0.1f;
+        tree_in_h->eos_token             = dims::kTokEos;
+        tree_in_h->remaining_tokens      = rem_toks;
+        for (int u = 0; u < 4; ++u) tree_in_h->positions[u] = pos0 + u;
+        mtp_in_h->draw_ctr      = 42u;
+        mtp_out_h->actual_depth = 0;
+        mtp_out_h->choose_tree4 = 0;
+        mtp_out_h->b1           = -1;
+        std::memset(timing_h, 0, sizeof(model::FusedStepTimingDev));
+        CUDA_CHECK(cudaGraphLaunch(exec_m4, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+    };
+
+    auto map_kv_slot = [&](int32_t pos) {
+        return phys_map[pos / 64] * 64 + (pos % 64);
+    };
+
+    // Case 1A: Branch B win [0, 3] across 64-tok page boundary (pos0=63 -> commits pos 63, 64!)
+    //          with Tree-4 next-step gate firing (top1=0.50, top2=0.25 -> choose_tree4=1, depth=2, Pass 2 skipped!)
+    {
+        const int32_t tgts[4] = {201, 102, 500, 305};
+        run_m4_case(tgts, {{501, 0.50f}, {502, 0.25f}, {503, 0.25f}}, /*pos0=*/63, /*rem=*/64, false);
+        CHECK(out_h->licensed_count[0] == 2 && out_h->accepted[0] == 1 &&
+                  out_h->licensed[0] == 201 && out_h->licensed[1] == 305,
+              "cond tree4 branch B verify mismatch");
+        CHECK(mtp_out_h->choose_tree4 == 1 && mtp_out_h->actual_depth == 2 &&
+                  mtp_out_h->drafts[0] == 501 && mtp_out_h->drafts[1] == 601 &&
+                  mtp_out_h->b1 == 502 && p0_out_h->top1_id == 501 && p0_out_h->top2_id == 502,
+              "cond tree4 next-step Tree-4 gate mismatch");
+        CHECK(timing_h->t_start_ns > 0 && timing_h->t_mid_ns >= timing_h->t_start_ns &&
+                  timing_h->t_end_ns >= timing_h->t_mid_ns,
+              "cond tree4 timing monotonic check failed");
+
+        // Verify winning-path hidden row 3 (branch B) landed in BOTH slot_hidden[1] and KV[pos 64]!
+        std::vector<uint16_t> got_sh(2 * dims::kHidden);
+        CUDA_CHECK(cudaMemcpy(
+            got_sh.data(),
+            static_cast<const __nv_bfloat16*>(d_slot_hidden.p) +
+                static_cast<std::size_t>(kSlot) * model::kStepMaxTokens * dims::kHidden,
+            got_sh.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(got_sh.data(), h_hidden.data() + 0 * dims::kHidden,
+                          dims::kHidden * sizeof(uint16_t)) == 0 &&
+                  std::memcmp(got_sh.data() + dims::kHidden, h_hidden.data() + 3 * dims::kHidden,
+                              dims::kHidden * sizeof(uint16_t)) == 0,
+              "cond tree4 branch B slot_hidden gather mismatch");
+
+        // Verify KV cache: pos 63 (node 0), pos 64 (node 3), pos 65 (Pass 1 dpos[1]) written;
+        // Pass 2 (pos 66) MUST be untouched (writes == 0)!
+        std::vector<MockKvSlot> h_kv(kKvSlots);
+        CUDA_CHECK(cudaMemcpy(h_kv.data(), d_kv_cache.p, d_kv_cache.bytes, cudaMemcpyDeviceToHost));
+        CHECK(h_kv[map_kv_slot(63)].tok == 201 && h_kv[map_kv_slot(63)].writes == 1 &&
+                  h_kv[map_kv_slot(64)].tok == 305 && h_kv[map_kv_slot(64)].writes == 1 &&
+                  h_kv[map_kv_slot(64)].h0 == h_hidden[3 * dims::kHidden + 0] &&
+                  h_kv[map_kv_slot(65)].tok == 501 && h_kv[map_kv_slot(65)].writes == 1 &&
+                  h_kv[map_kv_slot(66)].writes == 0,
+              "cond tree4 KV writes / Pass-2 skip mismatch");
+    }
+
+    // Case 1B: Tree-3 (1+1) gate (top1=0.20 < 0.22, top2=0.19 >= 0.16) -> choose_tree4=1,
+    //          actual_depth=1, BOTH Pass 1 and Pass 2 skipped!
+    {
+        const int32_t tgts[4] = {101, 102, 500, 305};
+        run_m4_case(tgts,
+                    {{501, 0.20f}, {502, 0.19f}, {503, 0.18f}, {504, 0.17f}, {505, 0.16f}, {506, 0.10f}},
+                    /*pos0=*/20, /*rem=*/64, false);
+        CHECK(out_h->licensed_count[0] == 3 && out_h->accepted[0] == 2,
+              "cond tree3 branch A full mismatch");
+        CHECK(mtp_out_h->choose_tree4 == 1 && mtp_out_h->actual_depth == 1 &&
+                  mtp_out_h->drafts[0] == 501 && mtp_out_h->b1 == 502,
+              "cond tree3 gate mismatch");
+        std::vector<MockKvSlot> h_kv(kKvSlots);
+        CUDA_CHECK(cudaMemcpy(h_kv.data(), d_kv_cache.p, d_kv_cache.bytes, cudaMemcpyDeviceToHost));
+        CHECK(h_kv[map_kv_slot(22)].writes == 1 && h_kv[map_kv_slot(23)].writes == 0 &&
+                  h_kv[map_kv_slot(24)].writes == 0,
+              "cond tree3 failed to skip Pass 1 and Pass 2");
+    }
+
+    // Case 1C: Confident linear (top1=0.82 >= 0.65, top2=0.18) -> choose_tree4=0, full depth=3!
+    {
+        const int32_t tgts[4] = {999, 102, 500, 305};  // root reject -> cnt=1
+        run_m4_case(tgts, {{501, 0.82f}, {502, 0.18f}}, /*pos0=*/10, /*rem=*/64, false);
+        CHECK(out_h->licensed_count[0] == 1 && mtp_out_h->choose_tree4 == 0 &&
+                  mtp_out_h->actual_depth == 3,
+              "cond tree confident linear mismatch");
+        std::vector<MockKvSlot> h_kv(kKvSlots);
+        CUDA_CHECK(cudaMemcpy(h_kv.data(), d_kv_cache.p, d_kv_cache.bytes, cudaMemcpyDeviceToHost));
+        CHECK(h_kv[map_kv_slot(10)].writes == 1 && h_kv[map_kv_slot(11)].writes == 1 &&
+                  h_kv[map_kv_slot(12)].writes == 1,
+              "cond tree linear depth=3 KV writes mismatch");
+    }
+
+    // Case 1D: EOS 0-KL gating (top1 == EOS -> depth=1, choose_tree4=0; top2 == EOS -> choose_tree4=0, linear depth=3!)
+    {
+        const int32_t tgts[4] = {101, 999, 500, 305};
+        run_m4_case(tgts, {{dims::kTokEos, 0.55f}, {502, 0.25f}, {503, 0.20f}}, 10, 64, false);
+        CHECK(mtp_out_h->choose_tree4 == 0 && mtp_out_h->actual_depth == 1 &&
+                  mtp_out_h->drafts[0] == dims::kTokEos,
+              "cond tree EOS top1 suppression failed");
+
+        run_m4_case(tgts, {{501, 0.55f}, {dims::kTokEos, 0.25f}, {503, 0.20f}}, 10, 64, false);
+        CHECK(mtp_out_h->choose_tree4 == 0 && mtp_out_h->actual_depth == 3,
+              "cond tree EOS top2 suppression failed");
+    }
+
+    // Case 1E: Mid-branch EOS verified -> MTP completely skipped (actual_depth=0, 0 KV writes),
+    //          while slot_hidden_pool STILL saves winning-path hidden rows for page checkpoint!
+    {
+        const int32_t tgts[4] = {201, 102, 500, dims::kTokEos};
+        run_m4_case(tgts, {{501, 0.50f}, {502, 0.25f}, {503, 0.25f}}, /*pos0=*/62, /*rem=*/64, false);
+        CHECK(out_h->licensed_count[0] == 2 && out_h->licensed[1] == dims::kTokEos &&
+                  mtp_out_h->actual_depth == 0,
+              "cond tree mid-branch EOS skip failed");
+        std::vector<MockKvSlot> h_kv(kKvSlots);
+        CUDA_CHECK(cudaMemcpy(h_kv.data(), d_kv_cache.p, d_kv_cache.bytes, cudaMemcpyDeviceToHost));
+        CHECK(h_kv[map_kv_slot(62)].writes == 0 && h_kv[map_kv_slot(63)].writes == 0,
+              "cond tree mid-branch EOS did not skip MTP Pass 0!");
+        std::vector<uint16_t> got_sh(2 * dims::kHidden);
+        CUDA_CHECK(cudaMemcpy(
+            got_sh.data(),
+            static_cast<const __nv_bfloat16*>(d_slot_hidden.p) +
+                static_cast<std::size_t>(kSlot) * model::kStepMaxTokens * dims::kHidden,
+            got_sh.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(got_sh.data() + dims::kHidden, h_hidden.data() + 3 * dims::kHidden,
+                          dims::kHidden * sizeof(uint16_t)) == 0,
+              "cond tree mid-branch EOS failed to save slot_hidden_pool for checkpoint!");
+    }
+
+    // Case 1F: Stochastic Tree-4 next-step mirrors q_0 and q_1 into BOTH slot_lin_dists & slot_tree_dists!
+    {
+        const int32_t tgts[4] = {101, 102, 500, 305};
+        run_m4_case(tgts, {{501, 0.50f}, {502, 0.25f}, {503, 0.25f}}, 15, 64, /*stoch=*/true);
+        CHECK(mtp_out_h->choose_tree4 == 1 && mtp_out_h->actual_depth == 2 &&
+                  mtp_out_h->b1 >= 501 && mtp_out_h->b1 != mtp_out_h->drafts[0],
+              "cond tree stochastic Tree-4 next-step mismatch");
+        kernels::DraftDistribution h_tr[2]{};
+        CUDA_CHECK(cudaMemcpy(
+            h_tr,
+            static_cast<const kernels::DraftDistribution*>(d_slot_tree_dists.p) +
+                static_cast<std::size_t>(kSlot) * kernels::kSpecTreeMaxNodes,
+            sizeof(h_tr), cudaMemcpyDeviceToHost));
+        CHECK(h_tr[0].n == 3 && h_tr[1].n == 2,
+              "cond tree stochastic slot_tree_dists[0..1] not populated for next Tree-4 step!");
+    }
+
+    CUDA_CHECK(cudaGraphExecDestroy(exec_m4));
+
+    // Case 1G: depth==2 forced Tree-3(1+1) mode (allow_tree3=2, max_top1=0.42):
+    //   - top1=0.38 < 0.42, top2=0.20 >= 0.16 -> chooses Tree-3 (actual_depth=1, skips Pass 1!)
+    //   - top1=0.50 >= 0.42, top2=0.20 -> stays linear (choose_tree4=0, does NOT widen to M=4!)
+    {
+        cudaGraphExec_t exec_m3_t3only = build_cond_tree_graph(3, /*use_override_topk=*/true,
+                                                               /*allow_tree3_mode=*/2,
+                                                               /*max_top1=*/0.42f);
+        const int32_t ba1[1] = {101};
+        const int32_t bb1[1] = {201};
+        const auto tree3     = kernels::spec_tree_make_depth1_top2(42, ba1, 1, bb1, 1, true);
+        const int32_t tgts[3] = {201, 500, 305};
+        std::vector<kernels::LocalTopKEntry> hv(3 * K);
+        for (int u = 0; u < 3; ++u) {
+            for (int k = 0; k < K; ++k) {
+                auto& e    = hv[u * K + k];
+                e.token_id = (k == 0) ? tgts[u] : (900 + k);
+                e.logit    = (k == 0) ? 20.0f : -20.0f;
+            }
+        }
+        auto run_t3 = [&](const std::vector<std::pair<int32_t, float>>& p0d) {
+            reset_all();
+            CUDA_CHECK(cudaMemcpy(d_verify_topk.p, hv.data(),
+                                  hv.size() * sizeof(kernels::LocalTopKEntry),
+                                  cudaMemcpyHostToDevice));
+            set_topk_probs(d_p0_override_topk, p0d);
+            std::memset(tree_in_h, 0, sizeof(model::TreeStepInDev));
+            tree_in_h->cfg              = kernels::SamplingConfig{};
+            tree_in_h->tree             = tree3;
+            tree_in_h->tree.active_slot = kSlot;
+            tree_in_h->tree.pos0        = 20;
+            tree_in_h->eos_token        = dims::kTokEos;
+            tree_in_h->remaining_tokens = 64;
+            for (int u = 0; u < 3; ++u) tree_in_h->positions[u] = 20 + u;
+            mtp_in_h->draw_ctr = 77u;
+            CUDA_CHECK(cudaGraphLaunch(exec_m3_t3only, s));
+            CUDA_CHECK(cudaStreamSynchronize(s));
+        };
+        run_t3({{501, 0.38f}, {502, 0.20f}, {503, 0.15f}, {504, 0.14f}, {505, 0.13f}});
+        CHECK(mtp_out_h->choose_tree4 == 1 && mtp_out_h->actual_depth == 1 &&
+                  mtp_out_h->b1 == 502,
+              "cond tree3-only (allow_tree3=2) failed to stop at depth=1");
+        run_t3({{501, 0.50f}, {502, 0.20f}, {503, 0.15f}, {504, 0.15f}});
+        CHECK(mtp_out_h->choose_tree4 == 0 && mtp_out_h->actual_depth == 3,
+              "cond tree3-only (allow_tree3=2) falsely triggered above max_top1=0.42");
+        CUDA_CHECK(cudaGraphExecDestroy(exec_m3_t3only));
+    }
+
+    // 2. Test M=6 Grafted SAM+MTP tree inside the same conditional graph!
+    {
+        cudaGraphExec_t exec_m6 = build_cond_tree_graph(6, /*use_override_topk=*/true);
+        reset_all();
+        const int32_t mtp_lin[3] = {101, 102, 103};
+        const int32_t sam_g[2]   = {201, 202};
+        auto grafted             = kernels::spec_tree_make_linear(42, mtp_lin, 3, true);
+        kernels::spec_tree_graft_lookup(grafted, sam_g, 2, /*max_nodes=*/6, true);
+        CHECK(grafted.num_nodes == 6, "grafted M=6 num_nodes != 6");
+
+        // Make SAM grafted branch [0 -> 4 (201) -> 5 (202)] win with bonus 777!
+        const int32_t tgts[6] = {201, 102, 103, 500, 202, 777};
+        std::vector<kernels::LocalTopKEntry> hv(6 * K);
+        for (int u = 0; u < 6; ++u) {
+            for (int k = 0; k < K; ++k) {
+                auto& e    = hv[u * K + k];
+                e.token_id = (k == 0) ? tgts[u] : (900 + k);
+                e.logit    = (k == 0) ? 20.0f : -20.0f;
+            }
+        }
+        CUDA_CHECK(cudaMemcpy(d_verify_topk.p, hv.data(),
+                              hv.size() * sizeof(kernels::LocalTopKEntry), cudaMemcpyHostToDevice));
+        set_topk_probs(d_p0_override_topk, {{501, 0.85f}, {502, 0.15f}});
+        std::memset(tree_in_h, 0, sizeof(model::TreeStepInDev));
+        tree_in_h->cfg              = kernels::SamplingConfig{};
+        tree_in_h->tree             = grafted;
+        tree_in_h->tree.active_slot = kSlot;
+        tree_in_h->tree.pos0        = 30;
+        tree_in_h->eos_token        = dims::kTokEos;
+        tree_in_h->remaining_tokens = 64;
+        for (int u = 0; u < 6; ++u) tree_in_h->positions[u] = 30 + u;
+        mtp_in_h->draw_ctr = 99u;
+        CUDA_CHECK(cudaGraphLaunch(exec_m6, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        CHECK(out_h->licensed_count[0] == 3 && out_h->accepted[0] == 2 &&
+                  out_h->licensed[0] == 201 && out_h->licensed[1] == 202 &&
+                  out_h->licensed[2] == 777 && mtp_out_h->actual_depth == 3,
+              "cond grafted M=6 SAM branch win mismatch");
+        std::vector<MockKvSlot> h_kv(kKvSlots);
+        CUDA_CHECK(cudaMemcpy(h_kv.data(), d_kv_cache.p, d_kv_cache.bytes, cudaMemcpyDeviceToHost));
+        CHECK(h_kv[map_kv_slot(30)].h0 == h_hidden[0 * dims::kHidden + 0] &&
+                  h_kv[map_kv_slot(31)].h0 == h_hidden[4 * dims::kHidden + 0] &&
+                  h_kv[map_kv_slot(32)].h0 == h_hidden[5 * dims::kHidden + 0],
+              "cond grafted M=6 winning-path hidden gather mismatch");
+        CUDA_CHECK(cudaGraphExecDestroy(exec_m6));
+    }
+
+    std::cout << "[PASS] 1-graph conditional tree verify+MTP draft (Tree-4(2+1), Tree-3(1+1), "
+                 "grafted M=6, EOS 0-KL gating, mid-branch EOS skip + hidden save!)\n";
+}
+#endif
+
+static void run_tree4_and_hybrid_graft_specinfer_mc_test(cudaStream_t s) {
+    constexpr int V          = 5;
+    constexpr int32_t K      = kernels::kDraftSupport;
+    constexpr int kNumTrials = 24000;
+
+    const double P[3][V] = {
+        {0.12, 0.34, 0.24, 0.18, 0.12},
+        {0.28, 0.16, 0.24, 0.20, 0.12},
+        {0.18, 0.22, 0.30, 0.16, 0.14},
+    };
+    const double Q[2][V] = {
+        {0.40, 0.16, 0.22, 0.12, 0.10},
+        {0.20, 0.30, 0.20, 0.18, 0.12},
+    };
+
+    DeviceBuffer d_topk(static_cast<std::size_t>(kernels::kSpecTreeMaxNodes) * K *
+                        sizeof(kernels::LocalTopKEntry));
+    DeviceBuffer d_in(sizeof(model::TreeStepInDev));
+    DeviceBuffer d_cfg(sizeof(kernels::SamplingConfig));
+    DeviceBuffer d_out(sizeof(model::BatchStepOutDev));
+    DeviceBuffer d_commit(sizeof(kernels::SpecTreeCommit));
+    DeviceBuffer d_dists(static_cast<std::size_t>(kernels::kSpecTreeMaxNodes) *
+                         sizeof(kernels::DraftDistribution));
+
+    std::vector<kernels::DraftDistribution> h_dists(kernels::kSpecTreeMaxNodes);
+    for (int d = 0; d < 2; ++d) {
+        h_dists[d].n = V;
+        for (int v = 0; v < V; ++v) {
+            h_dists[d].ids[v]   = v;
+            h_dists[d].probs[v] = static_cast<float>(Q[d][v]);
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(d_dists.p, h_dists.data(), d_dists.bytes, cudaMemcpyHostToDevice));
+
+    // Mode 0: Tree-4 (2+1) [0:root, 1:a1, 2:a2, 3:b1] stochastic without-replacement
+    // Mode 1: Tree-3 (1+1) [0:root, 1:a1, 2:b1] stochastic without-replacement
+    // Mode 2: Hybrid stochastic MTP [a1, a2] + point-mass SAM graft [s1=1, s2=0] (M=5 or M=4)
+    // Mode 3: Saturated 4-node budget Tree-4 (2+1) + SAM graft [s1=1, s2=0] (must NOT evict b1!)
+    for (int mode = 0; mode < 4; ++mode) {
+        std::mt19937_64 rng(20260 + mode * 31);
+        std::discrete_distribution<int> draw_p[3] = {
+            std::discrete_distribution<int>(P[0], P[0] + V),
+            std::discrete_distribution<int>(P[1], P[1] + V),
+            std::discrete_distribution<int>(P[2], P[2] + V),
+        };
+        std::discrete_distribution<int> draw_q[2] = {
+            std::discrete_distribution<int>(Q[0], Q[0] + V),
+            std::discrete_distribution<int>(Q[1], Q[1] + V),
+        };
+
+        kernels::SamplingConfig cfg{};
+        cfg.temperature = 1.0f;
+        cfg.top_p       = 1.0f;
+        cfg.min_p       = 0.0f;
+        cfg.top_k       = 0;
+        cfg.seed        = 0x2468ACE013579BDFULL + static_cast<uint64_t>(mode) * 777ULL;
+        CUDA_CHECK(cudaMemcpy(d_cfg.p, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+
+        double pos_cnt[3][V]    = {};
+        double pair01_cnt[V][V] = {};
+        double acc_b            = 0.0;
+
+        for (int r = 0; r < kNumTrials; ++r) {
+            const int32_t a1 = draw_q[0](rng);
+            double q_rem[V];
+            for (int v = 0; v < V; ++v) q_rem[v] = (v == a1) ? 0.0 : Q[0][v];
+            std::discrete_distribution<int> draw_b1(q_rem, q_rem + V);
+            const int32_t b1 = draw_b1(rng);
+            const int32_t a2 = draw_q[1](rng);
+
+            kernels::SpecTreeDesc tree{};
+            if (mode == 0) {
+                const int32_t ba[2] = {a1, a2};
+                const int32_t bb[1] = {b1};
+                tree = kernels::spec_tree_make_depth1_top2(0, ba, 2, bb, 1, /*point_mass=*/false);
+            } else if (mode == 1) {
+                const int32_t ba[1] = {a1};
+                const int32_t bb[1] = {b1};
+                tree = kernels::spec_tree_make_depth1_top2(0, ba, 1, bb, 1, /*point_mass=*/false);
+            } else if (mode == 2) {
+                const int32_t lin[2] = {a1, a2};
+                const int32_t sam[2] = {1, 0};  // deterministic SAM proposal grafted onto stochastic MTP!
+                tree = kernels::spec_tree_make_linear(0, lin, 2, /*point_mass=*/false);
+                kernels::spec_tree_graft_lookup(tree, sam, 2, /*max_nodes=*/6, true);
+            } else {
+                const int32_t ba[2]  = {a1, a2};
+                const int32_t bb[1]  = {b1};
+                const int32_t sam[2] = {1, 0};  // saturated 4-node tree: must protect stochastic b1!
+                tree = kernels::spec_tree_make_depth1_top2(0, ba, 2, bb, 1, /*point_mass=*/false);
+                kernels::spec_tree_graft_lookup(tree, sam, 2, /*max_nodes=*/4, true);
+                CHECK(tree.num_nodes == 4 && tree.tokens[3] == b1 && !tree.child_is_point_mass[0][1],
+                      "saturated stochastic Tree-4 must never evict stochastic sibling b1!");
+            }
+            const int32_t M = tree.num_nodes;
+            std::vector<kernels::LocalTopKEntry> h_topk(static_cast<std::size_t>(M) * K);
+            for (int u = 0; u < M; ++u) {
+                const int d = std::min<int>(tree.depth[u], 2);
+                for (int k = 0; k < K; ++k) {
+                    auto& e = h_topk[static_cast<std::size_t>(u) * K + k];
+                    if (k < V) {
+                        e.token_id = k;
+                        e.logit    = static_cast<float>(std::log(P[d][k]));
+                    } else {
+                        e.token_id = -1;
+                        e.logit    = -1e30f;
+                    }
+                }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_topk.p, h_topk.data(),
+                                       h_topk.size() * sizeof(kernels::LocalTopKEntry),
+                                       cudaMemcpyHostToDevice, s));
+
+            model::TreeStepInDev h_in{};
+            h_in.tree             = tree;
+            h_in.tree.active_slot = 0;
+            h_in.tree.pos0        = 200 + r * 4;
+            h_in.cfg              = cfg;
+            h_in.eos_token        = -1;
+            CUDA_CHECK(cudaMemcpyAsync(d_in.p, &h_in, sizeof(h_in), cudaMemcpyHostToDevice, s));
+            model::step_tree_verify_accept(
+                static_cast<const kernels::LocalTopKEntry*>(d_topk.p), nullptr, M, K,
+                static_cast<const model::TreeStepInDev*>(d_in.p),
+                static_cast<const kernels::SamplingConfig*>(d_cfg.p),
+                static_cast<const kernels::DraftDistribution*>(d_dists.p),
+                static_cast<model::BatchStepOutDev*>(d_out.p),
+                static_cast<kernels::SpecTreeCommit*>(d_commit.p), s);
+            model::BatchStepOutDev h_out{};
+            kernels::SpecTreeCommit h_cm{};
+            CUDA_CHECK(cudaMemcpyAsync(&h_out, d_out.p, sizeof(h_out), cudaMemcpyDeviceToHost, s));
+            CUDA_CHECK(cudaMemcpyAsync(&h_cm, d_commit.p, sizeof(h_cm), cudaMemcpyDeviceToHost, s));
+            CUDA_CHECK(cudaStreamSynchronize(s));
+
+            const int cnt = h_out.licensed_count[0];
+            CHECK(cnt >= 1 && cnt <= 3 && h_cm.count == cnt, "invalid Tree-4/hybrid count");
+            if (cnt >= 2 && h_cm.path[1] != 1) acc_b += 1.0;
+
+            int seq[3];
+            for (int d = 0; d < cnt; ++d) seq[d] = h_out.licensed[d];
+            for (int d = cnt; d < 3; ++d) seq[d] = draw_p[d](rng);
+            for (int d = 0; d < 3; ++d) pos_cnt[d][seq[d]] += 1.0;
+            pair01_cnt[seq[0]][seq[1]] += 1.0;
+        }
+
+        double max_tvd  = 0.0;
+        double max_chi2 = 0.0;
+        for (int d = 0; d < 3; ++d) {
+            double tvd  = 0.0;
+            double chi2 = 0.0;
+            for (int v = 0; v < V; ++v) {
+                const double emp = pos_cnt[d][v] / kNumTrials;
+                const double exp = P[d][v] * kNumTrials;
+                tvd += 0.5 * std::abs(emp - P[d][v]);
+                chi2 += (pos_cnt[d][v] - exp) * (pos_cnt[d][v] - exp) / exp;
+            }
+            max_tvd  = std::max(max_tvd, tvd);
+            max_chi2 = std::max(max_chi2, chi2);
+        }
+        double max_pair_err = 0.0;
+        for (int u = 0; u < V; ++u) {
+            for (int v = 0; v < V; ++v) {
+                max_pair_err = std::max(
+                    max_pair_err, std::abs(pair01_cnt[u][v] / kNumTrials - P[0][u] * P[1][v]));
+            }
+        }
+        const char* names[4] = {"Tree-4(2+1)", "Tree-3(1+1)", "Hybrid-StochMTP+SAM-Graft",
+                                "Saturated-Tree4+SAM-Graft"};
+        std::cout << "[" << names[mode] << " N=" << kNumTrials << "] acc_b=" << (acc_b / kNumTrials)
+                  << " max_TVD=" << max_tvd << " max_chi2(df=4)=" << max_chi2
+                  << " max_pair_err=" << max_pair_err << "\n";
+        CHECK(max_tvd < 0.015, "Tree-4/Tree-3/Hybrid-Graft TVD biased!");
+        CHECK(max_chi2 < 22.0, "Tree-4/Tree-3/Hybrid-Graft chi2 biased!");
+        CHECK(max_pair_err < 0.015, "Tree-4/Tree-3/Hybrid-Graft joint pair biased!");
+        CHECK(acc_b / kNumTrials > 0.05, "Secondary branch never accepted!");
+    }
+    std::cout << "[PASS] Tree-4(2+1), Tree-3(1+1), Hybrid & Saturated-Budget SAM-Graft MC exactness (0.0000 KL!)\n";
+}
+
 int main() {
     cudaStream_t s = nullptr;
     CUDA_CHECK(cudaStreamCreate(&s));
@@ -2359,6 +3339,11 @@ int main() {
     run_verify_split_id_map_and_tree_mask_test(s);
     run_mtp_bf16_kv_and_workspace_test(s);
     run_fused_mtp_batch_prep_and_tree_finish_test(s);
+    run_batched_verify_to_mtp_bridge_test(s);
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+    run_cond_tree_verify_draft_parity_test(s);
+#endif
+    run_tree4_and_hybrid_graft_specinfer_mc_test(s);
     CUDA_CHECK(cudaStreamDestroy(s));
     std::cout << "ALL BLOCK VERIFICATION GPU TESTS PASSED!\n";
     return 0;

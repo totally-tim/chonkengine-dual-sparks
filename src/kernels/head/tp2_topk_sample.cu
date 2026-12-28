@@ -40,6 +40,14 @@ __device__ __forceinline__ unsigned long long entry_to_key(LocalTopKEntry e) {
     return sampling_sort_key(e.logit, e.token_id);
 }
 
+// Bit-exact fast online softmax update: skips __expf whenever exp((x - max_logit) / T)
+// strictly underflows to 0.0f in IEEE FP32 (e^-110 < 1.7e-48 << 1.4e-45 min subnormal),
+// avoiding >99% of __expf calls on screened -1e30f logits with zero numerical delta.
+__device__ __forceinline__ void fast_lse_add(LocalTopKStats& st, float x, float inv_t) {
+    if (st.sum_exp > 0.0f && (x - st.max_logit) * inv_t <= -110.0f) return;
+    sampling_lse_add(st, x, inv_t);
+}
+
 // -----------------------------------------------------------------------------
 // General head_local_topk kernel (supports K <= 32 fast 1-reg/lane and K <= 128 4-reg/lane,
 // optional id_map[], optional masks in linear & tree modes, and exact online softmax stats_out).
@@ -180,10 +188,10 @@ __global__ __launch_bounds__(kLocalTopKThreads) void head_local_topk_kernel(
                                        : make_float4(-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F,
                                                      -CUDART_INF_F);
             if (want_stats && active) {
-                sampling_lse_add(lse, fv.x, inv_t);
-                sampling_lse_add(lse, fv.y, inv_t);
-                sampling_lse_add(lse, fv.z, inv_t);
-                sampling_lse_add(lse, fv.w, inv_t);
+                fast_lse_add(lse, fv.x, inv_t);
+                fast_lse_add(lse, fv.y, inv_t);
+                fast_lse_add(lse, fv.z, inv_t);
+                fast_lse_add(lse, fv.w, inv_t);
             }
             const float max4 = fmaxf(fmaxf(fv.x, fv.y), fmaxf(fv.z, fv.w));
             const bool hit   = active && ((thresh == 0ull) || (thresh_f == -CUDART_INF_F) ||
@@ -627,12 +635,37 @@ __global__ __launch_bounds__(kLocalTopKThreads) void verify_split_kernel(
     __shared__ int n;
     __shared__ LocalTopKStats lse_warp[kLocalTopKWarps];
 
+    const bool fast_vec =
+        (reader.mask == nullptr && reader.id_map == nullptr && !reader.penalties &&
+         c->target_filter.size == 0 && (begin & 3) == 0 && (end & 3) == 0 &&
+         (reinterpret_cast<std::uintptr_t>(reader.p) & 15u) == 0u);
+
     VerifyKey first = 0, second = 0, third = 0;
     if (!(c->temperature > 0.f)) {
+        if (fast_vec) {
+            float best_x = -CUDART_INF_F;
+            int best_id  = INT_MAX;
+#pragma unroll 2
+            for (int v = begin + tid * 4; v < end; v += kLocalTopKThreads * 4) {
+                const float4 fv     = *reinterpret_cast<const float4*>(reader.p + v);
+                const float vals[4] = {fv.x, fv.y, fv.z, fv.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float x = ::isnan(vals[j]) ? -CUDART_INF_F : vals[j];
+                    const int id  = off + v + j;
+                    if (x > best_x || (x == best_x && id < best_id)) {
+                        best_x  = x;
+                        best_id = id;
+                    }
+                }
+            }
+            first = (best_id != INT_MAX) ? sampling_sort_key(best_x, best_id) : 0ull;
+        } else {
 #pragma unroll 4
-        for (int v = begin + tid; v < end; v += kLocalTopKThreads) {
-            const VerifyKey a = reader.load(v).key;
-            first             = a > first ? a : first;
+            for (int v = begin + tid; v < end; v += kLocalTopKThreads) {
+                const VerifyKey a = reader.load(v).key;
+                first             = a > first ? a : first;
+            }
         }
         first = sampling_block_max_key(first, su.buf);
         if (tid < KVal) dst[tid] = tid == 0 ? first : 0ull;
@@ -646,16 +679,45 @@ __global__ __launch_bounds__(kLocalTopKThreads) void verify_split_kernel(
     const float inv_t     = 1.0f / c->temperature;
     LocalTopKStats lse    = sampling_lse_zero();
 
+    if (fast_vec) {
+        float third_f = -CUDART_INF_F;
+#pragma unroll 2
+        for (int v = begin + tid * 4; v < end; v += kLocalTopKThreads * 4) {
+            const float4 fv = *reinterpret_cast<const float4*>(reader.p + v);
+            if (want_stats) {
+                fast_lse_add(lse, fv.x, inv_t);
+                fast_lse_add(lse, fv.y, inv_t);
+                fast_lse_add(lse, fv.z, inv_t);
+                fast_lse_add(lse, fv.w, inv_t);
+            }
+            const float max4 = fmaxf(fmaxf(fv.x, fv.y), fmaxf(fv.z, fv.w));
+            if (third == 0ull || !(max4 < third_f)) {
+                const float vals[4] = {fv.x, fv.y, fv.z, fv.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float xv    = ::isnan(vals[j]) ? -CUDART_INF_F : vals[j];
+                    const VerifyKey x = sampling_sort_key(xv, off + v + j);
+                    const VerifyKey a = x > first ? first : x;
+                    first             = x > first ? x : first;
+                    const VerifyKey b = a > second ? second : a;
+                    second            = a > second ? a : second;
+                    third             = b > third ? b : third;
+                }
+                third_f = (third == 0ull) ? -CUDART_INF_F : sampling_key_float(third);
+            }
+        }
+    } else {
 #pragma unroll 4
-    for (int v = begin + tid; v < end; v += kLocalTopKThreads) {
-        const LoadedLogit ld = reader.load(v);
-        if (want_stats && ld.valid) sampling_lse_add(lse, ld.x, inv_t);
-        const VerifyKey x = ld.key;
-        const VerifyKey a = x > first ? first : x;
-        first             = x > first ? x : first;
-        const VerifyKey b = a > second ? second : a;
-        second            = a > second ? a : second;
-        third             = b > third ? b : third;
+        for (int v = begin + tid; v < end; v += kLocalTopKThreads) {
+            const LoadedLogit ld = reader.load(v);
+            if (want_stats && ld.valid) fast_lse_add(lse, ld.x, inv_t);
+            const VerifyKey x = ld.key;
+            const VerifyKey a = x > first ? first : x;
+            first             = x > first ? x : first;
+            const VerifyKey b = a > second ? second : a;
+            second            = a > second ? a : second;
+            third             = b > third ? b : third;
+        }
     }
 
     if (want_stats) {
@@ -681,12 +743,37 @@ __global__ __launch_bounds__(kLocalTopKThreads) void verify_split_kernel(
         if (overflow) {
             VerifyKey rem = 0ull;
             if (__any_sync(0xffffffffu, third > threshold)) {
-                for (int k = begin; k < end; k += kLocalTopKThreads) {
-                    const int v = k + tid;
-                    VerifyKey x = (third > threshold && v < end) ? reader.load(v).key : 0ull;
-                    x           = (x > threshold && x < second) ? x : 0ull;
-                    if (__any_sync(0xffffffffu, x != 0ull))
-                        rem = sampling_warp_merge_top32(rem, sampling_warp_sort32_desc(x, lane), lane);
+                if (fast_vec) {
+                    for (int k = begin; k < end; k += kLocalTopKThreads * 4) {
+                        const int v0 = k + tid * 4;
+                        float4 fv    = (third > threshold && v0 < end)
+                                           ? *reinterpret_cast<const float4*>(reader.p + v0)
+                                           : make_float4(-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F,
+                                                         -CUDART_INF_F);
+                        const float vals[4] = {fv.x, fv.y, fv.z, fv.w};
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            VerifyKey x =
+                                (third > threshold && v0 < end)
+                                    ? sampling_sort_key(::isnan(vals[j]) ? -CUDART_INF_F : vals[j],
+                                                        off + v0 + j)
+                                    : 0ull;
+                            x = (x > threshold && x < second) ? x : 0ull;
+                            if (__any_sync(0xffffffffu, x != 0ull)) {
+                                rem = sampling_warp_merge_top32(rem, sampling_warp_sort32_desc(x, lane),
+                                                                lane);
+                            }
+                        }
+                    }
+                } else {
+                    for (int k = begin; k < end; k += kLocalTopKThreads) {
+                        const int v = k + tid;
+                        VerifyKey x = (third > threshold && v < end) ? reader.load(v).key : 0ull;
+                        x           = (x > threshold && x < second) ? x : 0ull;
+                        if (__any_sync(0xffffffffu, x != 0ull))
+                            rem = sampling_warp_merge_top32(rem, sampling_warp_sort32_desc(x, lane),
+                                                            lane);
+                    }
                 }
             }
             rem = reduce_verify_warps32(rem, su.buf);
@@ -722,13 +809,37 @@ __global__ __launch_bounds__(kLocalTopKThreads) void verify_split_kernel(
         if (overflow) {
             WarpTop128 rem = warp_top128_zero();
             if (__any_sync(0xffffffffu, third > threshold)) {
-                for (int k = begin; k < end; k += kLocalTopKThreads) {
-                    const int v = k + tid;
-                    VerifyKey x = (third > threshold && v < end) ? reader.load(v).key : 0ull;
-                    x           = (x > threshold && x < second) ? x : 0ull;
-                    if (__any_sync(0xffffffffu, x != 0ull)) {
-                        rem = warp_top128_merge_sorted32(rem, sampling_warp_sort32_desc(x, lane),
-                                                         lane);
+                if (fast_vec) {
+                    for (int k = begin; k < end; k += kLocalTopKThreads * 4) {
+                        const int v0 = k + tid * 4;
+                        float4 fv    = (third > threshold && v0 < end)
+                                           ? *reinterpret_cast<const float4*>(reader.p + v0)
+                                           : make_float4(-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F,
+                                                         -CUDART_INF_F);
+                        const float vals[4] = {fv.x, fv.y, fv.z, fv.w};
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            VerifyKey x =
+                                (third > threshold && v0 < end)
+                                    ? sampling_sort_key(::isnan(vals[j]) ? -CUDART_INF_F : vals[j],
+                                                        off + v0 + j)
+                                    : 0ull;
+                            x = (x > threshold && x < second) ? x : 0ull;
+                            if (__any_sync(0xffffffffu, x != 0ull)) {
+                                rem = warp_top128_merge_sorted32(
+                                    rem, sampling_warp_sort32_desc(x, lane), lane);
+                            }
+                        }
+                    }
+                } else {
+                    for (int k = begin; k < end; k += kLocalTopKThreads) {
+                        const int v = k + tid;
+                        VerifyKey x = (third > threshold && v < end) ? reader.load(v).key : 0ull;
+                        x           = (x > threshold && x < second) ? x : 0ull;
+                        if (__any_sync(0xffffffffu, x != 0ull)) {
+                            rem = warp_top128_merge_sorted32(rem, sampling_warp_sort32_desc(x, lane),
+                                                             lane);
+                        }
                     }
                 }
             }

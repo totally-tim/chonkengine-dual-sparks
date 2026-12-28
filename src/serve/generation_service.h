@@ -140,6 +140,11 @@ public:
                                           chonkengine::GenerationObservationOptions observation = {},
                                           std::function<bool()> is_cancelled = {},
                                           IngressGuard* ingress = nullptr) const;
+    [[nodiscard]] PreparedRequest prepare(GenerationRequest&& req,
+                                          GenerationConsumerMode consumer_mode,
+                                          chonkengine::GenerationObservationOptions observation = {},
+                                          std::function<bool()> is_cancelled = {},
+                                          IngressGuard* ingress = nullptr) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
     [[nodiscard]] std::vector<chonkengine::TokenId> tokenize_text(std::string_view text) const {
@@ -163,7 +168,8 @@ private:
                                                chonkengine::GenerationObservationOptions observation,
                                                std::function<bool()> is_cancelled,
                                                DeadlinePolicy deadline_policy,
-                                               IngressGuard* ingress = nullptr) const;
+                                               IngressGuard* ingress = nullptr,
+                                               GenerationRequest* movable_req = nullptr) const;
     [[nodiscard]] std::shared_ptr<RequestLifetime>
     acquire_request_lifetime(DeadlinePolicy deadline_policy) const;
 

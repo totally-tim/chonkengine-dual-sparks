@@ -338,7 +338,7 @@ def main() -> None:
             "reasoning_effort": "low",
             "stop": ["\n\n"],
             "temperature": 0.0,
-            "max_tokens": 256,
+            "max_tokens": 512,
         },
     )
     stop_content = d_stop["choices"][0]["message"].get("content") or ""

@@ -158,7 +158,7 @@ void test_tp_config_defaults_and_validation() {
     require(cfg.rail_b_dev == "roceP2p1s0f0", "default rail_b_dev");
     require(cfg.gid_index == kAutoGidIndex, "default gid_index is auto (-1)");
     require(cfg.proxy_cpu == 5, "default proxy_cpu");
-    require(cfg.dual_rail_threshold_bytes == 32768, "default dual_rail_threshold_bytes");
+    require(cfg.dual_rail_threshold_bytes == 16384, "default dual_rail_threshold_bytes");
     require(cfg.allow_single_rail_fallback == true, "default allow_single_rail_fallback");
     require(!cfg.is_distributed(), "world_size=1 not distributed");
     require(cfg.peer_rank() == 0, "world_size=1 peer_rank == 0");
@@ -220,6 +220,25 @@ void test_tp_config_defaults_and_validation() {
     require_throws(
         [&] { TpConfig bad = tp2; bad.dual_rail_threshold_bytes = -1; validate_tp_config(bad); },
         "negative threshold rejected");
+
+    require(parse_dual_rail_threshold_bytes("0") == 0, "parse threshold 0");
+    require(parse_dual_rail_threshold_bytes("16384") == 16384, "parse threshold 16384");
+    require(parse_dual_rail_threshold_bytes("32768") == 32768, "parse threshold 32768");
+    require(parse_dual_rail_threshold_bytes("65536") == 65536, "parse threshold 65536");
+    require_throws([] { (void)parse_dual_rail_threshold_bytes(""); }, "empty threshold rejected");
+    require_throws([] { (void)parse_dual_rail_threshold_bytes("-1"); }, "neg threshold rejected");
+    require_throws([] { (void)parse_dual_rail_threshold_bytes("32k"); }, "suffix threshold rejected");
+    require_throws([] { (void)parse_dual_rail_threshold_bytes("abc"); }, "alpha threshold rejected");
+    {
+        ::unsetenv("CHONKENGINE_DUAL_RAIL_THRESHOLD");
+        require(resolve_dual_rail_threshold_bytes(24576) == 24576, "unset env keeps configured");
+        ::setenv("CHONKENGINE_DUAL_RAIL_THRESHOLD", "32768", 1);
+        require(resolve_dual_rail_threshold_bytes(16384) == 32768, "env overrides threshold");
+        ::setenv("CHONKENGINE_DUAL_RAIL_THRESHOLD", "bad", 1);
+        require_throws([] { (void)resolve_dual_rail_threshold_bytes(16384); },
+                       "invalid env threshold rejected");
+        ::unsetenv("CHONKENGINE_DUAL_RAIL_THRESHOLD");
+    }
 
     std::cout << "  tp_config defaults & validation ok\n";
 }
@@ -373,6 +392,11 @@ void test_ring_slot_and_slab_math() {
     static_assert(offsetof(DeviceSeqState, abort) == 72);
     static_assert(offsetof(DeviceSeqState, wait_ns_accum) == 128);
     static_assert(offsetof(DeviceSeqState, wait_misses_accum) == 136);
+    static_assert(sizeof(TrailerTrapDiag) == 64);
+    static_assert(kTrailerTrapDiagOffset == 320);
+    static_assert(kSmallRxSlotStride == 1187840ULL);
+    static_assert(kSmallRxDualATrailerOff == 1183744ULL);
+    static_assert(kFp8WireRowBytes == 3264u && (kFp8WireRowBytes % 64u) == 0u);
     static_assert(sizeof(TopKPair) == 8);
     static_assert(sizeof(TopKRowStats) == 8);
     static_assert(verify_rdma_slot_map_disjoint());
@@ -442,7 +466,7 @@ void test_ring_slot_and_slab_math() {
     // Verify monotonically ordered, non-overlapping regions.
     require(l.tx_small_offset + kSmallSlots * kSmallSlotBytes == l.rx_small_offset,
             "tx_small -> rx_small contiguous");
-    require(l.rx_small_offset + kSmallSlots * kSmallSlotBytes == l.tx_large_offset,
+    require(l.rx_small_offset + kSmallSlots * kSmallRxSlotStride == l.tx_large_offset,
             "rx_small -> tx_large contiguous");
     require(l.tx_large_offset + kLargeBankBytes == l.rx_large_offset,
             "tx_large -> rx_large contiguous");
@@ -467,6 +491,16 @@ void test_ring_slot_and_slab_math() {
         require(rx % kPageAlign == 0, "slot rx offset page-aligned");
         require(tx + slot_capacity(s) <= l.ring_offset, "slot tx in payload region");
         require(rx + slot_capacity(s) <= l.ring_offset, "slot rx in payload region");
+        if (s < kSmallSlots) {
+            require(rx + kSmallSlotBytes + sizeof(std::uint64_t) <=
+                        rx + kSmallSlotBytes + kSmallRxGuardBytes,
+                    "small slot guard page B holds inline trailer");
+            require(rx + kSmallRxDualATrailerOff + sizeof(std::uint64_t) <=
+                        l.rx_small_offset + static_cast<std::size_t>(s + 1u) * kSmallRxSlotStride,
+                    "small slot guard page A holds dual-rail Rail A inline trailer");
+            require((rx + kSmallRxDualATrailerOff) % kPageAlign == 0,
+                    "guard page A is page-aligned");
+        }
         require(tx != rx, "slot tx != rx");
         require(ta % kCacheLineBytes == 0, "trailer_a cache-line aligned");
         require(tb % kCacheLineBytes == 0, "trailer_b cache-line aligned");
@@ -530,16 +564,44 @@ void test_dual_rail_split_alignment() {
                 "24 bytes with threshold=0 splits 16 + 8");
     }
 
-    // Verify default 32 KiB threshold keeps T=4 trunk ARs (24-30 KiB) single-rail while splitting
-    // T=4 sharded DSA exchanges (64 KiB) and B=4/8 decode ARs (48-240 KiB) across both rails.
+    // Verify default 16 KiB threshold keeps T=1/2 trunk ARs (<= 15 KiB) single-rail while splitting
+    // T=4 trunk ARs (24-30 KiB), T=4 sharded DSA exchanges (64 KiB), and B=4/8 decode ARs across both rails.
     {
         const TpConfig def_cfg{};
         const auto t = static_cast<std::uint32_t>(def_cfg.dual_rail_threshold_bytes);
-        require(!compute_dual_rail_split(24576u, t, true).use_dual_rail, "24 KiB trunk AR 1-rail");
-        require(!compute_dual_rail_split(30720u, t, true).use_dual_rail, "30 KiB packed AR 1-rail");
+        require(!compute_dual_rail_split(7680u, t, true).use_dual_rail, "7.5 KiB T=1 packed AR 1-rail");
+        require(!compute_dual_rail_split(15360u, t, true).use_dual_rail, "15 KiB T=2 packed AR 1-rail");
+        const auto ar24 = compute_dual_rail_split(24576u, t, true);
+        require(ar24.use_dual_rail && ar24.rail_a_bytes == 12288u && ar24.rail_b_bytes == 12288u,
+                "24 KiB T=4 trunk AR splits 12+12 KiB dual-rail");
+        const auto ar30 = compute_dual_rail_split(30720u, t, true);
+        require(ar30.use_dual_rail && ar30.rail_a_bytes == 15360u && ar30.rail_b_bytes == 15360u,
+                "30 KiB T=4 packed AR splits 15+15 KiB dual-rail");
         const auto dsa64 = compute_dual_rail_split(65536u, t, true);
         require(dsa64.use_dual_rail && dsa64.rail_a_bytes == 32768u && dsa64.rail_b_bytes == 32768u,
                 "64 KiB T=4 DSA exchange splits 32+32 KiB dual-rail");
+
+        // Dual-rail 1-WQE 64B BlueFlame bounds & alignment invariants (covers T=4..32 packed).
+        const std::uint32_t both_1wqe = kOneWqeSingleBit | kOneWqeDualBit;
+        require(can_use_one_wqe(both_1wqe, 0u, 7680u, false), "T=1 7.5 KiB uses single-rail 1-WQE");
+        require(!can_use_one_wqe(both_1wqe, 0u, 24576u, true), "single-rail 1-WQE rejects dual-rail");
+        require(can_use_dual_one_wqe(both_1wqe, 0u, 24576u, ar24),
+                "T=4 24 KiB uses dual-rail 1-WQE");
+        require(can_use_dual_one_wqe(both_1wqe, 0u, 30720u, ar30),
+                "T=4 packed 30 KiB uses dual-rail 1-WQE");
+        const auto ar240k = compute_dual_rail_split(245760u, t, true);
+        require(can_use_dual_one_wqe(both_1wqe, 0u, 245760u, ar240k),
+                "T=32 packed 240 KiB uses dual-rail 1-WQE");
+        const auto ar256k = compute_dual_rail_split(262144u, t, true);
+        require(can_use_dual_one_wqe(both_1wqe, 0u, 262144u, ar256k),
+                "256 KiB boundary uses dual-rail 1-WQE");
+        const auto ar256k_plus = compute_dual_rail_split(262160u, t, true);
+        require(!can_use_dual_one_wqe(both_1wqe, 0u, 262160u, ar256k_plus),
+                "above 256 KiB falls back to 2-WQE");
+        require(!can_use_dual_one_wqe(kOneWqeSingleBit, 0u, 24576u, ar24),
+                "dual-rail 1-WQE disabled when bit 1 clear");
+        require(!can_use_dual_one_wqe(both_1wqe, kSmallSlots, 24576u, ar24),
+                "large slot never uses dual-rail 1-WQE");
     }
 
     std::cout << "  dual_rail byte-split alignment math ok\n";
@@ -609,7 +671,7 @@ void test_world_size_1_lifecycle() {
 
     const DeviceCommHandle h = transport.device_handle();
     require(h.world_size == 1 && h.rank == 0, "ws1 DeviceCommHandle rank/world_size");
-    require(h.dual_rail_threshold_bytes == 32768u, "ws1 DeviceCommHandle threshold == 32768");
+    require(h.dual_rail_threshold_bytes == 16384u, "ws1 DeviceCommHandle threshold == 16384");
     require(h.d_slab_base == nullptr, "ws1 allocates no GPU slab");
     require(transport.device_tx_buf(0) == nullptr, "ws1 device_tx_buf(0) == nullptr");
     require(transport.device_rx_buf(0) == nullptr, "ws1 device_rx_buf(0) == nullptr");

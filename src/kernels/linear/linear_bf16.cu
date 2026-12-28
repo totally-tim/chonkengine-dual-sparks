@@ -7,12 +7,15 @@
 #include "kernels/common/math.h"
 #include "kernels/common/mx_mma.cuh"
 #include "kernels/linear/bf16/bf16_gemv.cuh"
+#include "kernels/linear/blood_ptx_kernels.h"
+#include "kernels/linear/coalesced_mma.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/linear_output.cuh"
 
 #include <cublasLt.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -265,6 +268,35 @@ void linear_bf16_gate_down(const __nv_bfloat16* x, std::int32_t tokens, const Bf
                            CublasLtContext* cublas, void* workspace, std::size_t workspace_bytes,
                            cudaStream_t stream) {
     if (tokens <= 0) return;
+    static const bool kBloodPtxEnabled = []() {
+        const char* v = std::getenv("CHONKENGINE_BLOOD_PTX");
+        return (!v || !*v) ? true : (std::atoi(v) != 0);
+    }();
+    if (kBloodPtxEnabled && gate.has_lbf12() && down_proj.has_q8() &&
+        gate.data != nullptr && down_proj.k == gate.k &&
+        blood_ptx::can_dispatch_lbf12_gate_q8_down(tokens, gate.n, down_proj.n, gate.k)) {
+        CUDA_CHECK(blood_ptx::launch_lbf12_gate_q8_down(
+            x, gate.data, gate.lbf12_sm, gate.lbf12_ec, gate.lbf12_ebase,
+            down_proj.q8_codes, down_proj.q8_scales, down_proj.q8_row_scales,
+            router, h_lat, tokens, gate.n, down_proj.n, gate.k, stream, /*pdl=*/true));
+        return;
+    }
+    if (tokens >= 1 && tokens <= kLinearBf16GemvMaxTokens && down_proj.has_q8() &&
+        can_dispatch_coalesced_gate_down(tokens, gate, down_proj, /*allow_q8_small_t=*/true)) {
+        linear_bf16_gate_down_coalesced_mma(x, tokens, gate, down_proj, router, h_lat, stream,
+                                            /*allow_q8_small_t=*/true);
+        return;
+    }
+    if (kBloodPtxEnabled && gate.has_lbf12() && down_proj.has_lbf12() &&
+        gate.data != nullptr && down_proj.data != nullptr &&
+        down_proj.k == gate.k &&
+        blood_ptx::can_dispatch_lbf12_gate_down(tokens, gate.n, down_proj.n, gate.k)) {
+        CUDA_CHECK(blood_ptx::launch_lbf12_gate_down(
+            x, gate.data, gate.lbf12_sm, gate.lbf12_ec, gate.lbf12_ebase,
+            down_proj.data, down_proj.lbf12_sm, down_proj.lbf12_ec, down_proj.lbf12_ebase,
+            router, h_lat, tokens, gate.n, down_proj.n, gate.k, stream, /*pdl=*/true));
+        return;
+    }
     if (tokens <= kLinearBf16GemvMaxTokens && gate.n == dims::kExperts &&
         down_proj.n == dims::kExpertLatent && gate.k == kTwoPacksK && down_proj.k == kTwoPacksK) {
         const detail::Bf16GateDown output{down_proj.data, down_proj.lbf12_sm, down_proj.lbf12_ec,

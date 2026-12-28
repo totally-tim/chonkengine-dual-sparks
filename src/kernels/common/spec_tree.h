@@ -26,10 +26,10 @@ inline constexpr std::int32_t kSpecTreeMaxChildren    = 8;  // max children per 
 
 // Dispatch policy for B=1 lossless speculative tree verification (CHONKENGINE_SPEC_TREE=0|auto|1):
 //   Off  ("0"/"off") : disabled (always use linear SPEC_CONF path)
-//   Auto ("auto")    : tree on greedy/low-temp (temp <= 0.35) or confident PromptLookup (>=4 toks);
+//   Auto ("auto")    : tree on greedy/low-temp (temp <= 0.35) or confident PromptLookup (>=3 toks);
 //                      keeps linear SPEC_CONF on high-temp free prose where single-draw Leviathan
-//                      already spans the full support without extra unique-expert DRAM reads.
-//   All  ("1"/"all") : always use adaptive tree on B=1 (including temp=1.0 sampled SpecInfer).
+//                      beats extra MoE unique-expert DRAM reads (+5 tok/s measured on B=1 prose).
+//   All  ("1"/"all") : always use adaptive tree on B=1 (all temperatures).
 enum class SpecTreeMode : std::uint8_t {
     Off  = 0,
     Auto = 1,
@@ -49,6 +49,31 @@ struct SpecTreeGateConfig {
     float tree7_min_top2_prob   = 0.26f;
     float early_exit_min_reach  = 0.22f;
 };
+
+// Context-calibrated OPT-Tree / DySpec break-even thresholds (0.0000 KL):
+// At 215K-1M context, DSA indexer+KV base latency V0 increases while extra tree nodes share
+// indexer K reads, lowering the marginal cost ratio c_node / V0 and expanding profitable tree width.
+QW_HD inline SpecTreeGateConfig spec_tree_gate_for_context(
+    std::int32_t max_keys, float base_early_exit_reach = 0.22f) noexcept {
+    SpecTreeGateConfig cfg{};
+    cfg.early_exit_min_reach = base_early_exit_reach;
+    if (max_keys >= 262144) {
+        cfg.early_exit_min_reach = base_early_exit_reach * 0.65f;
+        cfg.tree4_min_top2_prob  = 0.10f;
+        cfg.tree4_max_top1_prob  = 0.78f;
+        cfg.tree56_min_top2_prob = 0.15f;
+        cfg.tree56_max_top1_prob = 0.84f;
+        cfg.tree7_min_top2_prob  = 0.20f;
+    } else if (max_keys >= 65536) {
+        cfg.early_exit_min_reach = base_early_exit_reach * 0.78f;
+        cfg.tree4_min_top2_prob  = 0.12f;
+        cfg.tree4_max_top1_prob  = 0.72f;
+        cfg.tree56_min_top2_prob = 0.18f;
+        cfg.tree56_max_top1_prob = 0.80f;
+        cfg.tree7_min_top2_prob  = 0.23f;
+    }
+    return cfg;
+}
 
 // Selects lossless B=1 tree size M from Pass-0 distribution statistics `q_0`:
 //   0 : keep linear drafting (Lin-1..Lin-5)
@@ -85,11 +110,11 @@ QW_HD inline std::int32_t spec_tree_select_width_from_q0(
 }
 
 QW_HD inline bool spec_tree_should_dispatch(SpecTreeMode mode, float temperature,
-                                            bool lookup_confident,
-                                            std::int32_t lookup_count) noexcept {
+                                            bool lookup_confident, std::int32_t lookup_count,
+                                            float auto_max_temp = kSpecTreeAutoMaxTemp) noexcept {
     if (mode == SpecTreeMode::Off) return false;
     if (mode == SpecTreeMode::All) return true;
-    return (temperature <= kSpecTreeAutoMaxTemp) || (lookup_confident && lookup_count >= 3);
+    return (temperature <= auto_max_temp) || (lookup_confident && lookup_count >= 3);
 }
 
 // Per-sequence speculative tree descriptor.
@@ -508,7 +533,10 @@ inline void spec_tree_graft_lookup(SpecTreeDesc& tree, const std::int32_t* looku
     if (matched >= k) return;  // entire lookup chain already in tree.
     if (tree.num_children[cur] >= kSpecTreeMaxChildren) return;
 
-    // Protect cur and all its ancestors (plus node 0's primary child-0 if cur == 0 and requested).
+    // Protect cur and all its ancestors, node 0's primary child-0 if requested, AND every
+    // stochastic child (`point_mass == 0`). Evicting a stochastic child only when it does not
+    // match the deterministic lookup chain would make child survival depend on the realized
+    // draw and break exact 0-KL SpecInfer without-replacement verification.
     bool protected_node[kSpecTreeMaxNodes] = {};
     {
         int x = cur;
@@ -519,6 +547,14 @@ inline void spec_tree_graft_lookup(SpecTreeDesc& tree, const std::int32_t* looku
         if (protect_primary_child0 && cur == 0 && tree.num_children[0] > 0) {
             const int ch0 = tree.children[0][0];
             if (ch0 > 0 && ch0 < tree.num_nodes) protected_node[ch0] = true;
+        }
+        for (int p = 0; p < tree.num_nodes; ++p) {
+            for (int ci = 0; ci < tree.num_children[p]; ++ci) {
+                if (!tree.child_is_point_mass[p][ci]) {
+                    const int ch = tree.children[p][ci];
+                    if (ch > 0 && ch < tree.num_nodes) protected_node[ch] = true;
+                }
+            }
         }
     }
 
