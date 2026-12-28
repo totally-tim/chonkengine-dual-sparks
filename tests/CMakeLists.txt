@@ -117,6 +117,16 @@ if(NOT CHONKENGINE_CPU_ONLY)
     add_test(NAME moe_prefill COMMAND test_moe_prefill)
   endif()
 
+  if(TARGET chonkengine_kernels_gdp)
+    add_executable(test_gdp_wave3 test_gdp_wave3.cu)
+    chonkengine_internal_includes(test_gdp_wave3)
+    target_link_libraries(test_gdp_wave3 PRIVATE
+      chonkengine_kernels_gdp
+      chonkengine_core
+      CUDA::cudart)
+    add_test(NAME gdp_wave3 COMMAND test_gdp_wave3)
+  endif()
+
   if(TARGET chonkengine_model)
     add_executable(test_block_verify test_block_verify.cu)
     chonkengine_internal_includes(test_block_verify)
