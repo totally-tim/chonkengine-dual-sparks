@@ -74,16 +74,17 @@ def evaluate_overlay_detailed(
     ctx_prefix: int = 512,
     tp2_qat: bool = True,
     nvfp4_draft_head: bool = True,
+    use_46: bool = True,
     no_eagle3: bool = True,
     min_p: float = 0.005,
     sharp_grid: Sequence[float] = SHARP_GRID,
 ) -> Dict[str, object]:
     model.eval()
-    model.cache_qat_weights(use_46=False, tp2_shard=tp2_qat)
+    model.cache_qat_weights(use_46=use_46, tp2_shard=tp2_qat)
 
     fr_head = lm_head_w.index_select(0, frspec_ids)
     if nvfp4_draft_head:
-        fr_head = nvfp4_ste_weight(fr_head, use_46=False).detach()
+        fr_head = nvfp4_ste_weight(fr_head, use_46=use_46).detach()
     fr_inv = torch.full((lm_head_w.shape[0],), -1, dtype=torch.long, device=device)
     fr_inv[frspec_ids] = torch.arange(frspec_ids.shape[0], dtype=torch.long, device=device)
 
@@ -135,13 +136,13 @@ def evaluate_overlay_detailed(
             t_ids = smp.top_ids[w0:w1].to(device)
             t_p16 = smp.top_p16[w0:w1].to(device)
 
-            h_fused = h_fin if no_eagle3 else model.fuse_taps(taps, h_fin, qat=True, use_46=False)
+            h_fused = h_fin if no_eagle3 else model.fuse_taps(taps, h_fin, qat=True, use_46=use_46)
             T0 = L - 1
             h_out0, kv0 = model.forward_step_hass(
                 F.embedding(ntoks[:T0].clamp(min=0), embed_w),
                 h_fused[:T0],
                 qat=True,
-                use_46=False,
+                use_46=use_46,
                 tp2_qat=tp2_qat,
             )
 
@@ -160,7 +161,7 @@ def evaluate_overlay_detailed(
                     inp_g = F.embedding(t_top0[score_rel + k : score_rel + k + Q_k].clamp(min=0), embed_w)
                     h_out_g, kv_g = model.forward_step_hass(
                         inp_g, cur_h_g[:Q_k], prefix_kv=kv0, chain_kvs=chain_kvs_g,
-                        q_offset=score_rel, qat=True, use_46=False, tp2_qat=tp2_qat,
+                        q_offset=score_rel, qat=True, use_46=use_46, tp2_qat=tp2_qat,
                     )
                     chain_kvs_g.append(kv_g)
                     cur_h_g = h_out_g
@@ -169,7 +170,7 @@ def evaluate_overlay_detailed(
                     inp_t = F.embedding(ntoks[score_rel + k : score_rel + k + Q_k].clamp(min=0), embed_w)
                     h_out_t, kv_t = model.forward_step_hass(
                         inp_t, cur_h_t[:Q_k], prefix_kv=kv0, chain_kvs=chain_kvs_t,
-                        q_offset=score_rel, qat=True, use_46=False, tp2_qat=tp2_qat,
+                        q_offset=score_rel, qat=True, use_46=use_46, tp2_qat=tp2_qat,
                     )
                     chain_kvs_t.append(kv_t)
                     cur_h_t = h_out_t
@@ -347,6 +348,11 @@ def main() -> None:
     ap.add_argument("--frspec-id-map", type=str, required=True)
     ap.add_argument("--overlays", type=str, nargs="*", default=[], help="name=path pairs (use stock= for stock)")
     ap.add_argument("--max-depth", type=int, default=4)
+    ap.add_argument(
+        "--no-use-46",
+        action="store_true",
+        help="Disable FourOverSix NVFP4 QAT (runtime defaults to CHONKENGINE_NVFP4_46=1)",
+    )
     ap.add_argument("--out-json", type=str, default="")
     args = ap.parse_args()
 
@@ -370,12 +376,12 @@ def main() -> None:
         t0 = time.time()
         ev = evaluate_overlay_detailed(
             model, eval_samples, embed_w, lm_head_w, frspec_ids, device,
-            max_depth=args.max_depth, tp2_qat=True, nvfp4_draft_head=True, no_eagle3=True,
+            max_depth=args.max_depth, tp2_qat=True, nvfp4_draft_head=True,
+            use_46=not args.no_use_46, no_eagle3=True,
         )
         all_results[name] = ev
         ov = ev["_overall"]
         b8 = ev["_macro_concm_b8"]
-        m5 = ev["_macro_bench_m5"]
         print(f"\n=== {name} ({time.time() - t0:.1f}s) ===", flush=True)
         print(
             f"  OVERALL: E_tok_d3={ov['E_tok_d3']:.4f} E_tok_d4={ov['E_tok_d4']:.4f} "
@@ -385,10 +391,13 @@ def main() -> None:
         for s in SHARP_GRID:
             sk = f"{s:.2f}"
             sm = ov["sharp_sweep_minp"][sk]
-            sb = b8["sharp_sweep_minp"][sk]
+            b8_str = ""
+            if b8 and "sharp_sweep_minp" in b8 and sk in b8["sharp_sweep_minp"]:
+                sb = b8["sharp_sweep_minp"][sk]
+                b8_str = f" | B8_macro E_d2={sb['E_d2']:.4f} E_d3={sb['E_d3']:.4f}"
             print(
-                f"  sharp={sk}: ALL(minp) d0..d3={sm['by_d']} E_d2={sm['E_d2']:.4f} E_d3={sm['E_d3']:.4f} "
-                f"| B8_macro E_d2={sb['E_d2']:.4f} E_d3={sb['E_d3']:.4f}",
+                f"  sharp={sk}: ALL(minp) d0..d3={sm['by_d']} E_d2={sm['E_d2']:.4f} E_d3={sm['E_d3']:.4f}"
+                + b8_str,
                 flush=True,
             )
         print(f"  DECOMP(s=1.5): {json.dumps(ov['decomp_s15_d0_d1'])}", flush=True)

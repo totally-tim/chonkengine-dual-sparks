@@ -1099,7 +1099,7 @@ std::int32_t Scheduler::choose_slice_end(std::int32_t block_begin, std::uint32_t
     if (config_.target_p95_itl_ms > 0.0f) {
         const double deadline_budget =
             static_cast<double>(config_.target_p95_itl_ms) - ema_decode_step_ms_ - 0.5;
-        budget_ms = std::clamp(deadline_budget, 2.0, budget_ms);
+        budget_ms = std::clamp(deadline_budget, std::min(2.0, budget_ms), budget_ms);
     }
     const double scale       = prefill_chunk_time_scale(chunk_len);
     const double other_unit  = slice_ms_per_unit_ * scale;

@@ -632,8 +632,10 @@ if nn is not None:
         if k % 16 != 0:
             return w
 
-        max_code = 4.0 if use_46 else 6.0
-        alphas = (1.50, 1.3333333, 1.00, 0.90, 0.80) if use_46 else (1.00, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70)
+        # Match src/kernels/linear/quantize.cu:141,263-271 exactly:
+        #   - FourOverSix: max_code = 3.0 and exact consecutive E4M3 codes [nearest-8, nearest+7]
+        #   - Standard: max_code = 6.0 and 7-point shrink grid [1.00 .. 0.70]
+        max_code = 3.0 if use_46 else 6.0
 
         with torch.no_grad():
             row_amax = wf.abs().amax(dim=1, keepdim=True)
@@ -647,8 +649,8 @@ if nn is not None:
             best_mse = torch.full((n, k // 16), float("inf"), device=wf.device, dtype=torch.float32)
             best_hat = torch.zeros_like(blocks)
 
-            for alpha in alphas:
-                s_dec = _quantize_fp8_e4m3_fast((bmax * (alpha / 6.0)) * inv_rscale.unsqueeze(-1))
+            def _eval_s_dec(s_dec: torch.Tensor) -> None:
+                nonlocal best_mse, best_hat
                 eff = s_dec * row_scale.unsqueeze(-1)
                 inv_eff = torch.where(eff > 0.0, 1.0 / eff, torch.zeros_like(eff))
                 sc = blocks * inv_eff
@@ -667,6 +669,27 @@ if nn is not None:
                 better = mse < best_mse
                 best_mse = torch.where(better, mse, best_mse)
                 best_hat = torch.where(better.unsqueeze(-1), qh, best_hat)
+
+            if use_46 and hasattr(torch, "float8_e4m3fn"):
+                s_nom = (bmax * (1.0 / 6.0) * inv_rscale.unsqueeze(-1)).clamp(min=0.0, max=448.0)
+                nearest = s_nom.to(torch.float8_e4m3fn).view(torch.uint8).to(torch.int32)
+                for delta in range(-8, 8):
+                    cand_u8 = (nearest + delta).clamp(1, 0x7E).to(torch.uint8)
+                    s_dec = torch.where(
+                        bmax > 0.0,
+                        cand_u8.view(torch.float8_e4m3fn).float(),
+                        torch.zeros_like(bmax),
+                    )
+                    _eval_s_dec(s_dec)
+            else:
+                alphas = (
+                    (1.50, 1.3333333, 1.00, 0.90, 0.80)
+                    if use_46
+                    else (1.00, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70)
+                )
+                for alpha in alphas:
+                    s_dec = _quantize_fp8_e4m3_fast((bmax * (alpha / 6.0)) * inv_rscale.unsqueeze(-1))
+                    _eval_s_dec(s_dec)
 
             q_flat = best_hat.view(n, k).to(w.dtype)
         return w + (q_flat - w).detach()
@@ -1815,6 +1838,10 @@ def main() -> None:
         ):
             if not math.isfinite(wval) or wval < 0.0:
                 raise ValueError(f"{wname} must be finite and >= 0 (got {wval})")
+        if args.chain_lev_weight > 0.0 and (not args.lev_top32_minp or args.ttt_steps < 2):
+            raise ValueError(
+                "--chain-lev-weight > 0 requires --lev-top32-minp and --ttt-steps >= 2"
+            )
         if (args.fr_kl_weight > 0.0 or args.lev_weight > 0.0 or args.chain_lev_weight > 0.0) and frspec_ids is None:
             raise ValueError(
                 "--fr-kl-weight / --lev-weight / --chain-lev-weight > 0 requires an existing --frspec-id-map file"

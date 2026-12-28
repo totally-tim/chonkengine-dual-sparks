@@ -2485,13 +2485,12 @@ __device__ __forceinline__ void gdp_state_scan_body(
         __syncthreads();
 
         if constexpr (RingMode) {
-            __shared__ std::uint32_t s_release_val;
+            std::uint32_t release_val = 0u;
             if (tid == 0) {
                 const std::uint32_t prev = gdp_atom_add_acq_rel_gpu_u32(&slot_reads[hc], 1u);
-                s_release_val            = ((prev & 1u) == 1u) ? (prev + 1u) : 0u;
+                release_val              = ((prev & 1u) == 1u) ? (prev + 1u) : 0u;
             }
-            __syncthreads();
-            if (s_release_val != 0u) {
+            if (__syncthreads_or(release_val != 0u)) {
                 // Last consumer of ring slot hc: discard all 284 dead 128B L2 lines (35.5 KiB)
                 // BEFORE releasing slot_consumed[hc] so GB10 never writes dead ring lines to DRAM!
                 const auto* w_p =
@@ -2517,7 +2516,7 @@ __device__ __forceinline__ void gdp_state_scan_body(
                 __syncthreads();
                 if (tid == 0) {
                     __threadfence();
-                    gdp_st_release_gpu_u32(&slot_consumed[hc], s_release_val);
+                    gdp_st_release_gpu_u32(&slot_consumed[hc], release_val);
                 }
             }
         }
@@ -5366,8 +5365,18 @@ void gdp_decay_beta_gating_prefill(const __nv_bfloat16* x, const __nv_bfloat16* 
 namespace {
 
 bool gdp_device_supports_ring(std::int32_t H) noexcept {
-    int dev = 0, sms = 0, max_smem = 0;
+    // Persistent producer/consumer ring across two streams requires non-blocking concurrent
+    // kernel launches; fall back cleanly to finite panels under CUDA_LAUNCH_BLOCKING=1.
+    if (const char* blk = std::getenv("CUDA_LAUNCH_BLOCKING");
+        blk != nullptr && blk[0] != '\0' && blk[0] != '0') {
+        return false;
+    }
+    int dev = 0, sms = 0, max_smem = 0, concurrent = 0, max_thr = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&concurrent, cudaDevAttrConcurrentKernels, dev) != cudaSuccess ||
+        concurrent == 0) {
+        return false;
+    }
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
         return false;
     }
@@ -5375,7 +5384,11 @@ bool gdp_device_supports_ring(std::int32_t H) noexcept {
         cudaSuccess) {
         return false;
     }
-    return sms >= H * kGdpScanVBlks && max_smem >= 90 * 1024;
+    if (cudaDeviceGetAttribute(&max_thr, cudaDevAttrMaxThreadsPerMultiProcessor, dev) !=
+        cudaSuccess) {
+        return false;
+    }
+    return sms >= H * kGdpScanVBlks && max_smem >= 92 * 1024 && max_thr >= 512;
 }
 
 }  // namespace

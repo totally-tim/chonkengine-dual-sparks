@@ -769,59 +769,68 @@ public:
         mask_words_ = static_cast<std::size_t>((v_local_ + 31) / 32);
 
         start_corpus_worker();
-        worker_ = std::thread([this] {
-            pin_engine_worker_to_x925(options_.tp_rank);
-            try {
-                if (options_.tp_size > 1 && options_.tp_rank > 0) {
-                    run_tp_worker_loop();
-                } else {
-                    run_scheduler_loop();
+        try {
+            worker_ = std::thread([this] {
+                pin_engine_worker_to_x925(options_.tp_rank);
+                try {
+                    if (options_.tp_size > 1 && options_.tp_rank > 0) {
+                        run_tp_worker_loop();
+                    } else {
+                        run_scheduler_loop();
+                    }
+                } catch (const std::exception& e) {
+                    spdlog::error("Engine worker fatal error: {}", e.what());
+                    failed_.store(true, std::memory_order_release);
+                    fail_all_requests(std::current_exception());
                 }
-            } catch (const std::exception& e) {
-                spdlog::error("Engine worker fatal error: {}", e.what());
-                failed_.store(true, std::memory_order_release);
-                fail_all_requests(std::current_exception());
-            }
-            worker_done_.store(true, std::memory_order_release);
-        });
+                worker_done_.store(true, std::memory_order_release);
+            });
+        } catch (...) {
+            stop_corpus_worker();
+            throw;
+        }
     }
 
     ~Impl() {
         request_stop();
     }
 
-    void request_stop() {
-        bool expected = false;
-        if (!stopping_.compare_exchange_strong(expected, true)) {
-            if (worker_.joinable()) worker_.join();
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lk(queue_mu_);
-            queue_cv_.notify_all();
-        }
-        if (options_.tp_size > 1 && options_.tp_rank > 0) {
-            // The worker blocks in recv until rank 0 answers with Shutdown or closes the socket.
-            // Cut the connection when rank 0 does neither.
-            auto deadline = Clock::now() + comm::IdleHeartbeat::timeout;
-            try {
-                rt_->comm()->request_peer_stop();
-            } catch (const std::exception& e) {
-                spdlog::warn("Rank 0 did not take the stop request: {}", e.what());
-                deadline = Clock::now();
-            }
-            while (!worker_done_.load(std::memory_order_acquire) && Clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (!worker_done_.load(std::memory_order_acquire)) rt_->comm()->abort_control();
-        }
-        if (worker_.joinable()) worker_.join();
+    void stop_corpus_worker() {
         {
             std::lock_guard<std::mutex> lk(corpus_mu_);
             corpus_stop_ = true;
             corpus_cv_.notify_all();
         }
         if (corpus_worker_.joinable()) corpus_worker_.join();
+    }
+
+    void request_stop() {
+        stopping_.store(true, std::memory_order_release);
+        bool first_signal = false;
+        if (stop_signaled_.compare_exchange_strong(first_signal, true)) {
+            {
+                std::lock_guard<std::mutex> lk(queue_mu_);
+                queue_cv_.notify_all();
+            }
+            if (options_.tp_size > 1 && options_.tp_rank > 0) {
+                // The worker blocks in recv until rank 0 answers with Shutdown or closes the socket.
+                // Cut the connection when rank 0 does neither.
+                auto deadline = Clock::now() + comm::IdleHeartbeat::timeout;
+                try {
+                    rt_->comm()->request_peer_stop();
+                } catch (const std::exception& e) {
+                    spdlog::warn("Rank 0 did not take the stop request: {}", e.what());
+                    deadline = Clock::now();
+                }
+                while (!worker_done_.load(std::memory_order_acquire) && Clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (!worker_done_.load(std::memory_order_acquire)) rt_->comm()->abort_control();
+            }
+        }
+        std::lock_guard<std::mutex> slk(stop_mu_);
+        if (worker_.joinable()) worker_.join();
+        stop_corpus_worker();
     }
 
     void start_corpus_worker() {
@@ -837,34 +846,44 @@ public:
                     corpus_queue_.pop_front();
                 }
                 if (cross_request_corpus_) {
-                    cross_request_corpus_->ingest(batch);
+                    try {
+                        cross_request_corpus_->ingest(batch);
+                    } catch (const std::exception& e) {
+                        spdlog::warn("Cross-request corpus ingest skipped: {}", e.what());
+                    } catch (...) {
+                    }
                 }
             }
         });
     }
 
     void enqueue_corpus_ingest(std::span<const TokenId> prompt_toks,
-                               std::span<const TokenId> gen_toks) {
-        if (!cross_request_corpus_ || !corpus_worker_.joinable()) return;
-        if (prompt_toks.size() + gen_toks.size() < 64) return;
-        // Keep a bounded slice (<= 8K tokens) off the decode hot path.
-        constexpr std::size_t kMaxSlice = 8192;
-        std::vector<TokenId> sample;
-        const std::size_t gen_take = std::min(gen_toks.size(), kMaxSlice);
-        const std::size_t rem      = kMaxSlice - gen_take;
-        const std::size_t p_take   = std::min(prompt_toks.size(), rem);
-        sample.reserve(p_take + gen_take);
-        if (p_take > 0) {
-            const auto p_sub = prompt_toks.subspan(prompt_toks.size() - p_take, p_take);
-            sample.insert(sample.end(), p_sub.begin(), p_sub.end());
+                               std::span<const TokenId> gen_toks) noexcept {
+        try {
+            if (!cross_request_corpus_ || !corpus_worker_.joinable()) return;
+            if (prompt_toks.size() + gen_toks.size() < 64) return;
+            // Keep a bounded slice (<= 8K tokens) off the decode hot path.
+            constexpr std::size_t kMaxSlice = 8192;
+            std::vector<TokenId> sample;
+            const std::size_t gen_take = std::min(gen_toks.size(), kMaxSlice);
+            const std::size_t rem      = kMaxSlice - gen_take;
+            const std::size_t p_take   = std::min(prompt_toks.size(), rem);
+            sample.reserve(p_take + gen_take);
+            if (p_take > 0) {
+                const auto p_sub = prompt_toks.subspan(prompt_toks.size() - p_take, p_take);
+                sample.insert(sample.end(), p_sub.begin(), p_sub.end());
+            }
+            if (gen_take > 0) {
+                sample.insert(sample.end(), gen_toks.begin(), gen_toks.begin() + gen_take);
+            }
+            std::lock_guard<std::mutex> lk(corpus_mu_);
+            if (corpus_stop_ || corpus_queue_.size() >= 4) return;
+            corpus_queue_.push_back(std::move(sample));
+            corpus_cv_.notify_one();
+        } catch (const std::exception& e) {
+            spdlog::warn("Cross-request corpus enqueue skipped: {}", e.what());
+        } catch (...) {
         }
-        if (gen_take > 0) {
-            sample.insert(sample.end(), gen_toks.begin(), gen_toks.begin() + gen_take);
-        }
-        std::lock_guard<std::mutex> lk(corpus_mu_);
-        if (corpus_stop_ || corpus_queue_.size() >= 4) return;
-        corpus_queue_.push_back(std::move(sample));
-        corpus_cv_.notify_one();
     }
 
     PreparedPrompt prepare(PromptInput input, const PreparationControl& control) const {
@@ -949,40 +968,48 @@ public:
 
         if (options_.speculative.backend == SpeculativeBackend::Auto ||
             options_.speculative.backend == SpeculativeBackend::Lookup) {
+            const bool allow_reuse =
+                st->options.execution.allow_prefix_reuse && st->prompt.allow_prefix_reuse;
             const std::size_t n_toks = st->prompt.token_ids.size();
-            if (n_toks <= 8192u) {
-                st->lookup = std::make_unique<text::PromptLookup>();
-                st->lookup->index_prompt(st->prompt.token_ids);
-            } else {
-                // Warm path: O(1) zero-copy attachment if a cached SAM snapshot already covers
-                // almost the entire prompt (delta <= 4096 tokens -> < 0.3 ms!).
-                bool attached_warm = false;
-                if (sam_snapshot_cache_) {
-                    if (auto hit = sam_snapshot_cache_->find_best_prefix(st->prompt.token_ids)) {
-                        if (n_toks - hit->covered_tokens <= 4096u) {
-                            st->lookup = std::make_unique<text::PromptLookup>();
-                            st->lookup->index_prompt(st->prompt.token_ids,
-                                                     sam_snapshot_cache_.get());
-                            attached_warm = true;
+            try {
+                if (n_toks <= 8192u) {
+                    st->lookup = std::make_unique<text::PromptLookup>();
+                    st->lookup->index_prompt(st->prompt.token_ids);
+                } else {
+                    // Warm path: O(1) zero-copy attachment if a cached SAM snapshot already covers
+                    // almost the entire prompt (delta <= 4096 tokens -> < 0.3 ms!).
+                    // Respect allow_prefix_reuse: skip shared cache when cross-request reuse is off.
+                    bool attached_warm = false;
+                    if (allow_reuse && sam_snapshot_cache_) {
+                        if (auto hit = sam_snapshot_cache_->find_best_prefix(st->prompt.token_ids)) {
+                            if (n_toks - hit->covered_tokens <= 4096u) {
+                                st->lookup = std::make_unique<text::PromptLookup>();
+                                st->lookup->index_prompt(st->prompt.token_ids,
+                                                         sam_snapshot_cache_.get());
+                                attached_warm = true;
+                            }
                         }
                     }
+                    if (!attached_warm) {
+                        // Cold long prompt (32K..1M): build 4x256K sharded SAM asynchronously in the
+                        // background overlapped with GPU prefill -> 0.00 ms cold TTFT stall!
+                        // `RequestState::~RequestState()` cancels & waits on `lookup_future` before
+                        // `st->prompt` is destroyed, guaranteeing lifetime safety with zero token copy.
+                        st->lookup_cancel = std::make_shared<std::atomic<bool>>(false);
+                        const std::vector<TokenId>* toks_ptr = &st->prompt.token_ids;
+                        auto cache = allow_reuse ? sam_snapshot_cache_ : nullptr;
+                        auto cancel = st->lookup_cancel;
+                        st->lookup_future = std::async(
+                            std::launch::async, [toks_ptr, cache, cancel]() {
+                                auto pl = std::make_unique<text::PromptLookup>();
+                                pl->index_prompt(*toks_ptr, cache.get(), cancel.get());
+                                return pl;
+                            });
+                    }
                 }
-                if (!attached_warm) {
-                    // Cold long prompt (32K..1M): build 4x256K sharded SAM asynchronously in the
-                    // background overlapped with GPU prefill -> 0.00 ms cold TTFT stall!
-                    // `RequestState::~RequestState()` cancels & waits on `lookup_future` before
-                    // `st->prompt` is destroyed, guaranteeing lifetime safety with zero token copy.
-                    st->lookup_cancel = std::make_shared<std::atomic<bool>>(false);
-                    const std::vector<TokenId>* toks_ptr = &st->prompt.token_ids;
-                    auto cache                           = sam_snapshot_cache_;
-                    auto cancel                          = st->lookup_cancel;
-                    st->lookup_future = std::async(
-                        std::launch::async, [toks_ptr, cache, cancel]() {
-                            auto pl = std::make_unique<text::PromptLookup>();
-                            pl->index_prompt(*toks_ptr, cache.get(), cancel.get());
-                            return pl;
-                        });
-                }
+            } catch (const std::exception& e) {
+                spdlog::warn("Optional prompt lookup init skipped: {}", e.what());
+                st->lookup.reset();
             }
         }
         st->draft_depth = engine::DraftDepthPolicy(st->sampling.temperature > 0.0f ? 2 : 3);
@@ -1368,7 +1395,8 @@ private:
                               : seconds_between(req.submit_time, now);
         r.timings.total_seconds = seconds_between(req.submit_time, now);
 
-        if (reason != FinishReason::Cancelled) {
+        if (reason != FinishReason::Cancelled && req.options.execution.allow_prefix_reuse &&
+            req.prompt.allow_prefix_reuse) {
             enqueue_corpus_ingest(req.prompt.token_ids, r.generated_token_ids);
         }
         req.prompt.release_images();
@@ -1515,7 +1543,8 @@ private:
                     // OutputSession decides when to finish. A fixed-length
                     // request can emit EOS and still need the same live slot.
                     spec.stop_tokens.clear();
-                    spec.allow_prefix_reuse = req->options.execution.allow_prefix_reuse;
+                    spec.allow_prefix_reuse =
+                        req->options.execution.allow_prefix_reuse && req->prompt.allow_prefix_reuse;
                     spec.enable_dflash      = rt_->has_mtp();
                     spec.enable_lookup      = (req->lookup != nullptr || req->lookup_future.valid());
                     spec.has_vision         = req->prompt.has_vision();
@@ -2221,7 +2250,14 @@ private:
             // Collect async background sharded SAM once ready (non-blocking: never stalls GPU!).
             if (!req.lookup && req.lookup_future.valid() &&
                 req.lookup_future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                req.lookup = req.lookup_future.get();
+                try {
+                    req.lookup = req.lookup_future.get();
+                } catch (const std::exception& e) {
+                    spdlog::warn("Optional async prompt lookup skipped: {}", e.what());
+                    req.lookup.reset();
+                } catch (...) {
+                    req.lookup.reset();
+                }
             }
 
             std::size_t lookup_found = 0;
@@ -2243,9 +2279,11 @@ private:
                 const auto ctx = scheduler_->decode_context(de);
                 auto& proposal = lookup_drafts[b];
                 proposal.resize(static_cast<std::size_t>(size));
-                const auto found =
-                    ctx.empty() ? 0u
-                                : req.lookup->propose(ctx, proposal, cross_request_corpus_.get());
+                const auto* corpus = (req.options.execution.allow_prefix_reuse &&
+                                      req.prompt.allow_prefix_reuse)
+                                         ? cross_request_corpus_.get()
+                                         : nullptr;
+                const auto found = ctx.empty() ? 0u : req.lookup->propose(ctx, proposal, corpus);
                 lookup_found = found;
                 const bool sampled_req = req.sampling.temperature > 0.0f;
                 if (gate) {
@@ -2830,6 +2868,8 @@ private:
     std::mt19937_64 rng_{std::random_device{}()};
 
     std::atomic<bool> stopping_{false};
+    std::atomic<bool> stop_signaled_{false};
+    std::mutex stop_mu_;
     std::atomic<bool> failed_{false};
     std::atomic<bool> worker_done_{false};
     std::thread worker_;

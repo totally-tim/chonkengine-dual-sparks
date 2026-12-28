@@ -164,23 +164,31 @@ public:
         const std::size_t helpers = std::min(workers_.size(), total_tasks - 1u);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            for (std::size_t h = 0; h < helpers; ++h) {
-                queue_.push_back([job]() {
-                    while (true) {
-                        const std::size_t idx = job->next_idx.fetch_add(1u, std::memory_order_relaxed);
-                        if (idx >= job->total) break;
-                        try {
-                            job->func(idx);
-                        } catch (...) {
-                            std::lock_guard<std::mutex> elk(job->err_mu);
-                            if (!job->err) job->err = std::current_exception();
+            const std::size_t prev_sz = queue_.size();
+            try {
+                for (std::size_t h = 0; h < helpers; ++h) {
+                    queue_.push_back([job]() {
+                        while (true) {
+                            const std::size_t idx =
+                                job->next_idx.fetch_add(1u, std::memory_order_relaxed);
+                            if (idx >= job->total) break;
+                            try {
+                                job->func(idx);
+                            } catch (...) {
+                                std::lock_guard<std::mutex> elk(job->err_mu);
+                                if (!job->err) job->err = std::current_exception();
+                            }
+                            if (job->done_count.fetch_add(1u, std::memory_order_acq_rel) + 1u ==
+                                job->total) {
+                                std::lock_guard<std::mutex> dlk(job->done_mu);
+                                job->done_cv.notify_one();
+                            }
                         }
-                        if (job->done_count.fetch_add(1u, std::memory_order_acq_rel) + 1u == job->total) {
-                            std::lock_guard<std::mutex> dlk(job->done_mu);
-                            job->done_cv.notify_one();
-                        }
-                    }
-                });
+                    });
+                }
+            } catch (...) {
+                queue_.resize(prev_sz);
+                throw;
             }
         }
         cv_.notify_all();
@@ -218,8 +226,20 @@ private:
         const std::size_t n_workers =
             hw <= 1u ? 0u : std::clamp<std::size_t>(static_cast<std::size_t>(hw) - 1u, 1u, 11u);
         workers_.reserve(n_workers);
-        for (std::size_t i = 0; i < n_workers; ++i) {
-            workers_.emplace_back([this]() { worker_loop(); });
+        try {
+            for (std::size_t i = 0; i < n_workers; ++i) {
+                workers_.emplace_back([this]() { worker_loop(); });
+            }
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+            }
+            cv_.notify_all();
+            for (std::thread& t : workers_) {
+                if (t.joinable()) t.join();
+            }
+            throw;
         }
     }
 

@@ -5885,9 +5885,15 @@ void test_hadamard_nvfp4_and_wave3_linear(cudaStream_t stream) {
         }
     }
 
-    // 2. Prefill MXFP8 4-quarter wave-tile parity (M=1024, N=2048, K=3072 & M=512, N=2048, K=3072).
-    for (int M : {512, 1024}) {
-        constexpr int N = 2048, K = 3072;
+    // 2. Prefill MXFP8 Stream-K wave-tile parity:
+    //    - M=512/1024, N=2048, K=3072 (4-quarter shared_w1)
+    //    - M=384, N=2560, K=3072 (TP=2 DSA QKV: 3-CTA split tile regression test!)
+    struct PrefillShape {
+        int M, N, K;
+    };
+    for (const PrefillShape sh : {PrefillShape{512, 2048, 3072}, PrefillShape{1024, 2048, 3072},
+                                  PrefillShape{384, 2560, 3072}}) {
+        const int M = sh.M, N = sh.N, K = sh.K;
         std::vector<__nv_bfloat16> hw(std::size_t(N) * K), hx(std::size_t(M) * K);
         for (auto& v : hw) v = f2bf(norm_dist(rng));
         for (auto& v : hx) v = f2bf(norm_dist(rng));

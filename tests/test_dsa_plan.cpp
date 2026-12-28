@@ -105,8 +105,13 @@ void test_k_slab_plan() {
         for (int total : {24, 32}) {
             const auto p215 = dsa_score_plan(total, 107520, ws_215k, /*single_sequence=*/true);
             CHECK(p215.k_slab_keys == 0 && p215.capacity >= total);
+            // 16 MiB L2-capped live slab (always enforced on GB10; pass explicit 16 MiB on CPU builds)
+            const auto p1m_l2 = dsa_score_plan(total, 524288, 16 * kMiB, /*single_sequence=*/true);
+            CHECK(p1m_l2.k_slab_keys == kSeedKeys && p1m_l2.mma_rows == total);
+#ifdef CHONKENGINE_GB10
             const auto p1m = dsa_score_plan(total, 524288, ws_1m, /*single_sequence=*/true);
             CHECK(p1m.k_slab_keys == kSeedKeys && p1m.mma_rows == total);
+#endif
         }
     }
 

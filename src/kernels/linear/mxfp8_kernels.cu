@@ -2261,29 +2261,20 @@ __global__ __launch_bounds__(256, 2) void mxfp8_gemm_prefill_streamk_kernel(
             }
         }
 
-        if (k_stop < num_k) {
-            // Producer partial: coalesced 128B float4 write to L2 slot `cta_id`, then publish.
-            float4* sk_out = reinterpret_cast<float4*>(
-                g_mxfp8_sk_partials + static_cast<std::size_t>(cta_id) * 128u * 128u);
-#pragma unroll
-            for (int mt = 0; mt < kMTiles; ++mt) {
-#pragma unroll
-                for (int nt = 0; nt < kNTiles; ++nt) {
-                    sk_out[(mt * kNTiles + nt) * kThreads + tid] = make_float4(
-                        acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
-                }
-            }
-            __syncthreads();
-            __threadfence();
-            if (tid == 0) atomicExch(&g_mxfp8_sk_ready[cta_id], 1u);
-            __syncthreads();
-            continue;
-        }
-
         if (k_start > 0) {
-            // Consumer partial: wait + self-reset producer slot `cta_id - 1`, then accumulate.
+            // Consumer / middle-chain partial: GPU-scope acquire-wait on predecessor `cta_id - 1`,
+            // reset ready flag before kernel exit, then accumulate predecessor partial.
             if (tid == 0) {
-                while (atomicCAS(&g_mxfp8_sk_ready[cta_id - 1], 1u, 0u) != 1u) {}
+                std::uint32_t v = 0u;
+                do {
+                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                 : "=r"(v)
+                                 : "l"(&g_mxfp8_sk_ready[cta_id - 1])
+                                 : "memory");
+                } while (v != 1u);
+                asm volatile("st.relaxed.gpu.global.u32 [%0], %1;"
+                             :: "l"(&g_mxfp8_sk_ready[cta_id - 1]), "r"(0u)
+                             : "memory");
             }
             __syncthreads();
             const float4* sk_in = reinterpret_cast<const float4*>(
@@ -2299,6 +2290,29 @@ __global__ __launch_bounds__(256, 2) void mxfp8_gemm_prefill_streamk_kernel(
                     acc[mt][nt][3] += p.w;
                 }
             }
+        }
+
+        if (k_stop < num_k) {
+            // Producer / middle-chain partial: coalesced 128B float4 write to L2 slot `cta_id`,
+            // then GPU-scope release publish so downstream `cta_id + 1` observes all writes.
+            float4* sk_out = reinterpret_cast<float4*>(
+                g_mxfp8_sk_partials + static_cast<std::size_t>(cta_id) * 128u * 128u);
+#pragma unroll
+            for (int mt = 0; mt < kMTiles; ++mt) {
+#pragma unroll
+                for (int nt = 0; nt < kNTiles; ++nt) {
+                    sk_out[(mt * kNTiles + nt) * kThreads + tid] = make_float4(
+                        acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                             :: "l"(&g_mxfp8_sk_ready[cta_id]), "r"(1u)
+                             : "memory");
+            }
+            __syncthreads();
+            continue;
         }
 
         // Direct epilogue (identical to mxfp8_gemm_prefill_kernel).
@@ -2519,7 +2533,15 @@ bool try_launch_mxfp8_prefill_streamk(const std::uint8_t* a_codes, const std::ui
     const int num_k       = w.k / 64;
     const int total_iters = num_tiles * num_k;
     const int base_iters  = total_iters / kMxfp8StreamKGrid;
-    // Require 2-CTA-max split per tile (`base_iters * 2 > num_k`) and genuine wave-tail benefit.
+    // Require sufficient K-work per CTA and genuine wave-tail benefit (arbitrary multi-CTA tile
+    // chains are supported via chained acquire->add->release; verify >=48 SMs for full 96-CTA
+    // co-residency so reverse-order producer->consumer waits always make forward progress).
+    int dev = 0, sms = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        sms < (kMxfp8StreamKGrid / 2)) {
+        return false;
+    }
     if (num_k < 4 || num_tiles >= 192 || (num_tiles % kMxfp8StreamKGrid) == 0 ||
         base_iters * 2 <= num_k) {
         return false;

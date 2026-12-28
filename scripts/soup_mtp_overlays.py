@@ -60,10 +60,19 @@ def main() -> None:
     ref_keys = sorted(k for k in loaded[0][2].keys() if k != "mtp_id_map")
     ref_dtypes = loaded[0][3]
 
-    for _, p, td, _ in loaded[1:]:
+    for _, p, td, dt in loaded[1:]:
         keys = sorted(k for k in td.keys() if k != "mtp_id_map")
         if keys != ref_keys:
             raise ValueError(f"Overlay key mismatch in {p}: {set(keys) ^ set(ref_keys)}")
+        for k in ref_keys:
+            if td[k].shape != loaded[0][2][k].shape:
+                raise ValueError(
+                    f"Overlay shape mismatch for {k} in {p}: {td[k].shape} vs {loaded[0][2][k].shape}"
+                )
+            if dt[k] != ref_dtypes[k]:
+                raise ValueError(
+                    f"Overlay dtype mismatch for {k} in {p}: {dt[k]} vs {ref_dtypes[k]}"
+                )
 
     out_sd: Dict[str, torch.Tensor] = {}
     for k in ref_keys:
@@ -74,7 +83,10 @@ def main() -> None:
             acc.mul_(args.mtp_norm_scale)
         if not torch.isfinite(acc).all():
             raise ValueError(f"Non-finite values produced for {k}")
-        out_sd[k] = acc.to(ref_dtypes[k]).contiguous()
+        casted = acc.to(ref_dtypes[k]).contiguous()
+        if not torch.isfinite(casted).all():
+            raise ValueError(f"Non-finite values produced after cast to {ref_dtypes[k]} for {k}")
+        out_sd[k] = casted
 
     if args.frspec_id_map:
         raw = Path(args.frspec_id_map).read_bytes()
