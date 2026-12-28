@@ -22,6 +22,20 @@
 extern "C" {
 #endif
 
+typedef struct chonk_host_BpePrefixOut {
+    uint64_t bytes_consumed;
+    uint64_t tokens_written;
+    uint32_t stopped_reason;
+    uint32_t pad;
+} chonk_host_BpePrefixOut;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(chonk_host_BpePrefixOut) == 24, "chonk_host_BpePrefixOut size mismatch");
+static_assert(alignof(chonk_host_BpePrefixOut) == 8, "chonk_host_BpePrefixOut alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(chonk_host_BpePrefixOut) == 24, "chonk_host_BpePrefixOut size mismatch");
+_Static_assert(_Alignof(chonk_host_BpePrefixOut) == 8, "chonk_host_BpePrefixOut alignment mismatch");
+#endif
+
 typedef struct chonk_host_BpeRankSlot {
     uint64_t key;
     uint32_t meta;
@@ -101,7 +115,7 @@ _Static_assert(sizeof(chonk_host_SamMatchOut) == 24, "chonk_host_SamMatchOut siz
 _Static_assert(_Alignof(chonk_host_SamMatchOut) == 8, "chonk_host_SamMatchOut alignment mismatch");
 #endif
 
-extern int64_t chonk_blood_bpe_encode_ascii(const chonk_host_BpeRankSlot *slots_ptr, size_t slots_len, const uint8_t *arena_ptr, size_t arena_len, int32_t num_special, const uint8_t *text_ptr, size_t text_len, int32_t *out_ptr, size_t out_len, uint64_t max_tokens);
+extern chonk_host_BpePrefixOut chonk_blood_bpe_encode_ascii_prefix(const chonk_host_BpeRankSlot *slots_ptr, size_t slots_len, const uint8_t *arena_ptr, size_t arena_len, int32_t num_special, const uint8_t *text_ptr, size_t text_len, int32_t *out_ptr, size_t out_len, uint64_t max_tokens);
 extern void chonk_blood_bpe_table_build(chonk_host_BpeRankSlot *slots_ptr, size_t slots_len, const uint8_t *arena_ptr, size_t arena_len, const uint32_t *offsets_ptr, size_t offsets_len, const uint16_t *lengths_ptr, size_t lengths_len);
 extern uint64_t chonk_blood_count_mask_bits(const uint32_t *mask_ptr, size_t mask_len);
 extern void chonk_blood_decode_shard(uint8_t mode, const uint32_t *data_ptr, size_t data_len, uint64_t v_local, uint32_t *local_mask_out_ptr, size_t local_mask_out_len);

@@ -61,6 +61,17 @@ public:
                                            std::span<TokenId> out,
                                            std::size_t min_match_len = kDefaultMinMatch);
 
+    // Flushes any deferred endpos propagation so the automaton is safe for lock-free concurrent
+    // read-only queries (`match_and_draft_readonly`).
+    void finalize_endpos();
+
+    // Thread-safe read-only longest-suffix query on a finalized (immutable) automaton.
+    // If `out` is non-empty, writes up to `out.size()` continuation tokens from this automaton's
+    // internal token buffer; if `out` is empty, returns exact `{match_len, last_endpos, 0}` only.
+    [[nodiscard]] SamMatch match_and_draft_readonly(std::span<const TokenId> recent_tail,
+                                                    std::span<TokenId> out,
+                                                    std::size_t min_match_len = kDefaultMinMatch) const noexcept;
+
     // Convenience overload returning up to `max_drafts` drafted tokens in a vector.
     [[nodiscard]] std::vector<TokenId> match_and_draft(std::span<const TokenId> recent_tail,
                                                        int max_drafts,

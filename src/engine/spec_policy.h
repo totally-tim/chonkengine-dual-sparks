@@ -457,12 +457,14 @@ struct LookupGraftPolicy {
 
 // Returns how many tokens (0..max_graft_tokens) of `sam_proposal` to graft onto `mtp_ready`.
 // Returns 0 whenever batch_size != 1, constrained, high-temperature, below confidence floor,
-// or non-divergent from `mtp_ready` (so matching SAM hits stay on the faster linear cond graph).
+// non-divergent from `mtp_ready`, or (when live `cost` and `mtp_p` are supplied) EV-negative
+// against staying on the linear 1-graph cond path.
 [[nodiscard]] inline int choose_lookup_graft(
     int batch_size, float temperature, int match_len, double lookup_p,
     std::span<const std::int32_t> sam_proposal, std::span<const std::int32_t> mtp_ready,
     int max_valid_drafts, bool constrained = false,
-    const LookupGraftPolicy& policy = LookupGraftPolicy{}) noexcept {
+    const LookupGraftPolicy& policy = LookupGraftPolicy{},
+    const StepCostModel* cost = nullptr, double mtp_p = -1.0) noexcept {
     if (batch_size != 1 || constrained) return 0;
     if (!std::isfinite(temperature) || temperature > policy.max_temperature) return 0;
     if (mtp_ready.empty() || sam_proposal.empty()) return 0;
@@ -476,14 +478,57 @@ struct LookupGraftPolicy {
     if (cap <= 0) return 0;
 
     const int shared = std::min<int>(cap, static_cast<int>(mtp_ready.size()));
-    bool diverges    = (cap > shared);
+    int div_idx      = -1;
     for (int i = 0; i < shared; ++i) {
         if (sam_proposal[static_cast<std::size_t>(i)] != mtp_ready[static_cast<std::size_t>(i)]) {
-            diverges = true;
+            div_idx = i;
             break;
         }
     }
-    return diverges ? cap : 0;
+    if (div_idx < 0 && cap > shared) {
+        div_idx = shared;
+    }
+    if (div_idx < 0) return 0;
+
+    // Optional live StepCostModel EV gate: ensure expected extra accepted tokens from the
+    // divergent SAM branch strictly clear the extra verify width + tree-graph overhead.
+    if (cost != nullptr && std::isfinite(mtp_p) && mtp_p >= 0.0) {
+        const double mp      = std::clamp(mtp_p, 0.0, 1.0);
+        const double lp      = std::clamp(lookup_p, 0.0, 1.0);
+        const int mtp_len    = static_cast<int>(mtp_ready.size());
+        const double base_tk = expected_tokens(mp, mtp_len);
+        const double base_ms = std::max(0.1, cost->round_ms(mtp_len, mtp_len));
+        const double base_tps = base_tk / base_ms;
+
+        // Probability we reach `div_idx` along the MTP spine and need the SAM sibling branch.
+        double p_reach_div = 1.0;
+        for (int i = 0; i < div_idx; ++i) p_reach_div *= mp;
+        if (div_idx < mtp_len) p_reach_div *= (1.0 - mp);
+
+        // Pick the graft length (div_idx + 1 .. cap) maximizing net throughput surplus.
+        constexpr double kTreeVerifyOverheadMs = 0.35;
+        int best_g         = 0;
+        double best_surplus = 0.0;
+        double sam_tail_ev  = 0.0;
+        double sam_pow      = 1.0;
+        for (int g = div_idx + 1; g <= cap; ++g) {
+            sam_pow *= lp;
+            sam_tail_ev += sam_pow;
+            const int extra_nodes = g - div_idx;
+            const int new_drafts  = std::min(kMaxVerifyDrafts, mtp_len + extra_nodes);
+            const double extra_ms =
+                std::max(0.0, cost->verify_ms(new_drafts) - cost->verify_ms(mtp_len)) +
+                kTreeVerifyOverheadMs;
+            const double ev_gain = p_reach_div * sam_tail_ev;
+            const double surplus = ev_gain - base_tps * extra_ms;
+            if (surplus > best_surplus + 1e-9) {
+                best_surplus = surplus;
+                best_g       = g;
+            }
+        }
+        return best_g;
+    }
+    return cap;
 }
 
 // Engine-level speculation policy maintaining a live per-(batch_bucket, ctx_bucket) EMA step cost
@@ -560,9 +605,12 @@ public:
     // `(batch_size, ctx_bucket)` from measured step durations. `active_verified_drafts` (>= 0)
     // records the exact sum of non-filler verified draft rows so uneven/pruned batches and
     // underfilled buckets (B=5 in bucket 6, B=7 in bucket 8) feed unbiased effective load `vd`.
+    // When `l2_cold_after_prefill` is true (first decode step right after a prefill slice), skips
+    // the verify timing EMA update so the transient L2 refill spike never biases SpecPolicy.
     void observe_timing(int batch_size, int ctx_bucket, double verify_ms, double draft_ms,
                         int drafted_depth, int verified_drafts = -1,
-                        int active_verified_drafts = -1) noexcept {
+                        int active_verified_drafts = -1,
+                        bool l2_cold_after_prefill = false) noexcept {
         const int b_idx    = batch_bucket_index(batch_size);
         const int bucket_b = batch_bucket_size(b_idx);
         auto& st           = buckets_[static_cast<std::size_t>(b_idx)]
@@ -614,7 +662,7 @@ public:
             }
         }
 
-        if (std::isfinite(verify_ms) && verify_ms > 0.0) {
+        if (!l2_cold_after_prefill && std::isfinite(verify_ms) && verify_ms > 0.0) {
             const int v = std::clamp(
                 verified_drafts >= 0 ? verified_drafts : std::max(0, drafted_depth),
                 0, kMaxVerifyDrafts);

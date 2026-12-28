@@ -12,13 +12,21 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <cstring>
+#include <deque>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <mutex>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -27,6 +35,225 @@ namespace {
 
 using Json    = nlohmann::json;
 namespace uni = chonkengine::text::unicode_internal;
+
+// 256-byte ASCII Tekken class table matching unicode.h TekkenFlags & bpe.blood ASCII_TK.
+constexpr std::array<std::uint8_t, 256> make_ascii_tk_table() noexcept {
+    std::array<std::uint8_t, 256> t{};
+    for (int c = 0; c < 128; ++c) {
+        if (c >= 'A' && c <= 'Z') t[static_cast<std::size_t>(c)] = uni::kTkUpper | uni::kTkLetter;
+        else if (c >= 'a' && c <= 'z') t[static_cast<std::size_t>(c)] = uni::kTkLower | uni::kTkLetter;
+        else if (c >= '0' && c <= '9') t[static_cast<std::size_t>(c)] = uni::kTkNumber;
+        else if (c == ' ' || (c >= '\t' && c <= '\r')) t[static_cast<std::size_t>(c)] = uni::kTkSpace;
+    }
+    return t;
+}
+
+constexpr std::array<std::uint8_t, 256> kAsciiTk = make_ascii_tk_table();
+
+// Fast SWAR scan for the first non-ASCII byte (>= 0x80). Returns `n` if all ASCII.
+std::size_t find_first_non_ascii_swar(const char* data, std::size_t n) noexcept {
+    std::size_t i = 0;
+    while (i + 8u <= n) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, data + i, 8u);
+        if ((w & 0x8080808080808080ULL) != 0ULL) {
+            for (std::size_t k = 0; k < 8u; ++k) {
+                if (static_cast<unsigned char>(data[i + k]) >= 0x80u) return i + k;
+            }
+        }
+        i += 8u;
+    }
+    while (i < n) {
+        if (static_cast<unsigned char>(data[i]) >= 0x80u) return i;
+        ++i;
+    }
+    return n;
+}
+
+bool has_ascii_run_32(std::string_view text, std::size_t pos) noexcept {
+    if (pos >= text.size()) return false;
+    const std::size_t check_len = std::min<std::size_t>(32u, text.size() - pos);
+    return find_first_non_ascii_swar(text.data() + pos, check_len) == check_len;
+}
+
+// Checks whether byte offset `cut` (0 < cut < text.size()) is a mathematically invariant
+// Tekken v15 piece boundary with zero lookbehind/lookahead dependence across `cut`:
+//   Rule A: text[cut-1] == '\n' && text[cut] is ASCII non-space non-'/'
+//   Rule B: text[cut-1] is ASCII letter/digit && text[cut] is ASCII non-letter non-digit
+//   Rule C: text[cut-1] == '\n' && text[cut] is valid non-ASCII non-space UTF-8 codepoint
+bool is_exact_tekken_split_boundary(std::string_view text, std::size_t cut) noexcept {
+    if (cut == 0 || cut >= text.size()) return false;
+    const auto prev = static_cast<unsigned char>(text[cut - 1u]);
+    const auto next = static_cast<unsigned char>(text[cut]);
+    if (prev < 0x80u && next < 0x80u) {
+        // Rule A: newline followed by non-space, non-'/' ASCII.
+        if (prev == '\n' && next != '/' && (kAsciiTk[next] & uni::kTkSpace) == 0) {
+            return true;
+        }
+        // Rule B: ASCII letter/digit followed by ASCII non-letter, non-digit.
+        constexpr std::uint8_t kAlnum = uni::kTkLetter | uni::kTkNumber;
+        if ((kAsciiTk[prev] & kAlnum) != 0 && (kAsciiTk[next] & kAlnum) == 0) {
+            return true;
+        }
+        return false;
+    }
+    // Rule C: newline followed by valid non-ASCII non-space codepoint (handles pure CJK/UTF-8).
+    if (prev == '\n' && next >= 0x80u) {
+        try {
+            const uni::CodepointSpan sp = uni::utf8_codepoint_at(text, cut, "tekken_split");
+            return (uni::non_ascii_tekken_flags(sp.value) & uni::kTkSpace) == 0;
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+
+std::size_t find_exact_split_offset(std::string_view text, std::size_t target,
+                                    std::size_t min_off, std::size_t max_off) noexcept {
+    if (min_off >= max_off) return 0;
+    const std::size_t clamped = std::clamp(target, min_off, max_off - 1u);
+    if (is_exact_tekken_split_boundary(text, clamped)) return clamped;
+    const std::size_t max_delta = std::max(clamped - min_off, max_off - 1u - clamped);
+    for (std::size_t d = 1u; d <= max_delta; ++d) {
+        if (clamped + d < max_off && is_exact_tekken_split_boundary(text, clamped + d)) {
+            return clamped + d;
+        }
+        if (d <= clamped && clamped - d >= min_off &&
+            is_exact_tekken_split_boundary(text, clamped - d)) {
+            return clamped - d;
+        }
+    }
+    return 0;
+}
+
+// Persistent work-stealing thread pool for parallel chunked BPE encoding.
+// Safe under arbitrary concurrent requests (callers steal from their own job so nested or
+// simultaneous encode() calls never deadlock).
+class BpeThreadPool {
+public:
+    static BpeThreadPool& instance() {
+        static BpeThreadPool pool;
+        return pool;
+    }
+
+    std::size_t max_parallelism() const noexcept { return workers_.size() + 1u; }
+
+    template <typename Fn>
+    void parallel_for(std::size_t total_tasks, Fn&& fn) {
+        if (total_tasks <= 1u || workers_.empty()) {
+            for (std::size_t i = 0; i < total_tasks; ++i) fn(i);
+            return;
+        }
+
+        struct Job {
+            std::atomic<std::size_t> next_idx{0};
+            std::atomic<std::size_t> done_count{0};
+            std::size_t total = 0;
+            std::function<void(std::size_t)> func;
+            std::mutex done_mu;
+            std::condition_variable done_cv;
+            std::exception_ptr err;
+            std::mutex err_mu;
+        };
+
+        auto job   = std::make_shared<Job>();
+        job->total = total_tasks;
+        job->func  = std::forward<Fn>(fn);
+
+        const std::size_t helpers = std::min(workers_.size(), total_tasks - 1u);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (std::size_t h = 0; h < helpers; ++h) {
+                queue_.push_back([job]() {
+                    while (true) {
+                        const std::size_t idx = job->next_idx.fetch_add(1u, std::memory_order_relaxed);
+                        if (idx >= job->total) break;
+                        try {
+                            job->func(idx);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> elk(job->err_mu);
+                            if (!job->err) job->err = std::current_exception();
+                        }
+                        if (job->done_count.fetch_add(1u, std::memory_order_acq_rel) + 1u == job->total) {
+                            std::lock_guard<std::mutex> dlk(job->done_mu);
+                            job->done_cv.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+        cv_.notify_all();
+
+        // Caller thread steals tasks from its own job immediately.
+        while (true) {
+            const std::size_t idx = job->next_idx.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= job->total) break;
+            try {
+                job->func(idx);
+            } catch (...) {
+                std::lock_guard<std::mutex> elk(job->err_mu);
+                if (!job->err) job->err = std::current_exception();
+            }
+            if (job->done_count.fetch_add(1u, std::memory_order_acq_rel) + 1u == job->total) {
+                std::lock_guard<std::mutex> dlk(job->done_mu);
+                job->done_cv.notify_one();
+            }
+        }
+
+        // Wait for any remaining in-flight helper tasks.
+        if (job->done_count.load(std::memory_order_acquire) < job->total) {
+            std::unique_lock<std::mutex> dlk(job->done_mu);
+            job->done_cv.wait(dlk, [&]() {
+                return job->done_count.load(std::memory_order_acquire) >= job->total;
+            });
+        }
+        if (job->err) std::rethrow_exception(job->err);
+    }
+
+private:
+    BpeThreadPool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        // Spawn up to 11 background workers (+ caller = 12 parallel BPE threads on 20-core Grace).
+        const std::size_t n_workers =
+            hw <= 1u ? 0u : std::clamp<std::size_t>(static_cast<std::size_t>(hw) - 1u, 1u, 11u);
+        workers_.reserve(n_workers);
+        for (std::size_t i = 0; i < n_workers; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~BpeThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (std::thread& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void worker_loop() {
+        while (true) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this]() { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) return;
+                task = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            task();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+};
 
 // Exact base64 decoder for Tekken vocab token_bytes entries.
 std::string decode_base64(std::string_view encoded) {
@@ -59,56 +286,154 @@ std::string decode_base64(std::string_view encoded) {
     return out;
 }
 
-// Pre-tokenized span in byte offsets [begin, end).
-struct PieceSpan {
-    std::size_t begin = 0;
-    std::size_t end   = 0;
+struct CpInfo {
+    std::int32_t cp   = 0;
+    std::size_t off   = 0;
+    std::size_t len   = 0;
+    std::uint8_t flag = 0;
 };
 
-// Exact hand-coded Unicode scanner for Tekken v15 pat_str:
-//   1. [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
-//   2. [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
-//   3. \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
-//   4. \p{N}{1,2}
-//   5.  ?[^\s\p{L}\p{N}]+[\r\n/]*
-//   6. \s*[\r\n]+
-//   7. \s+(?!\S)
-//   8. \s+
-std::vector<PieceSpan> split_tekken_v15(std::string_view text) {
-    std::vector<PieceSpan> pieces;
-    if (text.empty()) return pieces;
-
-    // Decode UTF-8 codepoints with graceful single-byte fallback for any invalid UTF-8 bytes
-    // (preserving raw bytes exactly without throwing on arbitrary byte strings).
-    struct CpInfo {
-        std::int32_t cp   = 0;
-        std::size_t off   = 0;
-        std::size_t len   = 0;
-        std::uint8_t flag = 0;
-    };
-
-    std::vector<CpInfo> cps;
-    cps.reserve(text.size());
-    for (std::size_t off = 0; off < text.size();) {
-        const auto lead = static_cast<unsigned char>(text[off]);
-        if (lead < 0x80u) {
-            cps.push_back(CpInfo{static_cast<std::int32_t>(lead), off, 1u,
-                                 uni::tekken_flags(static_cast<std::int32_t>(lead))});
-            ++off;
-            continue;
-        }
-        try {
-            const uni::CodepointSpan sp = uni::utf8_codepoint_at(text, off, "tekken");
-            cps.push_back(CpInfo{sp.value, sp.offset, sp.length, uni::tekken_flags(sp.value)});
-            off += sp.length;
-        } catch (...) {
-            // Invalid UTF-8 byte: treat as opaque non-letter/non-number/non-space byte.
-            cps.push_back(CpInfo{-1, off, 1u, uni::kTkNone});
-            ++off;
-        }
+// Streaming ASCII prefix encoder for Blood-OFF builds (100% parity with Blood bpe.blood!).
+// Stops cleanly at exact piece boundary before any non-ASCII boundary piece or >254B piece.
+std::size_t encode_ascii_prefix_cpp(std::string_view text,
+                                    const std::function<void(std::string_view)>& emit_piece,
+                                    const std::function<bool()>& at_limit,
+                                    std::uint32_t& stopped_reason_out) {
+    const std::size_t n = text.size();
+    if (n == 0 || at_limit()) {
+        stopped_reason_out = 0u;
+        return 0u;
+    }
+    const std::size_t hi_pos = find_first_non_ascii_swar(text.data(), n);
+    const bool has_non_ascii = hi_pos < n;
+    if (hi_pos == 0u) {
+        stopped_reason_out = 1u;
+        return 0u;
     }
 
-    const std::size_t n = cps.size();
+    const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
+    std::size_t i     = 0;
+    while (i < hi_pos && !at_limit()) {
+        const unsigned char c0 = bytes[i];
+        const std::uint8_t f0  = kAsciiTk[c0];
+        std::size_t end           = 0;
+        std::size_t lookahead_end = 0;
+
+        const bool is_pref =
+            c0 != '\r' && c0 != '\n' && ((f0 & (uni::kTkLetter | uni::kTkNumber)) == 0);
+        if (is_pref) {
+            if (i + 1u >= hi_pos) {
+                if (has_non_ascii) {
+                    stopped_reason_out = 1u;
+                    return i;
+                }
+            } else {
+                const std::uint8_t f1 = kAsciiTk[bytes[i + 1u]];
+                if ((f1 & uni::kTkLetter) != 0) {
+                    std::size_t p = i + 1u;
+                    while (p < hi_pos && (kAsciiTk[bytes[p]] & uni::kTkUpper) != 0) ++p;
+                    while (p < hi_pos && (kAsciiTk[bytes[p]] & uni::kTkLower) != 0) ++p;
+                    end           = p;
+                    lookahead_end = p;
+                }
+            }
+        }
+        if (end == 0 && (f0 & uni::kTkLetter) != 0) {
+            std::size_t p = i;
+            while (p < hi_pos && (kAsciiTk[bytes[p]] & uni::kTkUpper) != 0) ++p;
+            while (p < hi_pos && (kAsciiTk[bytes[p]] & uni::kTkLower) != 0) ++p;
+            end           = p;
+            lookahead_end = p;
+        }
+        if (end == 0 && (f0 & uni::kTkNumber) != 0) {
+            std::size_t run_end = i + 1u;
+            while (run_end < hi_pos && (kAsciiTk[bytes[run_end]] & uni::kTkNumber) != 0) ++run_end;
+            const std::size_t rlen = run_end - i;
+            const std::size_t rem  = rlen % 3u;
+            end                    = i + (rem == 0u ? 3u : rem);
+            lookahead_end          = run_end;
+        }
+        if (end == 0) {
+            std::size_t p_start = i;
+            if (c0 == ' ' && i + 1u < hi_pos &&
+                (kAsciiTk[bytes[i + 1u]] & (uni::kTkSpace | uni::kTkLetter | uni::kTkNumber)) == 0) {
+                p_start = i + 1u;
+            }
+            if (p_start < hi_pos &&
+                (kAsciiTk[bytes[p_start]] & (uni::kTkSpace | uni::kTkLetter | uni::kTkNumber)) == 0) {
+                std::size_t p = p_start + 1u;
+                while (p < hi_pos &&
+                       (kAsciiTk[bytes[p]] & (uni::kTkSpace | uni::kTkLetter | uni::kTkNumber)) == 0) {
+                    ++p;
+                }
+                while (p < hi_pos && (bytes[p] == '\r' || bytes[p] == '\n' || bytes[p] == '/')) ++p;
+                end           = p;
+                lookahead_end = p;
+            }
+        }
+        if (end == 0 && (f0 & uni::kTkSpace) != 0) {
+            std::size_t ws_end = i + 1u;
+            while (ws_end < hi_pos && (kAsciiTk[bytes[ws_end]] & uni::kTkSpace) != 0) ++ws_end;
+            std::size_t last_nl = hi_pos;
+            for (std::size_t j = ws_end; j > i; --j) {
+                const unsigned char ch = bytes[j - 1u];
+                if (ch == '\r' || ch == '\n') {
+                    last_nl = j - 1u;
+                    break;
+                }
+            }
+            if (last_nl != hi_pos) end = last_nl + 1u;
+            else if (ws_end == hi_pos) end = ws_end;
+            else if (ws_end - i >= 2u) end = ws_end - 1u;
+            else end = ws_end;
+            lookahead_end = ws_end;
+        }
+        if (end <= i) {
+            end = i + 1u;
+            if (lookahead_end < end) lookahead_end = end;
+        }
+        if (has_non_ascii && lookahead_end >= hi_pos) {
+            stopped_reason_out = 1u;
+            return i;
+        }
+        emit_piece(text.substr(i, end - i));
+        i = end;
+    }
+
+    stopped_reason_out = (i < n && !at_limit()) ? 1u : 0u;
+    return i;
+}
+
+// Streaming exact Unicode Tekken v15 scanner starting at `start_pos`.
+// Uses a small reusable thread-local `CpInfo` window (zero 4 MB CpInfo allocations) and returns
+// control to the SIMD ASCII fast path as soon as a complete piece finishes before a >=32B ASCII run.
+template <typename EmitFn, typename LimitFn>
+std::size_t scan_unicode_until_ascii_reentry(std::string_view text, std::size_t start_pos,
+                                             EmitFn&& emit_piece, LimitFn&& at_limit) {
+    thread_local std::vector<CpInfo> cps;
+    cps.clear();
+
+    std::size_t dec_off = start_pos;
+    const auto refill   = [&](std::size_t target_size) {
+        while (cps.size() < target_size && dec_off < text.size()) {
+            const auto lead = static_cast<unsigned char>(text[dec_off]);
+            if (lead < 0x80u) {
+                cps.push_back(CpInfo{static_cast<std::int32_t>(lead), dec_off, 1u, kAsciiTk[lead]});
+                ++dec_off;
+            } else {
+                try {
+                    const uni::CodepointSpan sp = uni::utf8_codepoint_at(text, dec_off, "tekken");
+                    cps.push_back(CpInfo{sp.value, sp.offset, sp.length,
+                                         uni::non_ascii_tekken_flags(sp.value)});
+                    dec_off += sp.length;
+                } catch (...) {
+                    cps.push_back(CpInfo{-1, dec_off, 1u, uni::kTkNone});
+                    ++dec_off;
+                }
+            }
+        }
+    };
+
     const auto is_prefix = [&](std::size_t idx) noexcept -> bool {
         const auto& c = cps[idx];
         return c.cp != '\r' && c.cp != '\n' && ((c.flag & (uni::kTkLetter | uni::kTkNumber)) == 0);
@@ -132,111 +457,185 @@ std::vector<PieceSpan> split_tekken_v15(std::string_view text) {
         return cps[idx].cp == '\r' || cps[idx].cp == '\n';
     };
 
-    // Helper for branch 1: starting at `start` (after optional prefix), greedily match U* then L+
-    // with exact NFA backtracking across overlapping U & L sets (Lm, Lo, M).
-    const auto match_u_star_l_plus = [&](std::size_t start) noexcept -> std::size_t {
-        std::size_t u_end = start;
-        while (u_end < n && is_u(u_end)) ++u_end;
-        // Backtrack j from u_end down to start looking for the largest j where cps[j] is in L.
-        for (std::size_t j = u_end;; --j) {
-            if (j < n && is_l(j)) {
-                std::size_t end = j + 1;
-                while (end < n && is_l(end)) ++end;
-                return end;
-            }
-            if (j == start) break;
+    std::size_t i              = 0;
+    std::size_t pieces_emitted = 0;
+    bool passed_trigger        = false;
+
+    while (!at_limit()) {
+        if (i >= 256u) {
+            cps.erase(cps.begin(), cps.begin() + static_cast<std::ptrdiff_t>(i));
+            i = 0;
         }
-        return 0;
-    };
+        if (cps.size() - i < 64u && dec_off < text.size()) {
+            refill(cps.size() + 256u);
+        }
+        if (i >= cps.size()) break;
 
-    // Helper for branch 2: starting at `start`, greedily match U+ then L*.
-    const auto match_u_plus_l_star = [&](std::size_t start) noexcept -> std::size_t {
-        if (start >= n || !is_u(start)) return 0;
-        std::size_t end = start + 1;
-        while (end < n && is_u(end)) ++end;
-        while (end < n && is_l(end)) ++end;
-        return end;
-    };
-
-    pieces.reserve(n / 3 + 4);
-    for (std::size_t i = 0; i < n;) {
         std::size_t end = 0;
+        while (true) {
+            const std::size_t n = cps.size();
+            const bool more     = dec_off < text.size();
+            bool hit_buf_end    = false;
 
-        // Branch 1: [^\r\n\p{L}\p{N}]? U* L+
-        if (is_prefix(i)) {
-            end = match_u_star_l_plus(i + 1);
-        }
-        if (end == 0) {
-            end = match_u_star_l_plus(i);
-        }
+            if (more && i + 1u >= n) {
+                refill(n + 256u);
+                continue;
+            }
 
-        // Branch 2: [^\r\n\p{L}\p{N}]? U+ L*
-        if (end == 0) {
+            auto match_u_star_l_plus = [&](std::size_t start) noexcept -> std::size_t {
+                std::size_t u_end = start;
+                while (u_end < n && is_u(u_end)) ++u_end;
+                if (more && u_end == n) {
+                    hit_buf_end = true;
+                    return 0;
+                }
+                for (std::size_t j = u_end;; --j) {
+                    if (j < n && is_l(j)) {
+                        std::size_t e = j + 1u;
+                        while (e < n && is_l(e)) ++e;
+                        if (more && e == n) {
+                            hit_buf_end = true;
+                            return 0;
+                        }
+                        return e;
+                    }
+                    if (j == start) break;
+                }
+                return 0;
+            };
+
+            auto match_u_plus_l_star = [&](std::size_t start) noexcept -> std::size_t {
+                if (start >= n || !is_u(start)) return 0;
+                std::size_t e = start + 1u;
+                while (e < n && is_u(e)) ++e;
+                while (e < n && is_l(e)) ++e;
+                if (more && e == n) {
+                    hit_buf_end = true;
+                    return 0;
+                }
+                return e;
+            };
+
+            end = 0;
+            // Branch 1: [^\r\n\p{L}\p{N}]? U* L+
             if (is_prefix(i)) {
-                end = match_u_plus_l_star(i + 1);
+                end = match_u_star_l_plus(i + 1u);
             }
-            if (end == 0) {
-                end = match_u_plus_l_star(i);
+            if (!hit_buf_end && end == 0) {
+                end = match_u_star_l_plus(i);
             }
-        }
 
-        // Branch 3 & 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
-        if (end == 0 && is_num(i)) {
-            std::size_t run_end = i + 1;
-            while (run_end < n && is_num(run_end)) ++run_end;
-            const std::size_t run_len = run_end - i;
-            const std::size_t take    = (run_len % 3u == 0u) ? 3u : (run_len % 3u);
-            end                       = i + take;
-        }
-
-        // Branch 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
-        if (end == 0) {
-            std::size_t p_start = i;
-            if (cps[i].cp == ' ' && i + 1 < n && is_punct_other(i + 1)) {
-                p_start = i + 1;
-            }
-            if (p_start < n && is_punct_other(p_start)) {
-                end = p_start + 1;
-                while (end < n && is_punct_other(end)) ++end;
-                while (end < n && (is_nl(end) || cps[end].cp == '/')) ++end;
-            }
-        }
-
-        // Branch 6, 7, 8: \s*[\r\n]+ | \s+(?!\S) | \s+
-        if (end == 0 && is_ws(i)) {
-            std::size_t ws_end = i + 1;
-            while (ws_end < n && is_ws(ws_end)) ++ws_end;
-            // Branch 6: find last \r or \n in [i, ws_end)
-            std::size_t last_nl = n;
-            for (std::size_t j = ws_end; j > i; --j) {
-                if (is_nl(j - 1)) {
-                    last_nl = j - 1;
-                    break;
+            // Branch 2: [^\r\n\p{L}\p{N}]? U+ L*
+            if (!hit_buf_end && end == 0) {
+                if (is_prefix(i)) {
+                    end = match_u_plus_l_star(i + 1u);
+                }
+                if (!hit_buf_end && end == 0) {
+                    end = match_u_plus_l_star(i);
                 }
             }
-            if (last_nl != n) {
-                end = last_nl + 1;
-            } else if (ws_end == n) {
-                // Branch 7 at EOF: matches all trailing whitespace.
-                end = ws_end;
-            } else if (ws_end - i >= 2) {
-                // Branch 7 before non-whitespace: leave final whitespace char for next token.
-                end = ws_end - 1;
-            } else {
-                // Branch 8: single whitespace char.
-                end = ws_end;
+
+            // Branch 3 & 4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
+            if (!hit_buf_end && end == 0 && is_num(i)) {
+                std::size_t run_end = i + 1u;
+                while (run_end < n && is_num(run_end)) ++run_end;
+                if (more && run_end == n) {
+                    hit_buf_end = true;
+                } else {
+                    const std::size_t run_len = run_end - i;
+                    const std::size_t take    = (run_len % 3u == 0u) ? 3u : (run_len % 3u);
+                    end                       = i + take;
+                }
             }
+
+            // Branch 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            if (!hit_buf_end && end == 0) {
+                std::size_t p_start = i;
+                if (cps[i].cp == ' ' && i + 1u < n && is_punct_other(i + 1u)) {
+                    p_start = i + 1u;
+                }
+                if (p_start < n && is_punct_other(p_start)) {
+                    std::size_t e = p_start + 1u;
+                    while (e < n && is_punct_other(e)) ++e;
+                    while (e < n && (is_nl(e) || cps[e].cp == '/')) ++e;
+                    if (more && e == n) {
+                        hit_buf_end = true;
+                    } else {
+                        end = e;
+                    }
+                }
+            }
+
+            // Branch 6, 7, 8: \s*[\r\n]+ | \s+(?!\S) | \s+
+            if (!hit_buf_end && end == 0 && is_ws(i)) {
+                std::size_t ws_end = i + 1u;
+                while (ws_end < n && is_ws(ws_end)) ++ws_end;
+                if (more && ws_end == n) {
+                    hit_buf_end = true;
+                } else {
+                    std::size_t last_nl = n;
+                    for (std::size_t j = ws_end; j > i; --j) {
+                        if (is_nl(j - 1u)) {
+                            last_nl = j - 1u;
+                            break;
+                        }
+                    }
+                    if (last_nl != n) end = last_nl + 1u;
+                    else if (ws_end == n) end = ws_end;
+                    else if (ws_end - i >= 2u) end = ws_end - 1u;
+                    else end = ws_end;
+                }
+            }
+
+            if (hit_buf_end && more) {
+                // Exponential growth for very long unbroken pieces avoids O(L^2) retries.
+                const std::size_t grow = std::max<std::size_t>(256u, n - i);
+                refill(n + grow);
+                continue;
+            }
+            if (end <= i) end = i + 1u;
+            break;
         }
 
-        // Safety net (should be unreachable because every char is either \s or [^\s\p{L}\p{N}] or L/N).
-        if (end <= i) end = i + 1;
-
         const std::size_t byte_begin = cps[i].off;
-        const std::size_t byte_end   = cps[end - 1].off + cps[end - 1].len;
-        pieces.push_back(PieceSpan{byte_begin, byte_end});
+        const std::size_t byte_end   = cps[end - 1u].off + cps[end - 1u].len;
+        if (!passed_trigger) {
+            if (byte_end - byte_begin > 254u) {
+                passed_trigger = true;
+            } else {
+                for (std::size_t k = i; k < end; ++k) {
+                    if (cps[k].cp < 0 || cps[k].cp >= 0x80) {
+                        passed_trigger = true;
+                        break;
+                    }
+                }
+            }
+        }
+        emit_piece(text.substr(byte_begin, byte_end - byte_begin));
         i = end;
+        ++pieces_emitted;
+
+        const std::size_t next_pos = (i < cps.size()) ? cps[i].off : dec_off;
+        if (next_pos >= text.size()) {
+            if (cps.capacity() > 65536u) {
+                std::vector<CpInfo>().swap(cps);
+            }
+            return text.size();
+        }
+        if ((passed_trigger || pieces_emitted >= 64u) && next_pos > start_pos &&
+            has_ascii_run_32(text, next_pos)) {
+            if (cps.capacity() > 65536u) {
+                std::vector<CpInfo>().swap(cps);
+            }
+            return next_pos;
+        }
     }
-    return pieces;
+
+    const std::size_t out_pos = (i < cps.size()) ? cps[i].off : dec_off;
+    if (cps.capacity() > 65536u) {
+        std::vector<CpInfo>().swap(cps);
+    }
+    return out_pos;
 }
 
 #ifdef CHONKENGINE_HAVE_BLOOD_HOST
@@ -290,7 +689,46 @@ std::shared_ptr<const BloodBpeTable> build_blood_bpe_table(
 
 }  // namespace
 
-std::uint64_t TekkenRankTable::hash_bytes(std::string_view s) noexcept {
+std::uint64_t TekkenRankTable::pack_short(const char* data, std::size_t len) noexcept {
+    const auto* u = reinterpret_cast<const unsigned char*>(data);
+    switch (len) {
+    case 1: return static_cast<std::uint64_t>(u[0]);
+    case 2: return static_cast<std::uint64_t>(u[0]) | (static_cast<std::uint64_t>(u[1]) << 8);
+    case 3:
+        return static_cast<std::uint64_t>(u[0]) | (static_cast<std::uint64_t>(u[1]) << 8) |
+               (static_cast<std::uint64_t>(u[2]) << 16);
+    case 4:
+        return static_cast<std::uint64_t>(u[0]) | (static_cast<std::uint64_t>(u[1]) << 8) |
+               (static_cast<std::uint64_t>(u[2]) << 16) | (static_cast<std::uint64_t>(u[3]) << 24);
+    case 5:
+        return static_cast<std::uint64_t>(u[0]) | (static_cast<std::uint64_t>(u[1]) << 8) |
+               (static_cast<std::uint64_t>(u[2]) << 16) | (static_cast<std::uint64_t>(u[3]) << 24) |
+               (static_cast<std::uint64_t>(u[4]) << 32);
+    case 6:
+        return static_cast<std::uint64_t>(u[0]) | (static_cast<std::uint64_t>(u[1]) << 8) |
+               (static_cast<std::uint64_t>(u[2]) << 16) | (static_cast<std::uint64_t>(u[3]) << 24) |
+               (static_cast<std::uint64_t>(u[4]) << 32) | (static_cast<std::uint64_t>(u[5]) << 40);
+    case 7:
+        return static_cast<std::uint64_t>(u[0]) | (static_cast<std::uint64_t>(u[1]) << 8) |
+               (static_cast<std::uint64_t>(u[2]) << 16) | (static_cast<std::uint64_t>(u[3]) << 24) |
+               (static_cast<std::uint64_t>(u[4]) << 32) | (static_cast<std::uint64_t>(u[5]) << 40) |
+               (static_cast<std::uint64_t>(u[6]) << 48);
+    case 8:
+        return static_cast<std::uint64_t>(u[0]) | (static_cast<std::uint64_t>(u[1]) << 8) |
+               (static_cast<std::uint64_t>(u[2]) << 16) | (static_cast<std::uint64_t>(u[3]) << 24) |
+               (static_cast<std::uint64_t>(u[4]) << 32) | (static_cast<std::uint64_t>(u[5]) << 40) |
+               (static_cast<std::uint64_t>(u[6]) << 48) | (static_cast<std::uint64_t>(u[7]) << 56);
+    default: return 0;
+    }
+}
+
+std::uint64_t TekkenRankTable::hash_short(std::uint64_t packed, std::size_t len) noexcept {
+    const std::uint64_t x = packed ^ (static_cast<std::uint64_t>(len) * 0x9e3779b97f4a7c15ULL);
+    const std::uint64_t h = x * 0xbf58476d1ce4e5b9ULL;
+    return h ^ (h >> 32);
+}
+
+std::uint64_t TekkenRankTable::hash_long(std::string_view s) noexcept {
     // 64-bit FNV-1a with final Murmur3 avalanche mix.
     std::uint64_t h = 14695981039346656037ULL;
     for (const char ch : s) {
@@ -307,12 +745,15 @@ std::uint64_t TekkenRankTable::hash_bytes(std::string_view s) noexcept {
 
 void TekkenRankTable::build(const std::vector<std::string>& token_bytes_by_rank) {
     const std::size_t count = token_bytes_by_rank.size();
-    std::size_t total_bytes = 0;
-    for (const auto& s : token_bytes_by_rank) total_bytes += s.size();
+    std::size_t long_bytes  = 0;
+    for (const auto& s : token_bytes_by_rank) {
+        if (s.size() > 8u) long_bytes += s.size();
+    }
 
     arena_.clear();
-    arena_.reserve(total_bytes);
-    std::size_t cap = 1;
+    arena_.reserve(long_bytes);
+    overflow_.clear();
+    std::size_t cap = 64u;
     while (cap < count * 2u) cap <<= 1u;
     slots_.assign(cap, Slot{});
     mask_ = cap - 1u;
@@ -322,32 +763,71 @@ void TekkenRankTable::build(const std::vector<std::string>& token_bytes_by_rank)
         if (s.size() > std::numeric_limits<std::uint16_t>::max()) {
             throw std::invalid_argument("tekken.json: token byte length exceeds 65535");
         }
-        const std::uint32_t offset = static_cast<std::uint32_t>(arena_.size());
-        arena_.append(s);
-        const std::uint64_t h = hash_bytes(s);
-        std::size_t idx       = static_cast<std::size_t>(h) & mask_;
-        while (slots_[idx].rank >= 0) {
-            idx = (idx + 1u) & mask_;
+        if (s.size() <= 8u) {
+            const std::uint64_t packed = pack_short(s.data(), s.size());
+            std::size_t idx            = static_cast<std::size_t>(hash_short(packed, s.size())) & mask_;
+            while (slots_[idx].rank >= 0) idx = (idx + 1u) & mask_;
+            slots_[idx] = Slot{
+                .key  = packed,
+                .meta = static_cast<std::uint32_t>(s.size()),
+                .rank = static_cast<std::int32_t>(rank),
+            };
+        } else {
+            const std::uint32_t offset = static_cast<std::uint32_t>(arena_.size());
+            arena_.append(s);
+            const std::uint64_t h = hash_long(s);
+            std::size_t idx       = static_cast<std::size_t>(h) & mask_;
+            while (slots_[idx].rank >= 0) idx = (idx + 1u) & mask_;
+            std::uint32_t meta = 0;
+            if (offset <= kLongOffMask && s.size() <= kLongLenMask) {
+                meta = kLongFlag | (static_cast<std::uint32_t>(s.size()) << kLongLenShift) | offset;
+            } else {
+                const std::uint32_t ov_idx = static_cast<std::uint32_t>(overflow_.size());
+                overflow_.push_back(LongOverflow{offset, static_cast<std::uint32_t>(s.size())});
+                meta = kLongFlag | kOverflowFlag | ov_idx;
+            }
+            slots_[idx] = Slot{
+                .key  = h,
+                .meta = meta,
+                .rank = static_cast<std::int32_t>(rank),
+            };
         }
-        slots_[idx] = Slot{
-            .hash   = h,
-            .offset = offset,
-            .len    = static_cast<std::uint16_t>(s.size()),
-            .rank   = static_cast<std::int32_t>(rank),
-        };
     }
 }
 
 int TekkenRankTable::find_rank(std::string_view bytes) const noexcept {
-    if (slots_.empty()) return -1;
-    const std::uint64_t h = hash_bytes(bytes);
+    if (slots_.empty() || bytes.empty()) return -1;
+    const std::size_t len = bytes.size();
+    if (len <= 8u) {
+        const std::uint64_t packed = pack_short(bytes.data(), len);
+        const std::uint32_t want   = static_cast<std::uint32_t>(len);
+        std::size_t idx            = static_cast<std::size_t>(hash_short(packed, len)) & mask_;
+        while (true) {
+            const Slot& s = slots_[idx];
+            if (s.rank < 0) return -1;
+            if (s.key == packed && s.meta == want) return s.rank;
+            idx = (idx + 1u) & mask_;
+        }
+    }
+    const std::uint64_t h = hash_long(bytes);
     std::size_t idx       = static_cast<std::size_t>(h) & mask_;
     while (true) {
         const Slot& s = slots_[idx];
         if (s.rank < 0) return -1;
-        if (s.hash == h && s.len == bytes.size() &&
-            std::string_view(arena_.data() + s.offset, s.len) == bytes) {
-            return s.rank;
+        if (s.key == h && (s.meta & kLongFlag) != 0u) {
+            std::uint32_t soff = 0;
+            std::uint32_t slen = 0;
+            if ((s.meta & kOverflowFlag) == 0u) {
+                slen = (s.meta >> kLongLenShift) & kLongLenMask;
+                soff = s.meta & kLongOffMask;
+            } else {
+                const LongOverflow& ov = overflow_[s.meta & 0x3FFFFFFFu];
+                soff                   = ov.offset;
+                slen                   = ov.len;
+            }
+            if (slen == len && std::memcmp(arena_.data() + soff, bytes.data(), len) == 0) {
+                return s.rank;
+            }
         }
         idx = (idx + 1u) & mask_;
     }
@@ -503,66 +983,143 @@ void Tokenizer::encode_piece_bpe(std::string_view piece, std::vector<int>& out,
         out.push_back(static_cast<int>(num_special_tokens_) + direct);
         return;
     }
-    if (piece.size() == 1) {
+    const std::size_t len = piece.size();
+    if (len == 1u) {
         out.push_back(static_cast<int>(num_special_tokens_) +
                       static_cast<unsigned char>(piece[0]));
         return;
     }
 
-    // Exact tiktoken byte_pair_merge:
-    // parts[k] = {start_byte_offset, merge_rank_with_next_part}
     constexpr int kInf = std::numeric_limits<int>::max();
-    struct Part {
-        std::size_t start = 0;
-        int rank          = kInf;
-    };
 
-    const std::size_t len = piece.size();
-    std::vector<Part> parts(len + 1u);
-    for (std::size_t i = 0; i <= len; ++i) {
-        parts[i].start = i;
-        parts[i].rank  = kInf;
-    }
-
-    const auto get_rank = [&](std::size_t idx) noexcept -> int {
-        if (idx + 2u >= parts.size()) return kInf;
-        const std::size_t b = parts[idx].start;
-        const std::size_t e = parts[idx + 2u].start;
-        const int r         = rank_table_.find_rank(piece.substr(b, e - b));
-        return r >= 0 ? r : kInf;
-    };
-
-    for (std::size_t i = 0; i + 2u < parts.size(); ++i) {
-        parts[i].rank = get_rank(i);
-    }
-
-    while (parts.size() > 2u) {
-        int best_rank       = kInf;
-        std::size_t best_i  = 0;
-        const std::size_t m = parts.size() - 2u;
-        for (std::size_t i = 0; i < m; ++i) {
-            if (parts[i].rank < best_rank) {
-                best_rank = parts[i].rank;
-                best_i    = i;
+    // Fast path 2: stack-allocated zero-heap BPE merge for pieces <= 254 bytes (99.99% of pieces).
+    if (len <= 254u) {
+        std::array<std::uint32_t, 256> p_start{};
+        std::array<int, 256> p_rank{};
+        std::size_t count = len + 1u;
+        for (std::size_t i = 0; i < count; ++i) {
+            p_start[i] = static_cast<std::uint32_t>(i);
+            p_rank[i]  = kInf;
+        }
+        const auto get_rank = [&](std::size_t idx) noexcept -> int {
+            if (idx + 2u >= count) return kInf;
+            const std::size_t b = p_start[idx];
+            const std::size_t e = p_start[idx + 2u];
+            const int r         = rank_table_.find_rank(piece.substr(b, e - b));
+            return r >= 0 ? r : kInf;
+        };
+        for (std::size_t i = 0; i + 2u < count; ++i) {
+            p_rank[i] = get_rank(i);
+        }
+        while (count > 2u) {
+            int best_rank       = kInf;
+            std::size_t best_i  = 0;
+            const std::size_t m = count - 2u;
+            for (std::size_t i = 0; i < m; ++i) {
+                if (p_rank[i] < best_rank) {
+                    best_rank = p_rank[i];
+                    best_i    = i;
+                }
+            }
+            if (best_rank == kInf) break;
+            for (std::size_t k = best_i + 1u; k + 1u < count; ++k) {
+                p_start[k] = p_start[k + 1u];
+                p_rank[k]  = p_rank[k + 1u];
+            }
+            --count;
+            p_rank[best_i] = get_rank(best_i);
+            if (best_i > 0u) {
+                p_rank[best_i - 1u] = get_rank(best_i - 1u);
             }
         }
-        if (best_rank == kInf) break;
+        for (std::size_t i = 0; i + 1u < count && out.size() < max_tokens; ++i) {
+            const std::size_t b = p_start[i];
+            const std::size_t e = p_start[i + 1u];
+            const int r         = rank_table_.find_rank(piece.substr(b, e - b));
+            if (r < 0) {
+                for (std::size_t k = b; k < e && out.size() < max_tokens; ++k) {
+                    out.push_back(static_cast<int>(num_special_tokens_) +
+                                  static_cast<unsigned char>(piece[k]));
+                }
+            } else {
+                out.push_back(static_cast<int>(num_special_tokens_) + r);
+            }
+        }
+        return;
+    }
 
-        // Remove parts[best_i + 1], merging parts[best_i] with parts[best_i + 1].
-        parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(best_i + 1u));
-        parts[best_i].rank = get_rank(best_i);
-        if (best_i > 0) {
-            parts[best_i - 1u].rank = get_rank(best_i - 1u);
+    // Long piece (> 254 bytes): O(L log L) doubly-linked list + min-heap with exact leftmost
+    // tie-breaking matching tiktoken byte_pair_merge.
+    constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
+    struct HeapItem {
+        int rank;
+        std::uint32_t idx;
+        std::uint32_t mid;
+        bool operator>(const HeapItem& o) const noexcept {
+            return rank != o.rank ? rank > o.rank : idx > o.idx;
+        }
+    };
+
+    const std::size_t n_nodes = len + 1u;
+    std::vector<std::uint32_t> prev(n_nodes, kNone);
+    std::vector<std::uint32_t> next(n_nodes, kNone);
+    std::vector<int> cur_rank(n_nodes, kInf);
+    std::vector<std::uint8_t> alive(n_nodes, 1u);
+    for (std::size_t i = 0; i < n_nodes; ++i) {
+        if (i > 0u) prev[i] = static_cast<std::uint32_t>(i - 1u);
+        if (i + 1u < n_nodes) next[i] = static_cast<std::uint32_t>(i + 1u);
+    }
+
+    std::vector<HeapItem> heap_buf;
+    heap_buf.reserve(len);
+    std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> pq(
+        std::greater<HeapItem>{}, std::move(heap_buf));
+
+    for (std::size_t i = 0; i + 2u < n_nodes; ++i) {
+        const int r = rank_table_.find_rank(piece.substr(i, 2u));
+        if (r >= 0) {
+            cur_rank[i] = r;
+            pq.push(HeapItem{r, static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(i + 1u)});
         }
     }
 
-    for (std::size_t i = 0; i + 1u < parts.size() && out.size() < max_tokens; ++i) {
-        const std::size_t b = parts[i].start;
-        const std::size_t e = parts[i + 1u].start;
-        const int r         = rank_table_.find_rank(piece.substr(b, e - b));
+    while (!pq.empty()) {
+        const HeapItem top = pq.top();
+        pq.pop();
+        const std::uint32_t idx = top.idx;
+        const std::uint32_t mid = top.mid;
+        if (!alive[idx] || !alive[mid] || next[idx] != mid || cur_rank[idx] != top.rank) {
+            continue;
+        }
+        const std::uint32_t nxt = next[mid];
+        if (nxt == kNone) continue;
+
+        alive[mid] = 0u;
+        next[idx]  = nxt;
+        prev[nxt]  = idx;
+
+        const std::uint32_t nxt2 = next[nxt];
+        if (nxt2 != kNone) {
+            const int nr = rank_table_.find_rank(piece.substr(idx, nxt2 - idx));
+            cur_rank[idx] = nr >= 0 ? nr : kInf;
+            if (nr >= 0) pq.push(HeapItem{nr, idx, nxt});
+        } else {
+            cur_rank[idx] = kInf;
+        }
+
+        const std::uint32_t p = prev[idx];
+        if (p != kNone) {
+            const int pr = rank_table_.find_rank(piece.substr(p, nxt - p));
+            cur_rank[p]  = pr >= 0 ? pr : kInf;
+            if (pr >= 0) pq.push(HeapItem{pr, p, idx});
+        }
+    }
+
+    for (std::uint32_t i = 0; next[i] != kNone && out.size() < max_tokens; i = next[i]) {
+        const std::uint32_t e = next[i];
+        const int r           = rank_table_.find_rank(piece.substr(i, e - i));
         if (r < 0) {
-            // Fallback byte-by-byte (should never trigger since ranks 0..255 cover all bytes).
-            for (std::size_t k = b; k < e && out.size() < max_tokens; ++k) {
+            for (std::uint32_t k = i; k < e && out.size() < max_tokens; ++k) {
                 out.push_back(static_cast<int>(num_special_tokens_) +
                               static_cast<unsigned char>(piece[k]));
             }
@@ -572,51 +1129,154 @@ void Tokenizer::encode_piece_bpe(std::string_view piece, std::vector<int>& out,
     }
 }
 
-void Tokenizer::encode_plain(std::string_view text, std::vector<int>& out,
-                             std::size_t max_tokens) const {
+void Tokenizer::encode_plain_chunk(std::string_view text, std::vector<int>& out,
+                                   std::size_t max_tokens) const {
     if (text.empty() || out.size() >= max_tokens) return;
+
+    std::size_t pos = 0;
+    const auto emit_piece = [&](std::string_view piece) {
+        encode_piece_bpe(piece, out, max_tokens);
+    };
+    const auto at_limit = [&]() noexcept -> bool { return out.size() >= max_tokens; };
+
+    while (pos < text.size() && out.size() < max_tokens) {
+        if (static_cast<unsigned char>(text[pos]) < 0x80u) {
+            std::uint32_t stop_reason = 0u;
 #ifdef CHONKENGINE_HAVE_BLOOD_HOST
-    if (blood_bpe_table_ && chonkengine::blood_host::ensure_thread_registered()) {
-        const BloodBpeTable& tbl = *blood_bpe_table_;
-        const std::size_t rem    = max_tokens - out.size();
-        const std::size_t need   = std::min(text.size(), rem);
-        thread_local std::vector<std::int32_t> blood_out;
-        if (blood_out.size() < need) blood_out.resize(need);
-        const std::int64_t written = chonk_blood_bpe_encode_ascii(
-            tbl.slots.data(), tbl.slots.size(),
-            tbl.arena.data(), tbl.arena.size(),
-            static_cast<std::int32_t>(num_special_tokens_),
-            reinterpret_cast<const std::uint8_t*>(text.data()), text.size(),
-            blood_out.data(), need, static_cast<std::uint64_t>(rem));
-        if (written >= 0 && chonk_host_last_trap_code() == 0) {
-            out.insert(out.end(), blood_out.data(),
-                       blood_out.data() + static_cast<std::size_t>(written));
-            return;
-        }
-    }
+            if (blood_bpe_table_ && chonkengine::blood_host::ensure_thread_registered()) {
+                const BloodBpeTable& tbl = *blood_bpe_table_;
+                thread_local std::vector<std::int32_t> blood_out;
+                constexpr std::size_t kBloodChunkCap = 131072u;
+                while (pos < text.size() && out.size() < max_tokens) {
+                    const std::size_t rem_tokens = max_tokens - out.size();
+                    const std::size_t out_len    = std::min<std::size_t>(rem_tokens, kBloodChunkCap);
+                    if (blood_out.size() < out_len) blood_out.resize(out_len);
+                    const std::string_view rem = text.substr(pos);
+                    const chonk_host_BpePrefixOut r = chonk_blood_bpe_encode_ascii_prefix(
+                        tbl.slots.data(), tbl.slots.size(),
+                        tbl.arena.data(), tbl.arena.size(),
+                        static_cast<std::int32_t>(num_special_tokens_),
+                        reinterpret_cast<const std::uint8_t*>(rem.data()), rem.size(),
+                        blood_out.data(), out_len, static_cast<std::uint64_t>(rem_tokens));
+                    if (chonk_host_last_trap_code() != 0 || r.stopped_reason == 4u) {
+                        stop_reason = 4u;
+                        break;
+                    }
+                    if (r.tokens_written > 0u) {
+                        out.insert(out.end(), blood_out.data(),
+                                   blood_out.data() + static_cast<std::size_t>(r.tokens_written));
+                    }
+                    pos += static_cast<std::size_t>(r.bytes_consumed);
+                    stop_reason = r.stopped_reason;
+                    if (stop_reason != 3u) break;  // STOP_OUT_FULL loops to continue ASCII!
+                    if (r.bytes_consumed == 0u) break;
+                }
+                if (stop_reason == 0u || pos >= text.size() || out.size() >= max_tokens) {
+                    break;
+                }
+                if (stop_reason == 1u || stop_reason == 2u) {
+                    pos = scan_unicode_until_ascii_reentry(text, pos, emit_piece, at_limit);
+                    continue;
+                }
+            }
 #endif
-    const auto pieces = split_tekken_v15(text);
-    for (const PieceSpan& sp : pieces) {
-        if (out.size() >= max_tokens) break;
-        encode_piece_bpe(text.substr(sp.begin, sp.end - sp.begin), out, max_tokens);
+            // Blood-OFF (or Blood unavailable) streaming ASCII prefix path.
+            const std::size_t consumed =
+                encode_ascii_prefix_cpp(text.substr(pos), emit_piece, at_limit, stop_reason);
+            pos += consumed;
+            if (pos >= text.size() || out.size() >= max_tokens) break;
+        }
+        // Handle local non-ASCII / >254B piece window and re-enter ASCII fast path immediately.
+        pos = scan_unicode_until_ascii_reentry(text, pos, emit_piece, at_limit);
     }
 }
 
-std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options) const {
-    std::vector<int> out;
-    if (text.empty() || options.max_tokens == 0) return out;
-    out.reserve(std::min<std::size_t>(text.size() / 3u + 8u, options.max_tokens));
+void Tokenizer::encode_plain(std::string_view text, std::vector<int>& out,
+                             std::size_t max_tokens) const {
+    if (text.empty() || out.size() >= max_tokens) return;
+
+    const std::size_t rem_tokens = max_tokens - out.size();
+    constexpr std::size_t kParallelThreshold = 32768u;
+    if (text.size() < kParallelThreshold || rem_tokens <= 4096u) {
+        encode_plain_chunk(text, out, max_tokens);
+        return;
+    }
+
+    auto& pool = BpeThreadPool::instance();
+    const std::size_t max_par = pool.max_parallelism();
+    const std::size_t desired_chunks =
+        std::min<std::size_t>(max_par, std::max<std::size_t>(2u, text.size() / kParallelThreshold));
+    if (desired_chunks <= 1u) {
+        encode_plain_chunk(text, out, max_tokens);
+        return;
+    }
+
+    // Partition text at mathematically invariant Tekken v15 split boundaries (Rule A / B / C).
+    std::vector<std::size_t> cuts;
+    cuts.reserve(desired_chunks + 1u);
+    cuts.push_back(0u);
+    const std::size_t step = text.size() / desired_chunks;
+    for (std::size_t c = 1u; c < desired_chunks; ++c) {
+        const std::size_t target  = c * step;
+        const std::size_t min_off = cuts.back() + 1024u;
+        const std::size_t max_off =
+            (c + 1u < desired_chunks) ? std::min(text.size() - 1024u, (c + 1u) * step)
+                                      : (text.size() > 1024u ? text.size() - 1024u : text.size());
+        if (min_off >= max_off) break;
+        const std::size_t cut = find_exact_split_offset(text, target, min_off, max_off);
+        if (cut > cuts.back() && cut < text.size()) {
+            cuts.push_back(cut);
+        }
+    }
+    cuts.push_back(text.size());
+
+    const std::size_t num_chunks = cuts.size() - 1u;
+    if (num_chunks <= 1u) {
+        encode_plain_chunk(text, out, max_tokens);
+        return;
+    }
+
+    std::vector<std::vector<int>> chunk_outs(num_chunks);
+    pool.parallel_for(num_chunks, [&](std::size_t idx) {
+        const std::string_view slice = text.substr(cuts[idx], cuts[idx + 1u] - cuts[idx]);
+        auto& local                  = chunk_outs[idx];
+        local.reserve(slice.size() / 3u + 16u);
+        encode_plain_chunk(slice, local, rem_tokens);
+    });
+
+    std::size_t total_new = 0;
+    for (const auto& v : chunk_outs) total_new += v.size();
+    const std::size_t to_copy = std::min(total_new, rem_tokens);
+    out.reserve(out.size() + to_copy);
+    for (const auto& v : chunk_outs) {
+        if (out.size() >= max_tokens) break;
+        const std::size_t take = std::min(v.size(), max_tokens - out.size());
+        out.insert(out.end(), v.begin(), v.begin() + static_cast<std::ptrdiff_t>(take));
+    }
+}
+
+void Tokenizer::encode_into(std::string_view text, std::vector<int>& out,
+                            EncodeOptions options) const {
+    if (text.empty() || options.max_tokens == 0u) return;
+    const std::size_t limit =
+        (options.max_tokens >= std::numeric_limits<std::size_t>::max() - out.size())
+            ? std::numeric_limits<std::size_t>::max()
+            : out.size() + options.max_tokens;
+    const std::size_t est_add = std::min<std::size_t>(text.size() / 3u + 8u, options.max_tokens);
+    if (out.capacity() < out.size() + est_add) {
+        out.reserve(out.size() + est_add);
+    }
 
     if (!options.parse_added_tokens) {
-        encode_plain(text, out, options.max_tokens);
-        return out;
+        encode_plain(text, out, limit);
+        return;
     }
 
     std::size_t plain_start = 0;
     std::size_t pos         = 0;
-    while (pos < text.size() && out.size() < options.max_tokens) {
-        const auto& cands = special_candidates_[static_cast<unsigned char>(text[pos])];
-        int matched_id    = -1;
+    while (pos < text.size() && out.size() < limit) {
+        const auto& cands       = special_candidates_[static_cast<unsigned char>(text[pos])];
+        int matched_id          = -1;
         std::size_t matched_len = 0;
         for (const std::size_t idx : cands) {
             const SpecialTokenEntry& st = special_tokens_[idx];
@@ -628,9 +1288,9 @@ std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options)
         }
         if (matched_id >= 0) {
             if (pos > plain_start) {
-                encode_plain(text.substr(plain_start, pos - plain_start), out, options.max_tokens);
+                encode_plain(text.substr(plain_start, pos - plain_start), out, limit);
             }
-            if (out.size() < options.max_tokens) {
+            if (out.size() < limit) {
                 out.push_back(matched_id);
             }
             pos += matched_len;
@@ -639,9 +1299,14 @@ std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options)
             ++pos;
         }
     }
-    if (plain_start < text.size() && out.size() < options.max_tokens) {
-        encode_plain(text.substr(plain_start), out, options.max_tokens);
+    if (plain_start < text.size() && out.size() < limit) {
+        encode_plain(text.substr(plain_start), out, limit);
     }
+}
+
+std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options) const {
+    std::vector<int> out;
+    encode_into(text, out, options);
     return out;
 }
 

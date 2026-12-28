@@ -416,6 +416,59 @@ SamMatch SuffixAutomaton::match_and_draft(std::span<const TokenId> recent_tail,
     };
 }
 
+void SuffixAutomaton::finalize_endpos() {
+    if (blood_meta_.dirty_max_len > 0) {
+        blood_propagate_all_endpos();
+    }
+}
+
+SamMatch SuffixAutomaton::match_and_draft_readonly(std::span<const TokenId> recent_tail,
+                                                   std::span<TokenId> out,
+                                                   std::size_t min_match_len) const noexcept {
+    if (blood_meta_.num_tokens == 0 || recent_tail.empty()) return {};
+
+    std::int32_t state  = 0;
+    std::size_t cur_len = 0;
+    for (TokenId tok : recent_tail) {
+        while (state > 0 && blood_get_trans(state, tok) < 0) {
+            state   = blood_states_[static_cast<std::size_t>(state)].link;
+            cur_len = static_cast<std::size_t>(
+                blood_state_len(blood_states_[static_cast<std::size_t>(state)]));
+        }
+        const std::int32_t next = blood_get_trans(state, tok);
+        if (next >= 0) {
+            state = next;
+            ++cur_len;
+        } else {
+            state   = 0;
+            cur_len = 0;
+        }
+    }
+
+    if (cur_len < min_match_len || state <= 0) return {};
+
+    const std::size_t endpos =
+        static_cast<std::size_t>(blood_states_[static_cast<std::size_t>(state)].last_endpos);
+    const std::size_t indexed_len = static_cast<std::size_t>(blood_meta_.num_tokens);
+    if (out.empty() || endpos + 1 >= indexed_len) {
+        return SamMatch{
+            .match_len   = cur_len,
+            .last_endpos = endpos,
+            .drafted     = 0,
+        };
+    }
+
+    const std::size_t avail = std::min(out.size(), indexed_len - (endpos + 1));
+    for (std::size_t j = 0; j < avail; ++j) {
+        out[j] = blood_tokens_[endpos + 1 + j];
+    }
+    return SamMatch{
+        .match_len   = cur_len,
+        .last_endpos = endpos,
+        .drafted     = static_cast<std::uint32_t>(avail),
+    };
+}
+
 std::vector<TokenId> SuffixAutomaton::match_and_draft(std::span<const TokenId> recent_tail,
                                                       int max_drafts, SamMatch* out_meta,
                                                       std::size_t min_match_len) {
@@ -838,6 +891,57 @@ SamMatch SuffixAutomaton::match_and_draft(std::span<const TokenId> recent_tail,
     const std::size_t endpos =
         static_cast<std::size_t>(states_[static_cast<std::size_t>(state)].last_endpos);
     if (endpos + 1 >= tokens_.size()) {
+        return SamMatch{
+            .match_len   = cur_len,
+            .last_endpos = endpos,
+            .drafted     = 0,
+        };
+    }
+
+    const std::size_t avail = std::min(out.size(), tokens_.size() - (endpos + 1));
+    for (std::size_t j = 0; j < avail; ++j) {
+        out[j] = tokens_[endpos + 1 + j];
+    }
+    return SamMatch{
+        .match_len   = cur_len,
+        .last_endpos = endpos,
+        .drafted     = static_cast<std::uint32_t>(avail),
+    };
+}
+
+void SuffixAutomaton::finalize_endpos() {
+    if (dirty_max_len_ > 0) {
+        propagate_all_endpos();
+    }
+}
+
+SamMatch SuffixAutomaton::match_and_draft_readonly(std::span<const TokenId> recent_tail,
+                                                   std::span<TokenId> out,
+                                                   std::size_t min_match_len) const noexcept {
+    if (tokens_.empty() || recent_tail.empty()) return {};
+
+    std::int32_t state  = 0;
+    std::size_t cur_len = 0;
+    for (TokenId tok : recent_tail) {
+        while (state > 0 && get_trans(state, tok) < 0) {
+            state   = states_[static_cast<std::size_t>(state)].link;
+            cur_len = static_cast<std::size_t>(state_len(states_[static_cast<std::size_t>(state)]));
+        }
+        const std::int32_t next = get_trans(state, tok);
+        if (next >= 0) {
+            state = next;
+            ++cur_len;
+        } else {
+            state   = 0;
+            cur_len = 0;
+        }
+    }
+
+    if (cur_len < min_match_len || state <= 0) return {};
+
+    const std::size_t endpos =
+        static_cast<std::size_t>(states_[static_cast<std::size_t>(state)].last_endpos);
+    if (out.empty() || endpos + 1 >= tokens_.size()) {
         return SamMatch{
             .match_len   = cur_len,
             .last_endpos = endpos,

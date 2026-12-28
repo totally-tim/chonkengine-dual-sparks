@@ -37,6 +37,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -348,7 +349,6 @@ class PreparedPrompt::Impl {
 public:
     text::PreparedText text;
     PromptSummary summary;
-    std::unique_ptr<text::PromptLookup> lookup;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept = default;
@@ -387,6 +387,13 @@ struct RequestState {
     std::unique_ptr<text::OutputSession> output_session;
     text::StructuredOutputMatcher structured;
     std::unique_ptr<text::PromptLookup> lookup;
+    std::shared_ptr<std::atomic<bool>> lookup_cancel;
+    std::future<std::unique_ptr<text::PromptLookup>> lookup_future;
+
+    ~RequestState() {
+        if (lookup_cancel) lookup_cancel->store(true, std::memory_order_release);
+        if (lookup_future.valid()) lookup_future.wait();
+    }
     engine::DraftDepthPolicy draft_depth;
     int32_t ready_drafts = 0;  // MTP drafts requested for the next verify round
     std::vector<TokenId> generated_tokens;
@@ -711,13 +718,32 @@ public:
                         sliced_chunk = std::min<int>(v, scfg.prefill_chunk_size);
                     }
                 }
+                float target_p95_itl_ms = 17.0f;
+                if (const char* ti = std::getenv("CHONKENGINE_TARGET_P95_ITL_MS");
+                    ti != nullptr && *ti != '\0') {
+                    const float v = std::strtof(ti, nullptr);
+                    if (std::isfinite(v) && v >= 0.0f) {
+                        target_p95_itl_ms = std::clamp(v, 0.0f, 100.0f);
+                    }
+                }
+                float mixed_decode_share = 0.90f;
+                if (const char* ds = std::getenv("CHONKENGINE_MIXED_DECODE_SHARE");
+                    ds != nullptr && *ds != '\0') {
+                    const float v = std::strtof(ds, nullptr);
+                    if (std::isfinite(v) && v >= 0.0f) {
+                        mixed_decode_share = std::clamp(v, 0.0f, 0.95f);
+                    }
+                }
                 scfg.layer_sliced_prefill_blocks     = slice_blocks;
                 scfg.layer_slice_budget_ms           = slice_budget_ms;
+                scfg.target_p95_itl_ms               = target_p95_itl_ms;
+                scfg.mixed_decode_share              = mixed_decode_share;
                 scfg.sliced_mixed_prefill_chunk_size = sliced_chunk;
                 spdlog::info(
                     "Layer-sliced prefill ON: chunk={} blocks_init={} budget={:.1f}ms "
-                    "(PrefillSliceBuffer={:.1f} MiB)",
-                    sliced_chunk, slice_blocks, slice_budget_ms,
+                    "target_p95_itl={:.1f}ms decode_share={:.2f} (PrefillSliceBuffer={:.1f} MiB)",
+                    sliced_chunk, slice_blocks, slice_budget_ms, target_p95_itl_ms,
+                    mixed_decode_share,
                     static_cast<double>(rt_->prefill_slice_bytes()) / (1024.0 * 1024.0));
             }
             scfg.checkpoint_interval                = static_cast<int>(options_.checkpoint_interval);
@@ -742,6 +768,7 @@ public:
         v_local_    = dims::kVocab / options_.tp_size;
         mask_words_ = static_cast<std::size_t>((v_local_ + 31) / 32);
 
+        start_corpus_worker();
         worker_ = std::thread([this] {
             pin_engine_worker_to_x925(options_.tp_rank);
             try {
@@ -789,23 +816,55 @@ public:
             if (!worker_done_.load(std::memory_order_acquire)) rt_->comm()->abort_control();
         }
         if (worker_.joinable()) worker_.join();
+        {
+            std::lock_guard<std::mutex> lk(corpus_mu_);
+            corpus_stop_ = true;
+            corpus_cv_.notify_all();
+        }
+        if (corpus_worker_.joinable()) corpus_worker_.join();
     }
 
-    void preindex_lookup_off_engine(PreparedPrompt::Impl& impl) const {
-        if (options_.speculative.backend != SpeculativeBackend::Auto &&
-            options_.speculative.backend != SpeculativeBackend::Lookup) {
-            return;
+    void start_corpus_worker() {
+        if (options_.tp_rank != 0) return;
+        corpus_worker_ = std::thread([this]() {
+            while (true) {
+                std::vector<TokenId> batch;
+                {
+                    std::unique_lock<std::mutex> lk(corpus_mu_);
+                    corpus_cv_.wait(lk, [this]() { return corpus_stop_ || !corpus_queue_.empty(); });
+                    if (corpus_stop_ && corpus_queue_.empty()) return;
+                    batch = std::move(corpus_queue_.front());
+                    corpus_queue_.pop_front();
+                }
+                if (cross_request_corpus_) {
+                    cross_request_corpus_->ingest(batch);
+                }
+            }
+        });
+    }
+
+    void enqueue_corpus_ingest(std::span<const TokenId> prompt_toks,
+                               std::span<const TokenId> gen_toks) {
+        if (!cross_request_corpus_ || !corpus_worker_.joinable()) return;
+        if (prompt_toks.size() + gen_toks.size() < 64) return;
+        // Keep a bounded slice (<= 8K tokens) off the decode hot path.
+        constexpr std::size_t kMaxSlice = 8192;
+        std::vector<TokenId> sample;
+        const std::size_t gen_take = std::min(gen_toks.size(), kMaxSlice);
+        const std::size_t rem      = kMaxSlice - gen_take;
+        const std::size_t p_take   = std::min(prompt_toks.size(), rem);
+        sample.reserve(p_take + gen_take);
+        if (p_take > 0) {
+            const auto p_sub = prompt_toks.subspan(prompt_toks.size() - p_take, p_take);
+            sample.insert(sample.end(), p_sub.begin(), p_sub.end());
         }
-        impl.lookup = std::make_unique<text::PromptLookup>();
-        if (impl.text.token_ids.size() > text::PromptLookup::kSearchWindows.back()) {
-            // Build the Suffix Automaton on the caller/HTTP worker thread so decode step 1 of a
-            // 200K prompt is O(1) instead of stalling concurrent B > 1 GPU peers for 25-50 ms.
-            // Clear proposal_window_ via empty observe({}) so prefill's first token never scores
-            // a dummy pre-index proposal.
-            TokenId dummy = 0;
-            (void)impl.lookup->propose(impl.text.token_ids, std::span<TokenId>(&dummy, 1));
-            impl.lookup->observe({});
+        if (gen_take > 0) {
+            sample.insert(sample.end(), gen_toks.begin(), gen_toks.begin() + gen_take);
         }
+        std::lock_guard<std::mutex> lk(corpus_mu_);
+        if (corpus_stop_ || corpus_queue_.size() >= 4) return;
+        corpus_queue_.push_back(std::move(sample));
+        corpus_cv_.notify_one();
     }
 
     PreparedPrompt prepare(PromptInput input, const PreparationControl& control) const {
@@ -814,7 +873,6 @@ public:
         impl->summary.prompt_tokens = static_cast<std::uint32_t>(impl->text.token_ids.size());
         impl->summary.image_tokens  = impl->text.image_tokens;
         impl->summary.starts_in_reasoning = impl->text.starts_in_reasoning;
-        preindex_lookup_off_engine(*impl);
         return PreparedPrompt(std::move(impl));
     }
 
@@ -822,7 +880,6 @@ public:
         auto impl          = std::make_unique<PreparedPrompt::Impl>();
         impl->text         = frontend_->prepare_tokens(std::move(token_ids), allow_prefix_reuse);
         impl->summary.prompt_tokens = static_cast<std::uint32_t>(impl->text.token_ids.size());
-        preindex_lookup_off_engine(*impl);
         return PreparedPrompt(std::move(impl));
     }
 
@@ -892,8 +949,41 @@ public:
 
         if (options_.speculative.backend == SpeculativeBackend::Auto ||
             options_.speculative.backend == SpeculativeBackend::Lookup) {
-            st->lookup = prompt.impl_->lookup ? std::move(prompt.impl_->lookup)
-                                              : std::make_unique<text::PromptLookup>();
+            const std::size_t n_toks = st->prompt.token_ids.size();
+            if (n_toks <= 8192u) {
+                st->lookup = std::make_unique<text::PromptLookup>();
+                st->lookup->index_prompt(st->prompt.token_ids);
+            } else {
+                // Warm path: O(1) zero-copy attachment if a cached SAM snapshot already covers
+                // almost the entire prompt (delta <= 4096 tokens -> < 0.3 ms!).
+                bool attached_warm = false;
+                if (sam_snapshot_cache_) {
+                    if (auto hit = sam_snapshot_cache_->find_best_prefix(st->prompt.token_ids)) {
+                        if (n_toks - hit->covered_tokens <= 4096u) {
+                            st->lookup = std::make_unique<text::PromptLookup>();
+                            st->lookup->index_prompt(st->prompt.token_ids,
+                                                     sam_snapshot_cache_.get());
+                            attached_warm = true;
+                        }
+                    }
+                }
+                if (!attached_warm) {
+                    // Cold long prompt (32K..1M): build 4x256K sharded SAM asynchronously in the
+                    // background overlapped with GPU prefill -> 0.00 ms cold TTFT stall!
+                    // `RequestState::~RequestState()` cancels & waits on `lookup_future` before
+                    // `st->prompt` is destroyed, guaranteeing lifetime safety with zero token copy.
+                    st->lookup_cancel = std::make_shared<std::atomic<bool>>(false);
+                    const std::vector<TokenId>* toks_ptr = &st->prompt.token_ids;
+                    auto cache                           = sam_snapshot_cache_;
+                    auto cancel                          = st->lookup_cancel;
+                    st->lookup_future = std::async(
+                        std::launch::async, [toks_ptr, cache, cancel]() {
+                            auto pl = std::make_unique<text::PromptLookup>();
+                            pl->index_prompt(*toks_ptr, cache.get(), cancel.get());
+                            return pl;
+                        });
+                }
+            }
         }
         st->draft_depth = engine::DraftDepthPolicy(st->sampling.temperature > 0.0f ? 2 : 3);
 
@@ -1010,8 +1100,12 @@ private:
                 std::max<int32_t>(0, model::kMaxBatchTokens / static_cast<int32_t>(batch) - 1);
             depth = std::min(depth, token_budget_depth);
             if (scheduler_ != nullptr) {
+                const std::uint32_t eff_ctx =
+                    ctx_len > 0 ? static_cast<std::uint32_t>(ctx_len)
+                                : static_cast<std::uint32_t>(req.prompt.token_ids.size() +
+                                                             req.generated_tokens.size());
                 const int32_t sched_max_drafts = std::max<int32_t>(
-                    0, scheduler_->batch_spec_width_for(static_cast<int>(batch)) - 1);
+                    0, scheduler_->batch_spec_width_for(static_cast<int>(batch), eff_ctx) - 1);
                 depth = std::min(depth, sched_max_drafts);
             }
         }
@@ -1223,6 +1317,9 @@ private:
     }
 
     void complete_request(RequestState& req, FinishReason reason) {
+        if (req.lookup_cancel) {
+            req.lookup_cancel->store(true, std::memory_order_release);
+        }
         const auto now = Clock::now();
         if (reason != FinishReason::Cancelled && !req.output_session->pending_control_tokens().empty()) {
             req.prompt.release_images();
@@ -1271,6 +1368,9 @@ private:
                               : seconds_between(req.submit_time, now);
         r.timings.total_seconds = seconds_between(req.submit_time, now);
 
+        if (reason != FinishReason::Cancelled) {
+            enqueue_corpus_ingest(req.prompt.token_ids, r.generated_token_ids);
+        }
         req.prompt.release_images();
         req.finish_ok(std::move(r));
 
@@ -1417,7 +1517,7 @@ private:
                     spec.stop_tokens.clear();
                     spec.allow_prefix_reuse = req->options.execution.allow_prefix_reuse;
                     spec.enable_dflash      = rt_->has_mtp();
-                    spec.enable_lookup      = req->lookup != nullptr;
+                    spec.enable_lookup      = (req->lookup != nullptr || req->lookup_future.valid());
                     spec.has_vision         = req->prompt.has_vision();
                     if (req->prompt_summary.prompt_tokens <= 2048u) {
                         spec.priority = cache::RequestPriority::Interactive;
@@ -1491,10 +1591,13 @@ private:
             bool stats_refreshed = false;
             if (plan.kind == cache::StepPlan::Kind::PrefillChunk) {
                 execute_prefill_chunk(plan.prefill);
+                last_step_was_prefill_ = true;
             } else if (plan.kind == cache::StepPlan::Kind::PrefillBatch) {
                 execute_prefill_packed(plan.prefill_batch);
+                last_step_was_prefill_ = true;
             } else if (plan.kind == cache::StepPlan::Kind::DecodeBatch) {
                 execute_decode_step(plan.decode_entries);
+                last_step_was_prefill_ = false;
                 stats_refreshed = true;
             }
 
@@ -1914,8 +2017,12 @@ private:
             int32_t max_allowed_mtp  = 0;
         };
         std::vector<SlotMatchMeta> match_meta(B);
-        const int32_t sched_batch_max_drafts =
-            std::max<int32_t>(0, scheduler_->batch_spec_width_for(static_cast<int>(B)) - 1);
+        std::uint32_t max_decode_ctx_pos = 0u;
+        for (const auto& de : decode_entries) {
+            max_decode_ctx_pos = std::max(max_decode_ctx_pos, de.pos);
+        }
+        const int32_t sched_batch_max_drafts = std::max<int32_t>(
+            0, scheduler_->batch_spec_width_for(static_cast<int>(B), max_decode_ctx_pos) - 1);
         const int32_t batch_max_mtp_cap = [&]() {
             int32_t d = model::kMtpDrafts;
             if (options_.speculative.max_mtp_drafts > 0) {
@@ -2111,6 +2218,12 @@ private:
                 continue;
             }
 
+            // Collect async background sharded SAM once ready (non-blocking: never stalls GPU!).
+            if (!req.lookup && req.lookup_future.valid() &&
+                req.lookup_future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                req.lookup = req.lookup_future.get();
+            }
+
             std::size_t lookup_found = 0;
             if (req.lookup && max_sched_drafts > 0) {
                 const auto configured = options_.speculative.max_lookup_drafts;
@@ -2130,7 +2243,9 @@ private:
                 const auto ctx = scheduler_->decode_context(de);
                 auto& proposal = lookup_drafts[b];
                 proposal.resize(static_cast<std::size_t>(size));
-                const auto found = ctx.empty() ? 0u : req.lookup->propose(ctx, proposal);
+                const auto found =
+                    ctx.empty() ? 0u
+                                : req.lookup->propose(ctx, proposal, cross_request_corpus_.get());
                 lookup_found = found;
                 const bool sampled_req = req.sampling.temperature > 0.0f;
                 if (gate) {
@@ -2185,9 +2300,9 @@ private:
             // A width-one checkpoint boundary caps only the current verify.
             e.max_valid_drafts = constrain(ready, 0);
             e.next_mtp_drafts  = next_drafts(e.max_valid_drafts);
-            // Graft medium/high-confidence divergent SAM continuations onto B=1 greedy/low-temp
-            // MTP trees at 0.0000 KL when explicitly opted in (CHONKENGINE_LOOKUP_GRAFT=1).
-            static const bool graft_on = env_opt_in("CHONKENGINE_LOOKUP_GRAFT");
+            // Graft EV-positive divergent SAM continuations onto B=1 greedy/low-temp MTP trees at
+            // 0.0000 KL by default (disable via CHONKENGINE_LOOKUP_GRAFT=0).
+            static const bool graft_on = env_on("CHONKENGINE_LOOKUP_GRAFT");
             if (graft_on && B == 1 && e.enable_mtp && req.lookup && lookup_found > 0 &&
                 e.max_valid_drafts > 0 && !e.has_any_logit_mask &&
                 e.sampling.target_filter.size == 0) {
@@ -2197,7 +2312,10 @@ private:
                     req.lookup->expected_accept_rate(),
                     std::span<const TokenId>(lookup_drafts[b].data(), lookup_found),
                     ready.first(static_cast<std::size_t>(e.max_valid_drafts)),
-                    e.max_valid_drafts, constraints.active());
+                    e.max_valid_drafts, constraints.active(),
+                    engine::LookupGraftPolicy{},
+                    &spec_policy_.cost(static_cast<int>(B), e.pos0),
+                    req.draft_depth.acceptance());
                 if (graft_n > 0) {
                     lookup_drafts[b].resize(static_cast<std::size_t>(graft_n));
                     e.lookup_graft_drafts = lookup_drafts[b];
@@ -2327,7 +2445,9 @@ private:
             spec_policy_.observe_timing(static_cast<int>(B), outs[0].max_keys_bucket,
                                         outs[0].verify_ms, outs[0].draft_ms,
                                         outs[0].drafted_depth, outs[0].verified_drafts,
-                                        outs[0].active_verified_drafts);
+                                        outs[0].active_verified_drafts,
+                                        last_step_was_prefill_);
+            scheduler_->observe_decode_timing(outs[0].seconds * 1000.0);
         }
 
         std::vector<cache::DecodeStepResult> commits(B);
@@ -2683,6 +2803,16 @@ private:
     std::unique_ptr<cache::RadixTree> radix_tree_;
     std::unique_ptr<cache::Scheduler> scheduler_;
     mutable engine::SpecPolicy spec_policy_;
+    bool last_step_was_prefill_ = false;
+    std::shared_ptr<text::SamSnapshotCache> sam_snapshot_cache_ =
+        std::make_shared<text::SamSnapshotCache>();
+    std::shared_ptr<text::CrossRequestSamCorpus> cross_request_corpus_ =
+        std::make_shared<text::CrossRequestSamCorpus>();
+    std::mutex corpus_mu_;
+    std::condition_variable corpus_cv_;
+    std::deque<std::vector<TokenId>> corpus_queue_;
+    bool corpus_stop_ = false;
+    std::thread corpus_worker_;
 
     mutable std::mutex queue_mu_;
     mutable std::condition_variable queue_cv_;

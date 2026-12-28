@@ -64,8 +64,7 @@ std::string serialize_python_json(const OrderedJson& val) {
 void append_text_tokens(const Tokenizer& tokenizer, std::string_view text,
                         std::vector<TokenId>& out) {
     if (text.empty()) return;
-    const auto ids = tokenizer.encode(text, EncodeOptions{.parse_added_tokens = false});
-    out.insert(out.end(), ids.begin(), ids.end());
+    tokenizer.encode_into(text, out, EncodeOptions{.parse_added_tokens = false});
 }
 
 void encode_available_tools(const Tokenizer& tokenizer, std::span<const std::string> tool_jsons,
@@ -135,6 +134,40 @@ void append_encoded_image(std::string_view image_url, std::vector<TokenId>& out,
     });
 }
 
+void encode_text_parts(const Tokenizer& tokenizer, const ChatMessage& msg, bool reject_images,
+                       std::vector<TokenId>& out) {
+    if (msg.parts.empty()) {
+        append_text_tokens(tokenizer, msg.content, out);
+        return;
+    }
+    if (msg.parts.size() == 1) {
+        if (msg.parts[0].kind == MessagePart::Kind::Text) {
+            append_text_tokens(tokenizer, msg.parts[0].text, out);
+        } else if (reject_images) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "images are not supported in system messages");
+        }
+        return;
+    }
+    std::string text;
+    std::size_t total = 0;
+    for (const MessagePart& p : msg.parts) {
+        if (p.kind == MessagePart::Kind::Text) {
+            total += p.text.size();
+        } else if (reject_images) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "images are not supported in system messages");
+        }
+    }
+    text.reserve(total);
+    for (const MessagePart& p : msg.parts) {
+        if (p.kind == MessagePart::Kind::Text) {
+            text.append(p.text);
+        }
+    }
+    append_text_tokens(tokenizer, text, out);
+}
+
 std::string flatten_text_parts(const ChatMessage& msg, bool reject_images) {
     if (msg.parts.empty()) return msg.content;
     std::string text;
@@ -158,19 +191,80 @@ void encode_message_content(const Tokenizer& tokenizer, const ChatMessage& msg,
         append_text_tokens(tokenizer, msg.content, out);
         return;
     }
+    if (msg.parts.size() == 1) {
+        check_preparation_control(control, "encode_message_content");
+        if (msg.parts[0].kind == MessagePart::Kind::ImageUrl) {
+            append_encoded_image(msg.parts[0].image_url, out, images_out, image_tokens_out);
+        } else if (msg.parts[0].kind == MessagePart::Kind::Text) {
+            append_text_tokens(tokenizer, msg.parts[0].text, out);
+        }
+        return;
+    }
     // Mistral v15 (InstructTokenizerV15._encode_content_chunks, force_img_first=True for both
     // UserMessage and ToolMessage): emit all image chunks first in order, then coalesce all text
     // chunks without artificial BPE split boundaries.
-    std::string merged_text;
-    for (const MessagePart& part : msg.parts) {
+    std::size_t text_parts = 0;
+    std::size_t single_text_idx = 0;
+    std::size_t total_text_bytes = 0;
+    for (std::size_t idx = 0; idx < msg.parts.size(); ++idx) {
         check_preparation_control(control, "encode_message_content");
+        const MessagePart& part = msg.parts[idx];
         if (part.kind == MessagePart::Kind::ImageUrl) {
             append_encoded_image(part.image_url, out, images_out, image_tokens_out);
         } else if (part.kind == MessagePart::Kind::Text) {
-            merged_text.append(part.text);
+            ++text_parts;
+            single_text_idx = idx;
+            total_text_bytes += part.text.size();
         }
     }
-    append_text_tokens(tokenizer, merged_text, out);
+    if (text_parts == 1) {
+        append_text_tokens(tokenizer, msg.parts[single_text_idx].text, out);
+        return;
+    }
+    if (text_parts > 1) {
+        std::string merged_text;
+        merged_text.reserve(total_text_bytes);
+        for (const MessagePart& part : msg.parts) {
+            if (part.kind == MessagePart::Kind::Text) {
+                merged_text.append(part.text);
+            }
+        }
+        append_text_tokens(tokenizer, merged_text, out);
+    }
+}
+
+bool needs_v15_normalization(const std::vector<ChatMessage>& messages) noexcept {
+    const std::vector<ToolCall>* latest_calls = nullptr;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        const ChatRole role = messages[i].role;
+        if (role == ChatRole::User || role == ChatRole::Assistant) {
+            if (i + 1 < messages.size() && messages[i + 1].role == role) return true;
+            if (role == ChatRole::Assistant) {
+                latest_calls = messages[i].tool_calls.empty() ? nullptr : &messages[i].tool_calls;
+            }
+        } else if (role == ChatRole::Tool) {
+            std::size_t j = i + 1;
+            while (j < messages.size() && messages[j].role == ChatRole::Tool) ++j;
+            if (j - i > 1 && latest_calls != nullptr) {
+                auto call_rank = [&](const std::string& id) noexcept -> std::size_t {
+                    if (id.empty()) return std::numeric_limits<std::size_t>::max();
+                    for (std::size_t idx = 0; idx < latest_calls->size(); ++idx) {
+                        if ((*latest_calls)[idx].id == id) return idx;
+                    }
+                    return std::numeric_limits<std::size_t>::max();
+                };
+                std::size_t prev_rank = call_rank(messages[i].tool_call_id);
+                for (std::size_t k = i + 1; k < j; ++k) {
+                    const std::size_t cur_rank = call_rank(messages[k].tool_call_id);
+                    if (cur_rank < prev_rank) return true;
+                    prev_rank = cur_rank;
+                }
+            }
+            latest_calls = nullptr;
+            i = j - 1;
+        }
+    }
+    return false;
 }
 
 // Coalesces consecutive User/Assistant messages (joining text across messages with "\n\n" and
@@ -369,15 +463,24 @@ EncodedChat encode_mistral_v15_chat(const Tokenizer& tokenizer,
     const std::string effort = resolve_mistral5_reasoning_effort(
         options.reasoning_effort, tokenizer, options.strict_reasoning_effort);
 
-    const std::vector<ChatMessage> normalized = normalize_v15_messages(messages);
+    std::vector<ChatMessage> normalized_storage;
+    const std::vector<ChatMessage>& normalized =
+        needs_v15_normalization(messages) ? (normalized_storage = normalize_v15_messages(messages))
+                                          : messages;
 
     std::optional<std::size_t> last_user_idx;
+    std::size_t approx_bytes = 0;
     for (std::size_t i = 0; i < normalized.size(); ++i) {
-        if (normalized[i].role == ChatRole::User) last_user_idx = i;
+        const ChatMessage& m = normalized[i];
+        if (m.role == ChatRole::User) last_user_idx = i;
+        approx_bytes += m.content.size() + m.reasoning_content.size();
+        for (const MessagePart& p : m.parts) {
+            if (p.kind == MessagePart::Kind::Text) approx_bytes += p.text.size();
+        }
     }
 
     EncodedChat out;
-    out.token_ids.reserve(256);
+    out.token_ids.reserve(approx_bytes / 3u + 256u);
     out.token_ids.push_back(dims::kTokBos);
 
     // Emit [AVAILABLE_TOOLS] and [MODEL_SETTINGS] right before the first User message
@@ -397,8 +500,7 @@ EncodedChat encode_mistral_v15_chat(const Tokenizer& tokenizer,
         case ChatRole::System:
         case ChatRole::Developer: {
             out.token_ids.push_back(dims::kTokBeginSystem);
-            const std::string text = flatten_text_parts(msg, /*reject_images=*/true);
-            append_text_tokens(tokenizer, text, out.token_ids);
+            encode_text_parts(tokenizer, msg, /*reject_images=*/true, out.token_ids);
             out.token_ids.push_back(dims::kTokEndSystem);
             break;
         }
@@ -419,10 +521,7 @@ EncodedChat encode_mistral_v15_chat(const Tokenizer& tokenizer,
                 append_text_tokens(tokenizer, msg.reasoning_content, out.token_ids);
                 out.token_ids.push_back(dims::kTokEndThink);
             }
-            const std::string text = flatten_text_parts(msg, /*reject_images=*/false);
-            if (!text.empty()) {
-                append_text_tokens(tokenizer, text, out.token_ids);
-            }
+            encode_text_parts(tokenizer, msg, /*reject_images=*/false, out.token_ids);
             for (const ToolCall& tc : msg.tool_calls) {
                 out.token_ids.push_back(dims::kTokToolCalls);
                 append_text_tokens(tokenizer, tc.name, out.token_ids);

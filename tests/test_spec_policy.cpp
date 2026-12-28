@@ -565,6 +565,18 @@ int main() {
         CHECK(std::abs(sc.draft_total_ms(1) - 1.4) < 0.12);
         CHECK(std::abs(sc.draft_total_ms(3) - 2.6) < 0.15);
         CHECK(sc.draft_overhead_ms > 0.4);
+
+        // Post-prefill L2-cold EMA isolation (Angle 50.3): passing l2_cold_after_prefill=true
+        // must NOT pollute verify_base_ms or verify_slope_ms with transient L2 refill spikes.
+        SpecPolicy iso_pol;
+        for (int i = 0; i < 16; ++i) {
+            iso_pol.observe_timing(1, 215000, 12.7, 0.50, 3, 3, -1, false);
+        }
+        const double before_base = iso_pol.cost(1, 215000).verify_base_ms;
+        for (int i = 0; i < 8; ++i) {
+            iso_pol.observe_timing(1, 215000, 28.0, 0.50, 3, 3, -1, /*l2_cold_after_prefill=*/true);
+        }
+        CHECK(std::abs(iso_pol.cost(1, 215000).verify_base_ms - before_base) < 1e-9);
     }
 
     double first = 1.0;

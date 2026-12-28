@@ -4712,6 +4712,245 @@ void test_18_layer_sliced_prefill() {
                  "(interleave, Restore/Save gating, cancel, preemption, prefix sharing, online budget)\n";
 }
 
+// ---- Test 19: ITL-deadline adaptive prefill slicing, ms-credit pacing & long-ctx B>=5 lift ----
+void test_19_itl_deadline_slicing_and_longctx_spec_lift() {
+    // 19A: ITL-deadline adaptive slicing + deep-context 512/256 chunk cap + ms-credit pacing
+    // while keeping solo prefill (decoding_.empty()) 100% untouched at full 4096 chunks.
+    {
+        KvBlockAllocator kv(16384);
+        ActiveSlotPool active(16);
+        GdnCheckpointPool gdn(64);
+        DFlashTipCache tips(8);
+        RadixTree tree(kv, gdn, &tips, 4096);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 16;
+        cfg.prefill_chunk_size = 2048;
+        cfg.cold_prefill_chunk_size = 4096;
+        cfg.mixed_prefill_chunk_size = 512;
+        cfg.sliced_mixed_prefill_chunk_size = 1024;
+        cfg.layer_sliced_prefill_blocks = 2;
+        cfg.layer_slice_budget_ms = 10.0f;
+        cfg.target_p95_itl_ms = 17.5f;
+        cfg.mixed_decode_share = 0.90f;
+        cfg.checkpoint_interval = 4096;
+        cfg.decode_priority_ratio = 2;
+        cfg.max_decode_priority_ratio = 6;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        // 1) Verify solo prefill (decoding_.empty()) STILL uses full 4096-tok un-sliced chunks!
+        RequestSpec solo;
+        solo.prompt_tokens = make_tokens(19000, 8192);
+        solo.max_new_tokens = 1;
+        const std::uint64_t solo_id = sched.submit_request(std::move(solo));
+        int solo_chunks = 0;
+        while (true) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::Idle) break;
+            require(p.kind == StepPlan::Kind::PrefillChunk && p.prefill.request_id == solo_id,
+                    "19A solo prefill");
+            require(p.prefill.block_begin == 0 && p.prefill.block_end == dims::kLayers,
+                    "19A solo prefill must stay un-sliced [0, kLayers)");
+            require(p.prefill.tokens.size() == 4096u,
+                    "19A solo prefill must stay at full cold_prefill_chunk_size=4096, got " +
+                        std::to_string(p.prefill.tokens.size()));
+            ++solo_chunks;
+            sched.finish_prefill_chunk({solo_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(1901)
+                                                                 : std::nullopt});
+        }
+        require(solo_chunks == 2, "19A 8192 solo prompt ran in 2x4096 chunks");
+        (void)sched.take_completed();
+
+        // 2) Seed a 65536-tok prefix so a deep-context prefill starts at pos = 65536 (>= 64K).
+        const auto deep_prefix = make_tokens(19100, 65536);
+        {
+            RequestSpec seed;
+            seed.prompt_tokens = deep_prefix;
+            seed.max_new_tokens = 1;
+            (void)sched.submit_request(std::move(seed));
+            while (!sched.empty()) {
+                StepPlan p = sched.next_step();
+                if (p.kind == StepPlan::Kind::PrefillChunk) {
+                    sched.finish_prefill_chunk({p.prefill.request_id,
+                                                p.prefill.is_final_chunk ? std::optional<TokenId>(1902)
+                                                                         : std::nullopt});
+                }
+            }
+            (void)sched.take_completed();
+        }
+
+        // 3) Start an active decoder with observed 12.7 ms decode steps -> deadline budget = 4.3 ms.
+        RequestSpec dec;
+        dec.prompt_tokens = make_tokens(19200, 256);
+        dec.max_new_tokens = 200;
+        const std::uint64_t dec_id = sched.submit_request(std::move(dec));
+        while (sched.decoding_count() == 0) {
+            StepPlan p = sched.next_step();
+            sched.finish_prefill_chunk({p.prefill.request_id,
+                                        p.prefill.is_final_chunk ? std::optional<TokenId>(1903)
+                                                                 : std::nullopt});
+        }
+        sched.observe_decode_timing(12.7);
+
+        // 4) Submit a 65536 + 2048 deep-context prefill while decoder is active.
+        RequestSpec deep_pf;
+        deep_pf.prompt_tokens = deep_prefix;
+        auto tail = make_tokens(19300, 2048);
+        deep_pf.prompt_tokens.insert(deep_pf.prompt_tokens.end(), tail.begin(), tail.end());
+        deep_pf.max_new_tokens = 2;
+        const std::uint64_t pf_id = sched.submit_request(std::move(deep_pf));
+
+        bool checked_chunk_size = false;
+        int decode_steps_between_slices = 0;
+        int max_decode_burst = 0;
+        int dsa_isolated_slices = 0;
+        int slices_seen = 0;
+        while (slices_seen < 12) {
+            StepPlan p = sched.next_step();
+            if (p.kind == StepPlan::Kind::DecodeBatch) {
+                ++decode_steps_between_slices;
+                std::vector<DecodeStepResult> dr;
+                for (const auto& e : p.decode_entries) dr.push_back({e.request_id, {1910}, false});
+                (void)sched.finish_decode_step(dr);
+                sched.observe_decode_timing(12.7);
+            } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                require(p.prefill.request_id == pf_id, "19A prefill chunk belongs to deep_pf");
+                if (!checked_chunk_size) {
+                    // Deep-context (>=64K) sliced chunk must scale down to <= 512!
+                    require(p.prefill.tokens.size() <= 512u,
+                            "19A >=64K sliced mixed chunk must scale to <=512, got " +
+                                std::to_string(p.prefill.tokens.size()));
+                    checked_chunk_size = true;
+                }
+                if (slices_seen > 0) {
+                    max_decode_burst = std::max(max_decode_burst, decode_steps_between_slices);
+                }
+                decode_steps_between_slices = 0;
+                const int n_blocks = p.prefill.block_end - p.prefill.block_begin;
+                if (n_blocks == 1 && dims::block_spec(p.prefill.block_begin).is_dsa) {
+                    ++dsa_isolated_slices;
+                }
+                // Simulate realistic 215K T=512 timings: 4.1 ms for a DSA block, 1.5 ms per GDP block.
+                double sim_ms = 0.0;
+                for (std::int32_t b = p.prefill.block_begin; b < p.prefill.block_end; ++b) {
+                    sim_ms += dims::block_spec(b).is_dsa ? 4.1 : 1.5;
+                }
+                const bool emit = p.prefill.is_final_chunk && p.prefill.is_last_slice();
+                sched.finish_prefill_chunk(
+                    {pf_id, emit ? std::optional<TokenId>(1911) : std::nullopt, false,
+                     FinishReason::None, 0, false, sim_ms});
+                ++slices_seen;
+            }
+        }
+        require(checked_chunk_size, "19A verified deep-context sliced chunk <= 512");
+        require(dsa_isolated_slices >= 1, "19A heavy DSA block isolated into 1-block slice");
+        require(max_decode_burst >= 4, "19A L2-amortized decode burst >= 4 steps between slices");
+
+        // 5) Verify long-context B>=5 spec width lift (Angle 45.2):
+        // Short ctx (<64K): B=8 -> 2 (unchanged); Long ctx (>=64K): B=8 -> 4, B=12 -> 3!
+        require(sched.batch_spec_width_for(8, 4096u) == 2,
+                "19A short-ctx B=8 stays at V2Agg width=2");
+        require(sched.batch_spec_width_for(8, 65536u) == 4,
+                "19A long-ctx (>=64K) B=8 lifts to width=4");
+        require(sched.batch_spec_width_for(12, 65536u) == 3,
+                "19A long-ctx (>=64K) B=12 lifts to width=3");
+        require(sched.batch_spec_width_for(4, 4096u) == 4,
+                "19A B=4 stays at width=4");
+
+        (void)sched.cancel_request(pf_id);
+        (void)sched.cancel_request(dec_id);
+        require(sched.next_step().kind == StepPlan::Kind::Idle, "19A drain");
+        (void)sched.take_completed();
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "19A zero leaks");
+    }
+
+    // 19B: Short multi-user burst (8 concurrent 32-tok prompts) admits into 1 packed PrefillBatch
+    // without per-prompt layer slicing or ms-credit starvation under target_p95_itl_ms + 90% share.
+    {
+        KvBlockAllocator kv(2048);
+        ActiveSlotPool active(16);
+        GdnCheckpointPool gdn(32);
+        DFlashTipCache tips(8);
+        RadixTree tree(kv, gdn, &tips, 1024);
+
+        SchedulerConfig cfg;
+        cfg.max_running = 16;
+        cfg.prefill_chunk_size = 2048;
+        cfg.cold_prefill_chunk_size = 4096;
+        cfg.mixed_prefill_chunk_size = 512;
+        cfg.sliced_mixed_prefill_chunk_size = 1024;
+        cfg.layer_sliced_prefill_blocks = 2;
+        cfg.layer_slice_budget_ms = 10.0f;
+        cfg.target_p95_itl_ms = 17.5f;
+        cfg.mixed_decode_share = 0.90f;
+        cfg.short_prefill_threshold = 512;
+        cfg.decode_priority_ratio = 1;
+        cfg.max_decode_priority_ratio = 6;
+        Scheduler sched(cfg, kv, active, gdn, tips, tree);
+
+        // First prompt enters decoding_, then 7 short prompts arrive concurrently.
+        std::vector<std::uint64_t> ids;
+        {
+            RequestSpec r0;
+            r0.prompt_tokens = make_tokens(19500, 32);
+            r0.max_new_tokens = 20;
+            ids.push_back(sched.submit_request(std::move(r0)));
+            StepPlan p0 = sched.next_step();
+            require(p0.kind == StepPlan::Kind::PrefillChunk, "19B r0 prefill");
+            sched.finish_prefill_chunk({p0.prefill.request_id, std::optional<TokenId>(900)});
+        }
+        sched.observe_decode_timing(12.5);
+        for (int i = 1; i < 8; ++i) {
+            RequestSpec ri;
+            ri.prompt_tokens = make_tokens(19600 + i * 100, 32);
+            ri.max_new_tokens = 20;
+            ids.push_back(sched.submit_request(std::move(ri)));
+        }
+        int steps_until_all_decoding = 0;
+        bool saw_packed_batch = false;
+        while (sched.decoding_count() < 8u && steps_until_all_decoding < 10) {
+            StepPlan p = sched.next_step();
+            ++steps_until_all_decoding;
+            if (p.kind == StepPlan::Kind::DecodeBatch) {
+                std::vector<DecodeStepResult> dr;
+                for (const auto& e : p.decode_entries) dr.push_back({e.request_id, {901}, false});
+                (void)sched.finish_decode_step(dr);
+                sched.observe_decode_timing(12.5);
+            } else if (p.kind == StepPlan::Kind::PrefillBatch) {
+                saw_packed_batch = true;
+                std::vector<PrefillChunkResult> pr;
+                for (const auto& c : p.prefill_batch) {
+                    require(c.block_begin == 0 && c.block_end == dims::kLayers,
+                            "19B packed short batch must run un-sliced");
+                    pr.push_back({c.request_id, std::optional<TokenId>(902)});
+                }
+                sched.finish_prefill_batch(pr);
+            } else if (p.kind == StepPlan::Kind::PrefillChunk) {
+                require(p.prefill.block_begin == 0 && p.prefill.block_end == dims::kLayers,
+                        "19B tiny short prompt must not be layer-sliced");
+                sched.finish_prefill_chunk({p.prefill.request_id, std::optional<TokenId>(902)});
+            }
+        }
+        require(sched.decoding_count() == 8u, "19B all 8 short prompts must admit promptly");
+        require(saw_packed_batch, "19B 7 concurrent short prompts must pack into PrefillBatch");
+        require(steps_until_all_decoding <= 3,
+                "19B admission must finish in <=3 steps (got " +
+                    std::to_string(steps_until_all_decoding) + ")");
+        for (auto id : ids) (void)sched.cancel_request(id);
+        require(sched.next_step().kind == StepPlan::Kind::Idle, "19B drain");
+        (void)sched.take_completed();
+        sched.validate_invariants();
+        tree.evict_all_unlocked();
+        require(kv.used_pages() == 0 && gdn.used_slots() == 0, "19B zero leaks");
+    }
+
+    std::cout << "  [PASS] Test 19: ITL-deadline adaptive slicing, ms-credit pacing, short-burst "
+                 "packing, solo-prefill isolation & long-ctx B>=5 spec lift\n";
+}
+
 }  // namespace
 
 int main() {
@@ -4752,6 +4991,7 @@ int main() {
     test_16_non_clamping_decode_and_priority_lanes();
     test_17_in_pass_gdp_checkpoint();
     test_18_layer_sliced_prefill();
+    test_19_itl_deadline_slicing_and_longctx_spec_lift();
     std::cout << "ALL RADIX & SCHEDULER TESTS PASSED!\n";
     return 0;
 }
