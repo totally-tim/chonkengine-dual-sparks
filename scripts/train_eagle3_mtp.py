@@ -183,6 +183,8 @@ def build_prompt_aware_chunks(
     t_chunk: int = 1024,
     ctx_prefix: int = 512,
     ttt_steps: int = 3,
+    jitter: int = 0,
+    rng: Optional[random.Random] = None,
 ) -> List[Tuple[int, int, int, int]]:
     chunks: List[Tuple[int, int, int, int]] = []
     min_score_rows = ttt_steps + 4
@@ -195,6 +197,10 @@ def build_prompt_aware_chunks(
             continue
 
         a0 = a_begin
+        if jitter > 0 and rng is not None and (D - a_begin) > (assist_stride + min_score_rows + 16):
+            max_j = min(jitter, (D - a_begin) - min_score_rows - 1)
+            if max_j > 0:
+                a0 = a_begin + rng.randint(0, max_j)
         while a0 < D - min_score_rows:
             if a0 == a_begin:
                 p_take = min(a_begin, max(ctx_prefix, t_chunk // 2))
@@ -414,6 +420,169 @@ if nn is not None:
             # grad_h already incorporates kl_weight and lev_weight; scale by upstream scalar if any.
             scale = grad_kl.to(grad_h.dtype)
             return grad_h * scale, None, None, None, None, None, None, None, None
+
+    class ShortlistTop32MinPLossFunction(torch.autograd.Function):
+        """Memory-efficient shortlist KL + runtime-matched Top-32 + min_p=0.005 smooth-gated
+        Leviathan acceptance returning per-row `acc[N]` for exact chain-rule E[tok] optimization,
+        computed through the NVFP4-quantized FR-Spec draft head."""
+
+        @staticmethod
+        def forward(
+            ctx,
+            h: torch.Tensor,
+            fr_head_w: torch.Tensor,
+            mapped_ids: torch.Tensor,
+            in_mask: torch.Tensor,
+            pt_raw: torch.Tensor,
+            pt_lev: torch.Tensor,
+            kl_weight: float,
+            draft_sharp: float,
+            min_p: float,
+            top_k: int,
+            tau_gate: float,
+            sharp10_frac: float = 0.0,
+            sub_rows: int = 64,
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            N = h.shape[0]
+            V_fr = fr_head_w.shape[0]
+            k_eff = min(top_k, V_fr)
+            log_min_p = math.log(max(min_p, 1e-12)) if min_p > 0.0 else -1e9
+            need_kl = kl_weight > 0.0
+
+            grad_h_kl = torch.zeros_like(h) if need_kl else None
+            grad_h_acc = torch.empty_like(h)
+            total_kl = torch.zeros((), device=h.device, dtype=torch.float32)
+            acc_rows = torch.empty(N, device=h.device, dtype=torch.float32)
+
+            for r0 in range(0, N, sub_rows):
+                r1 = min(N, r0 + sub_rows)
+                hb = h[r0:r1].detach()
+                mid_b = mapped_ids[r0:r1]
+                msk_b = in_mask[r0:r1]
+                pt_r = pt_raw[r0:r1]
+                pt_l = pt_lev[r0:r1]
+
+                logits = F.linear(hb, fr_head_w).float()
+                g_logits_kl = torch.zeros_like(logits) if need_kl else None
+
+                if kl_weight > 0.0:
+                    pt_in = torch.where(msk_b, pt_r, torch.zeros_like(pt_r))
+                    pt_in_sum = pt_in.sum(dim=-1, keepdim=True)
+                    pt_norm = pt_in / pt_in_sum.clamp(min=1e-12)
+                    valid_row = (pt_in_sum > 1e-6).float()
+
+                    log_p = logits - torch.logsumexp(logits, dim=-1, keepdim=True)
+                    sel_lp = log_p.gather(1, mid_b)
+                    log_pt = torch.log(pt_norm.clamp(min=1e-12))
+                    kl_row = (pt_norm * (log_pt - sel_lp)).sum(dim=-1, keepdim=True) * valid_row
+                    total_kl = total_kl + kl_weight * kl_row.sum()
+
+                    p_s = log_p.exp_()
+                    p_s.scatter_add_(1, mid_b, -pt_norm)
+                    assert g_logits_kl is not None
+                    g_logits_kl.add_(p_s * (valid_row * (kl_weight / float(N))))
+
+                # Union candidate set U = Top-32(logits) U {teacher shortlist tokens outside Top-32}
+                tk_v, tk_i = torch.topk(logits, k_eff, dim=-1)
+                eq_mat = (tk_i.unsqueeze(2) == mid_b.unsqueeze(1)) & msk_b.unsqueeze(1)
+                p_on_tk = (eq_mat.float() * pt_l.unsqueeze(1)).sum(dim=2)
+                in_tk = eq_mat.any(dim=1)
+                extra_mask = msk_b & (~in_tk)
+                extra_v = logits.gather(1, mid_b)
+
+                u_v_init = torch.cat([tk_v, extra_v], dim=1)
+                u_p = torch.cat([p_on_tk, torch.where(extra_mask, pt_l, torch.zeros_like(pt_l))], dim=1)
+                u_valid = torch.cat(
+                    [torch.ones((r1 - r0, k_eff), device=h.device, dtype=torch.bool), extra_mask],
+                    dim=1,
+                )
+
+                def _smooth_log_q(u_v_t: torch.Tensor, sharp_val: float) -> torch.Tensor:
+                    v0 = u_v_t[:, :1]
+                    v_k = u_v_t[:, k_eff - 1 : k_eff]
+                    z = (u_v_t - v0) * sharp_val
+                    if min_p > 0.0:
+                        lg_minp = torch.cat(
+                            [torch.zeros_like(v0), F.logsigmoid((z[:, 1:] - log_min_p) / tau_gate)],
+                            dim=1,
+                        )
+                    else:
+                        lg_minp = torch.zeros_like(u_v_t)
+                    lg_topk = torch.cat(
+                        [
+                            torch.zeros((r1 - r0, k_eff), device=h.device, dtype=u_v_t.dtype),
+                            F.logsigmoid((u_v_t[:, k_eff:] - v_k) / tau_gate),
+                        ],
+                        dim=1,
+                    )
+                    log_w = z.clamp(max=0.0) + lg_minp + lg_topk
+                    log_w = torch.where(u_valid, log_w, torch.full_like(log_w, -1e9))
+                    return log_w - torch.logsumexp(log_w, dim=-1, keepdim=True)
+
+                with torch.enable_grad():
+                    u_v = u_v_init.detach().requires_grad_(True)
+                    q = torch.exp(_smooth_log_q(u_v, draft_sharp))
+                    acc_b = torch.minimum(u_p, q).sum(dim=-1)
+                    if sharp10_frac > 0.0 and abs(draft_sharp - 1.0) > 1e-4:
+                        q10 = torch.exp(_smooth_log_q(u_v, 1.0))
+                        acc_10 = torch.minimum(u_p, q10).sum(dim=-1)
+                        acc_b = (1.0 - sharp10_frac) * acc_b + sharp10_frac * acc_10
+                    (g_u,) = torch.autograd.grad(acc_b.sum(), u_v)
+
+                acc_rows[r0:r1] = acc_b.detach()
+                g_logits = torch.zeros_like(logits)
+                g_logits.scatter_add_(1, tk_i, g_u[:, :k_eff])
+                g_logits.scatter_add_(
+                    1, mid_b, torch.where(extra_mask, g_u[:, k_eff:], torch.zeros_like(extra_v))
+                )
+                grad_h_acc[r0:r1] = (g_logits.to(fr_head_w.dtype) @ fr_head_w).to(h.dtype)
+                if need_kl:
+                    assert grad_h_kl is not None and g_logits_kl is not None
+                    grad_h_kl[r0:r1] = (g_logits_kl.to(fr_head_w.dtype) @ fr_head_w).to(h.dtype)
+
+            ctx.save_for_backward(
+                grad_h_acc, grad_h_kl if grad_h_kl is not None else torch.empty(0, device=h.device)
+            )
+            ctx.has_kl = grad_h_kl is not None
+            return total_kl / float(N), acc_rows
+
+        @staticmethod
+        def backward(ctx, grad_kl: torch.Tensor, grad_acc: torch.Tensor):
+            grad_h_acc, grad_h_kl = ctx.saved_tensors
+            g_h = grad_h_acc * grad_acc.to(grad_h_acc.dtype).unsqueeze(-1)
+            if ctx.has_kl and grad_kl is not None:
+                g_h = g_h + grad_h_kl * grad_kl.to(grad_h_kl.dtype)
+            return g_h, None, None, None, None, None, None, None, None, None, None, None, None
+
+    def shortlist_top32_minp_loss(
+        h: torch.Tensor,
+        fr_head_w: torch.Tensor,
+        fr_inv: torch.Tensor,
+        top_ids: torch.Tensor,
+        top_p16: torch.Tensor,
+        kl_weight: float = 0.30,
+        draft_sharp: float = 1.5,
+        min_p: float = 0.005,
+        target_min_p: float = 0.005,
+        top_k: int = 32,
+        tau_gate: float = 0.35,
+        sharp10_frac: float = 0.0,
+        sub_rows: int = 64,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        pt_raw = top_p16.float().clamp(min=0.0)
+        pt_raw = pt_raw / pt_raw.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        if target_min_p > 0.0:
+            pt_lev = torch.where(pt_raw >= target_min_p * pt_raw[:, :1], pt_raw, torch.zeros_like(pt_raw))
+            pt_lev = pt_lev / pt_lev.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        else:
+            pt_lev = pt_raw
+        mapped = fr_inv[top_ids]
+        in_mask = mapped >= 0
+        safe_idx = mapped.clamp(min=0)
+        return ShortlistTop32MinPLossFunction.apply(
+            h, fr_head_w, safe_idx, in_mask, pt_raw, pt_lev,
+            kl_weight, draft_sharp, min_p, top_k, tau_gate, sharp10_frac, sub_rows,
+        )
 
     def shortlist_nvfp4_hybrid_loss(
         h: torch.Tensor,
@@ -638,6 +807,7 @@ if nn is not None:
             qat: bool = False,
             use_46: bool = False,
             tp2_qat: bool = False,
+            dropout: float = 0.0,
         ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
             Q = tok_embeds.shape[0]
             e_n = rms_norm(tok_embeds, self.mtp_norm_e)
@@ -693,6 +863,8 @@ if nn is not None:
 
             attn_out = attn_out.transpose(0, 1).contiguous().view(Q, DSA_HEADS * DSA_HEAD_DIM)
             wo = self.attn_wo(attn_out, qat=qat, use_46=use_46, tp2_qat=tp2_qat)
+            if dropout > 0.0 and self.training:
+                wo = F.dropout(wo, p=dropout, training=True)
 
             x_sh_in = rms_norm(res, self.shortcut_norm)
             res = (res.float() + wo.float()).to(torch.bfloat16)
@@ -701,6 +873,9 @@ if nn is not None:
             sh_h = clamped_relu2(self.shared_w1(x_ffn, qat=qat, use_46=use_46, tp2_qat=tp2_qat))
             sh_out = self.shared_w2(sh_h, qat=qat, use_46=use_46, tp2_qat=tp2_qat)
             routed_out = self._run_routed_moe(x_sh_in)
+            if dropout > 0.0 and self.training:
+                sh_out = F.dropout(sh_out, p=dropout, training=True)
+                routed_out = F.dropout(routed_out, p=dropout, training=True)
 
             res = (res.float() + sh_out.float() + routed_out.float()).to(torch.bfloat16)
             mtp_hid = rms_norm(res, self.mtp_norm)
@@ -776,9 +951,22 @@ if nn is not None:
         fr_kl_weight: float = 0.0,
         lev_weight: float = 0.0,
         draft_sharp: float = 1.5,
+        lev_top32_minp: bool = False,
+        draft_min_p: float = 0.005,
+        target_min_p: float = 0.005,
+        tau_gate: float = 0.35,
+        chain_lev_weight: float = 0.0,
+        chain_d2_frac: float = 0.50,
+        hsgd_prob: float = 0.0,
+        hsm_prob: float = 0.0,
+        detached_tail_steps: int = 0,
+        tail_weight: float = 0.12,
+        mtp_dropout: float = 0.0,
+        d0_sharp10_frac: float = 0.0,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         L = next_tokens.shape[0]
-        if L - score_rel <= ttt_steps + 1:
+        total_steps = ttt_steps + max(0, detached_tail_steps)
+        if L - score_rel <= total_steps + 1:
             return torch.zeros((), device=next_tokens.device, requires_grad=True), {}
 
         dw = list(depth_weights[:ttt_steps])
@@ -788,16 +976,18 @@ if nn is not None:
         use_fr_hybrid = (
             fr_head_weight is not None
             and fr_inv is not None
-            and (fr_kl_weight > 0.0 or lev_weight > 0.0)
+            and (fr_kl_weight > 0.0 or lev_weight > 0.0 or chain_lev_weight > 0.0)
         )
+        n_pos_chain = L - score_rel - ttt_steps - 1
 
         def _depth_loss(
             h_cur: torch.Tensor,
             ids_cur: torch.Tensor,
             p16_cur: torch.Tensor,
             d_idx: int,
-        ) -> torch.Tensor:
+        ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
             d_loss = torch.zeros((), device=h_cur.device, dtype=torch.float32)
+            acc_rows_out: Optional[torch.Tensor] = None
             if full_kl_weight > 0.0:
                 kl_full = exact_vocab_kl_loss(
                     h_cur, lm_head_weight, ids_cur, p16_cur,
@@ -806,14 +996,30 @@ if nn is not None:
                 d_loss = d_loss + full_kl_weight * kl_full
                 metrics[f"kl_d{d_idx}"] = round(float(kl_full.detach().item()), 4)
             if use_fr_hybrid:
-                comb_fr, kl_fr, lev_fr = shortlist_nvfp4_hybrid_loss(
-                    h_cur, fr_head_weight, fr_inv, ids_cur, p16_cur,
-                    kl_weight=fr_kl_weight, lev_weight=lev_weight,
-                    draft_sharp=draft_sharp, sub_rows=kl_sub_rows,
-                )
-                d_loss = d_loss + comb_fr
-                metrics[f"lev_d{d_idx}"] = round(1.0 - float(lev_fr.item()), 4)
-            return d_loss
+                if lev_top32_minp:
+                    kl_fr, acc_rows = shortlist_top32_minp_loss(
+                        h_cur, fr_head_weight, fr_inv, ids_cur, p16_cur,
+                        kl_weight=fr_kl_weight, draft_sharp=draft_sharp,
+                        min_p=draft_min_p, target_min_p=target_min_p,
+                        top_k=32, tau_gate=tau_gate,
+                        sharp10_frac=d0_sharp10_frac if d_idx == 0 else 0.0,
+                        sub_rows=kl_sub_rows,
+                    )
+                    if fr_kl_weight > 0.0:
+                        d_loss = d_loss + kl_fr
+                    if lev_weight > 0.0:
+                        d_loss = d_loss + lev_weight * (1.0 - acc_rows.mean())
+                    acc_rows_out = acc_rows
+                    metrics[f"lev_d{d_idx}"] = round(float(acc_rows.detach().mean().item()), 4)
+                else:
+                    comb_fr, kl_fr, lev_fr = shortlist_nvfp4_hybrid_loss(
+                        h_cur, fr_head_weight, fr_inv, ids_cur, p16_cur,
+                        kl_weight=fr_kl_weight, lev_weight=lev_weight,
+                        draft_sharp=draft_sharp, sub_rows=kl_sub_rows,
+                    )
+                    d_loss = d_loss + comb_fr
+                    metrics[f"lev_d{d_idx}"] = round(1.0 - float(lev_fr.item()), 4)
+            return d_loss, acc_rows_out
 
         if qat:
             model.cache_qat_weights(use_46=use_46, tp2_shard=tp2_qat)
@@ -821,53 +1027,98 @@ if nn is not None:
             h_fused = h_final if no_eagle3 else model.fuse_taps(taps, h_final, qat=qat, use_46=use_46)
             total_loss = torch.zeros((), device=next_tokens.device, dtype=torch.float32)
             metrics: Dict[str, float] = {}
+            chain_accs: List[torch.Tensor] = []
 
             T0 = L - 1
             inp0 = F.embedding(next_tokens[:T0].clamp(min=0), embed_weight)
             if use_ckpt:
                 h_out0, (k0, v0) = checkpoint(
-                    lambda e_, h_: model.forward_step_hass(e_, h_, qat=qat, use_46=use_46, tp2_qat=tp2_qat),
+                    lambda e_, h_: model.forward_step_hass(e_, h_, qat=qat, use_46=use_46, tp2_qat=tp2_qat, dropout=mtp_dropout),
                     inp0, h_fused[:T0], use_reentrant=False,
                 )
             else:
-                h_out0, (k0, v0) = model.forward_step_hass(inp0, h_fused[:T0], qat=qat, use_46=use_46, tp2_qat=tp2_qat)
+                h_out0, (k0, v0) = model.forward_step_hass(inp0, h_fused[:T0], qat=qat, use_46=use_46, tp2_qat=tp2_qat, dropout=mtp_dropout)
 
             h_assist0 = h_out0[score_rel:T0]
-            loss0 = _depth_loss(
-                h_assist0, top_ids[score_rel + 1 : T0 + 1], top_p16[score_rel + 1 : T0 + 1], 0
+            loss0, acc0 = _depth_loss(
+                h_assist0, top_ids[score_rel + 1 : T0 + 1], top_p16[score_rel + 1 : T0 + 1], 0,
             )
             total_loss = total_loss + (dw[0] / w_sum) * loss0
+            if acc0 is not None and n_pos_chain > 0:
+                chain_accs.append(acc0[:n_pos_chain])
 
             prefix_kv = (k0.detach(), v0.detach())
             chain_kvs: List[Tuple[torch.Tensor, torch.Tensor]] = []
             cur_h_assist = h_assist0
+            prev_mtp_states: List[torch.Tensor] = [h_assist0.detach()]
 
-            for k in range(1, ttt_steps):
+            for k in range(1, total_steps):
                 Q_k = L - score_rel - k - 1
                 if Q_k <= 1:
                     break
                 inp_k = F.embedding(next_tokens[score_rel + k : score_rel + k + Q_k].clamp(min=0), embed_weight)
                 h_in_k = cur_h_assist[:Q_k]
 
+                is_detached_tail = k >= ttt_steps
+                if is_detached_tail:
+                    h_in_k = h_in_k.detach()
+                elif hsgd_prob > 0.0:
+                    if hsgd_prob >= 1.0:
+                        h_in_k = h_in_k.detach()
+                    else:
+                        keep_g = (torch.rand((Q_k, 1), device=h_in_k.device) >= hsgd_prob).to(h_in_k.dtype)
+                        h_in_k = h_in_k * keep_g + h_in_k.detach() * (1.0 - keep_g)
+
+                # True tail HSM: blend with earlier aligned detached MTP hidden state (never clean trunk!)
+                if hsm_prob > 0.0 and (not is_detached_tail) and k >= 2:
+                    # prev_mtp_states[k-2][1 : 1+Q_k] is aligned to exact same target pos (1 fewer MTP hops)
+                    h_alt = prev_mtp_states[k - 2][1 : 1 + Q_k]
+                    if h_alt.shape[0] == Q_k:
+                        mix_mask = (torch.rand((Q_k, 1), device=h_in_k.device) < hsm_prob).to(h_in_k.dtype)
+                        alpha = torch.empty((Q_k, 1), device=h_in_k.device, dtype=torch.float32).uniform_(0.6, 0.9).to(h_in_k.dtype)
+                        h_in_k = torch.where(mix_mask > 0.5, alpha * h_in_k + (1.0 - alpha) * h_alt, h_in_k)
+
                 _ckvs = tuple(chain_kvs)
                 if use_ckpt:
                     h_out_k, (kk, vk) = checkpoint(
                         lambda e_, h_, ckvs=_ckvs: model.forward_step_hass(
-                            e_, h_, prefix_kv=prefix_kv, chain_kvs=ckvs, q_offset=score_rel, qat=qat, use_46=use_46, tp2_qat=tp2_qat
+                            e_, h_, prefix_kv=prefix_kv, chain_kvs=ckvs, q_offset=score_rel,
+                            qat=qat, use_46=use_46, tp2_qat=tp2_qat, dropout=mtp_dropout,
                         ),
                         inp_k, h_in_k, use_reentrant=False,
                     )
                 else:
                     h_out_k, (kk, vk) = model.forward_step_hass(
-                        inp_k, h_in_k, prefix_kv=prefix_kv, chain_kvs=_ckvs, q_offset=score_rel, qat=qat, use_46=use_46, tp2_qat=tp2_qat
+                        inp_k, h_in_k, prefix_kv=prefix_kv, chain_kvs=_ckvs, q_offset=score_rel,
+                        qat=qat, use_46=use_46, tp2_qat=tp2_qat, dropout=mtp_dropout,
                     )
                 chain_kvs.append((kk.detach(), vk.detach()))
+                prev_mtp_states.append(h_out_k.detach())
 
                 tgt_ids = top_ids[score_rel + k + 1 : score_rel + k + 1 + Q_k]
                 tgt_p16 = top_p16[score_rel + k + 1 : score_rel + k + 1 + Q_k]
-                loss_k = _depth_loss(h_out_k, tgt_ids, tgt_p16, k)
-                total_loss = total_loss + (dw[k] / w_sum) * loss_k
+                loss_k, acc_k = _depth_loss(h_out_k, tgt_ids, tgt_p16, k)
+                step_w = tail_weight if is_detached_tail else (dw[k] / w_sum)
+                total_loss = total_loss + step_w * loss_k
+                if (not is_detached_tail) and acc_k is not None and n_pos_chain > 0:
+                    chain_accs.append(acc_k[:n_pos_chain])
                 cur_h_assist = h_out_k
+
+            if lev_top32_minp and chain_lev_weight > 0.0 and len(chain_accs) >= 2:
+                reach = chain_accs[0]
+                e_all = reach
+                e_d2 = reach
+                for ci in range(1, len(chain_accs)):
+                    reach = reach * chain_accs[ci]
+                    e_all = e_all + reach
+                    if ci == 1:
+                        e_d2 = e_d2 + reach
+                e_d2_norm = e_d2.mean() / 2.0
+                e_all_norm = e_all.mean() / float(len(chain_accs))
+                chain_obj = chain_d2_frac * e_d2_norm + (1.0 - chain_d2_frac) * e_all_norm
+                total_loss = total_loss + chain_lev_weight * (1.0 - chain_obj)
+                metrics["E_d2_tr"] = round(1.0 + float(e_d2.detach().mean().item()), 4)
+                metrics["E_all_tr"] = round(1.0 + float(e_all.detach().mean().item()), 4)
         finally:
             if qat:
                 model.clear_qat_cache()
@@ -902,6 +1153,7 @@ if nn is not None:
         alt_frspec_ids: Optional[torch.Tensor] = None,
         fr_head_prequant: Optional[torch.Tensor] = None,
         alt_fr_head_prequant: Optional[torch.Tensor] = None,
+        target_min_p: float = 0.0,
     ) -> Dict[str, dict]:
         model.eval()
         if qat:
@@ -959,6 +1211,9 @@ if nn is not None:
             lg_t = lg_g if k_step == 0 else F.linear(h_t, head_w).float()
             pt_all = tgt_p16_k.float().clamp(min=0.0)
             pt_all = pt_all / pt_all.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+            if target_min_p > 0.0:
+                pt_all = torch.where(pt_all >= target_min_p * pt_all[:, :1], pt_all, torch.zeros_like(pt_all))
+                pt_all = pt_all / pt_all.sum(dim=-1, keepdim=True).clamp(min=1e-12)
             # Exact chonkengine runtime top-32 + min_p=0.005 evaluation!
             tk_v, tk_i = torch.topk(lg_t, min(32, lg_t.shape[1]), dim=-1)
             tk_gid = ids_map[tk_i]
@@ -1138,6 +1393,7 @@ if nn is not None:
                         tot_ls[d][0] += lev_sharp_map[cname][d][0]
                         tot_ls[d][1] += lev_sharp_map[cname][d][1]
                     entry["lev_sharp15_by_d"] = lss
+                    entry["E_lev_sharp15_d2"] = _expected_lev(lss, 2)
                     entry["E_lev_sharp15_d3"] = _expected_lev(lss, 3)
                     entry["E_lev_sharp15_all"] = _expected_lev(lss, max_depth)
                 res[cname] = entry
@@ -1157,6 +1413,7 @@ if nn is not None:
             if lev_sharp_map is not None:
                 tot_lss = [round(tot_ls[d][0] / max(tot_ls[d][1], 1.0), 4) for d in range(max_depth)]
                 ov["lev_sharp15_by_d"] = tot_lss
+                ov["E_lev_sharp15_d2"] = _expected_lev(tot_lss, 2)
                 ov["E_lev_sharp15_d3"] = _expected_lev(tot_lss, 3)
                 ov["E_lev_sharp15_all"] = _expected_lev(tot_lss, max_depth)
             res["_overall"] = ov
@@ -1349,6 +1606,61 @@ def run_self_test() -> None:
         max_gerr = (g_custom - h_ref.grad).abs().max().item()
         assert max_gerr < 1e-5, f"ShortlistNvfp4HybridLossFunction grad mismatch: {max_gerr}"
 
+        # Verify ShortlistTop32MinPLossFunction exact per-row chain gradient against pure autograd!
+        h_t32 = torch.randn(6, HIDDEN, dtype=torch.float32, requires_grad=True)
+        row_w = torch.tensor([1.4, 0.8, 1.1, 0.5, 1.7, 0.9], dtype=torch.float32)
+        kl_t32, acc_t32 = shortlist_top32_minp_loss(
+            h_t32, w_chk, fr_inv, ids_chk, p_chk,
+            kl_weight=0.35, draft_sharp=1.5, min_p=0.005, target_min_p=0.005,
+            top_k=16, tau_gate=0.35, sharp10_frac=0.20, sub_rows=4,
+        )
+        (kl_t32 - (row_w * acc_t32).sum()).backward()
+        g_t32_custom = h_t32.grad.clone()
+
+        h_t32_ref = h_t32.detach().clone().requires_grad_(True)
+        pt_r = p_chk.float().clamp(min=0.0)
+        pt_r = pt_r / pt_r.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        pt_l = torch.where(pt_r >= 0.005 * pt_r[:, :1], pt_r, torch.zeros_like(pt_r))
+        pt_l = pt_l / pt_l.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        lg_r = F.linear(h_t32_ref, w_chk)
+        lp_r = lg_r - torch.logsumexp(lg_r, dim=-1, keepdim=True)
+        kl_r = ((pt_n * (torch.log(pt_n.clamp(min=1e-12)) - lp_r.gather(1, sidx))).sum(dim=-1, keepdim=True) * vrow).mean()
+        tk_v_r, tk_i_r = torch.topk(lg_r, 16, dim=-1)
+        eq_r = (tk_i_r.unsqueeze(2) == sidx.unsqueeze(1)) & in_m.unsqueeze(1)
+        p_on_tk_r = (eq_r.float() * pt_l.unsqueeze(1)).sum(dim=2)
+        extra_m_r = in_m & (~eq_r.any(dim=1))
+        u_v_r = torch.cat([tk_v_r, lg_r.gather(1, sidx)], dim=1)
+        u_p_r = torch.cat([p_on_tk_r, torch.where(extra_m_r, pt_l, torch.zeros_like(pt_l))], dim=1)
+        u_val_r = torch.cat([torch.ones((6, 16), dtype=torch.bool), extra_m_r], dim=1)
+
+        def _ref_acc(sh):
+            z_r = (u_v_r - u_v_r[:, :1]) * sh
+            lgm_r = torch.cat([torch.zeros((6, 1)), F.logsigmoid((z_r[:, 1:] - math.log(0.005)) / 0.35)], dim=1)
+            lgt_r = torch.cat([torch.zeros((6, 16)), F.logsigmoid((u_v_r[:, 16:] - u_v_r[:, 15:16]) / 0.35)], dim=1)
+            lw_r = torch.where(u_val_r, z_r.clamp(max=0.0) + lgm_r + lgt_r, torch.full_like(u_v_r, -1e9))
+            q_r = torch.exp(lw_r - torch.logsumexp(lw_r, dim=-1, keepdim=True))
+            return torch.minimum(u_p_r, q_r).sum(dim=-1)
+
+        acc_r = 0.80 * _ref_acc(1.5) + 0.20 * _ref_acc(1.0)
+        (0.35 * kl_r - (row_w * acc_r).sum()).backward()
+        max_t32_gerr = (g_t32_custom - h_t32_ref.grad).abs().max().item()
+        assert max_t32_gerr < 1e-5, f"ShortlistTop32MinPLossFunction grad mismatch: {max_t32_gerr}"
+        assert (acc_t32.detach() - acc_r.detach()).abs().max().item() < 1e-5
+
+        # Verify full train_chunk_prompt_aware with top32+minp + chain + HSGD + HSM + dropout + detached tail!
+        m.zero_grad(set_to_none=True)
+        loss_v3, met_v3 = train_chunk_prompt_aware(
+            m, emb, w_lm, taps, h_fin, ntoks, t_ids, t_p,
+            score_rel=score_rel, ttt_steps=3, depth_weights=(1.0, 0.55, 0.32),
+            qat=True, use_46=False, tp2_qat=True, kl_sub_rows=8, use_ckpt=False, no_eagle3=True,
+            fr_head_weight=fr_w, fr_inv=fr_inv, full_kl_weight=0.4, fr_kl_weight=0.3, lev_weight=0.5,
+            draft_sharp=1.5, lev_top32_minp=True, draft_min_p=0.005, target_min_p=0.005,
+            tau_gate=0.35, chain_lev_weight=1.2, chain_d2_frac=0.5, hsgd_prob=0.2, hsm_prob=0.1,
+            detached_tail_steps=1, tail_weight=0.10, mtp_dropout=0.05, d0_sharp10_frac=0.20,
+        )
+        loss_v3.backward()
+        assert math.isfinite(float(loss_v3.item())) and "E_d2_tr" in met_v3 and "lev_d3" in met_v3
+
         # Verify TP=2 QAT checkpoint replay produces identical gradients under asymmetric K-shards!
         with torch.no_grad():
             for sh_lin in (m.mtp_linear, m.attn_wo, m.shared_w2):
@@ -1429,6 +1741,20 @@ def main() -> None:
     ap.add_argument("--fr-kl-weight", type=float, default=0.0)
     ap.add_argument("--lev-weight", type=float, default=0.0)
     ap.add_argument("--draft-sharp", type=float, default=1.5)
+    ap.add_argument("--lev-top32-minp", action="store_true", help="Use exact runtime Top-32 + min_p smooth-gated Leviathan loss")
+    ap.add_argument("--draft-min-p", type=float, default=0.005)
+    ap.add_argument("--target-min-p", type=float, default=0.005)
+    ap.add_argument("--tau-gate", type=float, default=0.35)
+    ap.add_argument("--chain-lev-weight", type=float, default=0.0, help="Exact multi-step expected-tokens chain Leviathan weight")
+    ap.add_argument("--chain-d2-frac", type=float, default=0.50, help="Blend between E_lev_d2 (B=8) and E_lev_all (B=1)")
+    ap.add_argument("--hsgd-prob", type=float, default=0.0, help="Hidden State Gradient Detach prob on k>=1")
+    ap.add_argument("--hsm-prob", type=float, default=0.0, help="Hidden State Mixing prob with earlier aligned MTP state on k>=2")
+    ap.add_argument("--detached-tail-steps", type=int, default=0, help="Extra detached tail depth steps beyond ttt_steps")
+    ap.add_argument("--tail-weight", type=float, default=0.12)
+    ap.add_argument("--chunk-jitter", type=int, default=0, help="Random per-epoch chunk window start jitter (tokens)")
+    ap.add_argument("--stock-wd", type=float, default=0.0, help="Decoupled L2-SP weight decay pulling 2D weights toward stock pretrained weights")
+    ap.add_argument("--mtp-dropout", type=float, default=0.0, help="Training-only residual dropout inside MTP block (0 disables)")
+    ap.add_argument("--d0-sharp10-frac", type=float, default=0.0, help="Blend fraction of sharp=1.0 Top-32 Leviathan objective on d=0")
     ap.add_argument("--freeze-mtp", action="store_true")
     ap.add_argument("--no-eagle3", action="store_true", help="Train zero-overhead MTP-only overlay without eagle3_fc_fuse")
     ap.add_argument("--embed-frspec-map", action="store_true", help="Embed mtp_id_map (int32) inside exported safetensors")
@@ -1485,16 +1811,17 @@ def main() -> None:
             ("--full-kl-weight", args.full_kl_weight),
             ("--fr-kl-weight", args.fr_kl_weight),
             ("--lev-weight", args.lev_weight),
+            ("--chain-lev-weight", args.chain_lev_weight),
         ):
             if not math.isfinite(wval) or wval < 0.0:
                 raise ValueError(f"{wname} must be finite and >= 0 (got {wval})")
-        if (args.fr_kl_weight > 0.0 or args.lev_weight > 0.0) and frspec_ids is None:
+        if (args.fr_kl_weight > 0.0 or args.lev_weight > 0.0 or args.chain_lev_weight > 0.0) and frspec_ids is None:
             raise ValueError(
-                "--fr-kl-weight / --lev-weight > 0 requires an existing --frspec-id-map file"
+                "--fr-kl-weight / --lev-weight / --chain-lev-weight > 0 requires an existing --frspec-id-map file"
             )
-        if (args.full_kl_weight + args.fr_kl_weight + args.lev_weight) <= 0.0:
+        if (args.full_kl_weight + args.fr_kl_weight + args.lev_weight + args.chain_lev_weight) <= 0.0:
             raise ValueError(
-                "At least one of --full-kl-weight, --fr-kl-weight, or --lev-weight must be > 0"
+                "At least one of --full-kl-weight, --fr-kl-weight, --lev-weight, or --chain-lev-weight must be > 0"
             )
     fr_head_w = None
     fr_inv = None
@@ -1512,6 +1839,8 @@ def main() -> None:
 
     eval_samples = load_eag_file(Path(args.eval_eag)) if args.eval_eag else []
 
+    eval_target_min_p = args.target_min_p if args.lev_top32_minp else 0.0
+
     if args.eval_only:
         t_ev = time.time()
         ev = evaluate_acceptance_prompt_aware(
@@ -1521,6 +1850,7 @@ def main() -> None:
             nvfp4_draft_head=args.nvfp4_draft_head, draft_sharp=args.draft_sharp,
             no_eagle3=args.no_eagle3, alt_frspec_ids=alt_frspec_ids,
             fr_head_prequant=fr_head_w, alt_fr_head_prequant=alt_fr_head_w,
+            target_min_p=eval_target_min_p,
         )
         print(f"[train_eagle3_mtp] EVAL-ONLY ({time.time() - t_ev:.1f}s):", flush=True)
         print(json.dumps(ev, indent=2), flush=True)
@@ -1528,7 +1858,8 @@ def main() -> None:
 
     train_samples = load_eag_file(Path(args.train_eag))
     all_train_chunks = build_prompt_aware_chunks(
-        train_samples, t_chunk=args.t_chunk, ctx_prefix=args.ctx_prefix, ttt_steps=args.ttt_steps
+        train_samples, t_chunk=args.t_chunk, ctx_prefix=args.ctx_prefix,
+        ttt_steps=args.ttt_steps + max(0, args.detached_tail_steps),
     )
     ep0_chunks = sample_epoch_chunks(
         all_train_chunks, train_samples, args.max_cls_share, random.Random(args.seed),
@@ -1550,7 +1881,9 @@ def main() -> None:
         f"[train_eagle3_mtp] Balanced 11-Domain Dataset: train={len(train_samples)} seqs ({len(all_train_chunks)} raw -> {chunks_per_epoch}/ep), "
         f"eval={len(eval_samples)} seqs | t_chunk={args.t_chunk} ctx_prefix={args.ctx_prefix} max_cls_share={args.max_cls_share} "
         f"cls_pow={args.cls_balance_power} tp2_qat={args.tp2_qat} nvfp4_head={args.nvfp4_draft_head} "
-        f"w=({args.full_kl_weight},{args.fr_kl_weight},{args.lev_weight}) ema_decay={args.ema_decay} | {total_opt_steps} opt steps\n"
+        f"w=({args.full_kl_weight},{args.fr_kl_weight},{args.lev_weight},chain={args.chain_lev_weight}) "
+        f"top32_minp={args.lev_top32_minp} hsgd={args.hsgd_prob} hsm={args.hsm_prob} "
+        f"tail={args.detached_tail_steps} jitter={args.chunk_jitter} ema_decay={args.ema_decay} | {total_opt_steps} opt steps\n"
         f"[train_eagle3_mtp] Epoch window mix: {json.dumps(dict(sorted(cls_counts.items())))}",
         flush=True,
     )
@@ -1559,6 +1892,7 @@ def main() -> None:
     key_track = "frspec_32k" if frspec_ids is not None else "full_262k"
     lev_metric = "E_lev_sharp15_d3" if frspec_ids is not None else "E_lev_d3"
     best_lev = 0.0
+    best_d2 = 0.0
     best_greedy = 0.0
 
     if eval_samples:
@@ -1570,11 +1904,13 @@ def main() -> None:
             nvfp4_draft_head=args.nvfp4_draft_head, draft_sharp=args.draft_sharp,
             no_eagle3=args.no_eagle3, alt_frspec_ids=alt_frspec_ids,
             fr_head_prequant=fr_head_w, alt_fr_head_prequant=alt_fr_head_w,
+            target_min_p=eval_target_min_p,
         )
         print(f"[train_eagle3_mtp] STEP-0 BASELINE ({time.time() - t_ev:.1f}s):", flush=True)
         print(json.dumps(base_eval, indent=2), flush=True)
         history.append({"stage": "step0_baseline", "eval": base_eval})
         best_lev = base_eval[key_track]["_overall"][lev_metric]
+        best_d2 = base_eval[key_track]["_overall"].get("E_lev_sharp15_d2", 0.0)
         best_greedy = base_eval[key_track]["_overall"]["E_tok_d3"]
 
     eagle_params = [p for n, p in model.named_parameters() if "eagle3_" in n]
@@ -1641,8 +1977,17 @@ def main() -> None:
     ema_loss = None
 
     for epoch in range(args.epochs):
+        ep_raw_chunks = (
+            build_prompt_aware_chunks(
+                train_samples, t_chunk=args.t_chunk, ctx_prefix=args.ctx_prefix,
+                ttt_steps=args.ttt_steps + max(0, args.detached_tail_steps),
+                jitter=args.chunk_jitter, rng=rng,
+            )
+            if args.chunk_jitter > 0
+            else all_train_chunks
+        )
         train_chunks = sample_epoch_chunks(
-            all_train_chunks, train_samples, args.max_cls_share, rng,
+            ep_raw_chunks, train_samples, args.max_cls_share, rng,
             cls_balance_power=args.cls_balance_power, max_cls_repeat=args.max_cls_repeat,
         )
         for si, w0, w1, score_rel in train_chunks:
@@ -1681,15 +2026,42 @@ def main() -> None:
                 fr_kl_weight=args.fr_kl_weight,
                 lev_weight=args.lev_weight,
                 draft_sharp=args.draft_sharp,
+                lev_top32_minp=args.lev_top32_minp,
+                draft_min_p=args.draft_min_p,
+                target_min_p=args.target_min_p,
+                tau_gate=args.tau_gate,
+                chain_lev_weight=args.chain_lev_weight,
+                chain_d2_frac=args.chain_d2_frac,
+                hsgd_prob=args.hsgd_prob,
+                hsm_prob=args.hsm_prob,
+                detached_tail_steps=args.detached_tail_steps,
+                tail_weight=args.tail_weight,
+                mtp_dropout=args.mtp_dropout,
+                d0_sharp10_frac=args.d0_sharp10_frac,
             )
             (loss / float(args.grad_accum)).backward()
             accum_loss += float(loss.detach().item())
             accum_cnt += 1
             chunk_global += 1
 
+            def _apply_stock_wd() -> None:
+                if args.stock_wd <= 0.0 or in_warmup or args.freeze_mtp:
+                    return
+                lr_cur = opt.param_groups[1]["lr"]
+                if lr_cur <= 0.0:
+                    return
+                decay = min(0.5, lr_cur * args.stock_wd)
+                with torch.no_grad():
+                    for name, p in model.named_parameters():
+                        if name in stock_anchor and p.requires_grad and p.ndim >= 2:
+                            p.data.copy_(
+                                (p.data.float() + decay * (stock_anchor[name] - p.data.float())).to(p.dtype)
+                            )
+
             if accum_cnt >= args.grad_accum:
                 torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
                 opt.step()
+                _apply_stock_wd()
                 opt.zero_grad(set_to_none=True)
                 if qat_on:
                     update_ema()
@@ -1712,6 +2084,16 @@ def main() -> None:
         if accum_cnt > 0:
             torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
             opt.step()
+            if args.stock_wd > 0.0 and (not args.freeze_mtp):
+                lr_cur = opt.param_groups[1]["lr"]
+                if lr_cur > 0.0:
+                    decay = min(0.5, lr_cur * args.stock_wd)
+                    with torch.no_grad():
+                        for name, p in model.named_parameters():
+                            if name in stock_anchor and p.requires_grad and p.ndim >= 2:
+                                p.data.copy_(
+                                    (p.data.float() + decay * (stock_anchor[name] - p.data.float())).to(p.dtype)
+                                )
             opt.zero_grad(set_to_none=True)
             if chunk_global >= qat_start_chunk:
                 update_ema()
@@ -1728,13 +2110,16 @@ def main() -> None:
                 nvfp4_draft_head=args.nvfp4_draft_head, draft_sharp=args.draft_sharp,
                 no_eagle3=args.no_eagle3, alt_frspec_ids=alt_frspec_ids,
                 fr_head_prequant=fr_head_w, alt_fr_head_prequant=alt_fr_head_w,
+                target_min_p=eval_target_min_p,
             )
             ov = ev_ep[key_track]["_overall"]
             sc_lev = ov[lev_metric]
+            sc_d2 = ov.get("E_lev_sharp15_d2", 0.0)
             sc_grd = ov["E_tok_d3"]
             print(
                 f"[train_eagle3_mtp] EPOCH {epoch + 1} EVAL ({time.time() - t_ev:.1f}s) | "
                 f"{key_track} {lev_metric}={sc_lev:.4f} (best={best_lev:.4f}) | "
+                f"E_lev_d2={sc_d2:.4f} (best={best_d2:.4f}) | "
                 f"E_tok_d3={sc_grd:.3f} (best={best_greedy:.3f}):",
                 flush=True,
             )
@@ -1746,6 +2131,9 @@ def main() -> None:
                 if alt_frspec_ids is not None and args.embed_frspec_map:
                     save_file(model.export_chonk_overlay(fusion_only=args.freeze_mtp, no_eagle3=args.no_eagle3, frspec_ids=alt_frspec_ids), str(out_dir / "eagle3_best_lev_altmap_overlay.safetensors"))
                 print(f"  -> NEW BEST LEV saved (raw): {lev_metric}={best_lev:.4f}", flush=True)
+            if sc_d2 > best_d2:
+                best_d2 = sc_d2
+                save_file(model.export_chonk_overlay(fusion_only=args.freeze_mtp, no_eagle3=args.no_eagle3, frspec_ids=embed_map_arg), str(out_dir / "eagle3_best_d2_overlay.safetensors"))
             if sc_grd > best_greedy:
                 best_greedy = sc_grd
                 save_file(model.export_chonk_overlay(fusion_only=args.freeze_mtp, no_eagle3=args.no_eagle3, frspec_ids=embed_map_arg), str(out_dir / "eagle3_best_greedy_overlay.safetensors"))
@@ -1764,11 +2152,12 @@ def main() -> None:
                     nvfp4_draft_head=args.nvfp4_draft_head, draft_sharp=args.draft_sharp,
                     no_eagle3=args.no_eagle3, alt_frspec_ids=alt_frspec_ids,
                     fr_head_prequant=fr_head_w, alt_fr_head_prequant=alt_fr_head_w,
+                    target_min_p=eval_target_min_p,
                 )
                 ov_em = ev_em[key_track]["_overall"]
                 print(
                     f"[train_eagle3_mtp] EPOCH {epoch + 1} EMA EVAL ({time.time() - t_em:.1f}s) | "
-                    f"{lev_metric}={ov_em[lev_metric]:.4f} | E_tok_d3={ov_em['E_tok_d3']:.3f}",
+                    f"{lev_metric}={ov_em[lev_metric]:.4f} | E_lev_d2={ov_em.get('E_lev_sharp15_d2', 0.0):.4f} | E_tok_d3={ov_em['E_tok_d3']:.3f}",
                     flush=True,
                 )
                 history.append({"stage": f"epoch_{epoch + 1}_ema", "opt_step": opt_step, "eval": ev_em})
@@ -1778,6 +2167,9 @@ def main() -> None:
                     if alt_frspec_ids is not None and args.embed_frspec_map:
                         save_file(model.export_chonk_overlay(fusion_only=args.freeze_mtp, no_eagle3=args.no_eagle3, frspec_ids=alt_frspec_ids), str(out_dir / "eagle3_best_lev_altmap_overlay.safetensors"))
                     print(f"  -> NEW BEST LEV saved (EMA): {lev_metric}={best_lev:.4f}", flush=True)
+                if ov_em.get("E_lev_sharp15_d2", 0.0) > best_d2:
+                    best_d2 = ov_em.get("E_lev_sharp15_d2", 0.0)
+                    save_file(model.export_chonk_overlay(fusion_only=args.freeze_mtp, no_eagle3=args.no_eagle3, frspec_ids=embed_map_arg), str(out_dir / "eagle3_best_d2_overlay.safetensors"))
                 if ov_em["E_tok_d3"] > best_greedy:
                     best_greedy = ov_em["E_tok_d3"]
                     save_file(model.export_chonk_overlay(fusion_only=args.freeze_mtp, no_eagle3=args.no_eagle3, frspec_ids=embed_map_arg), str(out_dir / "eagle3_best_greedy_overlay.safetensors"))
