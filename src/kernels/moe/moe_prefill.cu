@@ -1,21 +1,14 @@
-// Prefill / batched OCP MXFP4 Shortcut Latent MoE using Count-Aware Bimodal
+// Prefill / batched OCP MXFP4 Shortcut Latent MoE using Count-Aware 3-Tier
 // hardware-native W4A8 MXFP8 x MXFP4 Tensor Core GEMMs + 0.0000-KL Sparse w2_col
 // FP16 Tensor Core Down (sm_120a / sm_121a):
-//   1. moe_route -> idx[T*10], wts[T*10]
-//   2. Count per expert -> 512-thread scan + bitonic sort + load-balanced batch emission:
-//      - T <= 16:  Single-launch TM16 Up (128t, 4 CTAs/SM) + Sparse w2_col FP16 TC Down
-//                  (256t, TileN=256, 128B/active-col coalesced loads; skips all zero cols!).
-//                  Every expert has count <= T <= 16 (single tile -> bit-exact deterministic).
-//      - T > 16:   Bimodal 3-Tier Count-Aware (STACK:0 warp-parallel LPT bin-packing):
-//                  * Tier A Cold (1..16 rows):  TM16 Up + Sparse w2_col FP16 TC Down
-//                  * Tier B Med  (17..64 rows): TM64 Up + Dense W4A8 Down
-//                  * Tier C Hot  (> 64 rows):   HOT_128x128_BK64 (256t, 2 CTAs/SM,
-//                    pre-unpacked sB + ldmatrix_x4 on A & B + ping-pong a_cur/a_nxt + uniform
-//                    dead-row mr skipping + 2-step bv lookahead, L2-balanced LPT batches).
-//   3. Quantize h_lat BF16 [T][768] -> MXFP8 (x_q, x_s) right into L2.
-//   4. Up (exact ClampedRelu2 + register-direct MXFP8 quant) -> LIFO reverse-order Down
-//      (4-shuffle 64B st.global.cs into contiguous ws.down) per batch to preserve L2 act_q hits.
-//   5. Deterministic k=0..9 2-way pipelined SMEM-cached combine -> y_lat BF16 [T][768].
+//   1. moe_route -> idx[T*10], wts[T*10]; count per expert -> 512-thread parallel scan
+//      + bitonic sort + serpentine tier emission (~8 us).
+//   2. Tier A Cold (1..16 rows): TM16 Up (with precomputed cold_nz_mask) + Sparse w2_col
+//      FP16 TC Down<16> (LDG.128 w2_col overlapped with sA load + act_q L2 discard).
+//   3. Tier B Med (17..64 rows) & Tier C Hot (> 64 rows): 128x128x64 (or 64x128x128)
+//      W4A8 Up/Down with full sSA_all+sSB_all preload, sequential st.cs to ws.down,
+//      and last-Down-CTA discard.global.L2 on dead act_q lines.
+//   4. 2-ahead pipelined ld.global.cs combine kernel -> y_lat BF16 [T][768].
 
 #include "kernels/moe/moe.h"
 
@@ -29,9 +22,8 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
-#include <atomic>
-
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
@@ -42,9 +34,11 @@ namespace {
 constexpr int kE          = dims::kExperts;       // 512
 constexpr int kTopK       = dims::kTopK;          // 10
 constexpr int kLatent     = dims::kExpertLatent;  // 768
-constexpr int kTileK      = 128;                  // Cold/Med: 4 x k32 block-scale steps
-constexpr int kHotTileK   = 64;                   // Hot 128x128 W4A8: 2 x k32 block-scale steps
+constexpr int kTileK      = 128;                  // Cold/Med/Ref: 4 x k32 block-scale steps
+constexpr int kHotTileK   = 64;                   // Hot 128x128 W4A8: 2 x k32 steps
 constexpr int kMaxBatches = 32;
+
+enum class W2Layout { Raw = 0, Blk8 = 1, Col = 2 };
 
 constexpr std::size_t align256(std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255u}; }
 
@@ -68,9 +62,83 @@ __device__ __forceinline__ std::int32_t warp_scan_excl_i32(std::int32_t v, int l
     return x - v;
 }
 
+__device__ __forceinline__ std::int32_t moe_atom_add_acq_rel_i32(std::int32_t* p, std::int32_t v) {
+    std::int32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;"
+                 : "=r"(old)
+                 : "l"(p), "r"(v)
+                 : "memory");
+    return old;
+}
+
+__device__ __forceinline__ void moe_discard_l2_128(const void* line) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("discard.global.L2 [%0], 128;" ::"l"(line) : "memory");
+#else
+    (void)line;
+#endif
+}
+
+__device__ __forceinline__ uint4 moe_ld_cs_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
 // -----------------------------------------------------------------------------
-// Grouping + STACK:0 3-Tier Count-Aware LPT Bin-Packed & Serpentine Batch Emission.
+// Combine + Grouping + Fully Parallel 3-Tier Count-Aware Scan
 // -----------------------------------------------------------------------------
+__global__ __launch_bounds__(96) void moe_prefill_combine_kernel(
+    const __nv_bfloat16* __restrict__ down_out, const std::int32_t* __restrict__ token_to_pair,
+    const float* __restrict__ wts, __nv_bfloat16* __restrict__ y_lat_out) {
+    const std::int64_t t = static_cast<std::int64_t>(blockIdx.x);
+    const int tid        = static_cast<int>(threadIdx.x);  // 0..95 -> 8 dims/thread
+    const int col        = tid * 8;
+
+    __shared__ std::int32_t s_pos[kTopK];
+    __shared__ float s_wt[kTopK];
+    if (tid < kTopK) {
+        s_pos[tid] = token_to_pair[t * kTopK + tid];
+        s_wt[tid]  = wts[t * kTopK + tid];
+    }
+    __syncthreads();
+
+    auto ld_down_cs = [&](int k) -> uint4 {
+        const float w = s_wt[k];
+        if (w == 0.0f) return make_uint4(0u, 0u, 0u, 0u);
+        return moe_ld_cs_u4(down_out + static_cast<std::int64_t>(s_pos[k]) * kLatent + col);
+    };
+
+    // 2-ahead software-pipelined streaming load (ld.global.cs.v4.u32 -> 0 L2 pollution!).
+    uint4 r0     = ld_down_cs(0);
+    uint4 r1     = ld_down_cs(1);
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+        const uint4 r_nxt = (k + 2 < kTopK) ? ld_down_cs(k + 2) : make_uint4(0u, 0u, 0u, 0u);
+        const float w     = s_wt[k];
+        if (w != 0.0f) {
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f = __bfloat1622float2(b2[i]);
+                acc[2 * i + 0] = fmaf(f.x, w, acc[2 * i + 0]);
+                acc[2 * i + 1] = fmaf(f.y, w, acc[2 * i + 1]);
+            }
+        }
+        r0 = r1;
+        r1 = r_nxt;
+    }
+    __nv_bfloat162 ob[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        ob[i] = __floats2bfloat162_rn(acc[2 * i + 0], acc[2 * i + 1]);
+    }
+    *reinterpret_cast<uint4*>(y_lat_out + t * kLatent + col) = *reinterpret_cast<const uint4*>(ob);
+}
+
 __global__ __launch_bounds__(256) void moe_count_kernel(
     const std::int32_t* __restrict__ idx, std::int32_t num_pairs,
     std::int32_t* __restrict__ counts) {
@@ -78,15 +146,17 @@ __global__ __launch_bounds__(256) void moe_count_kernel(
     if (i < num_pairs) atomicAdd(&counts[idx[i]], 1);
 }
 
+// Fully parallel 512-thread 3-Tier Count-Aware Scan (ZERO 512-iteration serial loops!):
+//   - Bitonic sort descending by count -> parallel tier rank scan -> serpentine batch assignment
+//     -> warp-parallel per-slot prefix scans & parallel tile emission (~8 us vs 75 us serial!).
 template <int ColdMax, int MedMax, int HotTileM, int MedBatches, int HotBatches>
-__global__ __launch_bounds__(512) void moe_scan_tiers_kernel(
+__global__ __launch_bounds__(512) void moe_scan_tiers_batched_kernel(
     const std::int32_t* __restrict__ counts, std::int32_t* __restrict__ offsets,
     std::int32_t* __restrict__ cursors, int4* __restrict__ tiles,
-    std::int32_t* __restrict__ batch_base, std::int32_t* __restrict__ batch_tiles) {
+    std::int32_t* __restrict__ batch_base, std::int32_t* __restrict__ batch_tiles,
+    std::int32_t* __restrict__ tile_dn_done) {
     constexpr int kTotalSlots = 1 + MedBatches + HotBatches;
-    static_assert(kTotalSlots <= kMaxBatches);
-    static_assert(MedBatches >= 1 && HotBatches >= 1);
-
+    static_assert(kTotalSlots <= 16);
     const int e    = static_cast<int>(threadIdx.x);
     const int warp = e >> 5;
     const int lane = e & 31;
@@ -95,18 +165,18 @@ __global__ __launch_bounds__(512) void moe_scan_tiers_kernel(
     __shared__ std::int32_t s_off[kE];
     __shared__ std::uint32_t s_key[kE];
     __shared__ std::uint8_t s_slot[kE];
-    __shared__ std::int32_t s_slot_rows[kTotalSlots];
-    __shared__ std::int32_t s_slot_nt[kTotalSlots];
-    __shared__ std::int32_t s_slot_tcur[kTotalSlots];
+    __shared__ std::int32_t s_nt[kE];
+    __shared__ std::int32_t s_tpos[kE];
+    __shared__ std::int32_t s_apos[kE];
+    __shared__ std::int32_t s_slot_nt[16];
+    __shared__ std::int32_t s_slot_base[16];
+    __shared__ std::int32_t s_tot_tiles;
+    __shared__ std::int32_t s_tier_tot[3];
 
     const std::int32_t c  = counts[e];
     std::int32_t wp_tot   = 0;
     const std::int32_t ep = warp_scan_excl_i32(c, lane, wp_tot);
     if (lane == 31) s_wp[warp] = wp_tot;
-    if (e < kTotalSlots) {
-        s_slot_rows[e] = 0;
-        s_slot_nt[e]   = 0;
-    }
     __syncthreads();
 
     if (warp == 0) {
@@ -141,81 +211,112 @@ __global__ __launch_bounds__(512) void moe_scan_tiers_kernel(
         }
     }
 
-    __shared__ int s_n_active;
-    if (e == 0) {
-        int n_active = 0;
-        for (int r = 0; r < kE; ++r) {
-            const std::int32_t cnt = static_cast<std::int32_t>(s_key[r] >> 9);
-            if (cnt == 0) break;
-            ++n_active;
-            int slot        = 0;
-            std::int32_t nt = 1;
-            if (cnt <= ColdMax) {
-                slot = 0;
-                nt   = 1;
-            } else if (cnt <= MedMax) {
-                int best            = 1;
-                std::int32_t best_r = s_slot_rows[1];
-                for (int b = 1; b < MedBatches; ++b) {
-                    if (s_slot_rows[1 + b] < best_r) {
-                        best_r = s_slot_rows[1 + b];
-                        best   = 1 + b;
-                    }
-                }
-                slot = best;
-                nt   = 1;
-            } else {
-                const int h0        = 1 + MedBatches;
-                int best            = h0;
-                std::int32_t best_r = s_slot_rows[h0];
-                for (int b = 1; b < HotBatches; ++b) {
-                    if (s_slot_rows[h0 + b] < best_r) {
-                        best_r = s_slot_rows[h0 + b];
-                        best   = h0 + b;
-                    }
-                }
-                slot = best;
-                nt   = (cnt + HotTileM - 1) / HotTileM;
-            }
-            s_slot[r] = static_cast<std::uint8_t>(slot);
-            s_slot_rows[slot] += cnt;
-            s_slot_nt[slot] += nt;
-        }
-        s_n_active = n_active;
-
-        std::int32_t running = 0;
-        for (int s = 0; s < kTotalSlots; ++s) {
-            s_slot_tcur[s] = running;
-            batch_base[s]  = running;
-            batch_tiles[s] = s_slot_nt[s];
-            running += s_slot_nt[s];
+    const std::int32_t cnt = static_cast<std::int32_t>(s_key[e] >> 9);
+    const int is_hot       = (cnt > MedMax) ? 1 : 0;
+    const int is_med       = (cnt > ColdMax && cnt <= MedMax) ? 1 : 0;
+    const int is_cold      = (cnt > 0 && cnt <= ColdMax) ? 1 : 0;
+    const std::int32_t packed = is_hot | (is_med << 10) | (is_cold << 20);
+    std::int32_t w_pk         = 0;
+    (void)warp_scan_excl_i32(packed, lane, w_pk);
+    if (lane == 31) s_wp[warp] = w_pk;
+    __syncthreads();
+    if (warp == 0) {
+        const std::int32_t vp = (lane < 16) ? s_wp[lane] : 0;
+        std::int32_t g_pk     = 0;
+        (void)warp_scan_excl_i32(vp, lane, g_pk);
+        if (lane == 0) {
+            s_tier_tot[0] = g_pk & 1023;
+            s_tier_tot[1] = (g_pk >> 10) & 1023;
+            s_tier_tot[2] = (g_pk >> 20) & 1023;
         }
     }
     __syncthreads();
 
-    if (warp == 0 && lane < kTotalSlots) {
-        const int n_act    = s_n_active;
-        std::int32_t t_cur = s_slot_tcur[lane];
-        std::int32_t a_cur = 0;
-        const bool is_hot  = (lane >= 1 + MedBatches);
-        for (int r = 0; r < n_act; ++r) {
-            if (static_cast<int>(s_slot[r]) != lane) continue;
-            const std::uint32_t key   = s_key[r];
-            const std::int32_t cnt    = static_cast<std::int32_t>(key >> 9);
-            const std::int32_t exp_id = (kE - 1) - static_cast<std::int32_t>(key & 511u);
-            const std::int32_t p_beg  = s_off[exp_id];
-            if (!is_hot) {
-                tiles[t_cur++] = make_int4(exp_id, p_beg, cnt, a_cur);
-            } else {
-                const std::int32_t nt = (cnt + HotTileM - 1) / HotTileM;
-                for (std::int32_t t = 0; t < nt; ++t) {
-                    const std::int32_t sub_off = t * HotTileM;
-                    const std::int32_t sub_cnt = min(HotTileM, cnt - sub_off);
-                    tiles[t_cur++] =
-                        make_int4(exp_id, p_beg + sub_off, sub_cnt, a_cur + sub_off);
-                }
+    const int n_hot   = s_tier_tot[0];
+    const int n_med   = s_tier_tot[1];
+    std::uint8_t slot = 255u;
+    std::int32_t nt   = 0;
+    if (cnt > 0) {
+        if (cnt > MedMax) {
+            const int rk = e;
+            const int g  = rk / HotBatches;
+            const int m  = rk - g * HotBatches;
+            const int b  = (g & 1) ? (HotBatches - 1 - m) : m;
+            slot         = static_cast<std::uint8_t>(1 + MedBatches + b);
+            nt           = (cnt + HotTileM - 1) / HotTileM;
+        } else if (cnt > ColdMax) {
+            const int rk = e - n_hot;
+            const int g  = rk / MedBatches;
+            const int m  = rk - g * MedBatches;
+            const int b  = (g & 1) ? (MedBatches - 1 - m) : m;
+            slot         = static_cast<std::uint8_t>(1 + b);
+            nt           = 1;
+        } else {
+            slot = 0u;
+            nt   = 1;
+        }
+    }
+    s_slot[e] = slot;
+    s_nt[e]   = nt;
+    __syncthreads();
+
+    if (warp < kTotalSlots) {
+        std::int32_t run_t = 0;
+        std::int32_t run_a = 0;
+        const int n_act    = n_hot + n_med + s_tier_tot[2];
+        for (int base = 0; base < n_act; base += 32) {
+            const int r            = base + lane;
+            const bool match       = (r < n_act) && (static_cast<int>(s_slot[r]) == warp);
+            const std::int32_t t_v = match ? s_nt[r] : 0;
+            const std::int32_t a_v = match ? static_cast<std::int32_t>(s_key[r] >> 9) : 0;
+            std::int32_t wt = 0, wa = 0;
+            const std::int32_t et = warp_scan_excl_i32(t_v, lane, wt);
+            const std::int32_t ea = warp_scan_excl_i32(a_v, lane, wa);
+            if (match) {
+                s_tpos[r] = run_t + et;
+                s_apos[r] = run_a + ea;
             }
-            a_cur += cnt;
+            run_t += wt;
+            run_a += wa;
+        }
+        if (lane == 0) {
+            s_slot_nt[warp] = run_t;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const std::int32_t v = (lane < kTotalSlots) ? s_slot_nt[lane] : 0;
+        std::int32_t tot_all = 0;
+        const std::int32_t b = warp_scan_excl_i32(v, lane, tot_all);
+        if (lane < kTotalSlots) {
+            s_slot_base[lane] = b;
+            batch_base[lane]  = b;
+            batch_tiles[lane] = v;
+        }
+        if (lane == 0) s_tot_tiles = tot_all;
+    }
+    __syncthreads();
+
+    const std::int32_t tot_tiles = s_tot_tiles;
+    if (tile_dn_done != nullptr) {
+        for (int i = e; i < tot_tiles; i += kE) {
+            tile_dn_done[i] = 0;
+        }
+    }
+    if (cnt > 0) {
+        const std::int32_t exp_id = (kE - 1) - static_cast<std::int32_t>(s_key[e] & 511u);
+        const std::int32_t p_beg  = s_off[exp_id];
+        const std::int32_t t_base = s_slot_base[slot] + s_tpos[e];
+        const std::int32_t a_base = s_apos[e];
+        if (slot < static_cast<std::uint8_t>(1 + MedBatches)) {
+            tiles[t_base] = make_int4(exp_id, p_beg, cnt, a_base);
+        } else {
+            for (std::int32_t t = 0; t < nt; ++t) {
+                const std::int32_t sub_off = t * HotTileM;
+                const std::int32_t sub_cnt = min(HotTileM, cnt - sub_off);
+                tiles[t_base + t] = make_int4(exp_id, p_beg + sub_off, sub_cnt, a_base + sub_off);
+            }
         }
     }
 }
@@ -224,7 +325,8 @@ template <int TileM, int NumBatches>
 __global__ __launch_bounds__(512) void moe_scan_serpentine_kernel(
     const std::int32_t* __restrict__ counts, std::int32_t* __restrict__ offsets,
     std::int32_t* __restrict__ cursors, int4* __restrict__ tiles,
-    std::int32_t* __restrict__ batch_base, std::int32_t* __restrict__ batch_tiles) {
+    std::int32_t* __restrict__ batch_base, std::int32_t* __restrict__ batch_tiles,
+    std::int32_t* __restrict__ tile_dn_done) {
     constexpr int kGroups = kE / NumBatches;
     const int e           = static_cast<int>(threadIdx.x);
     const int warp        = e >> 5;
@@ -233,6 +335,7 @@ __global__ __launch_bounds__(512) void moe_scan_serpentine_kernel(
     __shared__ std::int32_t s_wp[16];
     __shared__ std::int32_t s_off[kE];
     __shared__ std::uint32_t s_key[kE];
+    __shared__ std::int32_t s_tot_tiles;
 
     const std::int32_t c  = counts[e];
     std::int32_t wp_tot   = 0;
@@ -285,9 +388,10 @@ __global__ __launch_bounds__(512) void moe_scan_serpentine_kernel(
         }
         std::int32_t tot_t         = 0;
         const std::int32_t my_base = warp_scan_excl_i32(my_nt, lane, tot_t);
+        if (lane == 0) s_tot_tiles = tot_t;
         if (lane < NumBatches) {
-            batch_base[lane]  = my_base;
-            batch_tiles[lane] = my_nt;
+            batch_base[lane]   = my_base;
+            batch_tiles[lane]  = my_nt;
             std::int32_t t_cur   = my_base;
             std::int32_t act_cur = 0;
             for (int g = 0; g < kGroups; ++g) {
@@ -308,6 +412,13 @@ __global__ __launch_bounds__(512) void moe_scan_serpentine_kernel(
             }
         }
     }
+    __syncthreads();
+    if (tile_dn_done != nullptr) {
+        const std::int32_t tot_tiles = s_tot_tiles;
+        for (int i = e; i < tot_tiles; i += kE) {
+            tile_dn_done[i] = 0;
+        }
+    }
 }
 
 __global__ __launch_bounds__(256) void moe_scatter_pairs_kernel(
@@ -323,7 +434,7 @@ __global__ __launch_bounds__(256) void moe_scatter_pairs_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// Swizzle, streaming memory, unpack, exact fast ClampedRelu2, {ByteId,0} MMA, transpose, ref MMA.
+// Swizzle, streaming memory, unpack, exact fast ClampedRelu2, {ByteId,0} MMA, ref MMA.
 // -----------------------------------------------------------------------------
 __device__ __forceinline__ int moe_swiz128(int row, int byte_col) {
     return byte_col ^ ((row & 7) << 4);
@@ -349,10 +460,10 @@ __device__ __forceinline__ uint4 moe_ld_nc256_u4(const void* p) {
     return v;
 }
 
-__device__ __forceinline__ uint2 moe_ld_nc256_u2(const void* p) {
-    uint2 v;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0,%1}, [%2];"
-                 : "=r"(v.x), "=r"(v.y)
+__device__ __forceinline__ uint4 moe_ld_nc_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
     return v;
 }
@@ -361,6 +472,31 @@ __device__ __forceinline__ void moe_st_cs_u4(void* p, uint4 v) {
     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                  ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                  : "memory");
+}
+
+__device__ __forceinline__ void moe_transpose_4x4_u32(
+    std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3, int thr_in_g,
+    std::uint32_t& o0, std::uint32_t& o1, std::uint32_t& o2, std::uint32_t& o3) {
+    const bool b0 = (thr_in_g & 1) != 0;
+    const bool b1 = (thr_in_g & 2) != 0;
+    const std::uint32_t p0 = __shfl_xor_sync(0xffffffffu, b0 ? a0 : a1, 1);
+    const std::uint32_t p1 = __shfl_xor_sync(0xffffffffu, b0 ? a2 : a3, 1);
+    const std::uint32_t u0 = b0 ? p0 : a0;
+    const std::uint32_t u1 = b0 ? a1 : p0;
+    const std::uint32_t u2 = b0 ? p1 : a2;
+    const std::uint32_t u3 = b0 ? a3 : p1;
+    const std::uint32_t q0 = __shfl_xor_sync(0xffffffffu, b1 ? u0 : u2, 2);
+    const std::uint32_t q1 = __shfl_xor_sync(0xffffffffu, b1 ? u1 : u3, 2);
+    o0 = b1 ? q0 : u0;
+    o1 = b1 ? q1 : u1;
+    o2 = b1 ? u2 : q0;
+    o3 = b1 ? u3 : q1;
+}
+
+__device__ __forceinline__ std::uint16_t moe_ld_cg_u16(const void* p) {
+    std::uint16_t v;
+    asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
 }
 
 __device__ __forceinline__ void moe_cp_async16_ca_zfill(void* smem, const void* gmem, bool valid) {
@@ -388,9 +524,7 @@ __device__ __forceinline__ void moe_cp_async_wait() {
     asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
 }
 
-// Fast exact ClampedRelu2 (< 1 FP32 ULP / 0 BF16 ULP error vs tanhf everywhere):
-//   - y < 0.25: 4-term odd Taylor avoids 1 - exp(-2y) cancellation near 0 (max err < 8e-8).
-//   - y >= 0.25: (1 - __expf(-2y)) / (1 + __expf(-2y)) (well-conditioned, zero cancellation).
+// Fast exact ClampedRelu2 (< 1 FP32 ULP / 0 BF16 ULP error vs tanhf everywhere).
 __device__ __forceinline__ float moe_exact_clamped_relu2_f32(float x) {
     if (x <= 0.0f) return 0.0f;
     const float y = x * (1.0f / dims::kClampedRelu2Max);
@@ -457,23 +591,6 @@ __device__ __forceinline__ void moe_mma_w4a8_sf(
 #endif
 }
 
-__device__ __forceinline__ void moe_transpose_4x4_u32(
-    std::uint32_t p0, std::uint32_t p1, std::uint32_t p2, std::uint32_t p3, int tg,
-    std::uint32_t& o0, std::uint32_t& o1, std::uint32_t& o2, std::uint32_t& o3) {
-    const std::uint32_t x0 = __shfl_xor_sync(0xffffffffu, (tg & 2) ? p0 : p2, 2);
-    const std::uint32_t x1 = __shfl_xor_sync(0xffffffffu, (tg & 2) ? p1 : p3, 2);
-    const std::uint32_t v0 = (tg & 2) ? x0 : p0;
-    const std::uint32_t v1 = (tg & 2) ? x1 : p1;
-    const std::uint32_t v2 = (tg & 2) ? p2 : x0;
-    const std::uint32_t v3 = (tg & 2) ? p3 : x1;
-    const std::uint32_t y0 = __shfl_xor_sync(0xffffffffu, (tg & 1) ? v0 : v1, 1);
-    const std::uint32_t y1 = __shfl_xor_sync(0xffffffffu, (tg & 1) ? v2 : v3, 1);
-    o0                     = (tg & 1) ? y0 : v0;
-    o1                     = (tg & 1) ? v1 : y0;
-    o2                     = (tg & 1) ? y1 : v2;
-    o3                     = (tg & 1) ? v3 : y1;
-}
-
 template <int TileM, int TileN>
 __device__ __forceinline__ void w4a8_mma_step_ref(
     float& d0, float& d1, float& d2, float& d3,
@@ -516,7 +633,7 @@ __device__ __forceinline__ void w4a8_mma_step_ref(
 }
 
 // =============================================================================
-// PART 1: STREAMING COLD & MEDIUM TIER KERNELS (TileK = 128, {ByteId,0} scales)
+// PART 1: STREAMING COLD / MEDLOW / REF KERNELS (TileK = 128, {ByteId,0} scales)
 // =============================================================================
 template <int TileM, int TileN>
 struct UpSmemLayout {
@@ -536,7 +653,8 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void moe_prefill_u
     const int4* __restrict__ tiles, const std::int32_t* __restrict__ batch_base,
     const std::int32_t* __restrict__ batch_tiles, std::int32_t batch_idx,
     const std::int32_t* __restrict__ pair_token, std::int32_t inter_dim,
-    std::uint8_t* __restrict__ act_q, std::uint8_t* __restrict__ act_s) {
+    std::uint8_t* __restrict__ act_q, std::uint8_t* __restrict__ act_s,
+    std::uint32_t* __restrict__ cold_nz_mask) {
     constexpr int kThreads = WarpsM * WarpsN * 32;
     constexpr int kMReps   = TileM / (WarpsM * 16);
     constexpr int kHalfM   = WarpsM * 16;
@@ -814,6 +932,12 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void moe_prefill_u
         }
     }
 
+    // Direct uint2 act_q store for Med/Ref (zero extra barriers); SMEM-staged + cold_nz_mask for Cold (TileM==16).
+    constexpr bool kEmitColdMask = (TileM == 16 && WarpsM == 1 && WarpsN == 4);
+    if constexpr (kEmitColdMask) {
+        __syncthreads();
+    }
+    auto* s_act_ep  = reinterpret_cast<std::uint8_t*>(&smem.sA[0][0][0]);
     const int col32 = block_n + warp_n * 32;
 #pragma unroll
     for (int mr = 0; mr < kMReps; ++mr) {
@@ -869,8 +993,13 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void moe_prefill_u
 
                 if (valid_row) {
                     const std::int64_t apair = static_cast<std::int64_t>(act_begin + om);
-                    *reinterpret_cast<uint2*>(act_q + apair * inter_dim + col32 + thr_in_g * 8) =
-                        make_uint2(out_lo, out_hi);
+                    if constexpr (kEmitColdMask) {
+                        *reinterpret_cast<uint2*>(s_act_ep + om * 128 + warp_n * 32 + thr_in_g * 8) =
+                            make_uint2(out_lo, out_hi);
+                    } else {
+                        *reinterpret_cast<uint2*>(act_q + apair * inter_dim + col32 + thr_in_g * 8) =
+                            make_uint2(out_lo, out_hi);
+                    }
                     if (thr_in_g == 0) {
                         act_s[apair * (inter_dim >> 5) + (col32 >> 5)] = e8;
                     }
@@ -878,6 +1007,29 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void moe_prefill_u
             };
             quant_store_row(om0, 0);
             quant_store_row(om1, 1);
+        }
+    }
+
+    if constexpr (kEmitColdMask) {
+        __syncthreads();
+        constexpr int kRowsPerStep = kThreads >> 3;
+        const int c16              = (tid & 7) * 16;
+        for (int r = tid >> 3; r < count; r += kRowsPerStep) {
+            const uint4 v = *reinterpret_cast<const uint4*>(s_act_ep + r * 128 + c16);
+            *reinterpret_cast<uint4*>(act_q + static_cast<std::int64_t>(act_begin + r) * inter_dim +
+                                      block_n + c16) = v;
+        }
+        if (cold_nz_mask != nullptr) {
+            std::uint32_t col_or = 0u;
+            for (int r = 0; r < count; ++r) {
+                col_or |= s_act_ep[r * 128 + warp * 32 + lane];
+            }
+            const std::uint32_t m32 = __ballot_sync(0xffffffffu, (col_or & 0x7Fu) != 0u);
+            if (lane == 0) {
+                const int k_blocks = inter_dim >> 5;
+                cold_nz_mask[static_cast<std::int64_t>(local_tile) * k_blocks + (block_n >> 5) +
+                             warp] = m32;
+            }
         }
     }
 }
@@ -899,7 +1051,8 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void moe_prefill_d
     const std::uint8_t* __restrict__ w2, const std::uint8_t* __restrict__ w2_scale,
     const int4* __restrict__ tiles, const std::int32_t* __restrict__ batch_base,
     const std::int32_t* __restrict__ batch_tiles, std::int32_t batch_idx,
-    std::int32_t inter_dim, __nv_bfloat16* __restrict__ down_out) {
+    std::int32_t inter_dim, __nv_bfloat16* __restrict__ down_out,
+    std::int32_t* __restrict__ tile_dn_done) {
     constexpr int kThreads = WarpsM * WarpsN * 32;
     constexpr int kMReps   = TileM / (WarpsM * 16);
     constexpr int kHalfM   = WarpsM * 16;
@@ -914,8 +1067,8 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void moe_prefill_d
     const std::int32_t n_tiles    = batch_tiles[batch_idx];
     if (local_tile >= n_tiles) return;
 
-    // LIFO reverse tile order consumes the most recently written act_q tiles while hot in L2.
-    const int4 tile      = tiles[batch_base[batch_idx] + (n_tiles - 1 - local_tile)];
+    const std::int32_t gtile = batch_base[batch_idx] + (n_tiles - 1 - local_tile);
+    const int4 tile          = tiles[gtile];
     const int expert     = tile.x;
     const int pair_begin = tile.y;
     const int count      = tile.z;
@@ -1214,14 +1367,13 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void moe_prefill_d
         if (mr == 0 || has_hi) {
             const int om0 = mr * kHalfM + warp_m * 16 + group_id;
             const int om1 = om0 + 8;
-
-            auto store_row_bf16 = [&](int om, int row_half) {
+            auto store_row = [&](int om, int row_half) {
                 std::uint32_t p[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[mr][j][row_half * 2 + 0],
-                                                                     acc[mr][j][row_half * 2 + 1]);
-                    p[j]                    = *reinterpret_cast<const std::uint32_t*>(&b2);
+                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(
+                        acc[mr][j][row_half * 2 + 0], acc[mr][j][row_half * 2 + 1]);
+                    p[j] = *reinterpret_cast<const std::uint32_t*>(&b2);
                 }
                 std::uint32_t o0, o1, o2, o3;
                 moe_transpose_4x4_u32(p[0], p[1], p[2], p[3], thr_in_g, o0, o1, o2, o3);
@@ -1231,55 +1383,73 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void moe_prefill_d
                                  make_uint4(o0, o1, o2, o3));
                 }
             };
-            store_row_bf16(om0, 0);
-            store_row_bf16(om1, 1);
+            store_row(om0, 0);
+            store_row(om1, 1);
+        }
+    }
+
+    if (tile_dn_done != nullptr) {
+        auto* s_last = reinterpret_cast<int*>(&smem.sA[0][0][0]);
+        __syncthreads();
+        if (tid == 0) {
+            const int prev = moe_atom_add_acq_rel_i32(&tile_dn_done[gtile], 1);
+            *s_last        = (prev == (kLatent / TileN) - 1) ? 1 : 0;
+        }
+        __syncthreads();
+        if (*s_last != 0) {
+            const int q_lines = (count * inter_dim) >> 7;
+            const std::uint8_t* q_base =
+                act_q + static_cast<std::int64_t>(act_begin) * inter_dim;
+            for (int i = tid; i < q_lines; i += kThreads) {
+                moe_discard_l2_128(q_base + static_cast<std::int64_t>(i) * 128);
+            }
         }
     }
 }
 
 // =============================================================================
 // PART 1B: 0.0000-KL SPARSE w2_col FP16 TENSOR CORE DOWN KERNEL (TileN = 256)
-//          - Exploits Mistral 5 Nano's ~90-95% ClampedRelu2 sparsity to skip all
-//            zero columns and zero k-blocks, reading ONLY active 128B cache lines
-//            from existing w2_col (0 B extra VRAM!).
-//          - Every E4M3 activation and every E2M1 weight converts losslessly into
-//            FP16; UE8M0 scales are exact powers of 2 -> 0.0000 KL!
+//          - Fixed 384B cross-column overfetch via plain ld.global.nc.L1::no_allocate.v4.u32.
+//          - Last-Down-CTA discard.global.L2 on dead act_q lines.
 // =============================================================================
 template <int TileM>
 struct SparseDownSmemLayout {
-    alignas(16) __half sB[16][256];      // 8192 B (16B XOR swizzled via moe_swiz_b256)
-    alignas(16) __half sA[TileM][16];    // 512..2048 B (16B XOR swizzled via moe_swiz_a16)
-    alignas(16) float s_sb[256];         // 1024 B
+    alignas(16) __half sB[16][256];         // 8192 B (16B XOR swizzled via moe_swiz_b256)
+    alignas(16) __half sA[TileM][16];       // 512..1024 B (16B XOR swizzled via moe_swiz_a16)
+    alignas(16) float s_sb[256];            // 1024 B
     alignas(16) std::uint32_t s_mask[128];  // 512 B (covers TP=2 64 & TP=1 128 k_blocks)
-    alignas(16) float s_sa[TileM];       // 64..256 B
-    alignas(16) std::uint8_t s_cols[32]; // 32 B
+    alignas(16) float s_sa[TileM];          // 64..128 B
+    alignas(16) std::uint8_t s_cols[32];    // 32 B
 };
 
 template <int TileM>
-__global__ __launch_bounds__(256, (TileM <= 16) ? 3 : 2) void moe_prefill_sparse_down_tc_kernel(
+__global__ __launch_bounds__(256, 2) void moe_prefill_sparse_down_tc_kernel(
     const std::uint8_t* __restrict__ act_q, const std::uint8_t* __restrict__ act_s,
     const std::uint8_t* __restrict__ w2_col, const std::uint8_t* __restrict__ w2_scale,
     const std::uint8_t* __restrict__ w2_col_scale,
     const std::uint8_t* __restrict__ w2_col_s2_base,
     const std::uint8_t* __restrict__ w2_col_s2_deltas,
     const std::uint32_t* __restrict__ w2_live_mask,
+    const std::uint32_t* __restrict__ cold_nz_mask,
     const int4* __restrict__ tiles, const std::int32_t* __restrict__ batch_base,
     const std::int32_t* __restrict__ batch_tiles, std::int32_t batch_idx,
-    std::int32_t inter_dim, __nv_bfloat16* __restrict__ down_out) {
-    constexpr int kMReps = TileM / 16;  // 1, 2, or 4
-    static_assert(TileM == 16 || TileM == 32 || TileM == 64);
+    std::int32_t inter_dim, __nv_bfloat16* __restrict__ down_out,
+    std::int32_t* __restrict__ tile_dn_done) {
+    constexpr int kMReps = TileM / 16;
+    static_assert(TileM == 16 || TileM == 32);
 
     const std::int32_t local_tile = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t n_tiles    = batch_tiles[batch_idx];
     if (local_tile >= n_tiles) return;
 
-    // LIFO reverse tile order consumes the most recently written act_q tiles while hot in L2!
-    const int4 tile      = tiles[batch_base[batch_idx] + (n_tiles - 1 - local_tile)];
-    const int expert     = tile.x;
-    const int pair_begin = tile.y;
-    const int count      = tile.z;
-    const int act_begin  = tile.w;
-    const int block_n    = static_cast<int>(blockIdx.x) * 256;
+    const std::int32_t orig_tile = n_tiles - 1 - local_tile;
+    const std::int32_t gtile     = batch_base[batch_idx] + orig_tile;
+    const int4 tile              = tiles[gtile];
+    const int expert             = tile.x;
+    const int pair_begin         = tile.y;
+    const int count              = tile.z;
+    const int act_begin          = tile.w;
+    const int block_n            = static_cast<int>(blockIdx.x) * 256;
 
     const int tid      = static_cast<int>(threadIdx.x);
     const int warp     = tid >> 5;   // 0..7 (each warp owns 32 N-cols = 4 x 8!)
@@ -1293,15 +1463,22 @@ __global__ __launch_bounds__(256, (TileM <= 16) ? 3 : 2) void moe_prefill_sparse
 
     __shared__ SparseDownSmemLayout<TileM> smem;
 
-    // Preload w2_col_s2_base[expert][block_n + tid] ONCE into a register!
     const bool use_s2 = (w2_col_s2_base != nullptr && w2_col_s2_deltas != nullptr);
     const std::uint8_t base_b =
         use_s2 ? __ldg(&w2_col_s2_base[static_cast<std::int64_t>(expert) * kLatent + block_n + tid])
                : 0u;
 
-    // Phase 1: 8-warp parallel union nonzero bitmask across `count` rows of L2-hot `act_q`.
-    // 4 threads/k_block (uint2 = 8 B/thread -> 256 B coalesced per warp!).
-    {
+    // Phase 1: Zero-scan O(1) lookup from Cold Up's precomputed cold_nz_mask (3x less act_q traffic!).
+    if (cold_nz_mask != nullptr) {
+        if (tid < k_blocks) {
+            std::uint32_t m32 =
+                __ldg(&cold_nz_mask[static_cast<std::int64_t>(orig_tile) * k_blocks + tid]);
+            if (w2_live_mask != nullptr) {
+                m32 &= __ldg(&w2_live_mask[static_cast<std::int64_t>(expert) * k_blocks + tid]);
+            }
+            smem.s_mask[tid] = m32;
+        }
+    } else {
         const int sub4 = tid & 3;
         for (int kb = tid >> 2; kb < k_blocks; kb += 64) {
             std::uint32_t or_lo = 0u, or_hi = 0u;
@@ -1348,24 +1525,28 @@ __global__ __launch_bounds__(256, (TileM <= 16) ? 3 : 2) void moe_prefill_sparse
     const std::uint8_t* w2_exp =
         w2_col + static_cast<std::int64_t>(expert) * inter_dim * (kLatent / 2) + (block_n >> 1);
     const std::uint8_t* w2s_row =
-        w2_scale + (static_cast<std::int64_t>(expert) * kLatent + block_n + tid) * k_blocks;
+        (w2_scale != nullptr)
+            ? (w2_scale + (static_cast<std::int64_t>(expert) * kLatent + block_n + tid) * k_blocks)
+            : nullptr;
     const std::uint8_t* del_exp =
         use_s2 ? (w2_col_s2_deltas + static_cast<std::int64_t>(expert) * kg4 * kLatent + block_n +
                   tid)
                : nullptr;
     const std::uint8_t* w2cs_exp =
-        (!use_s2) ? (w2_col_scale + static_cast<std::int64_t>(expert) * k_blocks * kLatent +
-                     block_n + tid)
-                  : nullptr;
+        (w2_col_scale != nullptr)
+            ? (w2_col_scale + static_cast<std::int64_t>(expert) * k_blocks * kLatent + block_n +
+               tid)
+            : nullptr;
 
-    const int col_grp = tid >> 4;  // 0..15 (active col slot in sB)
-    const int n_grp   = tid & 15;  // 0..15 (16 N-dims = 8 packed E2M1 bytes)
-    const int c_a     = tid & 15;
+    // 128-bit LDG.128 w2_col (threads 0..127: 8 threads x 16B = 128B full line per col)
+    // OVERLAPPED IN PARALLEL with sA load (threads 128..255)!
+    const int col_grp = tid >> 3;   // 0..15 for tid < 128
+    const int n_grp   = tid & 7;    // 0..7 (32 dims = 16B/thread)
     const int kb_r    = lane & 15;
     const int nb0     = warp * 32 + ((lane >> 4) * 8);
     const int nb1     = nb0 + 16;
 
-    // Phase 2: Loop over 4-block groups; skip empty groups & zero blocks completely!
+    // Phase 2: Loop over 4-block groups; skip empty groups & zero blocks completely.
     for (int g = 0; g < kg4; ++g) {
         const std::uint32_t m0 = smem.s_mask[g * 4 + 0];
         const std::uint32_t m1 = smem.s_mask[g * 4 + 1];
@@ -1385,11 +1566,15 @@ __global__ __launch_bounds__(256, (TileM <= 16) ? 3 : 2) void moe_prefill_sparse
             const int kb  = (g << 2) + sub;
             const int nnz = __popc(m);
 
-            // Decode W2 scale for dim (block_n + tid) and act_s for rows 0..count-1.
             std::uint8_t e8;
             if (use_s2) {
-                e8 = (base_b == 255u) ? __ldg(w2s_row + kb)
-                                      : static_cast<std::uint8_t>(base_b + ((del_b >> (sub << 1)) & 3u));
+                if (base_b == 255u) {
+                    e8 = (w2s_row != nullptr)
+                             ? __ldg(w2s_row + kb)
+                             : __ldg(w2cs_exp + static_cast<std::int64_t>(kb) * kLatent);
+                } else {
+                    e8 = static_cast<std::uint8_t>(base_b + ((del_b >> (sub << 1)) & 3u));
+                }
             } else {
                 e8 = __ldg(w2cs_exp + static_cast<std::int64_t>(kb) * kLatent);
             }
@@ -1418,56 +1603,68 @@ __global__ __launch_bounds__(256, (TileM <= 16) ? 3 : 2) void moe_prefill_sparse
                 sb[nt][1]    = smem.s_sb[nc + 1];
             }
 
-            // Process up to 16 active columns per FP16 m16n8k16 TC pass (1 pass for nnz<=16, 2 for 17..32).
             for (int c0 = 0; c0 < nnz; c0 += 16) {
                 const int ck = min(16, nnz - c0);
 
-                // 1. Load ONLY active w2_col columns (128 B full cache line per active col!) -> sB.
-                if (col_grp < ck) {
-                    const int k_glob = kb * 32 + static_cast<int>(smem.s_cols[c0 + col_grp]);
-                    const uint2 raw  = moe_ld_nc256_u2(
-                        w2_exp + static_cast<std::int64_t>(k_glob) * (kLatent / 2) + n_grp * 8);
-                    std::uint32_t f_lo[4], f_hi[4];
-                    mx::f16x2_from_e2m1x8(raw.x, f_lo);
-                    mx::f16x2_from_e2m1x8(raw.y, f_hi);
-                    *reinterpret_cast<uint4*>(
-                        &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 16 + 0)]) =
-                        make_uint4(f_lo[0], f_lo[1], f_lo[2], f_lo[3]);
-                    *reinterpret_cast<uint4*>(
-                        &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 16 + 8)]) =
-                        make_uint4(f_hi[0], f_hi[1], f_hi[2], f_hi[3]);
-                } else {
-                    *reinterpret_cast<uint4*>(
-                        &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 16 + 0)]) =
-                        make_uint4(0u, 0u, 0u, 0u);
-                    *reinterpret_cast<uint4*>(
-                        &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 16 + 8)]) =
-                        make_uint4(0u, 0u, 0u, 0u);
-                }
-
-                // 2. Load active E4M3 activations from L2-hot act_q -> lossless FP16 in sA.
-                const int j_a = (c_a < ck) ? static_cast<int>(smem.s_cols[c0 + c_a]) : 0;
-                for (int r = tid >> 4; r < n_mr * 16; r += 16) {
-                    std::uint16_t h_bits = 0u;
-                    if (r < count && c_a < ck) {
-                        const std::uint8_t q =
-                            act_q[static_cast<std::int64_t>(act_begin + r) * inter_dim + kb * 32 +
-                                  j_a];
-                        h_bits = static_cast<std::uint16_t>(
-                            mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(q)) & 0xFFFFu);
+                // Parallel split: threads 0..127 load sB via 128-bit LDG.128, threads 128..255 load sA!
+                if (tid < 128) {
+                    if (col_grp < ck) {
+                        const int k_glob = kb * 32 + static_cast<int>(smem.s_cols[c0 + col_grp]);
+                        const uint4 raw  = moe_ld_nc_u4(
+                            w2_exp + static_cast<std::int64_t>(k_glob) * (kLatent / 2) + n_grp * 16);
+                        std::uint32_t f0[4], f1[4], f2[4], f3[4];
+                        mx::f16x2_from_e2m1x8(raw.x, f0);
+                        mx::f16x2_from_e2m1x8(raw.y, f1);
+                        mx::f16x2_from_e2m1x8(raw.z, f2);
+                        mx::f16x2_from_e2m1x8(raw.w, f3);
+                        *reinterpret_cast<uint4*>(
+                            &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 32 + 0)]) =
+                            make_uint4(f0[0], f0[1], f0[2], f0[3]);
+                        *reinterpret_cast<uint4*>(
+                            &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 32 + 8)]) =
+                            make_uint4(f1[0], f1[1], f1[2], f1[3]);
+                        *reinterpret_cast<uint4*>(
+                            &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 32 + 16)]) =
+                            make_uint4(f2[0], f2[1], f2[2], f2[3]);
+                        *reinterpret_cast<uint4*>(
+                            &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 32 + 24)]) =
+                            make_uint4(f3[0], f3[1], f3[2], f3[3]);
+                    } else {
+                        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                        *reinterpret_cast<uint4*>(
+                            &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 32 + 0)])  = z;
+                        *reinterpret_cast<uint4*>(
+                            &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 32 + 8)])  = z;
+                        *reinterpret_cast<uint4*>(
+                            &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 32 + 16)]) = z;
+                        *reinterpret_cast<uint4*>(
+                            &smem.sB[col_grp][moe_swiz_b256(col_grp, n_grp * 32 + 24)]) = z;
                     }
-                    *reinterpret_cast<std::uint16_t*>(&smem.sA[r][moe_swiz_a16(r, c_a)]) = h_bits;
+                } else {
+                    const int atid = tid - 128;  // 0..127
+                    const int c_a  = atid & 15;
+                    const int j_a  = (c_a < ck) ? static_cast<int>(smem.s_cols[c0 + c_a]) : 0;
+                    for (int r = atid >> 4; r < n_mr * 16; r += 8) {
+                        std::uint16_t h_bits = 0u;
+                        if (r < count && c_a < ck) {
+                            const std::uint8_t q =
+                                act_q[static_cast<std::int64_t>(act_begin + r) * inter_dim +
+                                      kb * 32 + j_a];
+                            h_bits = static_cast<std::uint16_t>(
+                                mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(q)) & 0xFFFFu);
+                        }
+                        *reinterpret_cast<std::uint16_t*>(&smem.sA[r][moe_swiz_a16(r, c_a)]) =
+                            h_bits;
+                    }
                 }
                 __syncthreads();
 
-                // 3. Load B fragments (2x ldmatrix_x4_t = 32 cols x 16 K, 0 bank conflicts!)
                 std::uint32_t b0[4], b1[4];
                 ldmatrix_x4_t(b0[0], b1[0], b0[1], b1[1],
                               smem_addr(&smem.sB[kb_r][moe_swiz_b256(kb_r, nb0)]));
                 ldmatrix_x4_t(b0[2], b1[2], b0[3], b1[3],
                               smem_addr(&smem.sB[kb_r][moe_swiz_b256(kb_r, nb1)]));
 
-                // 4. Exact FP16 TC m16n8k16 + exact power-of-2 UE8M0 scaling!
 #pragma unroll
                 for (int mr = 0; mr < kMReps; ++mr) {
                     if (mr < n_mr) {
@@ -1494,21 +1691,19 @@ __global__ __launch_bounds__(256, (TileM <= 16) ? 3 : 2) void moe_prefill_sparse
         }
     }
 
-    // Phase 3: Coalesced 64B st.global.cs epilogue -> ws.down.
     const int col_base_warp = block_n + warp * 32;
 #pragma unroll
     for (int mr = 0; mr < kMReps; ++mr) {
         if (mr < n_mr) {
             const int om0 = mr * 16 + group_id;
             const int om1 = om0 + 8;
-
-            auto store_row_bf16 = [&](int om, int row_half) {
+            auto store_row = [&](int om, int row_half) {
                 std::uint32_t p[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[mr][j][row_half * 2 + 0],
-                                                                     acc[mr][j][row_half * 2 + 1]);
-                    p[j]                    = *reinterpret_cast<const std::uint32_t*>(&b2);
+                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(
+                        acc[mr][j][row_half * 2 + 0], acc[mr][j][row_half * 2 + 1]);
+                    p[j] = *reinterpret_cast<const std::uint32_t*>(&b2);
                 }
                 std::uint32_t o0, o1, o2, o3;
                 moe_transpose_4x4_u32(p[0], p[1], p[2], p[3], thr_in_g, o0, o1, o2, o3);
@@ -1518,14 +1713,35 @@ __global__ __launch_bounds__(256, (TileM <= 16) ? 3 : 2) void moe_prefill_sparse
                                  make_uint4(o0, o1, o2, o3));
                 }
             };
-            store_row_bf16(om0, 0);
-            store_row_bf16(om1, 1);
+            store_row(om0, 0);
+            store_row(om1, 1);
+        }
+    }
+
+    if (tile_dn_done != nullptr) {
+        __shared__ int s_last;
+        __syncthreads();
+        if (tid == 0) {
+            const int prev = moe_atom_add_acq_rel_i32(&tile_dn_done[gtile], 1);
+            s_last         = (prev == (kLatent / 256) - 1) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_last != 0) {
+            const int q_lines = (count * inter_dim) >> 7;
+            const std::uint8_t* q_base =
+                act_q + static_cast<std::int64_t>(act_begin) * inter_dim;
+            for (int i = tid; i < q_lines; i += 256) {
+                moe_discard_l2_128(q_base + static_cast<std::int64_t>(i) * 128);
+            }
         }
     }
 }
 
 // =============================================================================
-// PART 2: COMPUTE-OPTIMAL HOT-EXPERT TIER C KERNELS (128x128x64, 256t, 2 CTAs/SM)
+// PART 2: HIGH-THROUGHPUT 128x128x64 W4A8 HOT/MED KERNELS (256t, 2 CTAs/SM)
+//         - Full sSA_all[128][64] + sSB_all[128][64] preload (49,152 B = 2 CTAs/SM).
+//         - Pre-unpacked sB + ldmatrix_x4 (zero inner-loop scalar LDS/unpack).
+//         - Last-Down-CTA discard.global.L2 on dead act_q lines.
 // =============================================================================
 struct HotUpSmemLayout {
     alignas(16) std::uint8_t sA[2][128][kHotTileK];
@@ -1533,6 +1749,26 @@ struct HotUpSmemLayout {
     alignas(16) std::uint8_t sSA_all[128][24];
     alignas(16) std::uint8_t sSB_all[128][24];
     alignas(16) std::int32_t s_tok[128];
+};
+
+template <bool ScalePreload>
+struct HotDownSmemLayout;
+
+template <>
+struct HotDownSmemLayout<true> {
+    alignas(16) std::uint8_t sA[2][128][kHotTileK];
+    alignas(16) std::uint8_t sB[2][128][kHotTileK];
+    alignas(16) std::uint8_t sSA_all[128][64];
+    alignas(16) std::uint8_t sSB_all[128][64];
+};
+static_assert(sizeof(HotDownSmemLayout<true>) == 49152u);
+
+template <>
+struct HotDownSmemLayout<false> {
+    alignas(16) std::uint8_t sA[2][128][kHotTileK];
+    alignas(16) std::uint8_t sB[2][128][kHotTileK];
+    alignas(2) std::uint8_t sSA[2][128][2];
+    alignas(2) std::uint8_t sSB[2][128][2];
 };
 
 __device__ __forceinline__ void unpack_and_store_b64(std::uint8_t (&sB)[128][kHotTileK], int lr,
@@ -1547,6 +1783,37 @@ __device__ __forceinline__ void unpack_and_store_b64(std::uint8_t (&sB)[128][kHo
     const std::uint32_t u7 = moe_fast_unpack_e2m1x4(static_cast<std::uint16_t>(raw.w >> 16));
     *reinterpret_cast<uint4*>(&sB[lr][moe_swiz64(lr, ks * 32 + 0)])  = make_uint4(u0, u1, u2, u3);
     *reinterpret_cast<uint4*>(&sB[lr][moe_swiz64(lr, ks * 32 + 16)]) = make_uint4(u4, u5, u6, u7);
+}
+
+// Warp-level transpose + bit-[5:2] unpack of column-major w2_col[k][n/2] directly into sB[n][k].
+// Lane mapping: ln = lane >> 3 (0..3 -> 32 n-dims), kl = lane & 7 (0..7 -> 8 consecutive k-rows).
+__device__ __forceinline__ void transpose_unpack_w2_col_to_sB(
+    std::uint8_t (&sB)[128][kHotTileK], int warp, int lane, uint4 raw) {
+    const int ln     = lane >> 3;                          // 0..3
+    const int kl     = lane & 7;                           // 0..7
+    const int n_pair = ((kl & 1) << 1) | ((kl >> 1) & 1);  // 0, 2, 1, 3
+    const int n_off  = (n_pair << 1) | (kl >> 2);          // even n (kl<4), odd n (kl>=4)
+    const int col8   = warp * 8;
+    const int n_base = ln * 32 + n_off;
+    auto do_word     = [&](std::uint32_t v, int w) {
+        const std::uint32_t p0 = __shfl_xor_sync(0xffffffffu, v, 1);
+        const std::uint32_t t0 =
+            (kl & 1) ? __byte_perm(p0, v, 0x7362) : __byte_perm(v, p0, 0x5140);
+        const std::uint32_t p1 = __shfl_xor_sync(0xffffffffu, t0, 2);
+        const std::uint32_t t1 =
+            (kl & 2) ? __byte_perm(p1, t0, 0x7632) : __byte_perm(t0, p1, 0x5410);
+        const std::uint32_t u_e  = (t1 << 2) & 0x3C3C3C3Cu;
+        const std::uint32_t u_o  = (t1 >> 2) & 0x3C3C3C3Cu;
+        const std::uint32_t peer = __shfl_xor_sync(0xffffffffu, (kl & 4) ? u_e : u_o, 4);
+        const std::uint32_t lo   = (kl & 4) ? peer : u_e;
+        const std::uint32_t hi   = (kl & 4) ? u_o : peer;
+        const int n_row          = n_base + w * 8;
+        *reinterpret_cast<uint2*>(&sB[n_row][moe_swiz64(n_row, col8)]) = make_uint2(lo, hi);
+    };
+    do_word(raw.x, 0);
+    do_word(raw.y, 1);
+    do_word(raw.z, 2);
+    do_word(raw.w, 3);
 }
 
 __device__ __forceinline__ void moe_hot_up_quant_store_row(
@@ -1599,42 +1866,19 @@ __device__ __forceinline__ void moe_hot_up_quant_store_row(
     }
 }
 
-template <bool Blk8>
-__global__ __launch_bounds__(256, 2) void moe_prefill_hot_up_128x128_kernel(
+template <bool Blk1>
+__device__ __forceinline__ void moe_exec_hot_up_tile(
+    int tid, int warp, int lane, int warp_m, int warp_n, int group_id, int thr_in_g,
+    int expert, int pair_begin, int count, int act_begin, int block_n, int inter_dim,
     const std::uint8_t* __restrict__ x_q, const std::uint8_t* __restrict__ x_s,
     const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w1_scale,
-    const std::uint64_t* __restrict__ w1_scale_s2,
-    const int4* __restrict__ tiles, const std::int32_t* __restrict__ batch_base,
-    const std::int32_t* __restrict__ batch_tiles, std::int32_t batch_idx,
-    const std::int32_t* __restrict__ pair_token, std::int32_t inter_dim,
-    std::uint8_t* __restrict__ act_q, std::uint8_t* __restrict__ act_s) {
+    const std::uint64_t* __restrict__ w1_scale_s2, const std::int32_t* __restrict__ pair_token,
+    std::uint8_t* __restrict__ act_q, std::uint8_t* __restrict__ act_s,
+    HotUpSmemLayout& smem) {
     constexpr int kNumK = kLatent / kHotTileK;  // 12
-
-    const std::int32_t local_tile = static_cast<std::int32_t>(blockIdx.y);
-    const std::int32_t n_tiles    = batch_tiles[batch_idx];
-    if (local_tile >= n_tiles) return;
-
-    const int4 tile      = tiles[batch_base[batch_idx] + local_tile];
-    const int expert     = tile.x;
-    const int pair_begin = tile.y;
-    const int count      = tile.z;
-    const int act_begin  = tile.w;
-    const int block_n    = static_cast<int>(blockIdx.x) * 128;
-
-    const int tid      = static_cast<int>(threadIdx.x);
-    const int warp     = tid >> 5;
-    const int lane     = tid & 31;
-    const int warp_m   = warp >> 2;
-    const int warp_n   = warp & 3;
-    const int group_id = lane >> 2;
-    const int thr_in_g = lane & 3;
-
-    const bool has_mr1 = (count > 32);
-    const bool has_mr2 = (count > 64);
-    const bool has_mr3 = (count > 96);
-
-    extern __shared__ std::uint8_t raw_smem[];
-    auto& smem = *reinterpret_cast<HotUpSmemLayout*>(raw_smem);
+    const bool has_mr1  = (count > 32);
+    const bool has_mr2  = (count > 64);
+    const bool has_mr3  = (count > 96);
 
     if (tid < 128) {
         smem.s_tok[tid] = (tid < count) ? pair_token[pair_begin + tid] : -1;
@@ -1659,7 +1903,7 @@ __global__ __launch_bounds__(256, 2) void moe_prefill_hot_up_128x128_kernel(
     };
 
     auto load_b_reg = [&](int k0) -> uint4 {
-        if constexpr (Blk8) {
+        if constexpr (Blk1) {
             const int nt  = tid >> 4;
             const int rem = tid & 15;
             const int ks  = rem >> 3;
@@ -1678,7 +1922,7 @@ __global__ __launch_bounds__(256, 2) void moe_prefill_hot_up_128x128_kernel(
     };
 
     auto store_b_smem = [&](int st, uint4 raw) {
-        if constexpr (Blk8) {
+        if constexpr (Blk1) {
             const int nt  = tid >> 4;
             const int rem = tid & 15;
             const int ks  = rem >> 3;
@@ -1835,61 +2079,23 @@ __global__ __launch_bounds__(256, 2) void moe_prefill_hot_up_128x128_kernel(
     }
 }
 
-template <bool ScalePreload>
-struct HotDownSmemLayout;
-
-template <>
-struct HotDownSmemLayout<true> {
-    alignas(16) std::uint8_t sA[2][128][kHotTileK];
-    alignas(16) std::uint8_t sB[2][128][kHotTileK];
-    alignas(16) std::uint8_t sSA_all[128][64];
-    alignas(16) std::uint8_t sSB_all[128][64];
-};
-static_assert(sizeof(HotDownSmemLayout<true>) == 49152u);
-
-template <>
-struct HotDownSmemLayout<false> {
-    alignas(16) std::uint8_t sA[2][128][kHotTileK];
-    alignas(16) std::uint8_t sB[2][128][kHotTileK];
-    alignas(2) std::uint8_t sSA[2][128][2];
-    alignas(2) std::uint8_t sSB[2][128][2];
-};
-
-template <bool Blk8, bool ScalePreload>
-__global__ __launch_bounds__(256, 2) void moe_prefill_hot_down_128x128_kernel(
+template <W2Layout Layout, bool ScalePreload>
+__device__ __forceinline__ void moe_exec_hot_down_tile(
+    int tid, int warp, int lane, int warp_m, int warp_n, int group_id, int thr_in_g,
+    int expert, int pair_begin, int count, int act_begin, int block_n, int inter_dim,
     const std::uint8_t* __restrict__ act_q, const std::uint8_t* __restrict__ act_s,
     const std::uint8_t* __restrict__ w2, const std::uint8_t* __restrict__ w2_scale,
-    const int4* __restrict__ tiles, const std::int32_t* __restrict__ batch_base,
-    const std::int32_t* __restrict__ batch_tiles, std::int32_t batch_idx,
-    std::int32_t inter_dim, __nv_bfloat16* __restrict__ down_out) {
-    const std::int32_t local_tile = static_cast<std::int32_t>(blockIdx.y);
-    const std::int32_t n_tiles    = batch_tiles[batch_idx];
-    if (local_tile >= n_tiles) return;
-
-    // LIFO reverse tile order consumes the most recently written act_q tiles while hot in L2.
-    const int4 tile      = tiles[batch_base[batch_idx] + (n_tiles - 1 - local_tile)];
-    const int expert     = tile.x;
-    const int pair_begin = tile.y;
-    const int count      = tile.z;
-    const int act_begin  = tile.w;
-    const int block_n    = static_cast<int>(blockIdx.x) * 128;
-
-    const int tid      = static_cast<int>(threadIdx.x);
-    const int warp     = tid >> 5;
-    const int lane     = tid & 31;
-    const int warp_m   = warp >> 2;
-    const int warp_n   = warp & 3;
-    const int group_id = lane >> 2;
-    const int thr_in_g = lane & 3;
-
+    const std::uint8_t* __restrict__ w2_col_scale,
+    const std::uint8_t* __restrict__ w2_col_s2_base,
+    const std::uint8_t* __restrict__ w2_col_s2_deltas,
+    __nv_bfloat16* __restrict__ down_out,
+    HotDownSmemLayout<ScalePreload>& smem) {
     const bool has_mr1 = (count > 32);
     const bool has_mr2 = (count > 64);
     const bool has_mr3 = (count > 96);
 
-    extern __shared__ std::uint8_t raw_smem[];
-    auto& smem = *reinterpret_cast<HotDownSmemLayout<ScalePreload>*>(raw_smem);
-
     const int k_blocks_total = inter_dim >> 5;
+    const int kg4            = k_blocks_total >> 2;
     const int row_bytes      = inter_dim >> 1;
     const int num_k          = inter_dim >> 6;  // 32 (TP=2) or 64 (TP=1)
 
@@ -1913,7 +2119,13 @@ __global__ __launch_bounds__(256, 2) void moe_prefill_hot_down_128x128_kernel(
     };
 
     auto load_b_reg = [&](int k0) -> uint4 {
-        if constexpr (Blk8) {
+        if constexpr (Layout == W2Layout::Col) {
+            const int ln     = lane >> 3;  // 0..3 -> 32 n-dims (16B)
+            const int kl     = lane & 7;   // 0..7 -> 8 consecutive k-rows
+            const int k_glob = k0 + warp * 8 + kl;
+            return moe_ld_nc_u4(w2 + (static_cast<std::int64_t>(expert) * inter_dim + k_glob) * 384 +
+                                (block_n >> 1) + ln * 16);
+        } else if constexpr (Layout == W2Layout::Blk8) {
             const int nt  = tid >> 4;
             const int rem = tid & 15;
             const int ks  = rem >> 3;
@@ -1932,7 +2144,9 @@ __global__ __launch_bounds__(256, 2) void moe_prefill_hot_down_128x128_kernel(
     };
 
     auto store_b_smem = [&](int st, uint4 raw) {
-        if constexpr (Blk8) {
+        if constexpr (Layout == W2Layout::Col) {
+            transpose_unpack_w2_col_to_sB(smem.sB[st], warp, lane, raw);
+        } else if constexpr (Layout == W2Layout::Blk8) {
             const int nt  = tid >> 4;
             const int rem = tid & 15;
             const int ks  = rem >> 3;
@@ -1943,22 +2157,53 @@ __global__ __launch_bounds__(256, 2) void moe_prefill_hot_down_128x128_kernel(
         }
     };
 
-    const bool owns_sa         = (!ScalePreload) && (tid < 128);
-    const bool owns_sb         = (!ScalePreload) && (tid >= 128);
-    const bool sa_valid        = owns_sa && (tid < count);
-    const std::int64_t sa_row  = static_cast<std::int64_t>(act_begin + tid);
-    const std::int64_t sb_wrow = static_cast<std::int64_t>(expert) * kLatent + block_n + (tid - 128);
+    const bool owns_sa        = (!ScalePreload) && (tid < 128);
+    const bool sa_valid       = owns_sa && (tid < count);
+    const std::int64_t sa_row = static_cast<std::int64_t>(act_begin + tid);
+    const bool use_s2         = (w2_col_s2_base != nullptr && w2_col_s2_deltas != nullptr);
+    [[maybe_unused]] std::uint8_t sb_base = 255u;
+    if constexpr (!ScalePreload) {
+        if (!owns_sa && use_s2) {
+            sb_base = __ldg(
+                &w2_col_s2_base[static_cast<std::int64_t>(expert) * kLatent + block_n + (tid - 128)]);
+        }
+    }
 
     auto ld_scale16 = [&](int k0) -> std::uint16_t {
         if constexpr (!ScalePreload) {
             const int kb0 = k0 >> 5;
             if (sa_valid) {
-                return __ldg(reinterpret_cast<const std::uint16_t*>(
-                    act_s + sa_row * k_blocks_total + kb0));
+                return moe_ld_cg_u16(act_s + sa_row * k_blocks_total + kb0);
             }
-            if (owns_sb) {
-                return __ldg(reinterpret_cast<const std::uint16_t*>(
-                    w2_scale + sb_wrow * k_blocks_total + kb0));
+            if (!owns_sa) {
+                const int sb_d_loc         = tid - 128;
+                const std::int64_t sb_wrow = static_cast<std::int64_t>(expert) * kLatent + block_n + sb_d_loc;
+                if (use_s2 && sb_base != 255u) {
+                    const int g   = kb0 >> 2;
+                    const int sh  = (kb0 & 2) << 1;
+                    const std::uint8_t db =
+                        __ldg(&w2_col_s2_deltas[(static_cast<std::int64_t>(expert) * kg4 + g) *
+                                                    kLatent +
+                                                block_n + sb_d_loc]);
+                    const std::uint16_t e0 =
+                        static_cast<std::uint16_t>(sb_base + ((db >> sh) & 3u));
+                    const std::uint16_t e1 =
+                        static_cast<std::uint16_t>(sb_base + ((db >> (sh + 2)) & 3u));
+                    return static_cast<std::uint16_t>(e0 | (e1 << 8));
+                }
+                if (w2_scale != nullptr) {
+                    return __ldg(reinterpret_cast<const std::uint16_t*>(
+                        w2_scale + sb_wrow * k_blocks_total + kb0));
+                }
+                const std::uint16_t e0 = __ldg(
+                    &w2_col_scale[(static_cast<std::int64_t>(expert) * k_blocks_total + kb0) *
+                                      kLatent +
+                                  block_n + sb_d_loc]);
+                const std::uint16_t e1 = __ldg(
+                    &w2_col_scale[(static_cast<std::int64_t>(expert) * k_blocks_total + kb0 + 1) *
+                                      kLatent +
+                                  block_n + sb_d_loc]);
+                return static_cast<std::uint16_t>(e0 | (e1 << 8));
             }
         }
         return 0u;
@@ -1980,16 +2225,82 @@ __global__ __launch_bounds__(256, 2) void moe_prefill_hot_down_128x128_kernel(
     std::uint16_t s_pend   = 0u;
 
     if constexpr (ScalePreload) {
-        for (int i = tid; i < 512; i += 256) {
-            const int r   = i >> 2;
-            const int c16 = (i & 3) * 16;
-            *reinterpret_cast<uint4*>(&smem.sSB_all[r][c16]) = moe_ld_nc256_u4(
-                w2_scale + (static_cast<std::int64_t>(expert) * kLatent + block_n + r) * 64 + c16);
-            if (r < 64 || has_mr2) {
-                const bool ok  = (r < count);
-                const void* gp = ok ? (act_s + static_cast<std::int64_t>(act_begin + r) * 64 + c16)
-                                    : act_s;
-                moe_cp_async16_cg_zfill(&smem.sSA_all[r][c16], gp, ok);
+        if constexpr (Layout != W2Layout::Col) {
+            // Preload BOTH w2_scale (sSB_all) AND act_s (sSA_all) in 2 uint4 loads/thread!
+            for (int i = tid; i < 512; i += 256) {
+                const int r   = i >> 2;
+                const int c16 = (i & 3) * 16;
+                *reinterpret_cast<uint4*>(&smem.sSB_all[r][c16]) = moe_ld_nc256_u4(
+                    w2_scale + (static_cast<std::int64_t>(expert) * kLatent + block_n + r) * 64 +
+                    c16);
+                if (r < 64 || has_mr2) {
+                    const bool ok  = (r < count);
+                    const void* gp = ok ? (act_s + static_cast<std::int64_t>(act_begin + r) * 64 + c16)
+                                        : act_s;
+                    moe_cp_async16_cg_zfill(&smem.sSA_all[r][c16], gp, ok);
+                }
+            }
+        } else {
+            for (int i = tid; i < 512; i += 256) {
+                const int r   = i >> 2;
+                const int c16 = (i & 3) * 16;
+                if (r < 64 || has_mr2) {
+                    const bool ok  = (r < count);
+                    const void* gp = ok ? (act_s + static_cast<std::int64_t>(act_begin + r) * 64 + c16)
+                                        : act_s;
+                    moe_cp_async16_cg_zfill(&smem.sSA_all[r][c16], gp, ok);
+                }
+            }
+            if (use_s2) {
+                const int half_g        = tid >> 7;
+                const int d_loc         = tid & 127;
+                const std::int64_t gn   = static_cast<std::int64_t>(expert) * kLatent + block_n + d_loc;
+                const std::uint8_t base = __ldg(&w2_col_s2_base[gn]);
+                if (base != 255u) {
+                    const std::uint8_t* del_col =
+                        w2_col_s2_deltas +
+                        static_cast<std::int64_t>(expert * 16 + half_g * 8) * kLatent + block_n + d_loc;
+#pragma unroll
+                    for (int g = 0; g < 8; ++g) {
+                        const std::uint8_t db  = __ldg(del_col + g * kLatent);
+                        const std::uint32_t b0 = static_cast<std::uint32_t>(base) + (db & 3u);
+                        const std::uint32_t b1 = static_cast<std::uint32_t>(base) + ((db >> 2) & 3u);
+                        const std::uint32_t b2 = static_cast<std::uint32_t>(base) + ((db >> 4) & 3u);
+                        const std::uint32_t b3 = static_cast<std::uint32_t>(base) + ((db >> 6) & 3u);
+                        *reinterpret_cast<std::uint32_t*>(&smem.sSB_all[d_loc][(half_g * 8 + g) * 4]) =
+                            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    }
+                } else if (w2_scale != nullptr) {
+                    const std::uint8_t* sr = w2_scale + gn * 64 + half_g * 32;
+                    *reinterpret_cast<uint4*>(&smem.sSB_all[d_loc][half_g * 32 + 0]) =
+                        moe_ld_nc_u4(sr + 0);
+                    *reinterpret_cast<uint4*>(&smem.sSB_all[d_loc][half_g * 32 + 16]) =
+                        moe_ld_nc_u4(sr + 16);
+                } else {
+                    const std::uint8_t* cs_col =
+                        w2_col_scale + static_cast<std::int64_t>(expert * 64 + half_g * 32) * kLatent +
+                        block_n + d_loc;
+                    for (int kb = 0; kb < 32; ++kb) {
+                        smem.sSB_all[d_loc][half_g * 32 + kb] = __ldg(cs_col + kb * kLatent);
+                    }
+                }
+            } else if (w2_scale != nullptr) {
+                for (int i = tid; i < 512; i += 256) {
+                    const int r   = i >> 2;
+                    const int c16 = (i & 3) * 16;
+                    *reinterpret_cast<uint4*>(&smem.sSB_all[r][c16]) = moe_ld_nc256_u4(
+                        w2_scale + (static_cast<std::int64_t>(expert) * kLatent + block_n + r) * 64 +
+                        c16);
+                }
+            } else {
+                const int half_g = tid >> 7;
+                const int d_loc  = tid & 127;
+                const std::uint8_t* cs_col =
+                    w2_col_scale + static_cast<std::int64_t>(expert * 64 + half_g * 32) * kLatent +
+                    block_n + d_loc;
+                for (int kb = 0; kb < 32; ++kb) {
+                    smem.sSB_all[d_loc][half_g * 32 + kb] = __ldg(cs_col + kb * kLatent);
+                }
             }
         }
     }
@@ -2103,14 +2414,13 @@ __global__ __launch_bounds__(256, 2) void moe_prefill_hot_down_128x128_kernel(
         if (mr * 32 < count) {
             const int om0 = mr * 32 + warp_m * 16 + group_id;
             const int om1 = om0 + 8;
-
             auto store_row_bf16 = [&](int om, int row_half) {
                 std::uint32_t p[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[mr][j][row_half * 2 + 0],
-                                                                     acc[mr][j][row_half * 2 + 1]);
-                    p[j]                    = *reinterpret_cast<const std::uint32_t*>(&b2);
+                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(
+                        acc[mr][j][row_half * 2 + 0], acc[mr][j][row_half * 2 + 1]);
+                    p[j] = *reinterpret_cast<const std::uint32_t*>(&b2);
                 }
                 std::uint32_t o0, o1, o2, o3;
                 moe_transpose_4x4_u32(p[0], p[1], p[2], p[3], thr_in_g, o0, o1, o2, o3);
@@ -2126,20 +2436,101 @@ __global__ __launch_bounds__(256, 2) void moe_prefill_hot_down_128x128_kernel(
     }
 }
 
+template <bool Blk1>
+__global__ __launch_bounds__(256, 2) void moe_prefill_hot_up_batched_kernel(
+    const std::uint8_t* __restrict__ x_q, const std::uint8_t* __restrict__ x_s,
+    const std::uint8_t* __restrict__ w1, const std::uint8_t* __restrict__ w1_scale,
+    const std::uint64_t* __restrict__ w1_scale_s2, const int4* __restrict__ tiles,
+    const std::int32_t* __restrict__ batch_base, const std::int32_t* __restrict__ batch_tiles,
+    std::int32_t slot, const std::int32_t* __restrict__ pair_token, std::int32_t inter_dim,
+    std::uint8_t* __restrict__ act_q, std::uint8_t* __restrict__ act_s) {
+    const std::int32_t tidx = static_cast<std::int32_t>(blockIdx.y);
+    if (tidx >= batch_tiles[slot]) return;
+    const int4 tile = tiles[batch_base[slot] + tidx];
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    extern __shared__ std::uint8_t raw_smem[];
+    auto& smem = *reinterpret_cast<HotUpSmemLayout*>(raw_smem);
+    moe_exec_hot_up_tile<Blk1>(
+        tid, warp, lane, warp >> 2, warp & 3, lane >> 2, lane & 3,
+        tile.x, tile.y, tile.z, tile.w, static_cast<int>(blockIdx.x) * 128, inter_dim,
+        x_q, x_s, w1, w1_scale, w1_scale_s2, pair_token, act_q, act_s, smem);
+}
+
+template <W2Layout Layout2, bool ScalePreload>
+__global__ __launch_bounds__(256, 2) void moe_prefill_hot_down_batched_kernel(
+    const std::uint8_t* __restrict__ act_q, const std::uint8_t* __restrict__ act_s,
+    const std::uint8_t* __restrict__ w2, const std::uint8_t* __restrict__ w2_scale,
+    const std::uint8_t* __restrict__ w2_col_scale,
+    const std::uint8_t* __restrict__ w2_col_s2_base,
+    const std::uint8_t* __restrict__ w2_col_s2_deltas,
+    const int4* __restrict__ tiles, const std::int32_t* __restrict__ batch_base,
+    const std::int32_t* __restrict__ batch_tiles, std::int32_t slot,
+    std::int32_t inter_dim, __nv_bfloat16* __restrict__ down_out,
+    std::int32_t* __restrict__ tile_dn_done) {
+    const std::int32_t n_tiles = batch_tiles[slot];
+    const std::int32_t tidx    = static_cast<std::int32_t>(blockIdx.y);
+    if (tidx >= n_tiles) return;
+    const std::int32_t gtile = batch_base[slot] + (n_tiles - 1 - tidx);
+    const int4 tile          = tiles[gtile];
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int warp           = tid >> 5;
+    const int lane           = tid & 31;
+    extern __shared__ std::uint8_t raw_smem[];
+    auto& smem = *reinterpret_cast<HotDownSmemLayout<ScalePreload>*>(raw_smem);
+    moe_exec_hot_down_tile<Layout2, ScalePreload>(
+        tid, warp, lane, warp >> 2, warp & 3, lane >> 2, lane & 3,
+        tile.x, tile.y, tile.z, tile.w, static_cast<int>(blockIdx.x) * 128, inter_dim,
+        act_q, act_s, w2, w2_scale, w2_col_scale, w2_col_s2_base, w2_col_s2_deltas,
+        down_out, smem);
+    if (tile_dn_done != nullptr) {
+        auto* s_last = reinterpret_cast<int*>(&smem.sA[0][0][0]);
+        __syncthreads();
+        if (tid == 0) {
+            const int prev = moe_atom_add_acq_rel_i32(&tile_dn_done[gtile], 1);
+            *s_last        = (prev == (kLatent >> 7) - 1) ? 1 : 0;
+        }
+        __syncthreads();
+        if (*s_last != 0) {
+            // Last Down CTA for this tile: discard dead act_q L2 lines (always 128B aligned!).
+            const int q_lines = (tile.z * inter_dim) >> 7;
+            const std::uint8_t* q_base =
+                act_q + static_cast<std::int64_t>(tile.w) * inter_dim;
+            for (int i = tid; i < q_lines; i += 256) {
+                moe_discard_l2_128(q_base + static_cast<std::int64_t>(i) * 128);
+            }
+        }
+    }
+}
+
 using UpKernelFn = void (*)(const std::uint8_t*, const std::uint8_t*, const std::uint8_t*,
                             const std::uint8_t*, const std::uint64_t*, const int4*,
                             const std::int32_t*, const std::int32_t*, std::int32_t,
-                            const std::int32_t*, std::int32_t, std::uint8_t*, std::uint8_t*);
+                            const std::int32_t*, std::int32_t, std::uint8_t*, std::uint8_t*,
+                            std::uint32_t*);
 
 using DownKernelFn = void (*)(const std::uint8_t*, const std::uint8_t*, const std::uint8_t*,
                               const std::uint8_t*, const int4*, const std::int32_t*,
-                              const std::int32_t*, std::int32_t, std::int32_t, __nv_bfloat16*);
+                              const std::int32_t*, std::int32_t, std::int32_t, __nv_bfloat16*,
+                              std::int32_t*);
 
 using SparseDownKernelFn = void (*)(const std::uint8_t*, const std::uint8_t*, const std::uint8_t*,
                                     const std::uint8_t*, const std::uint8_t*, const std::uint8_t*,
-                                    const std::uint8_t*, const std::uint32_t*, const int4*,
-                                    const std::int32_t*, const std::int32_t*, std::int32_t,
-                                    std::int32_t, __nv_bfloat16*);
+                                    const std::uint8_t*, const std::uint32_t*, const std::uint32_t*,
+                                    const int4*, const std::int32_t*, const std::int32_t*,
+                                    std::int32_t, std::int32_t, __nv_bfloat16*, std::int32_t*);
+
+using BatchedHotUpFn = void (*)(const std::uint8_t*, const std::uint8_t*, const std::uint8_t*,
+                                const std::uint8_t*, const std::uint64_t*, const int4*,
+                                const std::int32_t*, const std::int32_t*, std::int32_t,
+                                const std::int32_t*, std::int32_t, std::uint8_t*, std::uint8_t*);
+
+using BatchedHotDnFn = void (*)(const std::uint8_t*, const std::uint8_t*, const std::uint8_t*,
+                                const std::uint8_t*, const std::uint8_t*, const std::uint8_t*,
+                                const std::uint8_t*, const int4*, const std::int32_t*,
+                                const std::int32_t*, std::int32_t, std::int32_t, __nv_bfloat16*,
+                                std::int32_t*);
 
 struct TierKernelPair {
     UpKernelFn up_fn             = nullptr;
@@ -2185,9 +2576,9 @@ TierKernelPair select_stream_pair(bool use_ref, bool b1, bool b2, bool tp2, bool
                          : &moe_prefill_down_w4a8_kernel<TileM, TileN, WarpsM, WarpsN, MinBlocks,
                                                          true, false, false>;
         }
-        if constexpr (TileM == 16) {
+        if constexpr (TileM == 16 || TileM == 32) {
             if (use_sparse_dn) {
-                p.sparse_dn = &moe_prefill_sparse_down_tc_kernel<16>;
+                p.sparse_dn = &moe_prefill_sparse_down_tc_kernel<TileM>;
             }
         }
     } else {
@@ -2210,90 +2601,16 @@ TierKernelPair select_stream_pair(bool use_ref, bool b1, bool b2, bool tp2, bool
     static std::atomic<std::uint64_t> configured_mask[16] = {};
     int dev                                               = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
-    const int key             = (use_ref ? 8 : 0) | (b1 ? 4 : 0) | (b2 ? 2 : 0) | (tp2 ? 1 : 0);
-    const std::uint64_t bit   = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0u;
-    const bool already_config = (bit != 0u) && ((configured_mask[key].load(std::memory_order_acquire) & bit) != 0u);
+    const int key           = (use_ref ? 8 : 0) | (b1 ? 4 : 0) | (b2 ? 2 : 0) | (tp2 ? 1 : 0);
+    const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0u;
+    const bool already_config =
+        (bit != 0u) && ((configured_mask[key].load(std::memory_order_acquire) & bit) != 0u);
     if (!already_config) {
         moe_configure_smem_carveout(p.up_fn, p.up_smem);
         moe_configure_smem_carveout(p.dn_fn, p.dn_smem);
         if (bit != 0u) configured_mask[key].fetch_or(bit, std::memory_order_release);
     }
     return p;
-}
-
-TierKernelPair select_hot_pair(bool b1, bool b2, bool tp2) {
-    TierKernelPair p;
-    p.threads = 256;
-    UpKernelFn uf   = b1 ? &moe_prefill_hot_up_128x128_kernel<true>
-                         : &moe_prefill_hot_up_128x128_kernel<false>;
-    DownKernelFn df = tp2 ? (b2 ? &moe_prefill_hot_down_128x128_kernel<true, true>
-                                : &moe_prefill_hot_down_128x128_kernel<false, true>)
-                          : (b2 ? &moe_prefill_hot_down_128x128_kernel<true, false>
-                                : &moe_prefill_hot_down_128x128_kernel<false, false>);
-    const std::size_t dsz =
-        tp2 ? sizeof(HotDownSmemLayout<true>) : sizeof(HotDownSmemLayout<false>);
-    static std::atomic<std::uint64_t> configured_mask[8] = {};
-    int dev                                              = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    const int key             = (b1 ? 4 : 0) | (b2 ? 2 : 0) | (tp2 ? 1 : 0);
-    const std::uint64_t bit   = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0u;
-    const bool already_config = (bit != 0u) && ((configured_mask[key].load(std::memory_order_acquire) & bit) != 0u);
-    if (!already_config) {
-        moe_configure_smem_carveout(uf, sizeof(HotUpSmemLayout));
-        moe_configure_smem_carveout(df, dsz);
-        if (bit != 0u) configured_mask[key].fetch_or(bit, std::memory_order_release);
-    }
-    p.up_fn   = uf;
-    p.up_smem = sizeof(HotUpSmemLayout);
-    p.dn_fn   = df;
-    p.dn_smem = dsz;
-    return p;
-}
-
-__global__ __launch_bounds__(96) void moe_prefill_combine_kernel(
-    const __nv_bfloat16* __restrict__ down, const std::int32_t* __restrict__ token_to_pair,
-    const float* __restrict__ wts, __nv_bfloat16* __restrict__ y_lat_out) {
-    const std::int64_t t = static_cast<std::int64_t>(blockIdx.x);
-    const int tid        = static_cast<int>(threadIdx.x);
-    const int col        = tid * 8;
-
-    __shared__ std::int32_t s_pair[kTopK];
-    __shared__ float s_wt[kTopK];
-    if (tid < kTopK) {
-        s_pair[tid] = token_to_pair[t * kTopK + tid];
-        s_wt[tid]   = wts[t * kTopK + tid];
-    }
-    __syncthreads();
-
-    float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-    for (int k = 0; k < kTopK; k += 2) {
-        const std::int64_t p0    = static_cast<std::int64_t>(s_pair[k]);
-        const std::int64_t p1    = static_cast<std::int64_t>(s_pair[k + 1]);
-        const float w0           = s_wt[k];
-        const float w1           = s_wt[k + 1];
-        const uint4 raw0         = moe_ld_nc256_u4(down + p0 * kLatent + col);
-        const uint4 raw1         = moe_ld_nc256_u4(down + p1 * kLatent + col);
-        const __nv_bfloat162* q0 = reinterpret_cast<const __nv_bfloat162*>(&raw0);
-        const __nv_bfloat162* q1 = reinterpret_cast<const __nv_bfloat162*>(&raw1);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 f0 = __bfloat1622float2(q0[i]);
-            sum[2 * i]      = fmaf(f0.x, w0, sum[2 * i]);
-            sum[2 * i + 1]  = fmaf(f0.y, w0, sum[2 * i + 1]);
-        }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 f1 = __bfloat1622float2(q1[i]);
-            sum[2 * i]      = fmaf(f1.x, w1, sum[2 * i]);
-            sum[2 * i + 1]  = fmaf(f1.y, w1, sum[2 * i + 1]);
-        }
-    }
-
-    __nv_bfloat16 ob[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) ob[i] = __float2bfloat16_rn(sum[i]);
-    *reinterpret_cast<uint4*>(y_lat_out + t * kLatent + col) = *reinterpret_cast<const uint4*>(ob);
 }
 
 }  // namespace
@@ -2316,7 +2633,9 @@ std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens, std::int32_t tp
            align256(static_cast<std::size_t>(max_tokens) * (kLatent >> 5)) + // x_s
            align256(pairs * static_cast<std::size_t>(inter)) +               // act_q
            align256(pairs * static_cast<std::size_t>(inter >> 5)) +          // act_s
-           align256(pairs * kLatent * sizeof(__nv_bfloat16));                // down
+           align256(pairs * kLatent * sizeof(__nv_bfloat16)) +               // down
+           align256(max_tiles * sizeof(std::int32_t)) +                      // tile_dn_done
+           align256(static_cast<std::size_t>(kE) * 128u * sizeof(std::uint32_t));  // cold_nz_mask
 }
 
 MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_tokens,
@@ -2347,6 +2666,9 @@ MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_toke
     ws.act_q         = static_cast<std::uint8_t*>(take(pairs * static_cast<std::size_t>(inter)));
     ws.act_s         = static_cast<std::uint8_t*>(take(pairs * static_cast<std::size_t>(inter >> 5)));
     ws.down          = static_cast<__nv_bfloat16*>(take(pairs * kLatent * sizeof(__nv_bfloat16)));
+    ws.tile_dn_done  = static_cast<std::int32_t*>(take(max_tiles * sizeof(std::int32_t)));
+    ws.cold_nz_mask  = static_cast<std::uint32_t*>(
+        take(static_cast<std::size_t>(kE) * 128u * sizeof(std::uint32_t)));
     return ws;
 }
 
@@ -2366,35 +2688,43 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
         !use_ref && (experts.w2_col != nullptr) &&
         ((experts.w2_col_s2_base != nullptr && experts.w2_col_s2_deltas != nullptr) ||
          experts.w2_col_scale != nullptr);
+    const std::uint8_t* w1_ptr       = b1 ? experts.w1_blk8 : experts.w1;
+    const std::uint8_t* w2_dense_ptr = b2 ? experts.w2_blk8 : experts.w2;
+    const W2Layout w2_layout =
+        (!use_ref && w2_dense_ptr == nullptr && experts.w2_col != nullptr)
+            ? W2Layout::Col
+            : (b2 ? W2Layout::Blk8 : W2Layout::Raw);
+    const std::uint8_t* w2_hot_ptr = (w2_layout == W2Layout::Col) ? experts.w2_col : w2_dense_ptr;
 
     moe_route(router_logits, router_biases, T, ws.idx, ws.wts, stream);
     CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, kE * sizeof(std::int32_t), stream));
     moe_count_kernel<<<div_up(num_pairs, 256), 256, 0, stream>>>(ws.idx, num_pairs, ws.counts);
     quantize_activations_mxfp8(h_lat, T, kLatent, ws.x_q, ws.x_s, stream);
 
-    const std::uint8_t* w1_ptr = b1 ? experts.w1_blk8 : experts.w1;
-    const std::uint8_t* w2_ptr = b2 ? experts.w2_blk8 : experts.w2;
-    const unsigned int up_nx   = div_up(experts.inter_dim, 128);
-    const unsigned int dn_nx   = div_up(kLatent, 128);
+    const unsigned int up_nx = div_up(experts.inter_dim, 128);
+    const unsigned int dn_nx = div_up(kLatent, 128);
 
-    auto launch_slot = [&](const TierKernelPair& kp, int slot, std::int32_t max_tiles_y) {
+    auto launch_slot = [&](const TierKernelPair& kp, int slot, std::int32_t max_tiles_y,
+                           bool emit_cold_mask = false) {
         if (max_tiles_y <= 0) return;
+        std::uint32_t* const nz_ptr = emit_cold_mask ? ws.cold_nz_mask : nullptr;
         const dim3 grid_up(up_nx, static_cast<unsigned int>(max_tiles_y));
         kp.up_fn<<<grid_up, kp.threads, kp.up_smem, stream>>>(
             ws.x_q, ws.x_s, w1_ptr, experts.w1_scale, experts.w1_scale_s2, ws.tiles, ws.batch_base,
-            ws.batch_tiles, slot, ws.pair_token, experts.inter_dim, ws.act_q, ws.act_s);
+            ws.batch_tiles, slot, ws.pair_token, experts.inter_dim, ws.act_q, ws.act_s, nz_ptr);
         if (kp.sparse_dn != nullptr) {
             const dim3 grid_sp(static_cast<unsigned int>(kLatent / 256),
                                static_cast<unsigned int>(max_tiles_y));
             kp.sparse_dn<<<grid_sp, 256, 0, stream>>>(
                 ws.act_q, ws.act_s, experts.w2_col, experts.w2_scale, experts.w2_col_scale,
-                experts.w2_col_s2_base, experts.w2_col_s2_deltas, experts.w2_live_mask, ws.tiles,
-                ws.batch_base, ws.batch_tiles, slot, experts.inter_dim, ws.down);
+                experts.w2_col_s2_base, experts.w2_col_s2_deltas, experts.w2_live_mask, nz_ptr,
+                ws.tiles, ws.batch_base, ws.batch_tiles, slot, experts.inter_dim, ws.down,
+                ws.tile_dn_done);
         } else {
             const dim3 grid_dn(dn_nx, static_cast<unsigned int>(max_tiles_y));
             kp.dn_fn<<<grid_dn, kp.threads, kp.dn_smem, stream>>>(
-                ws.act_q, ws.act_s, w2_ptr, experts.w2_scale, ws.tiles, ws.batch_base,
-                ws.batch_tiles, slot, experts.inter_dim, ws.down);
+                ws.act_q, ws.act_s, w2_dense_ptr, experts.w2_scale, ws.tiles, ws.batch_base,
+                ws.batch_tiles, slot, experts.inter_dim, ws.down, ws.tile_dn_done);
         }
     };
 
@@ -2402,62 +2732,88 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
         select_stream_pair<16, 128, 1, 4, 3>(use_ref, b1, b2, tp2, use_sparse_cold);
 
     if (T <= 16) {
-        // Guaranteed count <= T <= 16 for every expert -> every Cold tile holds the entire
-        // expert, so sparse_down's union bitmask is invariant to scatter atomic order.
         moe_scan_serpentine_kernel<16, 1><<<1, kE, 0, stream>>>(
-            ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
+            ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles,
+            ws.tile_dn_done);
         moe_scatter_pairs_kernel<<<div_up(num_pairs, 256), 256, 0, stream>>>(
             ws.idx, num_pairs, ws.cursors, ws.pair_token, ws.token_to_pair);
         const std::int32_t max_y = std::min<std::int32_t>(num_pairs, kE);
-        launch_slot(cold_kp, 0, max_y);
-    } else {
-        // Bimodal 3-Tier Count-Aware (T > 16):
-        //   Tier A Cold (1..16 rows):  TM16 Up + 0.0000-KL Sparse w2_col FP16 TC Down
-        //                              (always 1 tile/expert -> bit-exact deterministic!)
-        //   Tier B Med  (17..64 rows): TM64 Up + Dense W4A8 Down
-        //   Tier C Hot  (> 64 rows):   HOT_128x128 W4A8 (L2-balanced LPT batches)
-        const int med_batches       = (T <= 512) ? 1 : ((T <= 2048) ? 2 : 1);
-        const int hot_batches       = (T <= 512) ? 1 : ((T <= 2048) ? 2 : 4);
+        launch_slot(cold_kp, 0, max_y, use_sparse_cold);
+    } else if (use_ref) {
         const TierKernelPair med_kp =
-            select_stream_pair<64, 128, 2, 4, 2>(use_ref, b1, b2, tp2, /*use_sparse_dn=*/false);
-        const TierKernelPair hot_kp = use_ref ? med_kp : select_hot_pair(b1, b2, tp2);
-
-        if (use_ref) {
-            if (T <= 512) {
-                moe_scan_tiers_kernel<16, 64, 64, 1, 1><<<1, kE, 0, stream>>>(
-                    ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
-            } else if (T <= 2048) {
-                moe_scan_tiers_kernel<16, 64, 64, 2, 2><<<1, kE, 0, stream>>>(
-                    ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
-            } else {
-                moe_scan_tiers_kernel<16, 64, 64, 1, 4><<<1, kE, 0, stream>>>(
-                    ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
-            }
-        } else if (T <= 512) {
-            moe_scan_tiers_kernel<16, 64, 128, 1, 1><<<1, kE, 0, stream>>>(
-                ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
+            select_stream_pair<64, 128, 2, 4, 2>(true, b1, b2, tp2, false);
+        moe_scan_serpentine_kernel<64, 4><<<1, kE, 0, stream>>>(
+            ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles,
+            ws.tile_dn_done);
+        moe_scatter_pairs_kernel<<<div_up(num_pairs, 256), 256, 0, stream>>>(
+            ws.idx, num_pairs, ws.cursors, ws.pair_token, ws.token_to_pair);
+        const std::int32_t max_y = std::min<std::int32_t>(num_pairs, (num_pairs / 64 + kE) / 2 + 4);
+        for (int b = 0; b < 4; ++b) {
+            launch_slot(med_kp, b, max_y);
+        }
+    } else {
+        const int med_batches = (T <= 512) ? 1 : ((T <= 2048) ? 2 : 1);
+        const int hot_batches = (T <= 512) ? 1 : ((T <= 2048) ? 2 : 3);
+        if (T <= 512) {
+            moe_scan_tiers_batched_kernel<16, 64, 128, 1, 1><<<1, kE, 0, stream>>>(
+                ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles,
+                ws.tile_dn_done);
         } else if (T <= 2048) {
-            moe_scan_tiers_kernel<16, 64, 128, 2, 2><<<1, kE, 0, stream>>>(
-                ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
+            moe_scan_tiers_batched_kernel<16, 64, 128, 2, 2><<<1, kE, 0, stream>>>(
+                ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles,
+                ws.tile_dn_done);
         } else {
-            moe_scan_tiers_kernel<16, 64, 128, 1, 4><<<1, kE, 0, stream>>>(
-                ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles);
+            moe_scan_tiers_batched_kernel<16, 64, 128, 1, 3><<<1, kE, 0, stream>>>(
+                ws.counts, ws.offsets, ws.cursors, ws.tiles, ws.batch_base, ws.batch_tiles,
+                ws.tile_dn_done);
         }
         moe_scatter_pairs_kernel<<<div_up(num_pairs, 256), 256, 0, stream>>>(
             ws.idx, num_pairs, ws.cursors, ws.pair_token, ws.token_to_pair);
 
-        launch_slot(cold_kp, 0, std::min<std::int32_t>(num_pairs, kE));
+        BatchedHotUpFn h_up = b1 ? &moe_prefill_hot_up_batched_kernel<true>
+                                 : &moe_prefill_hot_up_batched_kernel<false>;
+        BatchedHotDnFn h_dn = nullptr;
+        const std::size_t h_dn_smem =
+            tp2 ? sizeof(HotDownSmemLayout<true>) : sizeof(HotDownSmemLayout<false>);
+        if (tp2) {
+            if (w2_layout == W2Layout::Col) h_dn = &moe_prefill_hot_down_batched_kernel<W2Layout::Col, true>;
+            else if (w2_layout == W2Layout::Blk8) h_dn = &moe_prefill_hot_down_batched_kernel<W2Layout::Blk8, true>;
+            else h_dn = &moe_prefill_hot_down_batched_kernel<W2Layout::Raw, true>;
+        } else {
+            if (w2_layout == W2Layout::Col) h_dn = &moe_prefill_hot_down_batched_kernel<W2Layout::Col, false>;
+            else if (w2_layout == W2Layout::Blk8) h_dn = &moe_prefill_hot_down_batched_kernel<W2Layout::Blk8, false>;
+            else h_dn = &moe_prefill_hot_down_batched_kernel<W2Layout::Raw, false>;
+        }
+        moe_configure_smem_carveout(h_up, sizeof(HotUpSmemLayout));
+        moe_configure_smem_carveout(h_dn, h_dn_smem);
+
+        auto launch_hot_slot = [&](int slot, std::int32_t max_y) {
+            if (max_y <= 0) return;
+            h_up<<<dim3(up_nx, static_cast<unsigned int>(max_y)), 256, sizeof(HotUpSmemLayout),
+                   stream>>>(ws.x_q, ws.x_s, w1_ptr, experts.w1_scale, experts.w1_scale_s2,
+                             ws.tiles, ws.batch_base, ws.batch_tiles, slot, ws.pair_token,
+                             experts.inter_dim, ws.act_q, ws.act_s);
+            h_dn<<<dim3(dn_nx, static_cast<unsigned int>(max_y)), 256, h_dn_smem, stream>>>(
+                ws.act_q, ws.act_s, w2_hot_ptr, experts.w2_scale, experts.w2_col_scale,
+                experts.w2_col_s2_base, experts.w2_col_s2_deltas, ws.tiles, ws.batch_base,
+                ws.batch_tiles, slot, experts.inter_dim, ws.down, ws.tile_dn_done);
+        };
+
+        // Tier A Cold (1..16): TM16 Up (with precomputed cold_nz_mask) + SparseDown<16>
+        launch_slot(cold_kp, 0, std::min<std::int32_t>(num_pairs, kE), use_sparse_cold);
+
+        // Tier B Med (17..64): unified 128x128x64 (has_mr2=false, ldmatrix-B, act_q L2 discard)
         const std::int32_t max_med_y = std::min<std::int32_t>(kE, num_pairs / 17);
         for (int b = 0; b < med_batches; ++b) {
-            launch_slot(med_kp, 1 + b, max_med_y);
+            launch_hot_slot(1 + b, max_med_y);
         }
 
+        // Tier C Hot (> 64): 3-batch 128x128x64 Up + Down with act_q L2 discard
         if (T > 64) {
             const std::int32_t max_hot_rows = T + num_pairs / hot_batches;
-            const std::int32_t div          = use_ref ? 32 : 64;
-            const std::int32_t max_hot_y    = std::min<std::int32_t>(num_pairs, max_hot_rows / div + 2);
+            const std::int32_t max_hot_y    = std::min<std::int32_t>(num_pairs, max_hot_rows / 64 + 2);
             for (int b = 0; b < hot_batches; ++b) {
-                launch_slot(hot_kp, 1 + med_batches + b, max_hot_y);
+                launch_hot_slot(1 + med_batches + b, max_hot_y);
             }
         }
     }
