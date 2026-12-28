@@ -27,17 +27,13 @@ inline constexpr int kQueryTile = 8;
 inline constexpr int kMmaQueryTile = 64;
 
 // Outer streaming exact K-slab constants for long-context prefill:
-//   - Stratified global seed pass scores 32 sink pages [0..31] + 64 uniformly strided middle pages
-//     + 32 recency pages [L-32..L-1] = 128 pages (8192 keys) in <= 256-row L2-resident sub-chunks
-//     (<= 8 MiB) to pin every sparse query's exact initial top-2048 and exact
-//     (thresh_u32, cutoff_max_pos) cutoff across the entire context immediately.
-//   - Remaining unseeded middle pages [32 .. local_pages - 32) scan backwards in doubling geometric
-//     slabs with exact threshold filtering fused directly into the FP8 MMA epilogue: only surviving
-//     (score, gpos) pairs are written into a compact per-query buffer (kStreamCandCap = 4096 =
-//     2x kIndexerTopK -> +45 sigma headroom under IID random scores; aliases with seed scores!).
-//   - Per-query workspace = 16 KiB (running_pairs) + 32 KiB (cand_buf / seed_scores) = 48 KiB ->
-//     Q_chunk up to 512 keeps running_pairs (8 MiB) + active cand_buf (~7 MiB) 100% L2-resident
-//     inside GB10's 24 MiB L2 while kSlabMaxQChunk = 1024 keeps TP=2 RDMA exchanges at 4/layer!
+//   - Stratified global seed pass scores 32 sink + 64/192 coprime-strided middle + 32 recency
+//     pages in 256-row L2-resident sub-chunks to pin every sparse query's exact initial top-2048
+//     and exact (thresh_u32, cutoff_max_pos) cutoff across the entire context immediately.
+//   - Remaining unseeded middle pages scan backwards in geometric slabs with 48 KiB static-SMEM
+//     Q=64 128-thread 2-CTA/SM FP8 MMA (96 CTAs/wave, branchless ReLU+FMA, 0 weight shuffles,
+//     dynamic chunk-32 candidate reservation, 0 spills!) and exact threshold filtering.
+//   - kStreamMaxQChunk = 512 (8 Q=64 tiles -> 8x L2 reuse of K pages, 96-CTA exact full waves).
 inline constexpr int kSlabKeys           = 16384;
 inline constexpr int kSlabPages          = kSlabKeys / 64;
 inline constexpr int kSlabMaxQChunk      = 1024;  // 1024 rows = 16 MiB <= comm::kLargeSlotBytes (32 MiB)
@@ -46,10 +42,26 @@ inline constexpr int kSeedMidPages       = 64;  // 64 uniformly strided pages ac
 inline constexpr int kSeedPages          = kSeedEndPages * 2 + kSeedMidPages;  // 128 pages = 8192 keys
 inline constexpr int kSeedKeys           = kSeedPages * 64;                    // 8192
 inline constexpr int kStreamCandCap      = 4096;
+inline constexpr int kStreamCandCapWide  = 8192;  // Wide candidate cap when workspace allows (extra overflow headroom)
 inline constexpr int kStreamMaxQChunk    = 512;
 inline constexpr int kStreamSeedSubQ     = 256;
 inline constexpr int kDsaSplitQMinKeys   = 4096;
 inline constexpr std::size_t kScorePosBytes = 8;  // sizeof(DsaScorePos) == sizeof(comm::TopKPair)
+
+// Zero-copy exact stratified-seed threshold-filtered decode/verify (T <= 16, scores > 10 MiB L2):
+//   - When T * stride * 4 <= 10 MiB (215K T=1..24, 1M T=1..4), non-L2-polluting headpacked MMA
+//     keeps scores_out 100% L2-resident for 48-SM parallel radix (fastest!).
+//   - When T * stride * 4 > 10 MiB (1M T=5..16), zero-copy 16K-seed threshold-filtered headpacked/
+//     multiq MMA eliminates 16-128 MB/step FP32 scores_out DRAM traffic and all par_radix launches!
+//   - Larger decode/verify batches (T=17..32 @ 1M) route to the Q=64 256-thread Q-in-regs K-slab.
+inline constexpr int kDecodeSeedEndPages     = 32;
+inline constexpr int kDecodeSeedMidPages     = 192;
+inline constexpr int kDecodeSeedPages        = kDecodeSeedEndPages * 2 + kDecodeSeedMidPages;  // 256
+inline constexpr int kDecodeSeedKeys         = kDecodeSeedPages * 64;                          // 16384
+inline constexpr int kDecodeCandCap          = 24576;
+inline constexpr int kDecodeFilteredMaxT     = 16;
+inline constexpr int kDecodeFilteredMinPages = 512;  // N_local >= 32,768 keys
+inline constexpr std::size_t kDecodeL2FlatMaxBytes = std::size_t{10} << 20;  // 10 MiB L2-hot flat cap
 
 // Thresholds for streaming K loads, TP=2 even/odd page sharding, and 96-CTA parallel radix.
 inline constexpr int kStreamingKeysThreshold = 65536;
@@ -89,15 +101,14 @@ CHONKENGINE_DSA_PLAN_HD constexpr int dsa_plan_gcd(int a, int b) noexcept {
     return a > 0 ? a : 1;
 }
 
-// Choose K-block grid dimension `k_blocks` so `query_tiles * k_blocks` hits exact 96-CTA full
-// waves (2 CTAs/SM x 48 SMs on GB10), eliminating 33%-idle tail waves across seed & slabs!
-constexpr int dsa_wave_aligned_k_blocks(int pages, int query_tiles,
-                                        int max_pages_per_cta) noexcept {
+// Choose K-block grid dimension `k_blocks` so `query_tiles * k_blocks` hits exact full
+// waves (`wave_ctas = 48` for 1 CTA/SM, `96` for 2 CTAs/SM Q=64 128t on GB10).
+constexpr int dsa_wave_aligned_k_blocks(int pages, int query_tiles, int max_pages_per_cta,
+                                        int wave_ctas = 48) noexcept {
     if (pages <= 1 || query_tiles <= 0) return 1;
-    constexpr int kWaveCtas = 2 * 48;  // 96 CTAs/wave on GB10
-    const int k_wave        = kWaveCtas / dsa_plan_gcd(kWaveCtas, query_tiles);
-    const int min_k         = (pages + max_pages_per_cta - 1) / max_pages_per_cta;
-    int k_blocks            = ((min_k + k_wave - 1) / k_wave) * k_wave;
+    const int k_wave = wave_ctas / dsa_plan_gcd(wave_ctas, query_tiles);
+    const int min_k  = (pages + max_pages_per_cta - 1) / max_pages_per_cta;
+    int k_blocks     = ((min_k + k_wave - 1) / k_wave) * k_wave;
     if (k_blocks > pages) {
         const int fit = (pages / k_wave) * k_wave;
         k_blocks      = (fit >= min_k && fit > 0) ? fit : pages;
@@ -158,9 +169,35 @@ constexpr std::size_t dsa_k_slab_workspace_bytes(int q_chunk) noexcept {
            dsa_plan_align256((q + 1u) * sizeof(std::int32_t));
 }
 
+// Workspace bytes for wide-cand-cap streaming prefill (cand_cap = 8192 when workspace allows).
+constexpr std::size_t dsa_k_slab_wide_workspace_bytes(int q_chunk) noexcept {
+    if (q_chunk <= 0) return 0;
+    const std::size_t q    = static_cast<std::size_t>(q_chunk);
+    const std::size_t sub  = static_cast<std::size_t>(q_chunk < kStreamSeedSubQ ? q_chunk : kStreamSeedSubQ);
+    const std::size_t cand = dsa_plan_align256(q * static_cast<std::size_t>(kStreamCandCapWide) * kScorePosBytes);
+    const std::size_t seed = dsa_plan_align256(sub * static_cast<std::size_t>(kDecodeSeedKeys) * sizeof(float));
+    return dsa_plan_align256(q * static_cast<std::size_t>(dims::kIndexerTopK) * kScorePosBytes) +
+           (cand > seed ? cand : seed) +
+           dsa_plan_align256(q * 16u) +
+           dsa_plan_align256(q * sizeof(std::int32_t)) +
+           dsa_plan_align256((q + 1u) * sizeof(std::int32_t));
+}
+
+// Workspace bytes for zero-copy exact threshold-filtered decode/verify (T <= 32).
+// seed_scores[chunk][16384] (64 KiB/row) aliases cand_buf[chunk][24576] (192 KiB/row).
+constexpr std::size_t dsa_decode_filtered_workspace_bytes(int chunk) noexcept {
+    if (chunk <= 0) return 0;
+    const std::size_t q = static_cast<std::size_t>(chunk);
+    return dsa_plan_align256(q * static_cast<std::size_t>(dims::kIndexerTopK) * kScorePosBytes) +
+           dsa_plan_align256(q * static_cast<std::size_t>(kDecodeCandCap) * kScorePosBytes) +
+           dsa_plan_align256(q * 16u) +
+           dsa_plan_align256(q * sizeof(std::int32_t)) +
+           dsa_plan_align256((q + 1u) * sizeof(std::int32_t));
+}
+
 // Choose Q-chunk size (up to kStreamMaxQChunk = 512) for streaming exact K-slab prefill so that:
 //   1. running_pairs + cand_buf/seed_scores + metadata fit strictly inside `workspace_bytes`,
-//   2. Intermediate chunks align to kMmaQueryTile (64) for 100% M-warp utilization and high L2 K reuse.
+//   2. Intermediate chunks align to kMmaQueryTile (64) for 100% Q=64 tile utilization.
 constexpr int dsa_k_slab_q_chunk(int total, std::size_t workspace_bytes) noexcept {
     if (total <= 0) return 0;
     int q = total;
@@ -266,9 +303,15 @@ constexpr DsaScorePlan dsa_score_plan(int total, int stride, std::size_t workspa
     int flat_cap = dsa_score_capacity(total, stride, dsa_live_score_bytes(workspace_bytes));
     if (flat_cap < total && flat_cap >= kMmaQueryTile) flat_cap -= flat_cap % kMmaQueryTile;
 
-    // Small decode/verify chunks (total <= 32, e.g. T=16 @ 215K) stay on 96-CTA head-packed MMA
-    // + 12-bit parallel radix whenever they fit flat, avoiding 64-row MMA under-utilization and
-    // 16-CTA radix stalls on 48 SMs.
+    // Small decode/verify chunks (total <= 32, e.g. T=1..32 @ 215K..1M) stay on the decode path:
+    //   - At stride >= kDecodeFilteredMinPages * 64 (32K+): zero-copy stratified-seed threshold-
+    //     filtered headpacked/multiq MMA handles all T=1..16 in ONE chunk (fixing 1M flat_cap=8
+    //     2-chunk double-reads at T=9..15 and keeping T=1..16 off the Q=64 prefill k_slab!).
+    //   - At shorter contexts (4K < stride < 32K): head-packed MMA + 12-bit parallel radix.
+    if (total <= kDecodeFilteredMaxT && stride >= kDecodeFilteredMinPages * 64 &&
+        workspace_bytes >= dsa_decode_filtered_workspace_bytes(total)) {
+        return {std::max(flat_cap, std::min(total, capacity)), 0, 0, 0};
+    }
     if (total <= 32 && flat_cap >= total && stride > kHeadPackedMmaMinKeys &&
         dsa_parallel_radix_shards(total, stride, workspace_bytes) >= 2) {
         return {flat_cap, 0, 0, 0};

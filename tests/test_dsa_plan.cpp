@@ -42,15 +42,14 @@ void test_k_slab_plan() {
         CHECK(dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) <= ws_215k);
     }
 
-    // Tight 16 MiB workspace at 215K prefill (T=2048): streaming per-row = 48 KiB ->
-    // 320 rows (5 x 64 MMA tiles, ~15 MiB <= 16 MiB).
+    // Tight 16 MiB workspace at 215K prefill (T=2048): Q_chunk = 320 (5 x Q=64 tiles).
     {
         const auto plan = dsa_score_plan(2048, 215040, 16 * kMiB, /*single_sequence=*/true);
         CHECK(plan.k_slab_keys == kSeedKeys);
         CHECK(plan.k_slab_q_chunk == 320);
         CHECK(plan.k_slab_q_chunk % kMmaQueryTile == 0);
         CHECK(dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) <= 16 * kMiB);
-        CHECK(plan.mma_rows == 2048);  // 2048 % 320 = 128 >= 16
+        CHECK(plan.mma_rows == 2048);
     }
 
     // 32K prefill with real 8 MiB workspace: activates streaming K-slab with Q_chunk = 128.
@@ -71,7 +70,7 @@ void test_k_slab_plan() {
         CHECK(plan.capacity >= 8);
     }
 
-    // Small workspace that cannot fit even 1 flat 1M row still runs streaming K-slab on all rows.
+    // Small workspace that cannot fit even 1 flat 1M row or decode-filtered still runs K-slab.
     {
         const auto plan = dsa_score_plan(24, 1048576, 3 * kMiB, /*single_sequence=*/true);
         CHECK(plan.k_slab_keys == kSeedKeys);
@@ -80,23 +79,35 @@ void test_k_slab_plan() {
         CHECK(dsa_k_slab_workspace_bytes(plan.k_slab_q_chunk) <= 3 * kMiB);
     }
 
-    // Decode/verify (total <= 32, including T=16 @ 215K!) stays on 48-SM head-packed MMA +
-    // 48-SM parallel radix whenever flat workspace fits!
+    // Decode/verify:
+    //   - T=1..16 @ 215K & 1M stay on headpacked/multiq decode (L2-hot flat or zero-copy filtered,
+    //     never splitting T=9..15 into 2 flat chunks!).
+    //   - T=24, 32 @ 215K stay on L2-hot flat multiq (flat_cap >= total); at 1M they route cleanly
+    //     to the Q=64 256-thread Q-in-regs K-slab path (faster than 8-group multiq!).
     {
         const std::size_t ws_215k = static_cast<std::size_t>(64) * 215040 * sizeof(float);
-        for (int total : {1, 2, 3, 4, 8, 12, 15, 16}) {
+        const std::size_t ws_1m   = static_cast<std::size_t>(64) * 1048576 * sizeof(float);
+        for (int total : {1, 2, 3, 4, 8, 9, 12, 15, 16}) {
             for (int stride : {107520, 215040}) {
                 const auto plan = dsa_score_plan(total, stride, ws_215k, /*single_sequence=*/true);
                 CHECK(plan.k_slab_keys == 0);
                 CHECK(plan.mma_rows == 0);
                 CHECK(plan.capacity >= total);
             }
+            for (int stride : {524288, 1048576}) {
+                const auto plan = dsa_score_plan(total, stride, ws_1m, /*single_sequence=*/true);
+                CHECK(plan.k_slab_keys == 0);
+                CHECK(plan.mma_rows == 0);
+                CHECK(plan.capacity >= total);
+                CHECK(dsa_decode_filtered_workspace_bytes(total) <= ws_1m);
+            }
         }
-        // T=32 TP=2 sharded (stride=107520) also fits inside 16 MiB live score budget -> 48-SM path.
-        const auto p32 = dsa_score_plan(32, 107520, ws_215k, /*single_sequence=*/true);
-        CHECK(p32.k_slab_keys == 0);
-        CHECK(p32.mma_rows == 0);
-        CHECK(p32.capacity >= 32);
+        for (int total : {24, 32}) {
+            const auto p215 = dsa_score_plan(total, 107520, ws_215k, /*single_sequence=*/true);
+            CHECK(p215.k_slab_keys == 0 && p215.capacity >= total);
+            const auto p1m = dsa_score_plan(total, 524288, ws_1m, /*single_sequence=*/true);
+            CHECK(p1m.k_slab_keys == kSeedKeys && p1m.mma_rows == total);
+        }
     }
 
     // Batched (single_sequence=false) NEVER triggers K-slab.
@@ -126,11 +137,13 @@ void test_k_slab_plan() {
     CHECK(dsa_seed_eff_span(1616, 192) == 1615);
     CHECK(dsa_seed_eff_span(449, 192) == 449);
     CHECK(dsa_seed_eff_span(192, 192) == 192);
-    CHECK(dsa_wave_aligned_k_blocks(128, 4, 8) == 24);   // 4 * 24 = 96 CTAs (1 exact wave!)
-    CHECK(dsa_wave_aligned_k_blocks(128, 8, 32) == 12);  // 8 * 12 = 96 CTAs (1 exact wave!)
-    CHECK(dsa_wave_aligned_k_blocks(256, 8, 32) == 12);  // 8 * 12 = 96 CTAs (1 exact wave!)
-    CHECK(dsa_wave_aligned_k_blocks(512, 8, 32) == 24);  // 8 * 24 = 192 CTAs (2 exact waves!)
-    CHECK(dsa_wave_aligned_k_blocks(688, 8, 32) == 24);  // 8 * 24 = 192 CTAs (2 exact waves!)
+    // 48-CTA full-wave alignment (1 CTA/SM 512t Q=64 on GB10) & 96-CTA alignment:
+    CHECK(dsa_wave_aligned_k_blocks(128, 8, 8, 48) == 18);   // 8 * 18 = 144 CTAs (3 exact waves!)
+    CHECK(dsa_wave_aligned_k_blocks(256, 8, 32, 48) == 12);  // 8 * 12 = 96 CTAs (2 exact waves!)
+    CHECK(dsa_wave_aligned_k_blocks(512, 8, 32, 48) == 18);  // 8 * 18 = 144 CTAs (3 exact waves!)
+    CHECK(dsa_wave_aligned_k_blocks(1600, 8, 32, 48) == 54); // 8 * 54 = 432 CTAs (9 exact waves!)
+    CHECK(dsa_wave_aligned_k_blocks(128, 4, 8, 96) == 24);   // 4 * 24 = 96 CTAs (1 exact wave!)
+    CHECK(dsa_wave_aligned_k_blocks(512, 8, 32, 96) == 24);  // 8 * 24 = 192 CTAs (2 exact waves!)
 }
 
 void test_parallel_radix_plan() {

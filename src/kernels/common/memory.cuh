@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstring>
 
 namespace chonkengine::kernels {
 
@@ -18,6 +19,34 @@ __device__ __forceinline__ V load_vec(const T* ptr) {
     static_assert(sizeof(V) == 1 || sizeof(V) == 2 || sizeof(V) == 4 || sizeof(V) == 8 ||
                   sizeof(V) == 16);
     return *reinterpret_cast<const V*>(ptr);
+}
+
+// Non-L2-polluting streaming global load (`ld.global.cs`): bypasses L1 and marks L2 lines
+// evict-first so multi-tens-of-MB sequential key/KV streams never evict L2-resident working sets.
+template <class V, class T>
+__device__ __forceinline__ V load_cs(const T* ptr) {
+    static_assert(sizeof(V) == 4 || sizeof(V) == 8 || sizeof(V) == 16);
+    if constexpr (sizeof(V) == 16) {
+        uint4 v;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(ptr));
+        V out;
+        std::memcpy(&out, &v, sizeof(V));
+        return out;
+    } else if constexpr (sizeof(V) == 8) {
+        uint2 v;
+        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+        V out;
+        std::memcpy(&out, &v, sizeof(V));
+        return out;
+    } else {
+        std::uint32_t v;
+        asm volatile("ld.global.cs.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+        V out;
+        std::memcpy(&out, &v, sizeof(V));
+        return out;
+    }
 }
 
 template <class V, class T>
