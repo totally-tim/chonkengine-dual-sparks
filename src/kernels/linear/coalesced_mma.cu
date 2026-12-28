@@ -16,6 +16,7 @@
 #include "kernels/common/math.h"
 #include "kernels/common/mx_mma.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/linear/hadamard.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -78,6 +79,23 @@ __device__ __forceinline__ void mma_bf16_m16n8k16(float& d0, float& d1, float& d
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <int ByteId>
+__device__ __forceinline__ void mma_mxfp8_mxfp8_m16n8k32_b(
+    float& d0, float& d1, float& d2, float& d3,
+    std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
+    std::uint32_t b0, std::uint32_t b1,
+    std::uint32_t scale_a, std::uint32_t scale_b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X."
+        "f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%12,0}, %11, {%12,0};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(scale_a), "r"(scale_b), "n"(ByteId));
+#endif
 }
 
 __device__ __forceinline__ std::uint32_t decode_lbf12_pair_bf16x2(std::uint32_t sm16,
@@ -260,15 +278,21 @@ void mxfp8_coalesced128_mma_kernel(
             }
         }
 
+        std::uint32_t sfa_u32[MTiles];
 #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            const int base_bc = ks * 32;
+        for (int mt = 0; mt < MTiles; ++mt) {
+            const int sf_row = mt * 16 + gid + ((tg & 1) ? 8 : 0);
+            sfa_u32[mt] =
+                *reinterpret_cast<const std::uint32_t*>(&smem.mx.sSA[buf][k_slice][sf_row][0]);
+        }
+
+        auto run_ks = [&]<int Ks>() {
+            const int base_bc = Ks * 32;
             const int b_c     = base_bc + b_half * 16;
             std::uint32_t b0, b1;
             ldmatrix_x2(b0, b1,
                         static_cast<unsigned>(
                             __cvta_generic_to_shared(&smem.mx.sB[warp][b_r][swiz16(b_r, b_c)])));
-            const std::uint32_t sfb = (sb_c >> (ks * 8)) & 0xFFu;
 #pragma unroll
             for (int mt = 0; mt < MTiles; ++mt) {
                 const int a_r = mt * 16 + (lane & 15);
@@ -277,12 +301,14 @@ void mxfp8_coalesced128_mma_kernel(
                 ldmatrix_x4(a0, a1, a2, a3,
                             static_cast<unsigned>(__cvta_generic_to_shared(
                                 &smem.mx.sA[buf][k_slice][a_r][swiz16(a_r, a_c)])));
-                const int sf_row        = mt * 16 + gid + ((tg & 1) ? 8 : 0);
-                const std::uint32_t sfa = smem.mx.sSA[buf][k_slice][sf_row][ks];
-                mx::mma_mxfp8_mxfp8_m16n8k32(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3], a0, a1,
-                                             a2, a3, b0, b1, sfa, sfb);
+                mma_mxfp8_mxfp8_m16n8k32_b<Ks>(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3], a0,
+                                               a1, a2, a3, b0, b1, sfa_u32[mt], sb_c);
             }
-        }
+        };
+        run_ks.template operator()<0>();
+        run_ks.template operator()<1>();
+        run_ks.template operator()<2>();
+        run_ks.template operator()<3>();
         if (has_nx) {
             if constexpr (TwoAhead) {
                 b_c0 = b_p0;
@@ -554,14 +580,20 @@ void mxfp8_plus_bf16_coalesced_mma_kernel(
             }
         }
 
+        std::uint32_t sfa_u32[MTiles];
 #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            const int base_bc = ks * 32;
+        for (int mt = 0; mt < MTiles; ++mt) {
+            const int sf_row = mt * 16 + gid + ((tg & 1) ? 8 : 0);
+            sfa_u32[mt] =
+                *reinterpret_cast<const std::uint32_t*>(&smem.mx.sSA[buf][k_slice][sf_row][0]);
+        }
+
+        auto run_ks = [&]<int Ks>() {
+            const int base_bc = Ks * 32;
             std::uint32_t b0, b1;
             ldmatrix_x2(b0, b1,
                         static_cast<unsigned>(__cvta_generic_to_shared(
                             &smem.mx.sB[warp][b_r][swiz16(b_r, base_bc + b_half * 16)])));
-            const std::uint32_t sfb = (sb_c >> (ks * 8)) & 0xFFu;
 #pragma unroll
             for (int mt = 0; mt < MTiles; ++mt) {
                 const int a_r = mt * 16 + (lane & 15);
@@ -570,12 +602,14 @@ void mxfp8_plus_bf16_coalesced_mma_kernel(
                             static_cast<unsigned>(__cvta_generic_to_shared(
                                 &smem.mx.sA[buf][k_slice][a_r]
                                            [swiz16(a_r, base_bc + (lane >> 4) * 16)])));
-                const int sf_row        = mt * 16 + gid + ((tg & 1) ? 8 : 0);
-                const std::uint32_t sfa = smem.mx.sSA[buf][k_slice][sf_row][ks];
-                mx::mma_mxfp8_mxfp8_m16n8k32(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3], a0, a1,
-                                             a2, a3, b0, b1, sfa, sfb);
+                mma_mxfp8_mxfp8_m16n8k32_b<Ks>(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3], a0,
+                                               a1, a2, a3, b0, b1, sfa_u32[mt], sb_c);
             }
-        }
+        };
+        run_ks.template operator()<0>();
+        run_ks.template operator()<1>();
+        run_ks.template operator()<2>();
+        run_ks.template operator()<3>();
         if (has_nx) {
             if constexpr (TwoAheadMx) {
                 b_c0 = b_p0;
@@ -1417,22 +1451,24 @@ void gatedown_lbf12_q8_coalesced_mma_kernel(
 }
 
 // =============================================================================
-// 5. 64B/row-Coalesced NVFP4 x BF16 Tensor Core MMA (T in [9, 32], StoreBf16)
+// 5. 64B/row-Coalesced NVFP4 x BF16 Tensor Core MMA (T in [9, 32])
 //    - Zero global workspace, zero L2::cache_hint, 100% exact E2M1*E4M3 -> FP16 -> BF16 sB!
-//    - BK=128 (MTiles=1): 4 lanes/row x 16B = 64B/row contiguous bursts
-//    - BK=64  (MTiles=2): 4 lanes/row x 8B  = 32B/row contiguous bursts (40 KiB SMEM)
+//    - BK = 128 always (4 lanes/row x 16B = 64B/row contiguous bursts), TwoAhead weight prefetch,
+//      StoreBf16 & ClampedRelu2 epilogues, and optional in-register D*H_b (b in {32, 64, 128})
+//      applied inside load_sa (16 contiguous lanes/token -> zero cross-warp sync!).
 // =============================================================================
-template <int MTiles, int RowWarps, int KSplit, int BK>
+template <int MTiles, int RowWarps, int KSplit, bool TwoAhead, bool Relu2, int HBlock>
 __global__ __launch_bounds__(RowWarps * KSplit * 32)
 void nvfp4_coalesced_mma_kernel(
     const __nv_bfloat16* __restrict__ x, std::int32_t M, std::int32_t N, std::int32_t K,
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-    const float* __restrict__ row_scales, __nv_bfloat16* __restrict__ out_bf) {
-    static_assert(BK == 64 || BK == 128);
+    const float* __restrict__ row_scales, float clamp_scale, __nv_bfloat16* __restrict__ out_bf) {
+    static_assert(HBlock == 0 || HBlock == 32 || HBlock == 64 || HBlock == 128);
+    constexpr int kBK         = 128;
     constexpr int kWarps      = RowWarps * KSplit;
     constexpr int kBM         = MTiles * 16;
     constexpr int kBN         = RowWarps * 8;
-    constexpr int kVecsPerRow = BK / 8;
+    constexpr int kVecsPerRow = kBK / 8;  // 16 contiguous 8-elem vectors per row (half-warp!)
 
     const int tid       = static_cast<int>(threadIdx.x);
     const int warp      = tid >> 5;
@@ -1452,14 +1488,14 @@ void nvfp4_coalesced_mma_kernel(
 
     const std::int32_t k_half = K >> 1;
     const std::int32_t k_sc   = K >> 4;
-    const std::int32_t k_step = KSplit * BK;
+    const std::int32_t k_step = KSplit * kBK;
     const std::int32_t k_iter = K / k_step;
-    const std::int32_t k0_0   = k_slice * BK;
+    const std::int32_t k0_0   = k_slice * kBK;
 
     auto load_nv4_128 = [&](std::int32_t k0, uint4& c4, std::uint16_t& sc16) {
         const std::int64_t r64 = n_base + sub_r;
         if (r64 < N) {
-            c4 = ld_stream_u4(codes + r64 * k_half + (k0 >> 1) + sub_c * 16);
+            c4   = ld_stream_u4(codes + r64 * k_half + (k0 >> 1) + sub_c * 16);
             sc16 = __ldg(reinterpret_cast<const std::uint16_t*>(
                 scales + r64 * k_sc + (k0 >> 4) + sub_c * 2));
         } else {
@@ -1468,25 +1504,11 @@ void nvfp4_coalesced_mma_kernel(
         }
     };
 
-    auto load_nv4_64 = [&](std::int32_t k0, uint2& c2, std::uint8_t& sc8) {
-        const std::int64_t r64 = n_base + sub_r;
-        if (r64 < N) {
-            c2  = ld_stream_u2(codes + r64 * k_half + (k0 >> 1) + sub_c * 8);
-            sc8 = __ldg(scales + r64 * k_sc + (k0 >> 4) + sub_c);
-        } else {
-            c2  = make_uint2(0u, 0u);
-            sc8 = 0u;
-        }
-    };
-
-    uint4 c4_c{};
-    uint2 c2_c{};
-    std::uint16_t sc16_c = 0u;
-    std::uint8_t sc8_c   = 0u;
-    if constexpr (BK == 128) {
-        load_nv4_128(k0_0, c4_c, sc16_c);
-    } else {
-        load_nv4_64(k0_0, c2_c, sc8_c);
+    uint4 c4_c{}, c4_p{};
+    std::uint16_t sc16_c = 0u, sc16_p = 0u;
+    load_nv4_128(k0_0, c4_c, sc16_c);
+    if constexpr (TwoAhead) {
+        if (k_iter > 1) load_nv4_128(k_step + k0_0, c4_p, sc16_p);
     }
 
     pdl_wait();
@@ -1494,8 +1516,8 @@ void nvfp4_coalesced_mma_kernel(
 
     union Smem {
         struct {
-            alignas(16) std::uint8_t sA[2][KSplit][kBM][BK * 2];
-            alignas(16) std::uint8_t sB[kWarps][8][BK * 2];
+            alignas(16) std::uint8_t sA[2][KSplit][kBM][kBK * 2];
+            alignas(16) std::uint8_t sB[kWarps][8][kBK * 2];
         } k;
         float red[KSplit > 1 ? KSplit - 1 : 1][RowWarps][MTiles][16][8];
     };
@@ -1506,12 +1528,29 @@ void nvfp4_coalesced_mma_kernel(
         constexpr int kTotalVecs = kBM * kVecsPerRow;
 #pragma unroll
         for (int i = tid_in_ks; i < kTotalVecs; i += RowWarps * 32) {
-            const int r = i / kVecsPerRow;
-            const int v = i % kVecsPerRow;
-            *reinterpret_cast<uint4*>(&smem.k.sA[buf][k_slice][r][swiz16(r, v * 16)]) =
-                (r < M) ? *reinterpret_cast<const uint4*>(
-                              x + static_cast<std::int64_t>(r) * K + k0 + v * 8)
-                        : make_uint4(0u, 0u, 0u, 0u);
+            const int r = i >> 4;
+            const int v = i & 15;
+            uint4 xv    = (r < M) ? *reinterpret_cast<const uint4*>(
+                                     x + static_cast<std::int64_t>(r) * K + k0 + v * 8)
+                                  : make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (HBlock != 0) {
+                const __nv_bfloat162* xp2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                float vals[8];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f  = __bfloat1622float2(xp2[j]);
+                    vals[2 * j]     = f.x;
+                    vals[2 * j + 1] = f.y;
+                }
+                hadamard_transform_8_per_lane<HBlock>(vals, v & ((HBlock >> 3) - 1));
+                __nv_bfloat162 out2[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    out2[j] = __floats2bfloat162_rn(vals[2 * j], vals[2 * j + 1]);
+                }
+                xv = *reinterpret_cast<const uint4*>(out2);
+            }
+            *reinterpret_cast<uint4*>(&smem.k.sA[buf][k_slice][r][swiz16(r, v * 16)]) = xv;
         }
     };
     load_sa(0, k0_0);
@@ -1531,47 +1570,35 @@ void nvfp4_coalesced_mma_kernel(
         const std::int32_t k0 = it * k_step + k0_0;
         const bool has_nx     = (it + 1 < k_iter);
 
-        if constexpr (BK == 128) {
-            const std::uint32_t sf = mx::f16x2_from_e4m3x2(sc16_c);
-            const __half2 sh2      = *reinterpret_cast<const __half2*>(&sf);
-            const __half2 sc0_h2   = __half2half2(sh2.x);
-            const __half2 sc1_h2   = __half2half2(sh2.y);
-            const int bc0          = sub_c * 64;
-            *reinterpret_cast<uint4*>(&smem.k.sB[warp][sub_r][swiz16(sub_r, bc0 + 0)]) =
-                nvfp4_u32_to_bf16_u4(c4_c.x, sc0_h2);
-            *reinterpret_cast<uint4*>(&smem.k.sB[warp][sub_r][swiz16(sub_r, bc0 + 16)]) =
-                nvfp4_u32_to_bf16_u4(c4_c.y, sc0_h2);
-            *reinterpret_cast<uint4*>(&smem.k.sB[warp][sub_r][swiz16(sub_r, bc0 + 32)]) =
-                nvfp4_u32_to_bf16_u4(c4_c.z, sc1_h2);
-            *reinterpret_cast<uint4*>(&smem.k.sB[warp][sub_r][swiz16(sub_r, bc0 + 48)]) =
-                nvfp4_u32_to_bf16_u4(c4_c.w, sc1_h2);
-        } else {
-            const std::uint32_t sf = mx::f16x2_from_e4m3x2(static_cast<std::uint16_t>(sc8_c));
-            const __half2 sh2      = *reinterpret_cast<const __half2*>(&sf);
-            const __half2 sc0_h2   = __half2half2(sh2.x);
-            const int bc0          = sub_c * 32;
-            *reinterpret_cast<uint4*>(&smem.k.sB[warp][sub_r][swiz16(sub_r, bc0 + 0)]) =
-                nvfp4_u32_to_bf16_u4(c2_c.x, sc0_h2);
-            *reinterpret_cast<uint4*>(&smem.k.sB[warp][sub_r][swiz16(sub_r, bc0 + 16)]) =
-                nvfp4_u32_to_bf16_u4(c2_c.y, sc0_h2);
-        }
+        const std::uint32_t sf = mx::f16x2_from_e4m3x2(sc16_c);
+        const __half2 sh2      = *reinterpret_cast<const __half2*>(&sf);
+        const __half2 sc0_h2   = __half2half2(sh2.x);
+        const __half2 sc1_h2   = __half2half2(sh2.y);
+        const int bc0          = sub_c * 64;
+        *reinterpret_cast<uint4*>(&smem.k.sB[warp][sub_r][swiz16(sub_r, bc0 + 0)]) =
+            nvfp4_u32_to_bf16_u4(c4_c.x, sc0_h2);
+        *reinterpret_cast<uint4*>(&smem.k.sB[warp][sub_r][swiz16(sub_r, bc0 + 16)]) =
+            nvfp4_u32_to_bf16_u4(c4_c.y, sc0_h2);
+        *reinterpret_cast<uint4*>(&smem.k.sB[warp][sub_r][swiz16(sub_r, bc0 + 32)]) =
+            nvfp4_u32_to_bf16_u4(c4_c.z, sc1_h2);
+        *reinterpret_cast<uint4*>(&smem.k.sB[warp][sub_r][swiz16(sub_r, bc0 + 48)]) =
+            nvfp4_u32_to_bf16_u4(c4_c.w, sc1_h2);
         __syncwarp();
 
         uint4 c4_n{};
-        uint2 c2_n{};
         std::uint16_t sc16_n = 0u;
-        std::uint8_t sc8_n   = 0u;
-        if (has_nx) {
-            if constexpr (BK == 128) {
+        if constexpr (TwoAhead) {
+            if (it + 2 < k_iter) load_nv4_128((it + 2) * k_step + k0_0, c4_n, sc16_n);
+            if (has_nx) load_sa(buf ^ 1, k0 + k_step);
+        } else {
+            if (has_nx) {
                 load_nv4_128(k0 + k_step, c4_n, sc16_n);
-            } else {
-                load_nv4_64(k0 + k_step, c2_n, sc8_n);
+                load_sa(buf ^ 1, k0 + k_step);
             }
-            load_sa(buf ^ 1, k0 + k_step);
         }
 
 #pragma unroll
-        for (int ks = 0; ks < BK / 16; ++ks) {
+        for (int ks = 0; ks < kBK / 16; ++ks) {
             const int base_bc = ks * 32;
             std::uint32_t b0, b1;
             ldmatrix_x2(b0, b1,
@@ -1591,12 +1618,14 @@ void nvfp4_coalesced_mma_kernel(
         }
 
         if (has_nx) {
-            if constexpr (BK == 128) {
+            if constexpr (TwoAhead) {
+                c4_c   = c4_p;
+                sc16_c = sc16_p;
+                c4_p   = c4_n;
+                sc16_p = sc16_n;
+            } else {
                 c4_c   = c4_n;
                 sc16_c = sc16_n;
-            } else {
-                c2_c  = c2_n;
-                sc8_c = sc8_n;
             }
             __syncthreads();
             buf ^= 1;
@@ -1638,18 +1667,50 @@ void nvfp4_coalesced_mma_kernel(
             for (int mt = 0; mt < MTiles; ++mt) {
                 const int m0 = mt * 16 + gid;
                 const int m1 = m0 + 8;
+                float v0 = acc[mt][0] * rs0, v1 = acc[mt][1] * rs1;
+                float v2 = acc[mt][2] * rs0, v3 = acc[mt][3] * rs1;
+                if constexpr (Relu2) {
+                    v0 = mx::clamped_relu2_f32(v0, clamp_scale);
+                    v1 = mx::clamped_relu2_f32(v1, clamp_scale);
+                    v2 = mx::clamped_relu2_f32(v2, clamp_scale);
+                    v3 = mx::clamped_relu2_f32(v3, clamp_scale);
+                }
                 if (m0 < M) {
                     *reinterpret_cast<__nv_bfloat162*>(
                         out_bf + static_cast<std::int64_t>(m0) * N + n0) =
-                        __floats2bfloat162_rn(acc[mt][0] * rs0, acc[mt][1] * rs1);
+                        __floats2bfloat162_rn(v0, v1);
                 }
                 if (m1 < M) {
                     *reinterpret_cast<__nv_bfloat162*>(
                         out_bf + static_cast<std::int64_t>(m1) * N + n0) =
-                        __floats2bfloat162_rn(acc[mt][2] * rs0, acc[mt][3] * rs1);
+                        __floats2bfloat162_rn(v2, v3);
                 }
             }
         }
+    }
+}
+
+template <bool Relu2, int HBlock>
+void dispatch_nvfp4_coalesced_cfg(const __nv_bfloat16* x, std::int32_t tokens,
+                                  const Nvfp4Weight& weight, float clamp_scale,
+                                  __nv_bfloat16* out_bf, cudaStream_t stream) {
+    const dim3 grid(static_cast<unsigned int>(weight.n / 16));
+    if (tokens <= 16) {
+        if ((weight.k & 511) == 0) {
+            CUDA_CHECK(pdl_launch(nvfp4_coalesced_mma_kernel<1, 2, 4, true, Relu2, HBlock>, grid,
+                                  dim3(256), 0, stream, x, tokens, weight.n, weight.k, weight.codes,
+                                  weight.scales, weight.row_scales, clamp_scale, out_bf));
+        } else {
+            CUDA_CHECK(pdl_launch(nvfp4_coalesced_mma_kernel<1, 2, 2, true, Relu2, HBlock>, grid,
+                                  dim3(128), 0, stream, x, tokens, weight.n, weight.k, weight.codes,
+                                  weight.scales, weight.row_scales, clamp_scale, out_bf));
+        }
+    } else {
+        // MTiles=2: RW=2, KS=2, BK=128 fits in 40 KiB SMEM (2 CTAs/SM, full 64B/row bursts,
+        // supports all HBlock in {0, 32, 64, 128}!).
+        CUDA_CHECK(pdl_launch(nvfp4_coalesced_mma_kernel<2, 2, 2, true, Relu2, HBlock>, grid,
+                              dim3(128), 0, stream, x, tokens, weight.n, weight.k, weight.codes,
+                              weight.scales, weight.row_scales, clamp_scale, out_bf));
     }
 }
 
@@ -1728,7 +1789,7 @@ void linear_mxfp8_coalesced_mma(const std::uint8_t* a_codes, const std::uint8_t*
         const dim3 grid(static_cast<unsigned int>(weight.n / 32));
         if (tokens <= 16) {
             if (k_div384) {
-                CUDA_CHECK(pdl_launch(mxfp8_coalesced128_mma_kernel<1, 4, 3, false, true>, grid,
+                CUDA_CHECK(pdl_launch(mxfp8_coalesced128_mma_kernel<1, 4, 3, true, true>, grid,
                                       dim3(384), 0, stream, a_codes, a_scales, weight.codes,
                                       weight.scales, tokens, weight.n, weight.k,
                                       epilogue.clamp_scale, out_bf, epilogue.out_mx_codes,
@@ -1762,17 +1823,17 @@ void linear_mxfp8_coalesced_mma(const std::uint8_t* a_codes, const std::uint8_t*
     const dim3 grid2(static_cast<unsigned int>(weight.n / 16));
     if (tokens <= 16) {
         if (k_div512) {
-            CUDA_CHECK(pdl_launch(mxfp8_coalesced128_mma_kernel<1, 2, 4, false, false>, grid2,
+            CUDA_CHECK(pdl_launch(mxfp8_coalesced128_mma_kernel<1, 2, 4, true, false>, grid2,
                                   dim3(256), 0, stream, a_codes, a_scales, weight.codes,
                                   weight.scales, tokens, weight.n, weight.k, epilogue.clamp_scale,
                                   out_bf, nullptr, nullptr));
         } else if (k_div384) {
-            CUDA_CHECK(pdl_launch(mxfp8_coalesced128_mma_kernel<1, 2, 3, false, false>, grid2,
+            CUDA_CHECK(pdl_launch(mxfp8_coalesced128_mma_kernel<1, 2, 3, true, false>, grid2,
                                   dim3(192), 0, stream, a_codes, a_scales, weight.codes,
                                   weight.scales, tokens, weight.n, weight.k, epilogue.clamp_scale,
                                   out_bf, nullptr, nullptr));
         } else {
-            CUDA_CHECK(pdl_launch(mxfp8_coalesced128_mma_kernel<1, 2, 2, false, false>, grid2,
+            CUDA_CHECK(pdl_launch(mxfp8_coalesced128_mma_kernel<1, 2, 2, true, false>, grid2,
                                   dim3(128), 0, stream, a_codes, a_scales, weight.codes,
                                   weight.scales, tokens, weight.n, weight.k, epilogue.clamp_scale,
                                   out_bf, nullptr, nullptr));
@@ -1965,8 +2026,16 @@ bool can_dispatch_coalesced_mma_nvfp4(std::int32_t tokens, const Nvfp4Weight& w,
     if (tokens < 9 || tokens > 32) return false;
     if (w.codes == nullptr || w.scales == nullptr || w.row_scales == nullptr) return false;
     if (w.n <= 0 || w.k <= 0 || (w.n & 15) != 0 || (w.k & 255) != 0) return false;
-    return epilogue.kind == LinearEpilogue::StoreBf16 && epilogue.head_tiles == nullptr &&
-           epilogue.out != nullptr;
+    if (w.hadamard_block != 0 && w.hadamard_block != 32 && w.hadamard_block != 64 &&
+        w.hadamard_block != 128) {
+        return false;
+    }
+    if (epilogue.head_tiles != nullptr || epilogue.out == nullptr) return false;
+    if (epilogue.kind == LinearEpilogue::StoreBf16) return true;
+    if (epilogue.kind == LinearEpilogue::ClampedRelu2) {
+        return epilogue.out_mx_codes == nullptr && epilogue.out_mx_scales == nullptr;
+    }
+    return false;
 }
 
 void linear_nvfp4_coalesced_mma(const __nv_bfloat16* x, std::int32_t tokens,
@@ -1975,23 +2044,32 @@ void linear_nvfp4_coalesced_mma(const __nv_bfloat16* x, std::int32_t tokens,
     if (!can_dispatch_coalesced_mma_nvfp4(tokens, weight, epilogue)) {
         throw std::invalid_argument("linear_nvfp4_coalesced_mma: unsupported shape/epilogue/arch");
     }
-    auto* out_bf = static_cast<__nv_bfloat16*>(epilogue.out);
-    const dim3 grid(static_cast<unsigned int>(weight.n / 16));
-    if (tokens <= 16) {
-        if ((weight.k & 511) == 0) {
-            CUDA_CHECK(pdl_launch(nvfp4_coalesced_mma_kernel<1, 2, 4, 128>, grid, dim3(256), 0,
-                                  stream, x, tokens, weight.n, weight.k, weight.codes,
-                                  weight.scales, weight.row_scales, out_bf));
-        } else {
-            CUDA_CHECK(pdl_launch(nvfp4_coalesced_mma_kernel<1, 2, 2, 128>, grid, dim3(128), 0,
-                                  stream, x, tokens, weight.n, weight.k, weight.codes,
-                                  weight.scales, weight.row_scales, out_bf));
+    auto* out_bf    = static_cast<__nv_bfloat16*>(epilogue.out);
+    const bool relu = (epilogue.kind == LinearEpilogue::ClampedRelu2);
+    auto dispatch_h = [&]<bool Relu2>() {
+        switch (weight.hadamard_block) {
+        case 0:
+            dispatch_nvfp4_coalesced_cfg<Relu2, 0>(x, tokens, weight, epilogue.clamp_scale, out_bf,
+                                                   stream);
+            return;
+        case 32:
+            dispatch_nvfp4_coalesced_cfg<Relu2, 32>(x, tokens, weight, epilogue.clamp_scale, out_bf,
+                                                    stream);
+            return;
+        case 64:
+            dispatch_nvfp4_coalesced_cfg<Relu2, 64>(x, tokens, weight, epilogue.clamp_scale, out_bf,
+                                                    stream);
+            return;
+        case 128:
+            dispatch_nvfp4_coalesced_cfg<Relu2, 128>(x, tokens, weight, epilogue.clamp_scale,
+                                                     out_bf, stream);
+            return;
+        default:
+            throw std::invalid_argument("linear_nvfp4_coalesced_mma: invalid hadamard_block");
         }
-    } else {
-        CUDA_CHECK(pdl_launch(nvfp4_coalesced_mma_kernel<2, 2, 4, 64>, grid, dim3(256), 0, stream,
-                              x, tokens, weight.n, weight.k, weight.codes, weight.scales,
-                              weight.row_scales, out_bf));
-    }
+    };
+    if (relu) dispatch_h.template operator()<true>();
+    else      dispatch_h.template operator()<false>();
 }
 
 }  // namespace chonkengine::kernels

@@ -186,11 +186,12 @@ void pack_mxfp8_scales_kpanel(const std::uint8_t* scales_rowmajor, std::int32_t 
 
 
 struct Nvfp4Weight {
-    const std::uint8_t* codes  = nullptr;  // [n][k/2] packed E2M1x2 (low nibble = even col)
-    const std::uint8_t* scales = nullptr;  // [n][k/16] FP8 E4M3FN block-16 scales
-    const float* row_scales    = nullptr;  // [n] FP32 per-row global scale
-    std::int32_t n             = 0;
-    std::int32_t k             = 0;
+    const std::uint8_t* codes   = nullptr;  // [n][k/2] packed E2M1x2 (low nibble = even col)
+    const std::uint8_t* scales  = nullptr;  // [n][k/16] FP8 E4M3FN block-16 scales
+    const float* row_scales     = nullptr;  // [n] FP32 per-row global scale
+    std::int32_t n              = 0;
+    std::int32_t k              = 0;
+    std::uint8_t hadamard_block = 0;        // 0 = none, 32/64/128 = block-diagonal D*H_b rotation
 };
 
 void linear_nvfp4(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight& weight,
@@ -199,7 +200,7 @@ void linear_nvfp4(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight
 void quantize_bf16_to_nvfp4_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                                  std::uint8_t* codes_out, std::uint8_t* scales_out,
                                  float* row_scales_out, cudaStream_t stream,
-                                 bool use_four_over_six = false);
+                                 bool use_four_over_six = false, std::uint8_t hadamard_block = 0);
 
 // Block-32 symmetric INT6, 6.25 bits per weight: w = (code - 32) * scale * row_scale.
 struct Q6Weight {

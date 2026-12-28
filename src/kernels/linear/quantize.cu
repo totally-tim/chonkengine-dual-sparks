@@ -1,6 +1,7 @@
 // Startup GPU quantizers for Mistral 5 Nano OCP MXFP8 weights (block-32 UE8M0).
 #include "core/device.h"
 #include "kernels/common/mx_mma.cuh"
+#include "kernels/linear/hadamard.cuh"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/q5_q6_v5.h"
 
@@ -121,21 +122,71 @@ __device__ __forceinline__ float row_scale_e4m3(const __nv_bfloat16* row_ptr, st
 }
 
 // 1 CTA (256 threads = 8 warps) per row: computes exact per-row FP32 global scale + block-16 FP8 E4M3 scales + E2M1 codes.
-template <bool FourOverSix>
+// When HBlock > 0 (32, 64, or 128), transforms each row by T(w) = (1/sqrt(HBlock)) * H_b * (D_b * w)
+// prior to NVFP4 quantization and folds the second (1/sqrt(HBlock)) into row_scales_out[row] so
+// runtime GEMV/MMA kernels only apply unscaled H_b * (D_b * x) in registers.
+template <bool FourOverSix, int HBlock = 0>
 __global__ __launch_bounds__(256) void quantize_auto_nvfp4_kernel(
     const __nv_bfloat16* __restrict__ src, std::int32_t n, std::int32_t k,
     std::uint8_t* __restrict__ codes_out, std::uint8_t* __restrict__ scales_out,
     float* __restrict__ row_scales_out) {
+    static_assert(HBlock == 0 || HBlock == 32 || HBlock == 64 || HBlock == 128);
     const std::int32_t row = static_cast<std::int32_t>(blockIdx.x);
     if (row >= n) return;
     const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
 
     const __nv_bfloat16* row_ptr = src + static_cast<std::int64_t>(row) * k;
 
-    // For 4/6 NVFP4 (exact consecutive E4M3 code search up to +7 codes = ~1.85x above bmax/6),
-    // normalize row_scale by 3.0f so nearest + 7 never saturates E4M3 max (448.0f).
-    const float row_scale = row_scale_e4m3(row_ptr, k, FourOverSix ? 3.0f : 6.0f);
-    if (tid == 0) row_scales_out[row] = row_scale;
+    constexpr float kMaxCode = FourOverSix ? 3.0f : 6.0f;
+    float row_scale = 1.0f;
+    if constexpr (HBlock == 0) {
+        row_scale = row_scale_e4m3(row_ptr, k, kMaxCode);
+    } else {
+        constexpr int kLanesPerH = HBlock / 8;
+        constexpr float kInvSqrt = hadamard_inv_sqrt<HBlock>();
+        const int sub_h          = lane & (kLanesPerH - 1);
+        float rmax               = 0.0f;
+        const std::int32_t n_vec = k >> 3;  // number of 8-element vectors in row
+        const std::int32_t n_aligned = (n_vec + 255) & ~255;
+        for (std::int32_t v = tid; v < n_aligned; v += 256) {
+            float vals[8];
+            if (v < n_vec) {
+                const uint4 raw             = *reinterpret_cast<const uint4*>(row_ptr + v * 8);
+                const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f  = __bfloat1622float2(pairs[i]);
+                    vals[2 * i]     = f.x;
+                    vals[2 * i + 1] = f.y;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) vals[i] = 0.0f;
+            }
+            hadamard_transform_8_per_lane<HBlock>(vals, sub_h);
+            if (v < n_vec) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    rmax = fmaxf(rmax, fabsf(vals[i] * kInvSqrt));
+                }
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, off));
+        }
+        __shared__ float s_wmax[8];
+        if ((tid & 31) == 0) s_wmax[tid >> 5] = rmax;
+        __syncthreads();
+        float gmax = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) gmax = fmaxf(gmax, s_wmax[w]);
+        row_scale = gmax > 1e-30f ? gmax / (448.0f * kMaxCode) : 1.0f;
+    }
+
+    if (tid == 0) {
+        row_scales_out[row] = row_scale * hadamard_inv_sqrt<HBlock>();
+    }
     const float inv_rscale = 1.0f / row_scale;
 
     // Pass 2: block-16 quantization (2 adjacent threads = 1 block of 16 elements, 8 BF16 each).
@@ -143,26 +194,45 @@ __global__ __launch_bounds__(256) void quantize_auto_nvfp4_kernel(
     const int sub                     = tid & 1;
     std::uint8_t* row_codes           = codes_out + static_cast<std::int64_t>(row) * (k >> 1);
     std::uint8_t* row_scales          = scales_out + static_cast<std::int64_t>(row) * blocks_per_row;
+    const std::int32_t blks_aligned   = (HBlock == 0) ? blocks_per_row : ((blocks_per_row + 127) & ~127);
 
-    for (std::int32_t blk = (tid >> 1); blk < blocks_per_row; blk += 128) {
-        const std::int32_t c        = blk * 16 + sub * 8;
-        const uint4 raw             = *reinterpret_cast<const uint4*>(row_ptr + c);
-        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
-
+    for (std::int32_t blk = (tid >> 1); blk < blks_aligned; blk += 128) {
+        const bool in_bounds = (blk < blocks_per_row);
+        const std::int32_t c = blk * 16 + sub * 8;
         float vals[8];
+        if (in_bounds) {
+            const uint4 raw             = *reinterpret_cast<const uint4*>(row_ptr + c);
+            const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f  = __bfloat1622float2(pairs[i]);
+                vals[2 * i]     = f.x;
+                vals[2 * i + 1] = f.y;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) vals[i] = 0.0f;
+        }
+        if constexpr (HBlock > 0) {
+            constexpr int kLanesPerH = HBlock / 8;
+            constexpr float kInvSqrt = hadamard_inv_sqrt<HBlock>();
+            hadamard_transform_8_per_lane<HBlock>(vals, lane & (kLanesPerH - 1));
+#pragma unroll
+            for (int i = 0; i < 8; ++i) vals[i] *= kInvSqrt;
+        }
+        if (!in_bounds) continue;
+
+        const unsigned pair_mask = 0x3u << (lane & 30);
         float bmax = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 f  = __bfloat1622float2(pairs[i]);
-            vals[2 * i]     = f.x;
-            vals[2 * i + 1] = f.y;
-            bmax            = fmaxf(bmax, fmaxf(fabsf(f.x), fabsf(f.y)));
+        for (int i = 0; i < 8; ++i) {
+            bmax = fmaxf(bmax, fabsf(vals[i]));
         }
-        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
+        bmax = fmaxf(bmax, __shfl_xor_sync(pair_mask, bmax, 1));
 
         // MSE-optimal per-block-16 E4M3 scale search:
-        //   - FourOverSix: exact consecutive E4M3 codes [nearest-6, nearest+7] (~0.60x..1.85x),
-        //     covering both 4/6 expansion and clipping shrink with zero duplicate E4M3 evals.
+        //   - FourOverSix: exact consecutive E4M3 codes [nearest-8, nearest+7] (~0.50x..1.85x),
+        //     covering both 4/6 expansion and outlier clipping with zero duplicate E4M3 evals.
         //   - Standard: 7-point shrink grid [1.00 .. 0.70].
         static constexpr float kAlphasStd[7] = {1.00f, 0.95f, 0.90f, 0.85f, 0.80f, 0.75f, 0.70f};
         static constexpr float kE2M1Lut[8]   = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
@@ -183,7 +253,7 @@ __global__ __launch_bounds__(256) void quantize_auto_nvfp4_kernel(
                     const float d          = vals[i] - qv;
                     mse                    = fmaf(d, d, mse);
                 }
-                mse += __shfl_xor_sync(0xffffffffu, mse, 1);
+                mse += __shfl_xor_sync(pair_mask, mse, 1);
                 if (mse < best_mse) {
                     best_mse = mse;
                     best_s8  = s8;
@@ -195,7 +265,7 @@ __global__ __launch_bounds__(256) void quantize_auto_nvfp4_kernel(
                 const int nearest = static_cast<int>(static_cast<std::uint8_t>(
                     __nv_cvt_float_to_fp8(s_nom, __NV_SATFINITE, __NV_E4M3)));
 #pragma unroll
-                for (int d = -6; d <= 7; ++d) {
+                for (int d = -8; d <= 7; ++d) {
                     const std::uint8_t s8 = static_cast<std::uint8_t>(min(max(nearest + d, 1), 0x7E));
                     eval_cand(s8);
                 }
@@ -611,15 +681,38 @@ void quantize_bf16_to_mxfp8_auto(const __nv_bfloat16* src, std::int32_t n, std::
 void quantize_bf16_to_nvfp4_auto(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                                  std::uint8_t* codes_out, std::uint8_t* scales_out,
                                  float* row_scales_out, cudaStream_t stream,
-                                 bool use_four_over_six) {
+                                 bool use_four_over_six, std::uint8_t hadamard_block) {
     if (n <= 0 || k <= 0) return;
     if ((k & 31) != 0) throw std::invalid_argument("quantize_bf16_to_nvfp4_auto: k % 32 != 0");
+    if (hadamard_block != 0 && hadamard_block != 32 && hadamard_block != 64 &&
+        hadamard_block != 128) {
+        throw std::invalid_argument(
+            "quantize_bf16_to_nvfp4_auto: hadamard_block must be 0, 32, 64, or 128");
+    }
+    if (hadamard_block != 0 && (k % hadamard_block) != 0) {
+        throw std::invalid_argument(
+            "quantize_bf16_to_nvfp4_auto: k must be a multiple of hadamard_block");
+    }
+    const auto grid = static_cast<unsigned int>(n);
+    auto launch     = [&]<bool FourOverSix>() {
+        if (hadamard_block == 0) {
+            quantize_auto_nvfp4_kernel<FourOverSix, 0><<<grid, 256, 0, stream>>>(
+                src, n, k, codes_out, scales_out, row_scales_out);
+        } else if (hadamard_block == 32) {
+            quantize_auto_nvfp4_kernel<FourOverSix, 32><<<grid, 256, 0, stream>>>(
+                src, n, k, codes_out, scales_out, row_scales_out);
+        } else if (hadamard_block == 64) {
+            quantize_auto_nvfp4_kernel<FourOverSix, 64><<<grid, 256, 0, stream>>>(
+                src, n, k, codes_out, scales_out, row_scales_out);
+        } else {
+            quantize_auto_nvfp4_kernel<FourOverSix, 128><<<grid, 256, 0, stream>>>(
+                src, n, k, codes_out, scales_out, row_scales_out);
+        }
+    };
     if (use_four_over_six) {
-        quantize_auto_nvfp4_kernel<true><<<static_cast<unsigned int>(n), 256, 0, stream>>>(
-            src, n, k, codes_out, scales_out, row_scales_out);
+        launch.template operator()<true>();
     } else {
-        quantize_auto_nvfp4_kernel<false><<<static_cast<unsigned int>(n), 256, 0, stream>>>(
-            src, n, k, codes_out, scales_out, row_scales_out);
+        launch.template operator()<false>();
     }
     CUDA_CHECK(cudaGetLastError());
 }
