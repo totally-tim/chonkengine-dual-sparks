@@ -511,14 +511,18 @@ void dispatch_q5_aligned8x16_chunk(const __nv_bfloat16* x, std::int32_t tokens,
                               x, w, tokens, output));
         return;
     }
-    constexpr int kRW = 4;
-    constexpr int kKS = 3;
-    const dim3 grid(div_up(w.n, kRW * 8));
-    const dim3 block(kRW * kKS * 32);
     if (tokens <= 16) {
+        constexpr int kRW = 4;
+        constexpr int kKS = 3;
+        const dim3 grid(div_up(w.n, kRW * 8));
+        const dim3 block(kRW * kKS * 32);
         CUDA_CHECK(pdl_launch(q5_mma_aligned8x16_kernel<1, kRW, kKS, Output>, grid, block, 0, stream,
                               x, w, tokens, output));
     } else {
+        constexpr int kRW = 4;
+        constexpr int kKS = 2;
+        const dim3 grid(div_up(w.n, kRW * 8));
+        const dim3 block(kRW * kKS * 32);
         CUDA_CHECK(pdl_launch(q5_mma_aligned8x16_kernel<2, kRW, kKS, Output>, grid, block, 0, stream,
                               x, w, tokens, output));
     }
@@ -552,6 +556,12 @@ void launch_q5_aligned8x16_epilogue(const __nv_bfloat16* x, std::int32_t tokens,
 
 constexpr float kQ6ScreenPrunedLogit = -1e30f;
 constexpr int kQ6ScreenHistBins      = 2048;
+constexpr int kQ6ScreenHist1Bins     = 8192;
+
+__device__ __forceinline__ void st_cs_f4(float4* p, float4 v) {
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+}
 
 struct Q6ScreenV3Meta {
     std::uint32_t screen_mask;
@@ -606,18 +616,21 @@ __device__ __forceinline__ void decode_hi3_4x_bf16x2(std::uint32_t lo2_g, std::u
     w2[3] = bf16x2_sub((((lo2_g >> 2) & 0x00300030u) | kBias) | ((b2_g << 3) & 0x00400040u), kSub);
 }
 
-__device__ __forceinline__ void q6_v3_hist_find_bin_512(
+template <int NBins>
+__device__ __forceinline__ void q6_v3_hist_find_bin_1024(
     const std::uint32_t* __restrict__ hist, std::uint32_t target, std::uint32_t& out_bin,
     std::uint32_t& out_above, std::uint32_t& out_cnt) {
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
+    static_assert(NBins % 1024 == 0);
+    constexpr int kPerThr = NBins / 1024;
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int warp        = tid >> 5;
+    const int lane        = tid & 31;
 
-    std::uint32_t c[4];
+    std::uint32_t c[kPerThr];
     std::uint32_t lsum = 0u;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        c[j] = hist[(kQ6ScreenHistBins - 1) - (tid * 4 + j)];
+    for (int j = 0; j < kPerThr; ++j) {
+        c[j] = hist[(NBins - 1) - (tid * kPerThr + j)];
         lsum += c[j];
     }
 
@@ -628,7 +641,7 @@ __device__ __forceinline__ void q6_v3_hist_find_bin_512(
         if (lane >= off) w_incl += up;
     }
 
-    __shared__ std::uint32_t s_warp[16];
+    __shared__ std::uint32_t s_warp[32];
     __shared__ std::uint32_t s_res[3];
     if (lane == 31) s_warp[warp] = w_incl;
     if (tid == 0) {
@@ -638,17 +651,24 @@ __device__ __forceinline__ void q6_v3_hist_find_bin_512(
     }
     __syncthreads();
 
-    std::uint32_t warp_excl = 0u;
+    if (warp == 0) {
+        const std::uint32_t v = s_warp[lane];
+        std::uint32_t incl    = v;
 #pragma unroll
-    for (int w = 0; w < 16; ++w) {
-        if (w < warp) warp_excl += s_warp[w];
+        for (int off = 1; off < 32; off <<= 1) {
+            const std::uint32_t up = __shfl_up_sync(0xffffffffu, incl, off);
+            if (lane >= off) incl += up;
+        }
+        s_warp[lane] = incl - v;
     }
-    std::uint32_t running = warp_excl + (w_incl - lsum);
+    __syncthreads();
+
+    std::uint32_t running = s_warp[warp] + (w_incl - lsum);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < kPerThr; ++j) {
         const std::uint32_t next = running + c[j];
         if (running < target && next >= target) {
-            s_res[0] = static_cast<std::uint32_t>((kQ6ScreenHistBins - 1) - (tid * 4 + j));
+            s_res[0] = static_cast<std::uint32_t>((NBins - 1) - (tid * kPerThr + j));
             s_res[1] = running;
             s_res[2] = c[j];
         }
@@ -1081,8 +1101,9 @@ __global__ __launch_bounds__(RowWarps * KSplit * 32) void q6_v3_s1_mma_sb8x16_ke
     }
 }
 
-// 2C. Fused SMEM hist1+hist2 (1 CTA/token, zero global hist writes) and CTA-compacted select_emit.
-__global__ __launch_bounds__(512) void q6_v3_hist12_fused_kernel(
+// 2C. Single-pass 13-bit (8192-bin = 32 KiB SMEM, 1024-thread) fused histogram with exact 11-bit
+//     Pass-2 tie-plateau fallback (24-bit threshold ord >> 8), plus batched-flush select_emit.
+__global__ __launch_bounds__(1024) void q6_v3_hist12_fused_kernel(
     const float* logits, std::int32_t n, std::int32_t k_cand, Q6ScreenV3Meta* meta) {
     pdl_trigger();
     pdl_wait();
@@ -1095,23 +1116,25 @@ __global__ __launch_bounds__(512) void q6_v3_hist12_fused_kernel(
     const float4* p4 =
         reinterpret_cast<const float4*>(pdl_coherent(logits) + static_cast<std::int64_t>(t) * n);
 
-    __shared__ std::uint32_t sh[kQ6ScreenHistBins];
-#pragma unroll
-    for (int i = tid; i < kQ6ScreenHistBins; i += 512) sh[i] = 0u;
+    __shared__ alignas(16) std::uint32_t sh[kQ6ScreenHist1Bins];
+    uint4* sh4 = reinterpret_cast<uint4*>(sh);
+    sh4[tid]        = make_uint4(0u, 0u, 0u, 0u);
+    sh4[tid + 1024] = make_uint4(0u, 0u, 0u, 0u);
     __syncthreads();
-    for (int i = tid; i < n4; i += 512) {
+
+    for (int i = tid; i < n4; i += 1024) {
         const float4 v = p4[i];
-        atomicAdd(&sh[q6_screen_ord_f32(v.x) >> 21], 1u);
-        atomicAdd(&sh[q6_screen_ord_f32(v.y) >> 21], 1u);
-        atomicAdd(&sh[q6_screen_ord_f32(v.z) >> 21], 1u);
-        atomicAdd(&sh[q6_screen_ord_f32(v.w) >> 21], 1u);
+        atomicAdd(&sh[q6_screen_ord_f32(v.x) >> 19], 1u);
+        atomicAdd(&sh[q6_screen_ord_f32(v.y) >> 19], 1u);
+        atomicAdd(&sh[q6_screen_ord_f32(v.z) >> 19], 1u);
+        atomicAdd(&sh[q6_screen_ord_f32(v.w) >> 19], 1u);
     }
     __syncthreads();
 
     std::uint32_t b1 = 0u, a1 = 0u, c1 = 0u;
-    q6_v3_hist_find_bin_512(sh, static_cast<std::uint32_t>(k_cand), b1, a1, c1);
+    q6_v3_hist_find_bin_1024<kQ6ScreenHist1Bins>(sh, static_cast<std::uint32_t>(k_cand), b1, a1, c1);
     const std::uint32_t need1 = static_cast<std::uint32_t>(k_cand) - a1;
-    if (c1 <= need1) {
+    if (c1 <= need1 + 256u) {
         if (tid == 0) {
             meta_c->b1[t]        = b1 << 11;
             meta_c->need1[t]     = 0xFFFFFFFFu;
@@ -1121,24 +1144,23 @@ __global__ __launch_bounds__(512) void q6_v3_hist12_fused_kernel(
         return;
     }
 
-#pragma unroll
-    for (int i = tid; i < kQ6ScreenHistBins; i += 512) sh[i] = 0u;
+    if (tid < (kQ6ScreenHistBins >> 2)) sh4[tid] = make_uint4(0u, 0u, 0u, 0u);
     __syncthreads();
-    for (int i = tid; i < n4; i += 512) {
+    for (int i = tid; i < n4; i += 1024) {
         const float4 v         = p4[i];
         const std::uint32_t o0 = q6_screen_ord_f32(v.x);
         const std::uint32_t o1 = q6_screen_ord_f32(v.y);
         const std::uint32_t o2 = q6_screen_ord_f32(v.z);
         const std::uint32_t o3 = q6_screen_ord_f32(v.w);
-        if ((o0 >> 21) == b1) atomicAdd(&sh[(o0 >> 10) & 2047u], 1u);
-        if ((o1 >> 21) == b1) atomicAdd(&sh[(o1 >> 10) & 2047u], 1u);
-        if ((o2 >> 21) == b1) atomicAdd(&sh[(o2 >> 10) & 2047u], 1u);
-        if ((o3 >> 21) == b1) atomicAdd(&sh[(o3 >> 10) & 2047u], 1u);
+        if ((o0 >> 19) == b1) atomicAdd(&sh[(o0 >> 8) & 2047u], 1u);
+        if ((o1 >> 19) == b1) atomicAdd(&sh[(o1 >> 8) & 2047u], 1u);
+        if ((o2 >> 19) == b1) atomicAdd(&sh[(o2 >> 8) & 2047u], 1u);
+        if ((o3 >> 19) == b1) atomicAdd(&sh[(o3 >> 8) & 2047u], 1u);
     }
     __syncthreads();
 
     std::uint32_t b2 = 0u, a2 = 0u, c2 = 0u;
-    q6_v3_hist_find_bin_512(sh, need1, b2, a2, c2);
+    q6_v3_hist_find_bin_1024<kQ6ScreenHistBins>(sh, need1, b2, a2, c2);
     if (tid == 0) {
         const std::uint32_t need2 = need1 - a2;
         meta_c->b1[t]             = (b1 << 11) | b2;
@@ -1165,25 +1187,32 @@ __global__ __launch_bounds__(256) void q6_v3_select_emit_kernel(
     __shared__ std::uint32_t sth[32];
     __shared__ std::uint32_t sneed2[32];
     __shared__ std::uint32_t stake_all[32];
+    __shared__ int s_toks[32];
+    __shared__ int s_n_active;
     if (tid < tokens) {
         sth[tid]       = meta_c->b1[tid];
         sneed2[tid]    = meta_c->need1[tid];
         stake_all[tid] = meta_c->above1[tid];
     }
-    __syncthreads();
-
-    bool any_tie_limit = false;
-    {
+    if (tid == 0) {
+        int na           = 0;
         std::uint32_t sm = screen_mask;
         while (sm != 0u) {
-            const int t = __ffs(sm) - 1;
+            s_toks[na++] = __ffs(sm) - 1;
             sm &= (sm - 1u);
-            if (stake_all[t] == 0u) any_tie_limit = true;
         }
+        s_n_active = na;
+    }
+    __syncthreads();
+
+    const int n_active = s_n_active;
+    bool any_tie_limit = false;
+    for (int a = 0; a < n_active; ++a) {
+        if (stake_all[s_toks[a]] == 0u) any_tie_limit = true;
     }
 
     if (!any_tie_limit) {
-        constexpr int kBufCap = 1024;
+        constexpr int kBufCap = 2048;
         __shared__ std::int32_t s_rows[kBufCap];
         __shared__ std::uint32_t s_mask[kBufCap];
         __shared__ std::uint32_t s_local_cnt;
@@ -1191,29 +1220,45 @@ __global__ __launch_bounds__(256) void q6_v3_select_emit_kernel(
         if (tid == 0) s_local_cnt = 0u;
         __syncthreads();
 
+        auto flush_buf = [&]() {
+            const std::uint32_t cnt = s_local_cnt;
+            if (cnt == 0u) return;
+            if (tid == 0) s_global_base = atomicAdd(&meta_c->cand_count, cnt);
+            __syncthreads();
+            const std::uint32_t gb = s_global_base;
+            for (std::uint32_t idx = tid; idx < cnt; idx += 256) {
+                crows[gb + idx] = s_rows[idx];
+                cmask[gb + idx] = s_mask[idx];
+            }
+            __syncthreads();
+            if (tid == 0) s_local_cnt = 0u;
+            __syncthreads();
+        };
+
+        const int w_off    = (static_cast<int>(blockIdx.x) + warp) % n_active;
         const int n4       = n >> 2;
         const int step_tot = static_cast<int>(gridDim.x) * 256;
         for (int base = static_cast<int>(blockIdx.x) * 256; base < n4; base += step_tot) {
             const int i = base + tid;
             std::uint32_t tm0 = 0u, tm1 = 0u, tm2 = 0u, tm3 = 0u;
             if (i < n4) {
-                std::uint32_t sm = screen_mask;
-                while (sm != 0u) {
-                    const int t = __ffs(sm) - 1;
-                    sm &= (sm - 1u);
+                for (int a = 0; a < n_active; ++a) {
+                    int idx = a + w_off;
+                    if (idx >= n_active) idx -= n_active;
+                    const int t = s_toks[idx];
                     float4* lp4 = reinterpret_cast<float4*>(
                         logits_c + static_cast<std::int64_t>(t) * n) + i;
                     float4 v               = *lp4;
                     const std::uint32_t th = sth[t];
-                    const bool k0          = (q6_screen_ord_f32(v.x) >> 10) >= th;
-                    const bool k1          = (q6_screen_ord_f32(v.y) >> 10) >= th;
-                    const bool k2          = (q6_screen_ord_f32(v.z) >> 10) >= th;
-                    const bool k3          = (q6_screen_ord_f32(v.w) >> 10) >= th;
+                    const bool k0          = (q6_screen_ord_f32(v.x) >> 8) >= th;
+                    const bool k1          = (q6_screen_ord_f32(v.y) >> 8) >= th;
+                    const bool k2          = (q6_screen_ord_f32(v.z) >> 8) >= th;
+                    const bool k3          = (q6_screen_ord_f32(v.w) >> 8) >= th;
                     if (k0) tm0 |= (1u << t); else v.x = kQ6ScreenPrunedLogit;
                     if (k1) tm1 |= (1u << t); else v.y = kQ6ScreenPrunedLogit;
                     if (k2) tm2 |= (1u << t); else v.z = kQ6ScreenPrunedLogit;
                     if (k3) tm3 |= (1u << t); else v.w = kQ6ScreenPrunedLogit;
-                    if (!(k0 && k1 && k2 && k3)) *lp4 = v;
+                    if (!(k0 && k1 && k2 && k3)) st_cs_f4(lp4, v);
                 }
             }
             const std::uint32_t tms[4] = {tm0, tm1, tm2, tm3};
@@ -1236,20 +1281,9 @@ __global__ __launch_bounds__(256) void q6_v3_select_emit_kernel(
                 }
             }
             __syncthreads();
-            const std::uint32_t cnt = s_local_cnt;
-            if (cnt > 0u) {
-                if (tid == 0) s_global_base = atomicAdd(&meta_c->cand_count, cnt);
-                __syncthreads();
-                const std::uint32_t gb = s_global_base;
-                for (std::uint32_t idx = tid; idx < cnt; idx += 256) {
-                    crows[gb + idx] = s_rows[idx];
-                    cmask[gb + idx] = s_mask[idx];
-                }
-                __syncthreads();
-                if (tid == 0) s_local_cnt = 0u;
-                __syncthreads();
-            }
+            if (s_local_cnt >= 1024u) flush_buf();
         }
+        flush_buf();
         return;
     }
 
@@ -1270,10 +1304,10 @@ __global__ __launch_bounds__(256) void q6_v3_select_emit_kernel(
             const int t = __ffs(sm) - 1;
             sm &= (sm - 1u);
             float* lp               = valid ? (logits_c + static_cast<std::int64_t>(t) * n + r) : nullptr;
-            const std::uint32_t k22 = valid ? (q6_screen_ord_f32(*lp) >> 10) : 0u;
+            const std::uint32_t k24 = valid ? (q6_screen_ord_f32(*lp) >> 8) : 0u;
             const std::uint32_t th  = sth[t];
-            bool keep_t             = valid && (k22 > th);
-            const bool is_tie       = valid && (k22 == th);
+            bool keep_t             = valid && (k24 > th);
+            const bool is_tie       = valid && (k24 == th);
             if (stake_all[t] != 0u) {
                 if (is_tie) keep_t = true;
             } else {
@@ -1480,7 +1514,7 @@ __global__ __launch_bounds__(96) void q6_v3_stage2_ks3_row_kernel(
 template <int MaxC>
 __device__ __forceinline__ void q6_v3_stage2_row_c(
     const __nv_bfloat16* x, const Q6SplitPackedV3Weight& w, std::int32_t row,
-    const int (&toks)[MaxC], int lc, float* logits, int lane) {
+    int t0, int t1, int t2, int t3, int lc, float* logits, int lane) {
     const int chunks             = w.base.k >> 10;
     const std::uint8_t* row_base = w.lo3_row_std + static_cast<std::int64_t>(row) * chunks * 416;
     auto ld_ch                   = [&](int ch, uint2& l2, std::uint32_t& b2, float& sc) {
@@ -1494,9 +1528,7 @@ __device__ __forceinline__ void q6_v3_stage2_row_c(
     float s_c;
     ld_ch(0, l_c, b_c, s_c);
 
-    float acc[MaxC];
-#pragma unroll
-    for (int c = 0; c < MaxC; ++c) acc[c] = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
     for (int ch = 0; ch < chunks; ++ch) {
         uint2 l_n;
@@ -1504,9 +1536,7 @@ __device__ __forceinline__ void q6_v3_stage2_row_c(
         float s_n;
         if (ch + 1 < chunks) ld_ch(ch + 1, l_n, b_n, s_n);
         const int kb = ch * 32 + lane;
-        float dot[MaxC];
-#pragma unroll
-        for (int c = 0; c < MaxC; ++c) dot[c] = 0.0f;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const std::uint32_t ll = ((g < 2 ? l_c.x : l_c.y) >> ((g & 1) * 16));
@@ -1520,37 +1550,39 @@ __device__ __forceinline__ void q6_v3_stage2_row_c(
                 wf[j] = make_float2(__uint_as_float(0x4B000000u | (l0 << 1)) - 8388615.0f,
                                     __uint_as_float(0x4B000000u | (l1 << 1)) - 8388615.0f);
             }
+            auto accum = [&](int tk, float& d) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(
+                    x + static_cast<std::int64_t>(tk) * w.base.k + kb * 32 + g * 8);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
 #pragma unroll
-            for (int c = 0; c < MaxC; ++c) {
-                if (c < lc) {
-                    const uint4 xv = *reinterpret_cast<const uint4*>(
-                        x + static_cast<std::int64_t>(toks[c]) * w.base.k + kb * 32 + g * 8);
-                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float2 xf = __bfloat1622float2(x2[j]);
-                        dot[c]          = fmaf(xf.x, wf[j].x, fmaf(xf.y, wf[j].y, dot[c]));
-                    }
+                for (int j = 0; j < 4; ++j) {
+                    const float2 xf = __bfloat1622float2(x2[j]);
+                    d               = fmaf(xf.x, wf[j].x, fmaf(xf.y, wf[j].y, d));
                 }
-            }
+            };
+            if constexpr (MaxC >= 1) { if (0 < lc) accum(t0, d0); }
+            if constexpr (MaxC >= 2) { if (1 < lc) accum(t1, d1); }
+            if constexpr (MaxC >= 3) { if (2 < lc) accum(t2, d2); }
+            if constexpr (MaxC >= 4) { if (3 < lc) accum(t3, d3); }
         }
-#pragma unroll
-        for (int c = 0; c < MaxC; ++c) {
-            if (c < lc) acc[c] = fmaf(dot[c], s_c, acc[c]);
-        }
+        if constexpr (MaxC >= 1) { if (0 < lc) acc0 = fmaf(d0, s_c, acc0); }
+        if constexpr (MaxC >= 2) { if (1 < lc) acc1 = fmaf(d1, s_c, acc1); }
+        if constexpr (MaxC >= 3) { if (2 < lc) acc2 = fmaf(d2, s_c, acc2); }
+        if constexpr (MaxC >= 4) { if (3 < lc) acc3 = fmaf(d3, s_c, acc3); }
         l_c = l_n;
         b_c = b_n;
         s_c = s_n;
     }
 
     const float rsc = __ldg(w.base.row_scales + row);
-#pragma unroll
-    for (int c = 0; c < MaxC; ++c) {
-        if (c < lc) {
-            const float s = warp_sum(acc[c]);
-            if (lane == 0) logits[static_cast<std::int64_t>(toks[c]) * w.base.n + row] += s * rsc;
-        }
-    }
+    auto finish = [&](int tk, float a) {
+        const float s = warp_sum(a);
+        if (lane == 0) logits[static_cast<std::int64_t>(tk) * w.base.n + row] += s * rsc;
+    };
+    if constexpr (MaxC >= 1) { if (0 < lc) finish(t0, acc0); }
+    if constexpr (MaxC >= 2) { if (1 < lc) finish(t1, acc1); }
+    if constexpr (MaxC >= 3) { if (2 < lc) finish(t2, acc2); }
+    if constexpr (MaxC >= 4) { if (3 < lc) finish(t3, acc3); }
 }
 
 __global__ __launch_bounds__(128) void q6_v3_stage2_row_kernel(
@@ -1574,26 +1606,19 @@ __global__ __launch_bounds__(128) void q6_v3_stage2_row_kernel(
         std::uint32_t tm       = cmask_c[idx];
         const int nt           = __popc(tm);
         if (nt == 1) {
-            int toks[1] = {__ffs(tm) - 1};
-            q6_v3_stage2_row_c<1>(x, w, row, toks, 1, logits, lane);
+            q6_v3_stage2_row_c<1>(x, w, row, __ffs(tm) - 1, 0, 0, 0, 1, logits, lane);
         } else if (nt == 2) {
             const int t0 = __ffs(tm) - 1;
             tm &= (tm - 1u);
-            int toks[2] = {t0, __ffs(tm) - 1};
-            q6_v3_stage2_row_c<2>(x, w, row, toks, 2, logits, lane);
+            q6_v3_stage2_row_c<2>(x, w, row, t0, __ffs(tm) - 1, 0, 0, 2, logits, lane);
         } else {
             while (tm != 0u) {
-                int toks[4] = {0, 0, 0, 0};
-                int lc      = 0;
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    if (tm != 0u) {
-                        toks[c] = __ffs(tm) - 1;
-                        tm &= (tm - 1u);
-                        ++lc;
-                    }
-                }
-                q6_v3_stage2_row_c<4>(x, w, row, toks, lc, logits, lane);
+                int t0 = 0, t1 = 0, t2 = 0, t3 = 0, lc = 0;
+                if (tm != 0u) { t0 = __ffs(tm) - 1; tm &= (tm - 1u); ++lc; }
+                if (tm != 0u) { t1 = __ffs(tm) - 1; tm &= (tm - 1u); ++lc; }
+                if (tm != 0u) { t2 = __ffs(tm) - 1; tm &= (tm - 1u); ++lc; }
+                if (tm != 0u) { t3 = __ffs(tm) - 1; tm &= (tm - 1u); ++lc; }
+                q6_v3_stage2_row_c<4>(x, w, row, t0, t1, t2, t3, lc, logits, lane);
             }
         }
     }
@@ -1881,7 +1906,7 @@ void launch_q6_v3_tail(const __nv_bfloat16* x, std::int32_t tokens, const Q6Spli
                        float* logits, const HeadTiles* tiles, bool maybe_exact,
                        const Q6ScreenV3Workspace& sw, std::int32_t k_cand, cudaStream_t stream) {
     CUDA_CHECK(pdl_launch(q6_v3_hist12_fused_kernel, dim3(static_cast<unsigned int>(tokens)),
-                          dim3(512), 0, stream, static_cast<const float*>(logits), w.base.n,
+                          dim3(1024), 0, stream, static_cast<const float*>(logits), w.base.n,
                           k_cand, sw.meta));
     CUDA_CHECK(pdl_launch(q6_v3_select_emit_kernel, dim3(96), dim3(256), 0, stream, logits,
                           w.base.n, tokens, sw.meta, sw.cand_rows, sw.cand_mask));

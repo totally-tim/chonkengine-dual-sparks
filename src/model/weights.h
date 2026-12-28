@@ -6,10 +6,9 @@
 //   - Scaled trunk/MTP dense weights (qscale_weight): OCP MXFP8 (E4M3FN + UE8M0 block-32) on GPU
 //   - Unscaled BF16 weights (32 GDP layers, latent projections, router, lm_head): BF16 by default,
 //     with opt-in OCP MXFP8 quantization for GDP (`fp8_gdp`) and/or lm_head (`fp8_lm_head`).
-//   - Token embedding (262144 x 3072 BF16, 1.61 GB): host-mapped pinned memory (zero extra VRAM).
+//   - Token embedding (262144 x 3072 BF16, 1.61 GB): 2 MiB-paged cudaMalloc device memory (embed_dev_).
 
 #include "core/arena.h"
-#include "core/host_memory.h"
 #include "core/model_dims.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
@@ -171,7 +170,9 @@ struct WeightSwitches {
     std::int32_t screened_head;     // CHONKENGINE_SCREENED_HEAD, 1 = 2-stage hi3 screened Q6 lm_head
     std::int32_t trunk_lowbit_max_t;  // CHONKENGINE_TRUNK_LOWBIT_MAX_T, 1..32, widest step reading them
     std::int32_t nvfp4_46;          // CHONKENGINE_NVFP4_46, 1 = 4/6 NVFP4 block scale search
+    std::int32_t nvfp4_hadamard;    // CHONKENGINE_NVFP4_HADAMARD, 0/32/64/128 block-diagonal D*H_b
     std::uint32_t gdp_qkv_nvfp4_mask;  // CHONKENGINE_GDP_QKV_LAYERS, bitmask of GDP layers [0..31] in NVFP4
+    std::uint32_t shared_nvfp4_mask;   // CHONKENGINE_SHARED_NVFP4_LAYERS, bitmask of MoE layers [0..27] in NVFP4
     std::int32_t q8_moe_down;       // CHONKENGINE_Q8_MOE_DOWN, 1 = block-32 INT8 Q8 MoE down_proj (T <= 32)
     std::uint32_t moe_v5;              // CHONKENGINE_MOE_V5, 1 = in-place w1_blk8/w2_blk8 + fused V5 decode
     std::uint64_t mtp_id_map_hash;     // FNV-1a hash of CHONKENGINE_MTP_ID_MAP (0 = contiguous)
@@ -237,14 +238,13 @@ public:
     [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
         return dense_.bytes + experts_.bytes + embed_dev_.bytes;
     }
-    [[nodiscard]] std::uint64_t host_bytes() const noexcept { return embed_.size(); }
+    [[nodiscard]] std::uint64_t host_bytes() const noexcept { return 0u; }
     [[nodiscard]] const WeightsLoadStats& stats() const noexcept { return stats_; }
 
 private:
     DeviceBuffer dense_;
     DeviceBuffer experts_;
     DeviceBuffer embed_dev_;
-    HostRegion embed_;
     std::array<BlockWeights, dims::kLayers> layers_{};
     F32Weight readout_logit_;
     F32Weight final_norm_;

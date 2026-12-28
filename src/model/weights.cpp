@@ -1,6 +1,7 @@
 #include "model/weights.h"
 
 #include "core/device.h"
+#include "core/host_memory.h"
 
 #include <cuda_bf16.h>
 
@@ -166,7 +167,7 @@ struct Bump {
     DenseWeight alloc_dense(std::int32_t n, std::int32_t col, bool as_mxfp8,
                             WeightFormat lowbit = WeightFormat::Fp8,
                             std::int32_t lowbit_max_t = kDraftLowbitMaxT,
-                            bool split_q6 = false) {
+                            bool split_q6 = false, std::uint8_t nvfp4_hadamard = 0) {
         DenseWeight w;
         w.n = n;
         w.k = col;
@@ -204,7 +205,9 @@ struct Bump {
             } else if (lowbit == WeightFormat::E2m3) {
                 w.e2m3 = alloc_e2m3(n, col);
             } else {
-                w.nvfp4 = alloc_nvfp4(n, col);
+                const std::uint8_t hb =
+                    (nvfp4_hadamard != 0 && (col % nvfp4_hadamard) == 0) ? nvfp4_hadamard : 0u;
+                w.nvfp4 = alloc_nvfp4(n, col, hb);
             }
             w.lowbit_max_t = lowbit_max_t;
         }
@@ -265,13 +268,14 @@ struct Bump {
         return w;
     }
 
-    k::Nvfp4Weight alloc_nvfp4(std::int32_t n, std::int32_t k) {
+    k::Nvfp4Weight alloc_nvfp4(std::int32_t n, std::int32_t k, std::uint8_t hadamard_block = 0) {
         k::Nvfp4Weight w{};
-        w.codes      = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 1));
-        w.scales     = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 4));
-        w.row_scales = alloc<float>(static_cast<std::size_t>(n));
-        w.n          = n;
-        w.k          = k;
+        w.codes          = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 1));
+        w.scales         = alloc<std::uint8_t>(static_cast<std::size_t>(n) * (k >> 4));
+        w.row_scales     = alloc<float>(static_cast<std::size_t>(n));
+        w.n              = n;
+        w.k              = k;
+        w.hadamard_block = hadamard_block;
         return w;
     }
 
@@ -420,7 +424,8 @@ void upload_dense_mat(const std::uint16_t* host_bf16, const float* host_qscale,
                                        dst.nvfp4.n, dst.nvfp4.k,
                                        const_cast<std::uint8_t*>(dst.nvfp4.codes),
                                        const_cast<std::uint8_t*>(dst.nvfp4.scales),
-                                       const_cast<float*>(dst.nvfp4.row_scales), stream, nvfp4_46);
+                                       const_cast<float*>(dst.nvfp4.row_scales), stream, nvfp4_46,
+                                       dst.nvfp4.hadamard_block);
     }
     if (dst.is_q5()) {
         k::quantize_bf16_to_q5(static_cast<const __nv_bfloat16*>(stg.bf16_buf.p), dst.q5, stream);
@@ -877,23 +882,25 @@ std::vector<std::int32_t> load_mtp_id_map_from_model(const SafetensorsModel& sf)
     return ids;
 }
 
-std::uint32_t parse_gdp_layer_mask(const char* env) {
+std::uint32_t parse_layer_mask(const char* env, const char* env_name, int max_layers) {
     if (env == nullptr || *env == '\0') return 0u;
     std::string s(env);
     s.erase(std::remove_if(s.begin(), s.end(), [](unsigned char c) { return std::isspace(c) != 0; }),
             s.end());
     if (s.empty() || s == "none" || s == "0") return 0u;
-    if (s == "all") return 0xFFFFFFFFu;
+    if (s == "all") {
+        return (max_layers >= 32) ? 0xFFFFFFFFu : ((1u << static_cast<unsigned>(max_layers)) - 1u);
+    }
     if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
         unsigned long v = 0;
         std::size_t pos = 0;
         try {
             v = std::stoul(s, &pos, 16);
         } catch (...) {
-            throw std::invalid_argument("CHONKENGINE_GDP_QKV_LAYERS: invalid hex mask: " + s);
+            throw std::invalid_argument(std::string(env_name) + ": invalid hex mask: " + s);
         }
         if (pos != s.size() || v > 0xFFFFFFFFul) {
-            throw std::invalid_argument("CHONKENGINE_GDP_QKV_LAYERS: invalid hex mask: " + s);
+            throw std::invalid_argument(std::string(env_name) + ": invalid hex mask: " + s);
         }
         return static_cast<std::uint32_t>(v);
     }
@@ -912,10 +919,11 @@ std::uint32_t parse_gdp_layer_mask(const char* env) {
             try {
                 idx = std::stoi(p, &pos, 10);
             } catch (...) {
-                throw std::invalid_argument("CHONKENGINE_GDP_QKV_LAYERS: bad layer index: " + p);
+                throw std::invalid_argument(std::string(env_name) + ": bad layer index: " + p);
             }
-            if (pos != p.size() || idx < 0 || idx >= kGdpLayers) {
-                throw std::invalid_argument("CHONKENGINE_GDP_QKV_LAYERS: layer out of [0, 31]: " + p);
+            if (pos != p.size() || idx < 0 || idx >= max_layers) {
+                throw std::invalid_argument(std::string(env_name) + ": layer out of [0, " +
+                                            std::to_string(max_layers - 1) + "]: " + p);
             }
             return idx;
         };
@@ -925,7 +933,7 @@ std::uint32_t parse_gdp_layer_mask(const char* env) {
             const int lo = parse_idx(tok.substr(0, dash));
             const int hi = parse_idx(tok.substr(dash + 1));
             if (lo > hi) {
-                throw std::invalid_argument("CHONKENGINE_GDP_QKV_LAYERS: reversed range: " + tok);
+                throw std::invalid_argument(std::string(env_name) + ": reversed range: " + tok);
             }
             for (int i = lo; i <= hi; ++i) mask |= (1u << static_cast<unsigned>(i));
         }
@@ -993,6 +1001,10 @@ WeightSwitches WeightSwitches::from_env() {
         }
         id_map_hash = fnv1a_i32_vec(ids);
     }
+    const std::int32_t nvfp4_had = value("CHONKENGINE_NVFP4_HADAMARD", 64);
+    if (nvfp4_had != 0 && nvfp4_had != 32 && nvfp4_had != 64 && nvfp4_had != 128) {
+        throw std::invalid_argument("CHONKENGINE_NVFP4_HADAMARD must be 0, 32, 64, or 128");
+    }
     return {.nvfp4_draft_head   = on("CHONKENGINE_NVFP4_DRAFT_HEAD"),
             .nvfp4_mtp_layer    = on("CHONKENGINE_NVFP4_MTP_LAYER"),
             .mtp_shortlist      = mtp_shortlist,
@@ -1013,8 +1025,12 @@ WeightSwitches WeightSwitches::from_env() {
             .trunk_head         = format("CHONKENGINE_TRUNK_HEAD", "q6", false),
             .screened_head      = on("CHONKENGINE_SCREENED_HEAD"),
             .trunk_lowbit_max_t = max_t,
-            .nvfp4_46           = static_cast<std::int32_t>(value("CHONKENGINE_NVFP4_46", 0) != 0),
-            .gdp_qkv_nvfp4_mask = parse_gdp_layer_mask(std::getenv("CHONKENGINE_GDP_QKV_LAYERS")),
+            .nvfp4_46           = static_cast<std::int32_t>(value("CHONKENGINE_NVFP4_46", 1) != 0),
+            .nvfp4_hadamard     = nvfp4_had,
+            .gdp_qkv_nvfp4_mask = parse_layer_mask(std::getenv("CHONKENGINE_GDP_QKV_LAYERS"),
+                                                   "CHONKENGINE_GDP_QKV_LAYERS", kGdpLayers),
+            .shared_nvfp4_mask  = parse_layer_mask(std::getenv("CHONKENGINE_SHARED_NVFP4_LAYERS"),
+                                                   "CHONKENGINE_SHARED_NVFP4_LAYERS", 28),
             .q8_moe_down        = on("CHONKENGINE_Q8_MOE_DOWN"),
             .moe_v5             = static_cast<std::uint32_t>(on("CHONKENGINE_MOE_V5")),
             .mtp_id_map_hash    = id_map_hash};
@@ -1037,10 +1053,16 @@ std::string WeightSwitches::describe() const {
         format(" TRUNK_DENSE", trunk_dense) + format(" TRUNK_DSA", trunk_dsa) +
         format(" TRUNK_HEAD", trunk_head) + item(" SCREENED_HEAD", screened_head) +
         item(" TRUNK_LOWBIT_MAX_T", trunk_lowbit_max_t) + item(" NVFP4_46", nvfp4_46) +
+        item(" NVFP4_HADAMARD", nvfp4_hadamard) +
         item(" Q8_MOE_DOWN", q8_moe_down) + item(" MOE_V5", static_cast<std::int32_t>(moe_v5));
     if (gdp_qkv_nvfp4_mask != 0u) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), " GDP_QKV_LAYERS=0x%08x", gdp_qkv_nvfp4_mask);
+        out += buf;
+    }
+    if (shared_nvfp4_mask != 0u) {
+        char buf[36];
+        std::snprintf(buf, sizeof(buf), " SHARED_NVFP4_LAYERS=0x%08x", shared_nvfp4_mask);
         out += buf;
     }
     if (mtp_id_map_hash != 0u) {
@@ -1083,7 +1105,8 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     const bool use_w1_scale_s2  = sw.w1_scale_s2;
     const bool use_w2_scale_s2  = sw.w2_scale_s2;
     const bool use_moe_v5        = (sw.moe_v5 != 0u);
-    const bool use_nvfp4_46    = (sw.nvfp4_46 != 0);
+    const bool use_nvfp4_46             = (sw.nvfp4_46 != 0);
+    const std::uint8_t trunk_nvfp4_had  = static_cast<std::uint8_t>(sw.nvfp4_hadamard);
     const bool use_q8_moe_down = !options.dense_bf16 && (sw.q8_moe_down != 0);
     const bool has_mtp         = options.load_mtp && model.contains("mtp_linear.weight");
 
@@ -1164,7 +1187,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 (f == WeightFormat::Nvfp4 || (f == WeightFormat::Q5 && !q5_aligned))
                     ? std::min(sw.trunk_lowbit_max_t, kDraftLowbitMaxT)
                     : sw.trunk_lowbit_max_t;
-            return bd.alloc_dense(n, k, mxfp8, f, max_t, split_q6);
+            return bd.alloc_dense(n, k, mxfp8, f, max_t, split_q6, trunk_nvfp4_had);
         };
 
         // ---- Phase 1: Contiguous hot small weights for persisting L2 pinning (~17.7 MiB @ TP=2) ----
@@ -1258,6 +1281,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             w.mtp_lm_head_.lowbit_max_t = kDraftLowbitMaxT;
         }
 
+        int moe_idx = 0;
         for (int b = 0; b < kLayers; ++b) {
             BlockWeights& L = w.layers_[static_cast<std::size_t>(b)];
             if (!L.spec.is_dsa) {
@@ -1281,12 +1305,18 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                     L.dense_ffn.w1 = trunk(kDenseFfnInter / tp, kHidden, use_mxfp8_scaled, sw.trunk_dense);
                     L.dense_ffn.w2 = trunk(kHidden, kDenseFfnInter / tp, use_mxfp8_scaled, sw.trunk_dense);
                 } else {
+                    const bool shared_nvfp4_layer =
+                        (moe_idx < 28 &&
+                         ((sw.shared_nvfp4_mask >> static_cast<unsigned>(moe_idx)) & 1u) != 0u);
+                    const WeightFormat shared_fmt =
+                        shared_nvfp4_layer ? WeightFormat::Nvfp4 : sw.trunk_shared;
+                    ++moe_idx;
                     L.moe.gate      = bd.alloc_bf16(kExperts, kHidden, use_lbf12);
                     L.moe.down_proj = use_q8_moe_down ? bd.alloc_bf16_q8(kExpertLatent, kHidden)
                                                       : bd.alloc_bf16(kExpertLatent, kHidden, use_lbf12);
                     L.moe.up_proj   = bd.alloc_bf16(kHidden, kExpertLatent / tp, use_lbf12);
-                    L.moe.shared_w1 = trunk(kSharedInter / tp, kHidden, use_mxfp8_scaled, sw.trunk_shared);
-                    L.moe.shared_w2 = trunk(kHidden, kSharedInter / tp, use_mxfp8_scaled, sw.trunk_shared);
+                    L.moe.shared_w1 = trunk(kSharedInter / tp, kHidden, use_mxfp8_scaled, shared_fmt);
+                    L.moe.shared_w2 = trunk(kHidden, kSharedInter / tp, use_mxfp8_scaled, shared_fmt);
                     L.moe.experts   = be.alloc_experts(kExpertInter / tp, use_sparse_w2,
                                                        use_w1_scale_s2, use_w2_scale_s2,
                                                        use_moe_v5);
@@ -1324,24 +1354,22 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     Bump bind_e{static_cast<std::uint8_t*>(w.experts_.p), 0};
     layout(bind_d, bind_e);
 
-    // Load tok_embeddings.weight into host-mapped pinned memory (fallback to device buffer if unmapped).
+    // Load tok_embeddings.weight directly into 2 MiB-paged cudaMalloc device memory
+    // (eliminates GB10 ATS/SMMU TLB penalties on random token IDs with 0 net RAM increase).
     {
         const SafetensorsRef emb_ref = model.at("tok_embeddings.weight");
-        w.embed_ = HostRegion(emb_ref->bytes);
-        emb_ref.file->read(*emb_ref.tensor, w.embed_.data());
-        w.embedding_.host = reinterpret_cast<const __nv_bfloat16*>(w.embed_.data());
-        if (w.embed_.register_with_cuda() && w.embed_.device_ptr() != nullptr) {
-            w.embedding_.device = static_cast<const __nv_bfloat16*>(w.embed_.device_ptr());
-        } else {
-            w.embed_dev_ = DeviceBuffer(emb_ref->bytes);
-            CUDA_CHECK(cudaMemcpyAsync(w.embed_dev_.p, w.embed_.data(), emb_ref->bytes,
-                                       cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            w.embedding_.device = static_cast<const __nv_bfloat16*>(w.embed_dev_.p);
-        }
+        HostRegion staging(emb_ref->bytes);
+        emb_ref.file->read(*emb_ref.tensor, staging.data());
+        w.embed_dev_ = DeviceBuffer(emb_ref->bytes);
+        CUDA_CHECK(cudaMemcpyAsync(w.embed_dev_.p, staging.data(), emb_ref->bytes,
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        w.embedding_.host   = nullptr;
+        w.embedding_.device = static_cast<const __nv_bfloat16*>(w.embed_dev_.p);
         w.embedding_.rows   = kVocab;
         w.embedding_.cols   = kHidden;
         w.stats_.bytes_read += emb_ref->bytes;
+        w.stats_.h2d_bytes += emb_ref->bytes;
     }
 
     DenseStaging stg;

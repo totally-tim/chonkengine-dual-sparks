@@ -5758,6 +5758,184 @@ void test_dsa_exact_track1_parity(cudaStream_t stream, bool stress) {
                  "2-stage 10b+10b merge, >cand_cap overflow, negative w_eff, outlier, & tree commit)\n";
 }
 
+void test_hadamard_nvfp4_and_wave3_linear(cudaStream_t stream) {
+    std::mt19937 rng(7731);
+    std::normal_distribution<float> norm_dist(0.0f, 0.35f);
+
+    // 1. Hadamard-rotated 4/6 NVFP4 accuracy + outlier-suppression proof + all T={1,4,8,9,16,24}
+    //    covering Blood PTX (T<=8, H=64), coalesced MMA (T=9..32), and CUDA fallback (H=32/128/Blood-OFF).
+    struct Nv4Case {
+        int N, K;
+        bool relu2;
+        std::uint8_t hblk;
+    };
+    const Nv4Case nv4_cases[] = {
+        {512, 3072, false, 64},
+        {512, 3072, true, 64},
+        {512, 2048, false, 64},
+        {512, 6144, false, 64},
+        {256, 768, false, 64},
+        {256, 3072, false, 32},
+        {256, 3072, true, 128},
+    };
+    for (const auto& c : nv4_cases) {
+        std::vector<__nv_bfloat16> hw(std::size_t(c.N) * c.K);
+        for (int r = 0; r < c.N; ++r) {
+            for (int k = 0; k < c.K; ++k) {
+                float v = norm_dist(rng);
+                // Inject heavy-tail block-16 outlier spikes (8x) on 1 coord per 16 to stress E2M1 dynamic range!
+                if ((k & 15) == 7) v = (v >= 0.0f ? 1.0f : -1.0f) * 3.5f;
+                hw[std::size_t(r) * c.K + k] = f2bf(v);
+            }
+        }
+        DeviceBuffer dw_bf(hw.size() * 2);
+        CUDA_CHECK(cudaMemcpy(dw_bf.p, hw.data(), dw_bf.bytes, cudaMemcpyHostToDevice));
+        DeviceBuffer dw_c(std::size_t(c.N) * (c.K >> 1)), dw_s(std::size_t(c.N) * (c.K >> 4)),
+            dw_rs(std::size_t(c.N) * sizeof(float));
+        quantize_bf16_to_nvfp4_auto(static_cast<const __nv_bfloat16*>(dw_bf.p), c.N, c.K,
+                                    static_cast<std::uint8_t*>(dw_c.p),
+                                    static_cast<std::uint8_t*>(dw_s.p),
+                                    static_cast<float*>(dw_rs.p), stream, /*four_over_six=*/true,
+                                    c.hblk);
+        Nvfp4Weight w_rot{static_cast<const std::uint8_t*>(dw_c.p),
+                          static_cast<const std::uint8_t*>(dw_s.p),
+                          static_cast<const float*>(dw_rs.p), c.N, c.K, c.hblk};
+
+        // Also quantize unrotated NVFP4 on the first case to prove Hadamard beats unrotated!
+        DeviceBuffer dw_c0(c.hblk == 64 && !c.relu2 && c.K == 3072 ? std::size_t(c.N) * (c.K >> 1) : 16),
+            dw_s0(c.hblk == 64 && !c.relu2 && c.K == 3072 ? std::size_t(c.N) * (c.K >> 4) : 16),
+            dw_rs0(c.hblk == 64 && !c.relu2 && c.K == 3072 ? std::size_t(c.N) * sizeof(float) : 16);
+        Nvfp4Weight w_unrot{};
+        if (c.hblk == 64 && !c.relu2 && c.K == 3072) {
+            quantize_bf16_to_nvfp4_auto(static_cast<const __nv_bfloat16*>(dw_bf.p), c.N, c.K,
+                                        static_cast<std::uint8_t*>(dw_c0.p),
+                                        static_cast<std::uint8_t*>(dw_s0.p),
+                                        static_cast<float*>(dw_rs0.p), stream,
+                                        /*four_over_six=*/true, /*hadamard_block=*/0);
+            w_unrot = Nvfp4Weight{static_cast<const std::uint8_t*>(dw_c0.p),
+                                  static_cast<const std::uint8_t*>(dw_s0.p),
+                                  static_cast<const float*>(dw_rs0.p), c.N, c.K, 0};
+        }
+
+        for (int T : {1, 4, 8, 9, 16, 24}) {
+            std::vector<__nv_bfloat16> hx(std::size_t(T) * c.K);
+            for (auto& v : hx) v = f2bf(norm_dist(rng));
+            DeviceBuffer dx(hx.size() * 2), d_out(std::size_t(T) * c.N * 2);
+            CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), dx.bytes, cudaMemcpyHostToDevice));
+
+            const auto ep = c.relu2
+                                ? linear_clamped_relu2(static_cast<__nv_bfloat16*>(d_out.p), 16.0f)
+                                : linear_store_bf16(static_cast<__nv_bfloat16*>(d_out.p));
+            linear_nvfp4(static_cast<const __nv_bfloat16*>(dx.p), T, w_rot, ep, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<__nv_bfloat16> got(std::size_t(T) * c.N);
+            CUDA_CHECK(cudaMemcpy(got.data(), d_out.p, d_out.bytes, cudaMemcpyDeviceToHost));
+
+            double num = 0.0, den = 0.0;
+            for (int t = 0; t < T; ++t) {
+                for (int r = 0; r < c.N; ++r) {
+                    double acc = 0.0;
+                    for (int k = 0; k < c.K; ++k) {
+                        acc += static_cast<double>(bf2f(hx[std::size_t(t) * c.K + k])) *
+                               static_cast<double>(bf2f(hw[std::size_t(r) * c.K + k]));
+                    }
+                    double ref = acc;
+                    if (c.relu2) {
+                        if (ref <= 0.0) {
+                            ref = 0.0;
+                        } else {
+                            const float cl = 16.0f * std::tanh(static_cast<float>(ref) / 16.0f);
+                            const float cb = bf2f(f2bf(cl));
+                            ref            = static_cast<double>(cb) * cb;
+                        }
+                    }
+                    const double gv = bf2f(got[std::size_t(t) * c.N + r]);
+                    num += (gv - ref) * (gv - ref);
+                    den += ref * ref + 1e-9;
+                }
+            }
+            const double rel_l2 = std::sqrt(num / den);
+            CHECK(rel_l2 < (c.relu2 ? 0.14 : 0.10),
+                  "Hadamard NVFP4 rel_l2 vs exact BF16 reference too high");
+
+            if (w_unrot.codes != nullptr && T == 4) {
+                linear_nvfp4(static_cast<const __nv_bfloat16*>(dx.p), T, w_unrot, ep, stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<__nv_bfloat16> got0(std::size_t(T) * c.N);
+                CUDA_CHECK(cudaMemcpy(got0.data(), d_out.p, d_out.bytes, cudaMemcpyDeviceToHost));
+                double num0 = 0.0;
+                for (int t = 0; t < T; ++t) {
+                    for (int r = 0; r < c.N; ++r) {
+                        double acc = 0.0;
+                        for (int k = 0; k < c.K; ++k) {
+                            acc += static_cast<double>(bf2f(hx[std::size_t(t) * c.K + k])) *
+                                   static_cast<double>(bf2f(hw[std::size_t(r) * c.K + k]));
+                        }
+                        const double gv0 = bf2f(got0[std::size_t(t) * c.N + r]);
+                        num0 += (gv0 - acc) * (gv0 - acc);
+                    }
+                }
+                const double rel_l2_unrot = std::sqrt(num0 / den);
+                std::cout << "[INFO] Hadamard-64 vs unrotated NVFP4: rel_l2=" << rel_l2
+                          << " vs unrotated=" << rel_l2_unrot << "\n";
+                CHECK(rel_l2 < rel_l2_unrot * 0.94,
+                      "Hadamard-64 must materially suppress structured outliers vs unrotated NVFP4");
+            }
+        }
+    }
+
+    // 2. Prefill MXFP8 4-quarter wave-tile parity (M=1024, N=2048, K=3072 & M=512, N=2048, K=3072).
+    for (int M : {512, 1024}) {
+        constexpr int N = 2048, K = 3072;
+        std::vector<__nv_bfloat16> hw(std::size_t(N) * K), hx(std::size_t(M) * K);
+        for (auto& v : hw) v = f2bf(norm_dist(rng));
+        for (auto& v : hx) v = f2bf(norm_dist(rng));
+        DeviceBuffer dw_bf(hw.size() * 2), dw_q(std::size_t(N) * K),
+            dw_s(std::size_t(N) * (K / 32)), dw_skp(mxfp8_scales_kpanel_bytes(N, K));
+        DeviceBuffer dx(hx.size() * 2), daq(std::size_t(M) * K), das(std::size_t(M) * (K / 32));
+        CUDA_CHECK(cudaMemcpy(dw_bf.p, hw.data(), dw_bf.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dx.p, hx.data(), dx.bytes, cudaMemcpyHostToDevice));
+        quantize_bf16_to_mxfp8_auto(static_cast<const __nv_bfloat16*>(dw_bf.p), N, K,
+                                    static_cast<std::uint8_t*>(dw_q.p),
+                                    static_cast<std::uint8_t*>(dw_s.p), stream);
+        pack_mxfp8_scales_kpanel(static_cast<const std::uint8_t*>(dw_s.p), N, K,
+                                 static_cast<std::uint8_t*>(dw_skp.p), stream);
+        quantize_activations_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, K,
+                                   static_cast<std::uint8_t*>(daq.p),
+                                   static_cast<std::uint8_t*>(das.p), stream);
+        Mxfp8Weight mw{static_cast<const std::uint8_t*>(dw_q.p),
+                       static_cast<const std::uint8_t*>(dw_s.p), N, K,
+                       static_cast<const std::uint8_t*>(dw_skp.p)};
+        DeviceBuffer o_bf(std::size_t(M) * N * 2), o_a16(std::size_t(M) * N * 2),
+            o_mc(std::size_t(M) * N), o_ms(std::size_t(M) * (N / 32));
+        linear_mxfp8_prequantized(
+            static_cast<const std::uint8_t*>(daq.p), static_cast<const std::uint8_t*>(das.p), M,
+            mw,
+            linear_clamped_relu2_mxfp8(static_cast<std::uint8_t*>(o_mc.p),
+                                       static_cast<std::uint8_t*>(o_ms.p), 16.0f,
+                                       static_cast<__nv_bfloat16*>(o_bf.p)),
+            stream);
+        linear_mxfp8(static_cast<const __nv_bfloat16*>(dx.p), M, mw,
+                     linear_clamped_relu2(static_cast<__nv_bfloat16*>(o_a16.p), 16.0f), nullptr, 0,
+                     stream, Mxfp8LinearPath::A16);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<__nv_bfloat16> hbf(std::size_t(M) * N), ha16(std::size_t(M) * N);
+        CUDA_CHECK(cudaMemcpy(hbf.data(), o_bf.p, o_bf.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ha16.data(), o_a16.p, o_a16.bytes, cudaMemcpyDeviceToHost));
+        double num = 0.0, den = 0.0;
+        for (std::size_t i = 0; i < hbf.size(); ++i) {
+            const double a = bf2f(ha16[i]), b = bf2f(hbf[i]);
+            num += (a - b) * (a - b);
+            den += a * a + 1e-9;
+        }
+        CHECK(std::sqrt(num / den) < 0.08, "Prefill wave-tile MXFP8 rel_l2 vs A16 too high");
+    }
+
+    std::cout << "[PASS] Wave 3 Hadamard NVFP4 (H=32/64/128, StoreBf16+Relu2, T=1..24) & Prefill "
+                 "MXFP8 wave-tile parity!\n";
+}
+
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     if (argc > 2 || (!mode.empty() && mode != "--dsa-only" && mode != "--dsa-quick" &&
@@ -5781,6 +5959,7 @@ int main(int argc, char** argv) {
         test_native_mx_mma(stream);
         test_wide_res(stream);
         test_mxfp8_linear(stream);
+        test_hadamard_nvfp4_and_wave3_linear(stream);
         test_lbf12_linear(stream);
         test_mxfp4_moe(stream);
         test_moe_decode_large_m(stream);

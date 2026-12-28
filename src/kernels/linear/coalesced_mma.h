@@ -50,7 +50,8 @@ void linear_bf16_gate_down_coalesced_mma(const __nv_bfloat16* x, std::int32_t to
 [[nodiscard]] bool can_dispatch_coalesced_mma_nvfp4(std::int32_t tokens, const Nvfp4Weight& w,
                                                     const LinearEpilogueParams& epilogue) noexcept;
 
-// Zero-workspace 64B/row-coalesced NVFP4 x BF16 Tensor Core MMA for T in [9, 32] (StoreBf16).
+// Zero-workspace 64B/row-coalesced NVFP4 x BF16 Tensor Core MMA for T in [9, 32]
+// (StoreBf16 and ClampedRelu2 -> BF16, optional in-register Hadamard D*H_b for b in {32, 64, 128}).
 void linear_nvfp4_coalesced_mma(const __nv_bfloat16* x, std::int32_t tokens,
                                 const Nvfp4Weight& weight, const LinearEpilogueParams& epilogue,
                                 cudaStream_t stream);

@@ -15,6 +15,7 @@
 #include "kernels/common/warp.cuh"
 #include "kernels/linear/blood_ptx_kernels.h"
 #include "kernels/linear/coalesced_mma.h"
+#include "kernels/linear/hadamard.cuh"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/linear_output.cuh"
 
@@ -23,6 +24,7 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
@@ -59,6 +61,82 @@ bool mxfp8_small_m_all() noexcept {
         return env == nullptr || env[0] != '0';
     }();
     return enable_all;
+}
+
+constexpr int kMxfp8StreamKGrid = 96;
+__device__ float g_mxfp8_sk_partials[kMxfp8StreamKGrid * 128 * 128];
+__device__ std::uint32_t g_mxfp8_sk_ready[kMxfp8StreamKGrid];
+
+bool claim_mxfp8_streamk_stream(cudaStream_t stream) noexcept {
+    static std::atomic<std::uintptr_t> owner{0};
+    const auto key     = reinterpret_cast<std::uintptr_t>(stream) + 1u;
+    std::uintptr_t cur = owner.load(std::memory_order_acquire);
+    if (cur == key) return true;
+    if (cur == 0 && owner.compare_exchange_strong(cur, key, std::memory_order_acq_rel)) {
+        return true;
+    }
+    return cur == key;
+}
+
+constexpr std::size_t kNvfp4HadBufElems = 32u * 6144u;
+__device__ __nv_bfloat16 g_nvfp4_had_x[kNvfp4HadBufElems];
+
+bool claim_nvfp4_had_stream(cudaStream_t stream) noexcept {
+    static std::atomic<std::uintptr_t> owner{0};
+    const auto key     = reinterpret_cast<std::uintptr_t>(stream) + 1u;
+    std::uintptr_t cur = owner.load(std::memory_order_acquire);
+    if (cur == key) return true;
+    if (cur == 0 && owner.compare_exchange_strong(cur, key, std::memory_order_acq_rel)) {
+        return true;
+    }
+    return cur == key;
+}
+
+template <int HBlock>
+__global__ __launch_bounds__(256) void hadamard_rotate_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst, std::int32_t k) {
+    pdl_trigger();
+    pdl_wait();
+    src = pdl_coherent(src);
+    const std::int32_t t        = static_cast<std::int32_t>(blockIdx.x);
+    const int tid               = static_cast<int>(threadIdx.x);
+    const int vecs_per_row      = k >> 3;
+    const int sub_mask          = (HBlock >> 3) - 1;
+    const __nv_bfloat16* x_row  = src + static_cast<std::int64_t>(t) * k;
+    __nv_bfloat16* y_row        = dst + static_cast<std::int64_t>(t) * k;
+    for (int v = tid; v < vecs_per_row; v += 256) {
+        const uint4 raw             = *reinterpret_cast<const uint4*>(x_row + v * 8);
+        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        float vals[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f  = __bfloat1622float2(pairs[j]);
+            vals[2 * j]     = f.x;
+            vals[2 * j + 1] = f.y;
+        }
+        hadamard_transform_8_per_lane<HBlock>(vals, v & sub_mask);
+        __nv_bfloat162 out2[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out2[j] = __floats2bfloat162_rn(vals[2 * j], vals[2 * j + 1]);
+        }
+        *reinterpret_cast<uint4*>(y_row + v * 8) = *reinterpret_cast<const uint4*>(out2);
+    }
+}
+
+void launch_hadamard_rotate_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst,
+                                 std::int32_t tokens, std::int32_t k, int hblk,
+                                 cudaStream_t stream) {
+    if (hblk == 32) {
+        CUDA_CHECK(pdl_launch(hadamard_rotate_bf16_kernel<32>, dim3(tokens), dim3(256), 0, stream,
+                              src, dst, k));
+    } else if (hblk == 64) {
+        CUDA_CHECK(pdl_launch(hadamard_rotate_bf16_kernel<64>, dim3(tokens), dim3(256), 0, stream,
+                              src, dst, k));
+    } else {
+        CUDA_CHECK(pdl_launch(hadamard_rotate_bf16_kernel<128>, dim3(tokens), dim3(256), 0, stream,
+                              src, dst, k));
+    }
 }
 
 __device__ __forceinline__ void mx_transpose_4x4_u32(std::uint32_t u0, std::uint32_t u1,
@@ -1337,16 +1415,17 @@ __device__ __forceinline__ void mx_mma_m16n8k32_b(
 #endif
 }
 
-template <int BM, int BN, int Stages>
+template <int BM, int BN, int Stages, int SlabIters = 16>
 struct Mxfp8PrefillSmem {
+    static constexpr int kSlabCols = (SlabIters == 16) ? 36 : (SlabIters * 2);
     alignas(16) std::uint8_t sA[Stages][BM][64];
     alignas(16) std::uint8_t sB[Stages][BN][64];
     alignas(16) std::uint8_t sSB[Stages][BN][2];
-    alignas(16) std::uint8_t sSA_slab[BM][36];
+    alignas(16) std::uint8_t sSA_slab[BM][kSlabCols];
 };
 
 template <int BM, int BN, int WarpsM, int WarpsN, int Stages, int GroupN, int MinBlocks,
-          class Output, bool UseKPanelB>
+          class Output, bool UseKPanelB, int SlabIters = 16>
 __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void mxfp8_gemm_prefill_kernel(
     const std::uint8_t* __restrict__ a_codes, const std::uint8_t* __restrict__ a_scales,
     const std::uint8_t* __restrict__ b_codes, const std::uint8_t* __restrict__ b_scales,
@@ -1355,7 +1434,7 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void mxfp8_gemm_pr
     constexpr int BK         = 64;
     constexpr int kK32       = 2;
     constexpr int kVecsRow   = 4;
-    constexpr int kSlabIters = 16;  // 16 * 64 = 1024 K per coalesced A-scale slab
+    constexpr int kSlabIters = SlabIters;  // 16 -> 1024 K, 4 -> 256 K (fits 2 CTAs/SM at Stages=3)
     constexpr int kThreads   = WarpsM * WarpsN * 32;
     constexpr int kMTiles    = BM / (WarpsM * 16);
     constexpr int kNTiles    = BN / (WarpsN * 8);
@@ -1394,7 +1473,7 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void mxfp8_gemm_pr
     const int thr_in_g = lane & 3;
 
     extern __shared__ std::uint8_t smem_raw[];
-    auto& smem = *reinterpret_cast<Mxfp8PrefillSmem<BM, BN, Stages>*>(smem_raw);
+    auto& smem = *reinterpret_cast<Mxfp8PrefillSmem<BM, BN, Stages, SlabIters>*>(smem_raw);
     auto& sA   = smem.sA;
     auto& sB   = smem.sB;
     auto& sSB  = smem.sSB;
@@ -1414,10 +1493,11 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void mxfp8_gemm_pr
     const std::int32_t num_k          = K / BK;
     const std::int32_t n_pad          = (N + 7) & ~7;
 
-    // Compact coalesced 1024-K (32-scale/row) slab loader for A scales into sSA[BM][36].
+    // Compact coalesced slab loader for A scales into sSA[BM][kSlabCols].
     auto load_sa_slab = [&](std::int32_t kb_slab) {
-        const std::int32_t blks = min(32, k_blocks_total - kb_slab);
-        if ((k_blocks_total & 7) == 0) {
+        constexpr int kSlabBlks = kSlabIters * kK32;
+        const std::int32_t blks = min(kSlabBlks, k_blocks_total - kb_slab);
+        if ((k_blocks_total & 7) == 0 && (blks & 7) == 0) {
             const int n_u2 = blks >> 3;
             for (int i = tid; i < BM * n_u2; i += kThreads) {
                 const int lr  = i / n_u2;
@@ -1912,15 +1992,483 @@ __global__ __launch_bounds__(WarpsM * WarpsN * 32, MinBlocks) void mxfp8_gemm_pr
     }
 }
 
+// -----------------------------------------------------------------------------
+// 3A-SK. 96-CTA Reverse-Ordered Stream-K 128x128x64 Prefill OCP MXFP8 GEMM:
+//        Preserves full 128x128 arithmetic intensity & 2 CTAs/SM occupancy while
+//        eliminating tail-wave SM underutilization on 4-quarter shared_w1
+//        (M=1024, N=2048: 128 tiles -> 96 CTAs x 64 iters; M=512: 64 tiles -> 96 x 32).
+//        Reverse tile execution (producer/full tile first, consumer tile last) hides
+//        100% of inter-CTA sync latency; atomicCAS self-resets flags for CUDA graphs.
+// -----------------------------------------------------------------------------
+template <int GroupN, class Output, bool UseKPanelB>
+__global__ __launch_bounds__(256, 2) void mxfp8_gemm_prefill_streamk_kernel(
+    const std::uint8_t* __restrict__ a_codes, const std::uint8_t* __restrict__ a_scales,
+    const std::uint8_t* __restrict__ b_codes, const std::uint8_t* __restrict__ b_scales,
+    const std::uint8_t* __restrict__ b_scales_kpanel, std::int32_t M, std::int32_t N,
+    std::int32_t K, Output output) {
+    constexpr int BM         = 128;
+    constexpr int BN         = 128;
+    constexpr int BK         = 64;
+    constexpr int kK32       = 2;
+    constexpr int kVecsRow   = 4;
+    constexpr int kSlabIters = 16;
+    constexpr int WarpsN     = 4;
+    constexpr int kThreads   = 256;
+    constexpr int kMTiles    = 4;
+    constexpr int kNTiles    = 4;
+
+    const int cta_id = static_cast<int>(blockIdx.x);
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int warp_m = warp / WarpsN;
+    const int warp_n = warp % WarpsN;
+    const int group_id = lane >> 2;
+    const int thr_in_g = lane & 3;
+
+    const int num_m              = (M + BM - 1) / BM;
+    const int num_n              = (N + BN - 1) / BN;
+    const int num_tiles          = num_m * num_n;
+    const std::int32_t num_k     = K / BK;
+    const std::int32_t k_blocks_total = K >> 5;
+    const std::int32_t n_pad     = (N + 7) & ~7;
+    const int total_iters        = num_tiles * num_k;
+    const int base_iters         = total_iters / kMxfp8StreamKGrid;
+    const int rem                = total_iters - base_iters * kMxfp8StreamKGrid;
+    const int iter_begin         = cta_id * base_iters + min(cta_id, rem);
+    const int iter_end           = iter_begin + base_iters + (cta_id < rem ? 1 : 0);
+    if (iter_begin >= iter_end) return;
+
+    const int t0 = iter_begin / num_k;
+    const int t1 = (iter_end - 1) / num_k;
+
+    extern __shared__ std::uint8_t smem_raw[];
+    auto& smem = *reinterpret_cast<Mxfp8PrefillSmem<BM, BN, 2, 16>*>(smem_raw);
+    auto& sA   = smem.sA;
+    auto& sB   = smem.sB;
+    auto& sSB  = smem.sSB;
+    auto& sSA  = smem.sSA_slab;
+
+    // Reverse tile order: run producer/full tiles FIRST so ready flag is published early,
+    // and run consumer tile LAST so producer has already finished (zero spin cycles!).
+    for (int linear = t1; linear >= t0; --linear) {
+        const int group_blocks = num_m * GroupN;
+        const int group_id_n   = linear / group_blocks;
+        const int n_start      = group_id_n * GroupN;
+        const int group_w      = min(GroupN, num_n - n_start);
+        const int in_group     = linear - group_id_n * group_blocks;
+        const int local_m      = in_group / group_w;
+        const int tile_m       = (group_id_n & 1) ? (num_m - 1 - local_m) : local_m;
+        const int tile_n       = n_start + (in_group % group_w);
+        const int block_m      = tile_m * BM;
+        const int block_n      = tile_n * BN;
+
+        const int tile_base_iter = linear * num_k;
+        const int k_start        = max(iter_begin, tile_base_iter) - tile_base_iter;
+        const int k_stop         = min(iter_end, tile_base_iter + num_k) - tile_base_iter;
+
+        float acc[kMTiles][kNTiles][4];
+#pragma unroll
+        for (int mt = 0; mt < kMTiles; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < kNTiles; ++nt) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[mt][nt][c] = 0.0f;
+            }
+        }
+
+        auto load_sa_slab = [&](std::int32_t kb_slab) {
+            const std::int32_t blks = min(32, k_blocks_total - kb_slab);
+            if ((k_blocks_total & 7) == 0 && (blks & 7) == 0) {
+                const int n_u2 = blks >> 3;
+                for (int i = tid; i < BM * n_u2; i += kThreads) {
+                    const int lr  = i / n_u2;
+                    const int c8  = (i - lr * n_u2) * 8;
+                    const int gm  = block_m + lr;
+                    const uint2 v = (gm < M)
+                                        ? *reinterpret_cast<const uint2*>(
+                                              a_scales +
+                                              static_cast<std::int64_t>(gm) * k_blocks_total +
+                                              kb_slab + c8)
+                                        : make_uint2(0u, 0u);
+                    auto* dst = reinterpret_cast<std::uint32_t*>(&sSA[lr][c8]);
+                    dst[0] = v.x;
+                    dst[1] = v.y;
+                }
+            } else {
+                const int n_u16 = blks >> 1;
+                for (int i = tid; i < BM * n_u16; i += kThreads) {
+                    const int lr = i / n_u16;
+                    const int c2 = (i - lr * n_u16) * 2;
+                    const int gm = block_m + lr;
+                    const std::uint16_t v =
+                        (gm < M) ? *reinterpret_cast<const std::uint16_t*>(
+                                       a_scales + static_cast<std::int64_t>(gm) * k_blocks_total +
+                                       kb_slab + c2)
+                                 : 0u;
+                    *reinterpret_cast<std::uint16_t*>(&sSA[lr][c2]) = v;
+                }
+            }
+        };
+
+        auto issue_stage = [&](std::int32_t k_idx, int st) {
+            const std::int32_t k0 = k_idx * BK;
+#pragma unroll
+            for (int i = tid; i < BM * kVecsRow; i += kThreads) {
+                const int lr   = i / kVecsRow;
+                const int lc   = (i - lr * kVecsRow) * 16;
+                const int gm   = block_m + lr;
+                const bool ok  = (gm < M);
+                const void* gp = ok ? (a_codes + static_cast<std::int64_t>(gm) * K + k0 + lc)
+                                    : a_codes;
+                mx_cp_async16_zfill(&sA[st][lr][mx_swiz16(lr, lc)], gp, ok);
+            }
+#pragma unroll
+            for (int i = tid; i < BN * kVecsRow; i += kThreads) {
+                const int lr   = i / kVecsRow;
+                const int lc   = (i - lr * kVecsRow) * 16;
+                const int gn   = block_n + lr;
+                const bool ok  = (gn < N);
+                const void* gp = ok ? (b_codes + static_cast<std::int64_t>(gn) * K + k0 + lc)
+                                    : b_codes;
+                mx_cp_async16_zfill(&sB[st][lr][mx_swiz16(lr, lc)], gp, ok);
+            }
+            if constexpr (UseKPanelB) {
+                constexpr int kSbVecs = BN >> 3;
+                if (tid < kSbVecs) {
+                    const int gn8  = block_n + tid * 8;
+                    const bool ok  = (gn8 < N);
+                    const void* gp = ok ? (b_scales_kpanel +
+                                           (static_cast<std::int64_t>(k_idx) * n_pad + gn8) * 2)
+                                        : b_scales_kpanel;
+                    mx_cp_async16_zfill(&sSB[st][tid * 8][0], gp, ok);
+                }
+            }
+            mx_cp_async_commit();
+        };
+
+        const bool owns_sb_fb = !UseKPanelB && (tid < BN);
+        const int sb_row_gn   = block_n + tid;
+        const bool sb_fb_ok   = owns_sb_fb && (sb_row_gn < N);
+        auto ld_sb_reg = [&](std::int32_t k_idx) -> std::uint16_t {
+            if constexpr (!UseKPanelB) {
+                if (sb_fb_ok) {
+                    return *reinterpret_cast<const std::uint16_t*>(
+                        b_scales + static_cast<std::int64_t>(sb_row_gn) * k_blocks_total +
+                        k_idx * 2);
+                }
+            }
+            return 0u;
+        };
+        auto st_sb_reg = [&](int st, std::uint16_t val) {
+            if constexpr (!UseKPanelB) {
+                if (owns_sb_fb) {
+                    *reinterpret_cast<std::uint16_t*>(&sSB[st][tid][0]) = val;
+                }
+            }
+        };
+
+        issue_stage(k_start, 0);
+        load_sa_slab((k_start & ~(kSlabIters - 1)) * kK32);
+        const std::uint16_t sb0 = ld_sb_reg(k_start);
+        st_sb_reg(0, sb0);
+        mx_cp_async_wait<0>();
+        __syncthreads();
+
+        int stage = 0;
+        for (std::int32_t k_idx = k_start; k_idx < k_stop; ++k_idx) {
+            const bool has_next  = (k_idx + 1 < k_stop);
+            const int next_stage = stage ^ 1;
+            std::uint16_t sb_nx  = 0u;
+            if (has_next) {
+                issue_stage(k_idx + 1, next_stage);
+                sb_nx = ld_sb_reg(k_idx + 1);
+            }
+
+            const int sa_base = (k_idx & (kSlabIters - 1)) * kK32;
+            std::uint32_t sfa_pair[kMTiles];
+            std::uint32_t sfb_pair[kNTiles];
+#pragma unroll
+            for (int mt = 0; mt < kMTiles; ++mt) {
+                const int m_base = (warp_m * kMTiles + mt) * 16;
+                const int sf_row = m_base + group_id + ((thr_in_g & 1) ? 8 : 0);
+                sfa_pair[mt]     = static_cast<std::uint32_t>(
+                    *reinterpret_cast<const std::uint16_t*>(&sSA[sf_row][sa_base]));
+            }
+#pragma unroll
+            for (int nt = 0; nt < kNTiles; ++nt) {
+                const int nb_row = (warp_n * kNTiles + nt) * 8 + group_id;
+                sfb_pair[nt]     = static_cast<std::uint32_t>(
+                    *reinterpret_cast<const std::uint16_t*>(&sSB[stage][nb_row][0]));
+            }
+
+            auto run_k32 = [&]<int Ks>() {
+                const int k_sub = Ks * 32;
+                std::uint32_t a_reg[kMTiles][4];
+#pragma unroll
+                for (int mt = 0; mt < kMTiles; ++mt) {
+                    const int m_base = (warp_m * kMTiles + mt) * 16;
+                    const int a_r    = m_base + (lane & 15);
+                    const int a_c    = k_sub + (lane >> 4) * 16;
+                    ldmatrix_x4(a_reg[mt][0], a_reg[mt][1], a_reg[mt][2], a_reg[mt][3],
+                                smem_addr(&sA[stage][a_r][mx_swiz16(a_r, a_c)]));
+                }
+                std::uint32_t b_reg[2][2][2];
+                {
+                    const int nb0 = (warp_n * kNTiles) * 8;
+                    const int b_r = nb0 + (lane & 7) + ((lane >> 4) * 8);
+                    const int b_c = k_sub + (((lane >> 3) & 1) * 16);
+                    ldmatrix_x4(b_reg[0][0][0], b_reg[0][0][1], b_reg[0][1][0], b_reg[0][1][1],
+                                smem_addr(&sB[stage][b_r][mx_swiz16(b_r, b_c)]));
+                }
+#pragma unroll
+                for (int nt = 0; nt < kNTiles; nt += 2) {
+                    const int cur = (nt >> 1) & 1;
+                    if (nt + 2 < kNTiles) {
+                        const int nb_nx = (warp_n * kNTiles + nt + 2) * 8;
+                        const int b_r   = nb_nx + (lane & 7) + ((lane >> 4) * 8);
+                        const int b_c   = k_sub + (((lane >> 3) & 1) * 16);
+                        ldmatrix_x4(b_reg[cur ^ 1][0][0], b_reg[cur ^ 1][0][1],
+                                    b_reg[cur ^ 1][1][0], b_reg[cur ^ 1][1][1],
+                                    smem_addr(&sB[stage][b_r][mx_swiz16(b_r, b_c)]));
+                    }
+#pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+#pragma unroll
+                        for (int mt = 0; mt < kMTiles; ++mt) {
+                            mx_mma_m16n8k32_b<Ks>(
+                                acc[mt][nt + sub][0], acc[mt][nt + sub][1],
+                                acc[mt][nt + sub][2], acc[mt][nt + sub][3],
+                                a_reg[mt][0], a_reg[mt][1], a_reg[mt][2], a_reg[mt][3],
+                                b_reg[cur][sub][0], b_reg[cur][sub][1],
+                                sfa_pair[mt], sfb_pair[nt + sub]);
+                        }
+                    }
+                }
+            };
+            run_k32.template operator()<0>();
+            run_k32.template operator()<1>();
+
+            if (has_next) {
+                if (((k_idx + 1) & (kSlabIters - 1)) == 0) {
+                    __syncthreads();
+                    load_sa_slab((k_idx + 1) * kK32);
+                }
+                st_sb_reg(next_stage, sb_nx);
+                mx_cp_async_wait<0>();
+                __syncthreads();
+                stage = next_stage;
+            }
+        }
+
+        if (k_stop < num_k) {
+            // Producer partial: coalesced 128B float4 write to L2 slot `cta_id`, then publish.
+            float4* sk_out = reinterpret_cast<float4*>(
+                g_mxfp8_sk_partials + static_cast<std::size_t>(cta_id) * 128u * 128u);
+#pragma unroll
+            for (int mt = 0; mt < kMTiles; ++mt) {
+#pragma unroll
+                for (int nt = 0; nt < kNTiles; ++nt) {
+                    sk_out[(mt * kNTiles + nt) * kThreads + tid] = make_float4(
+                        acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
+                }
+            }
+            __syncthreads();
+            __threadfence();
+            if (tid == 0) atomicExch(&g_mxfp8_sk_ready[cta_id], 1u);
+            __syncthreads();
+            continue;
+        }
+
+        if (k_start > 0) {
+            // Consumer partial: wait + self-reset producer slot `cta_id - 1`, then accumulate.
+            if (tid == 0) {
+                while (atomicCAS(&g_mxfp8_sk_ready[cta_id - 1], 1u, 0u) != 1u) {}
+            }
+            __syncthreads();
+            const float4* sk_in = reinterpret_cast<const float4*>(
+                g_mxfp8_sk_partials + static_cast<std::size_t>(cta_id - 1) * 128u * 128u);
+#pragma unroll
+            for (int mt = 0; mt < kMTiles; ++mt) {
+#pragma unroll
+                for (int nt = 0; nt < kNTiles; ++nt) {
+                    const float4 p = sk_in[(mt * kNTiles + nt) * kThreads + tid];
+                    acc[mt][nt][0] += p.x;
+                    acc[mt][nt][1] += p.y;
+                    acc[mt][nt][2] += p.z;
+                    acc[mt][nt][3] += p.w;
+                }
+            }
+        }
+
+        // Direct epilogue (identical to mxfp8_gemm_prefill_kernel).
+        bool epilogue_done = false;
+        if constexpr (std::is_same_v<Output, detail::OutClampedRelu2>) {
+            if (output.mx_codes != nullptr && output.mx_scales != nullptr) {
+                const int col_base_warp = block_n + warp_n * 32;
+                auto quant_store_row = [&](int mt, int out_m, int row_half) {
+                    const bool valid_m = (out_m < M);
+                    const bool valid_b = valid_m && (col_base_warp < N);
+                    float vals[8];
+                    float local_max = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float a = mx::clamped_relu2_f32(acc[mt][j][row_half * 2 + 0],
+                                                              output.clamp_scale);
+                        const float b = mx::clamped_relu2_f32(acc[mt][j][row_half * 2 + 1],
+                                                              output.clamp_scale);
+                        if (output.data != nullptr && valid_m) {
+                            const int on0 = col_base_warp + j * 8 + thr_in_g * 2;
+                            if (on0 + 1 < N) {
+                                *reinterpret_cast<__nv_bfloat162*>(
+                                    output.data + static_cast<std::int64_t>(out_m) * output.ld +
+                                    on0) = __floats2bfloat162_rn(a, b);
+                            } else if (on0 < N) {
+                                output.data[static_cast<std::int64_t>(out_m) * output.ld + on0] =
+                                    __float2bfloat16_rn(a);
+                            }
+                        }
+                        vals[j * 2 + 0] = valid_b ? a : 0.0f;
+                        vals[j * 2 + 1] = valid_b ? b : 0.0f;
+                        local_max = fmaxf(local_max, fmaxf(vals[j * 2 + 0], vals[j * 2 + 1]));
+                    }
+                    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1));
+                    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 2));
+                    float inv_sc          = 0.0f;
+                    const std::uint8_t e8 = mx::amax_to_ue8m0_e4m3(local_max, inv_sc);
+                    std::uint32_t p[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float s0 = fminf(fmaxf(vals[j * 2 + 0] * inv_sc, -448.0f), 448.0f);
+                        const float s1 = fminf(fmaxf(vals[j * 2 + 1] * inv_sc, -448.0f), 448.0f);
+                        const std::uint32_t q0 = static_cast<std::uint8_t>(
+                            __nv_cvt_float_to_fp8(s0, __NV_SATFINITE, __NV_E4M3));
+                        const std::uint32_t q1 = static_cast<std::uint8_t>(
+                            __nv_cvt_float_to_fp8(s1, __NV_SATFINITE, __NV_E4M3));
+                        p[j] = q0 | (q1 << 8);
+                    }
+                    const std::uint32_t x0 =
+                        __shfl_xor_sync(0xffffffffu, (thr_in_g & 1) ? p[0] : p[1], 1);
+                    const std::uint32_t x1 =
+                        __shfl_xor_sync(0xffffffffu, (thr_in_g & 1) ? p[2] : p[3], 1);
+                    const std::uint32_t u0 =
+                        (thr_in_g & 1) ? (x0 | (p[1] << 16)) : (p[0] | (x0 << 16));
+                    const std::uint32_t u1 =
+                        (thr_in_g & 1) ? (x1 | (p[3] << 16)) : (p[2] | (x1 << 16));
+                    const std::uint32_t y  = __shfl_xor_sync(0xffffffffu, (thr_in_g & 2) ? u0 : u1, 2);
+                    const std::uint32_t lo = (thr_in_g & 2) ? y : u0;
+                    const std::uint32_t hi = (thr_in_g & 2) ? u1 : y;
+                    if (valid_b) {
+                        *reinterpret_cast<uint2*>(
+                            output.mx_codes + static_cast<std::int64_t>(out_m) * N +
+                            col_base_warp + thr_in_g * 8) = make_uint2(lo, hi);
+                        if (thr_in_g == 0) {
+                            output.mx_scales[static_cast<std::int64_t>(out_m) * (N >> 5) +
+                                             (col_base_warp >> 5)] = e8;
+                        }
+                    }
+                };
+#pragma unroll
+                for (int mt = 0; mt < kMTiles; ++mt) {
+                    const int out_m0 = block_m + (warp_m * kMTiles + mt) * 16 + group_id;
+                    quant_store_row(mt, out_m0, 0);
+                    quant_store_row(mt, out_m0 + 8, 1);
+                }
+                epilogue_done = true;
+            }
+        }
+        if (!epilogue_done) {
+            if ((output.ld & 7) == 0 && block_n + BN <= N &&
+                (reinterpret_cast<std::uintptr_t>(output.data) & 15u) == 0u) {
+                if constexpr (std::is_same_v<Output, detail::OutBf16> ||
+                              std::is_same_v<Output, detail::OutClampedRelu2>) {
+                    if (output.data != nullptr) {
+                        constexpr int kEpiM      = 64;
+                        constexpr int kEpiStride = BN + 8;
+                        constexpr int kVecsRow   = BN >> 3;
+                        auto* epi                = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+                        __syncthreads();
+#pragma unroll
+                        for (int em = 0; em < BM; em += kEpiM) {
+#pragma unroll
+                            for (int mt = 0; mt < kMTiles; ++mt) {
+                                const int lm0 = (warp_m * kMTiles + mt) * 16 + group_id;
+                                if (lm0 >= em && lm0 < em + kEpiM) {
+                                    const int r0 = lm0 - em;
+                                    const int r1 = r0 + 8;
+#pragma unroll
+                                    for (int nt = 0; nt < kNTiles; ++nt) {
+                                        const int ln0 = (warp_n * kNTiles + nt) * 8 + thr_in_g * 2;
+                                        float v0 = acc[mt][nt][0], v1 = acc[mt][nt][1];
+                                        float v2 = acc[mt][nt][2], v3 = acc[mt][nt][3];
+                                        if constexpr (std::is_same_v<Output,
+                                                                     detail::OutClampedRelu2>) {
+                                            v0 = mx::clamped_relu2_f32(v0, output.clamp_scale);
+                                            v1 = mx::clamped_relu2_f32(v1, output.clamp_scale);
+                                            v2 = mx::clamped_relu2_f32(v2, output.clamp_scale);
+                                            v3 = mx::clamped_relu2_f32(v3, output.clamp_scale);
+                                        }
+                                        *reinterpret_cast<__nv_bfloat162*>(
+                                            epi + r0 * kEpiStride + ln0) =
+                                            __floats2bfloat162_rn(v0, v1);
+                                        *reinterpret_cast<__nv_bfloat162*>(
+                                            epi + r1 * kEpiStride + ln0) =
+                                            __floats2bfloat162_rn(v2, v3);
+                                    }
+                                }
+                            }
+                            __syncthreads();
+                            for (int idx = tid; idx < kEpiM * kVecsRow; idx += kThreads) {
+                                const int r  = idx / kVecsRow;
+                                const int gm = block_m + em + r;
+                                if (gm < M) {
+                                    const int col = (idx - r * kVecsRow) * 8;
+                                    const uint4 v =
+                                        *reinterpret_cast<const uint4*>(epi + r * kEpiStride + col);
+                                    *reinterpret_cast<uint4*>(
+                                        output.data + static_cast<std::int64_t>(gm) * output.ld +
+                                        block_n + col) = v;
+                                }
+                            }
+                            if (em + kEpiM < BM) __syncthreads();
+                        }
+                        epilogue_done = true;
+                    }
+                }
+            }
+            if (!epilogue_done) {
+#pragma unroll
+                for (int mt = 0; mt < kMTiles; ++mt) {
+                    const int out_m0 = block_m + (warp_m * kMTiles + mt) * 16 + group_id;
+                    const int out_m1 = out_m0 + 8;
+#pragma unroll
+                    for (int nt = 0; nt < kNTiles; ++nt) {
+                        const int out_n0 = block_n + (warp_n * kNTiles + nt) * 8 + thr_in_g * 2;
+                        if (out_m0 < M) {
+                            if (out_n0 < N) output.store(out_n0, out_m0, acc[mt][nt][0]);
+                            if (out_n0 + 1 < N) output.store(out_n0 + 1, out_m0, acc[mt][nt][1]);
+                        }
+                        if (out_m1 < M) {
+                            if (out_n0 < N) output.store(out_n0, out_m1, acc[mt][nt][2]);
+                            if (out_n0 + 1 < N) output.store(out_n0 + 1, out_m1, acc[mt][nt][3]);
+                        }
+                    }
+                }
+            }
+        }
+        if (linear > t0) __syncthreads();
+    }
+}
+
 template <int BM, int BN, int WarpsM, int WarpsN, int Stages, int GroupN, int MinBlocks,
-          class Output, bool UseKPanelB>
+          class Output, bool UseKPanelB, int SlabIters = 16>
 void launch_mxfp8_prefill_impl(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
                                std::int32_t tokens, const Mxfp8Weight& w, Output output,
                                cudaStream_t stream) {
-    constexpr std::size_t kSmemBytes = sizeof(Mxfp8PrefillSmem<BM, BN, Stages>);
+    constexpr std::size_t kSmemBytes = sizeof(Mxfp8PrefillSmem<BM, BN, Stages, SlabIters>);
     auto* kernel =
         &mxfp8_gemm_prefill_kernel<BM, BN, WarpsM, WarpsN, Stages, GroupN, MinBlocks, Output,
-                                   UseKPanelB>;
+                                   UseKPanelB, SlabIters>;
     if constexpr (kSmemBytes > 48u * 1024u) {
         static const bool attr_set = [&]() {
             CUDA_CHECK(cudaFuncSetAttribute(
@@ -1938,7 +2486,7 @@ void launch_mxfp8_prefill_impl(const std::uint8_t* a_codes, const std::uint8_t* 
 }
 
 template <int BM, int BN, int WarpsM, int WarpsN, int Stages, int GroupN, int MinBlocks,
-          class Output>
+          class Output, int SlabIters = 16>
 void launch_mxfp8_prefill_cfg(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
                               std::int32_t tokens, const Mxfp8Weight& w, Output output,
                               cudaStream_t stream) {
@@ -1952,11 +2500,43 @@ void launch_mxfp8_prefill_cfg(const std::uint8_t* a_codes, const std::uint8_t* a
     }
     if (w.scales_kpanel != nullptr) {
         launch_mxfp8_prefill_impl<BM, BN, WarpsM, WarpsN, Stages, GroupN, MinBlocks, Output,
-                                  true>(a_codes, a_scales, tokens, w, output, stream);
+                                  true, SlabIters>(a_codes, a_scales, tokens, w, output, stream);
     } else {
         launch_mxfp8_prefill_impl<BM, BN, WarpsM, WarpsN, Stages, GroupN, MinBlocks, Output,
-                                  false>(a_codes, a_scales, tokens, w, output, stream);
+                                  false, SlabIters>(a_codes, a_scales, tokens, w, output, stream);
     }
+}
+
+template <class Output>
+bool try_launch_mxfp8_prefill_streamk(const std::uint8_t* a_codes, const std::uint8_t* a_scales,
+                                      std::int32_t tokens, const Mxfp8Weight& w, Output output,
+                                      cudaStream_t stream) {
+    if (mxfp8_use_ref_mma()) return false;
+    if constexpr (std::is_same_v<Output, detail::OutF32>) {
+        if (output.head_tiles != nullptr) return false;
+    }
+    const int num_tiles   = div_up(tokens, 128) * div_up(w.n, 128);
+    const int num_k       = w.k / 64;
+    const int total_iters = num_tiles * num_k;
+    const int base_iters  = total_iters / kMxfp8StreamKGrid;
+    // Require 2-CTA-max split per tile (`base_iters * 2 > num_k`) and genuine wave-tail benefit.
+    if (num_k < 4 || num_tiles >= 192 || (num_tiles % kMxfp8StreamKGrid) == 0 ||
+        base_iters * 2 <= num_k) {
+        return false;
+    }
+    if (!claim_mxfp8_streamk_stream(stream)) return false;
+    constexpr std::size_t kSmemBytes = sizeof(Mxfp8PrefillSmem<128, 128, 2, 16>);
+    if (w.scales_kpanel != nullptr) {
+        mxfp8_gemm_prefill_streamk_kernel<8, Output, true>
+            <<<dim3(kMxfp8StreamKGrid), dim3(256), kSmemBytes, stream>>>(
+                a_codes, a_scales, w.codes, w.scales, w.scales_kpanel, tokens, w.n, w.k, output);
+    } else {
+        mxfp8_gemm_prefill_streamk_kernel<8, Output, false>
+            <<<dim3(kMxfp8StreamKGrid), dim3(256), kSmemBytes, stream>>>(
+                a_codes, a_scales, w.codes, w.scales, w.scales_kpanel, tokens, w.n, w.k, output);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 // -----------------------------------------------------------------------------
@@ -2334,6 +2914,9 @@ void launch_mxfp8_gemm(const std::uint8_t* a_codes, const std::uint8_t* a_scales
         launch_mxfp8_prefill_cfg<64, 128, 2, 4, 3, 8, 2>(a_codes, a_scales, tokens, w, output,
                                                          stream);
     } else {
+        if (try_launch_mxfp8_prefill_streamk(a_codes, a_scales, tokens, w, output, stream)) {
+            return;
+        }
         launch_mxfp8_prefill_cfg<128, 128, 2, 4, 2, 8, 2>(a_codes, a_scales, tokens, w, output,
                                                           stream);
     }
@@ -4384,6 +4967,167 @@ void dispatch_lowbit_gemv(const __nv_bfloat16* x, std::int32_t tokens,
     else                  launch_lowbit_gemv<Format, 8>(x, tokens, w, output, stream);
 }
 
+template <int HBlock, int Tokens, int RowsPerWarp, int RowWarps, class Output, bool FullTokens>
+__global__ __launch_bounds__(RowWarps * 32) void nvfp4_hadamard_gemv_kernel(
+    const __nv_bfloat16* x, Nvfp4Weight w, std::int32_t live_tokens, Output output) {
+    static_assert(HBlock == 32 || HBlock == 64 || HBlock == 128);
+    if constexpr (FullTokens) live_tokens = Tokens;
+
+    const int warp     = static_cast<int>(threadIdx.x) >> 5;
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    const int row_base = (static_cast<int>(blockIdx.x) * RowWarps + warp) * RowsPerWarp;
+    if (detail::head_tile_inactive(output, row_base, RowsPerWarp)) return;
+
+    pdl_trigger();
+
+    const std::int32_t k_blocks = w.k >> 5;
+    const std::uint64_t pol     = l2::policy<l2::Evict::first>();
+    const int sub_in_block      = lane & ((HBlock >> 5) - 1);
+    const unsigned sub_mask     = (HBlock == 32)
+                                      ? (1u << lane)
+                                      : ((HBlock == 64) ? (0x3u << (lane & 30))
+                                                        : (0xFu << (lane & 28)));
+
+    struct RowBlocks {
+        Nvfp4Format::Block codes[RowsPerWarp];
+        float2 scales[RowsPerWarp];
+    };
+    const auto load_rows = [&](std::int32_t kb) {
+        RowBlocks b;
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const std::int32_t row = min(row_base + r, w.n - 1);
+            b.codes[r]             = Nvfp4Format::load(w, row, kb, pol);
+            b.scales[r]            = Nvfp4Format::scales(w, row, kb);
+        }
+        return b;
+    };
+
+    RowBlocks cur;
+    if (lane < k_blocks) cur = load_rows(lane);
+    pdl_wait();
+    x = pdl_coherent(x);
+
+    float acc[RowsPerWarp][Tokens];
+#pragma unroll
+    for (int r = 0; r < RowsPerWarp; ++r) {
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) acc[r][t] = 0.0f;
+    }
+
+    for (std::int32_t kb = lane; kb < k_blocks; kb += 32) {
+        RowBlocks next;
+        if (kb + 32 < k_blocks) next = load_rows(kb + 32);
+
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            if (!(FullTokens || t < live_tokens)) continue;
+            float xv_f[32];
+            const __nv_bfloat16* xp = x + static_cast<std::int64_t>(t) * w.k + kb * 32;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint4 xv           = *reinterpret_cast<const uint4*>(xp + g * 8);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 xf          = __bfloat1622float2(x2[j]);
+                    xv_f[g * 8 + j * 2 + 0]  = xf.x;
+                    xv_f[g * 8 + j * 2 + 1]  = xf.y;
+                }
+            }
+            hadamard_transform_32_per_lane<HBlock>(xv_f, sub_in_block, sub_mask);
+
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                float dot0 = 0.0f, dot1 = 0.0f;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    float2 wf[4];
+                    Nvfp4Format::decode8(cur.codes[r], g, wf);
+                    float& d = (g < 2) ? dot0 : dot1;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        d = fmaf(xv_f[g * 8 + j * 2 + 0], wf[j].x,
+                                 fmaf(xv_f[g * 8 + j * 2 + 1], wf[j].y, d));
+                    }
+                }
+                const float2 sc = cur.scales[r];
+                acc[r][t]       = fmaf(dot1, sc.y, fmaf(dot0, sc.x, acc[r][t]));
+            }
+        }
+        cur = next;
+    }
+
+#pragma unroll
+    for (int r = 0; r < RowsPerWarp; ++r) {
+        const std::int32_t row = row_base + r;
+        if (row >= w.n) continue;
+        const float row_scale = __ldg(w.row_scales + row);
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            if (FullTokens || t < live_tokens) {
+                const float total = warp_sum(acc[r][t]);
+                if (lane == 0) output.store(row, t, total * row_scale);
+            }
+        }
+    }
+}
+
+template <int HBlock, int Tokens, class Output>
+void launch_nvfp4_hadamard_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight& w,
+                                Output output, cudaStream_t stream) {
+    constexpr int kRowWarps = 4, kRowsPerWarp = 2;
+    const dim3 grid(div_up(w.n, kRowWarps * kRowsPerWarp));
+    const dim3 block(kRowWarps * 32);
+    if (tokens == Tokens) {
+        CUDA_CHECK(pdl_launch(
+            nvfp4_hadamard_gemv_kernel<HBlock, Tokens, kRowsPerWarp, kRowWarps, Output, true>, grid,
+            block, 0, stream, x, w, tokens, output));
+    } else {
+        CUDA_CHECK(pdl_launch(
+            nvfp4_hadamard_gemv_kernel<HBlock, Tokens, kRowsPerWarp, kRowWarps, Output, false>,
+            grid, block, 0, stream, x, w, tokens, output));
+    }
+}
+
+template <int HBlock, class Output>
+void dispatch_nvfp4_hadamard_gemv(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight& w,
+                                  Output output, cudaStream_t stream) {
+    for (; tokens > 8; tokens -= 8) {
+        launch_nvfp4_hadamard_gemv<HBlock, 8>(x, 8, w, output, stream);
+        x += static_cast<std::int64_t>(8) * w.k;
+        output.data += static_cast<std::int64_t>(8) * output.ld;
+    }
+    if (tokens == 1)      launch_nvfp4_hadamard_gemv<HBlock, 1>(x, tokens, w, output, stream);
+    else if (tokens == 2) launch_nvfp4_hadamard_gemv<HBlock, 2>(x, tokens, w, output, stream);
+    else if (tokens == 3) launch_nvfp4_hadamard_gemv<HBlock, 3>(x, tokens, w, output, stream);
+    else if (tokens == 4) launch_nvfp4_hadamard_gemv<HBlock, 4>(x, tokens, w, output, stream);
+    else if (tokens == 5) launch_nvfp4_hadamard_gemv<HBlock, 5>(x, tokens, w, output, stream);
+    else if (tokens == 6) launch_nvfp4_hadamard_gemv<HBlock, 6>(x, tokens, w, output, stream);
+    else if (tokens == 7) launch_nvfp4_hadamard_gemv<HBlock, 7>(x, tokens, w, output, stream);
+    else                  launch_nvfp4_hadamard_gemv<HBlock, 8>(x, tokens, w, output, stream);
+}
+
+template <int HBlock>
+void linear_nvfp4_hadamard_fallback(const __nv_bfloat16* x, std::int32_t tokens,
+                                    const Nvfp4Weight& w, const LinearEpilogueParams& epilogue,
+                                    cudaStream_t stream) {
+    if ((w.k % HBlock) != 0) {
+        throw std::invalid_argument("linear_nvfp4: k must be multiple of hadamard_block");
+    }
+    const auto run = [&]<LinearEpilogue Kind>() {
+        dispatch_nvfp4_hadamard_gemv<HBlock>(
+            x, tokens, w, detail::EpilogueTraits<Kind>::make(epilogue, w.n), stream);
+    };
+    switch (epilogue.kind) {
+    case LinearEpilogue::StoreBf16:    return run.template operator()<LinearEpilogue::StoreBf16>();
+    case LinearEpilogue::StoreF32:     return run.template operator()<LinearEpilogue::StoreF32>();
+    case LinearEpilogue::ClampedRelu2: return run.template operator()<LinearEpilogue::ClampedRelu2>();
+    case LinearEpilogue::AddBf16:      return run.template operator()<LinearEpilogue::AddBf16>();
+    }
+    throw std::invalid_argument("linear_nvfp4: unknown epilogue");
+}
+
 template <class Format>
 void linear_lowbit(const __nv_bfloat16* x, std::int32_t tokens, const typename Format::Weight& w,
                    const LinearEpilogueParams& epilogue, cudaStream_t stream) {
@@ -4525,20 +5269,68 @@ void linear_mxfp8_plus_bf16(const __nv_bfloat16* x_mxfp8, const Mxfp8Weight& w_m
 void linear_nvfp4(const __nv_bfloat16* x, std::int32_t tokens, const Nvfp4Weight& weight,
                   const LinearEpilogueParams& epilogue, cudaStream_t stream) {
     if (tokens <= 0) return;
-    if (epilogue.kind == LinearEpilogue::StoreBf16 && epilogue.head_tiles == nullptr &&
-        epilogue.out != nullptr) {
-        if (tokens <= 8 && blood_ptx_enabled() &&
+    const int hblk = static_cast<int>(weight.hadamard_block);
+    if (hblk != 0 && hblk != 32 && hblk != 64 && hblk != 128) {
+        throw std::invalid_argument("linear_nvfp4: hadamard_block must be 0, 32, 64, or 128");
+    }
+    const bool is_relu2    = (epilogue.kind == LinearEpilogue::ClampedRelu2);
+    const bool fast_ep_ok  = (epilogue.kind == LinearEpilogue::StoreBf16) ||
+                             (is_relu2 && epilogue.out_mx_codes == nullptr &&
+                              epilogue.out_mx_scales == nullptr);
+    if (fast_ep_ok && epilogue.head_tiles == nullptr && epilogue.out != nullptr) {
+        if (tokens <= 8 && !is_relu2 && blood_ptx_enabled() &&
             blood_ptx::can_dispatch_nvfp4(tokens, weight.n, weight.k)) {
-            CUDA_CHECK(blood_ptx::launch_nvfp4(x, weight.codes, weight.scales, weight.row_scales,
-                                               epilogue.out, tokens, weight.n, weight.k, stream,
-                                               /*pdl=*/true));
-            return;
+            if (hblk == 0) {
+                CUDA_CHECK(blood_ptx::launch_nvfp4(x, weight.codes, weight.scales,
+                                                   weight.row_scales, epilogue.out, tokens,
+                                                   weight.n, weight.k, stream, /*pdl=*/true));
+                return;
+            }
+            if (static_cast<std::size_t>(tokens) * static_cast<std::size_t>(weight.k) <=
+                    kNvfp4HadBufElems &&
+                claim_nvfp4_had_stream(stream)) {
+                __nv_bfloat16* x_rot = nullptr;
+                CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&x_rot), g_nvfp4_had_x));
+                launch_hadamard_rotate_bf16(x, x_rot, tokens, weight.k, hblk, stream);
+                CUDA_CHECK(blood_ptx::launch_nvfp4(x_rot, weight.codes, weight.scales,
+                                                   weight.row_scales, epilogue.out, tokens,
+                                                   weight.n, weight.k, stream, /*pdl=*/true));
+                return;
+            }
         }
         if (tokens >= 9 && tokens <= 32 &&
             can_dispatch_coalesced_mma_nvfp4(tokens, weight, epilogue)) {
             linear_nvfp4_coalesced_mma(x, tokens, weight, epilogue, stream);
             return;
         }
+        if (tokens > 32 && hblk != 0 && can_dispatch_coalesced_mma_nvfp4(32, weight, epilogue)) {
+            for (std::int32_t off = 0; off < tokens; off += 32) {
+                const std::int32_t chunk = std::min<std::int32_t>(32, tokens - off);
+                auto sub_ep              = epilogue;
+                sub_ep.out               = static_cast<__nv_bfloat16*>(epilogue.out) +
+                             static_cast<std::int64_t>(off) * weight.n;
+                if (chunk >= 9) {
+                    linear_nvfp4_coalesced_mma(x + static_cast<std::int64_t>(off) * weight.k, chunk,
+                                               weight, sub_ep, stream);
+                } else {
+                    linear_nvfp4(x + static_cast<std::int64_t>(off) * weight.k, chunk, weight,
+                                 sub_ep, stream);
+                }
+            }
+            return;
+        }
+    }
+    if (hblk == 32) {
+        linear_nvfp4_hadamard_fallback<32>(x, tokens, weight, epilogue, stream);
+        return;
+    }
+    if (hblk == 64) {
+        linear_nvfp4_hadamard_fallback<64>(x, tokens, weight, epilogue, stream);
+        return;
+    }
+    if (hblk == 128) {
+        linear_nvfp4_hadamard_fallback<128>(x, tokens, weight, epilogue, stream);
+        return;
     }
     linear_lowbit<Nvfp4Format>(x, tokens, weight, epilogue, stream);
 }
