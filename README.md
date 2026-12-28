@@ -2,7 +2,7 @@
 
 A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`). It runs the model across two NVIDIA DGX Sparks with a 1M-token context and serves an OpenAI-compatible API. It also runs on one Blackwell GPU with enough memory.
 
-- **6.0 to 8.3x faster than official vLLM on DGX Spark:** about 160 tokens/s for one user on two Sparks (159 to 163 tokens/s even at 215K context) and 406 tokens/s in total for eight (up to 419 peak), versus 19 to 27 tokens/s for Mistral's official single-Spark vLLM recipe, with 4x the context window (1M vs 262K) and no quality, feature, or driver downsides.
+- **6.0 to 8.3x faster than official vLLM on DGX Spark:** about 160 tokens/s for one user on two Sparks (159 to 163 tokens/s at 215K context, 111 tokens/s at 1M context) and 406 tokens/s in total for eight (up to 419 peak), versus 19 to 27 tokens/s for Mistral's official single-Spark vLLM recipe, with 4x the context window (1M vs 262K) and no quality, feature, or driver downsides.
 - **No conversion step:** it loads the official Hugging Face checkpoint directly.
 - **Complete API:** streaming, reasoning effort, tool calls, JSON schema, images and prefix caching.
 
@@ -31,11 +31,12 @@ One user is the average of seven task types: prose (126), code generation (163),
 | 32K-token cold prefill | 3.7 s (8,917 tokens/s) |
 | 215K-token cold prefill | 26.4 s (8,193 tokens/s) |
 | 215K-token decode (cold / warm) | 159 / 163 tokens/s (`p95 ITL 21.7 to 23.7 ms`) |
-| 512K-token cold prefill / decode | 101 s (5,066 tokens/s) / 117 cold, 118 warm tokens/s |
-| Warm 215K-token prefix-cache hit (first token) | 0.12 s |
+| 1M-token cold prefill (1,001,484 tokens) | 163.6 s HTTP (6,123 tokens/s) / 154.0 s GPU (6,503 tokens/s) |
+| 1M-token decode (cold / warm) | 111 / 111 tokens/s HTTP (`115 / 113` engine, `p95 ITL 30.0 to 31.1 ms`) |
+| Warm 215K / 1M prefix-cache hit (first token) | 0.12 s / 0.19 s |
 | Concurrent 215K decode during 6K peer prefill | 125 tokens/s (`p95 ITL 22.9 ms`) |
 
-**How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`), the 32K FR-Spec draft shortlist (`CHONKENGINE_MTP_ID_MAP`), and the fine-tuned MTP safetensors overlay (`CHONKENGINE_MTP_OVERLAY`), no other traffic, measured on 2026-12-27 (512K row measured on 2026-12-25).
+**How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`), the 32K FR-Spec draft shortlist (`CHONKENGINE_MTP_ID_MAP`), and the fine-tuned MTP safetensors overlay (`CHONKENGINE_MTP_OVERLAY`), no other traffic, measured on 2026-12-27.
 
 ### Comparison with official vLLM on DGX Spark
 
