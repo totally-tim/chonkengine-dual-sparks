@@ -93,7 +93,7 @@ struct RunnerInitFlags {
     std::uint8_t fused_batch_verify_draft = 0u;
     std::uint8_t spec_tree_mode           = 0u;
     std::uint8_t cond_graph               = 0u;
-    std::uint8_t spec_tree_max_m          = 7u;
+    std::uint8_t spec_tree_max_m          = 4u;
     std::uint8_t lookup_graft_enabled     = 1u;
     float early_exit_min_reach            = 0.22f;
     float spec_tree_auto_max_temp         = k::kSpecTreeAutoMaxTemp;
@@ -205,7 +205,7 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
       spec_tree_auto_max_temp_(parse_env_float("CHONKENGINE_SPEC_TREE_MAX_TEMP",
                                                k::kSpecTreeAutoMaxTemp, 0.0f, 4.0f)),
       tree_draft_temp_scale_(parse_env_float("CHONKENGINE_MTP_TREE_DRAFT_TEMP_SCALE", 1.0f, 0.0f, 2.0f)),
-      spec_tree_max_m_(parse_env_int("CHONKENGINE_SPEC_TREE_MAX_M", 7, 4, 7)),
+      spec_tree_max_m_(parse_env_int("CHONKENGINE_SPEC_TREE_MAX_M", 4, 4, 7)),
       spec_tree_mode_(parse_spec_tree_mode("CHONKENGINE_SPEC_TREE")),
       max_running_(rt.state().max_running()) {
     if (max_running_ < 1 || max_running_ > kMaxBatchSeqs) {

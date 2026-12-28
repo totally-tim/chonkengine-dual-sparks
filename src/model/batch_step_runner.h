@@ -350,7 +350,7 @@ private:
     float early_exit_min_reach_           = 0.22f;
     float spec_tree_auto_max_temp_        = kernels::kSpecTreeAutoMaxTemp;
     float tree_draft_temp_scale_          = 1.0f;  // unsharpened Pass-0 draft on T>0.35 tree steps
-    int32_t spec_tree_max_m_              = 7;
+    int32_t spec_tree_max_m_              = 4;
     kernels::SpecTreeMode spec_tree_mode_ = kernels::SpecTreeMode::Auto;
     int32_t max_running_                  = 1;
     cudaStream_t gdp_fold_stream_         = nullptr;

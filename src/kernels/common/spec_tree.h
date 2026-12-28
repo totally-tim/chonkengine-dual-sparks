@@ -26,9 +26,9 @@ inline constexpr std::int32_t kSpecTreeMaxChildren    = 8;  // max children per 
 
 // Dispatch policy for B=1 lossless speculative tree verification (CHONKENGINE_SPEC_TREE=0|auto|1):
 //   Off  ("0"/"off") : disabled (always use linear SPEC_CONF path)
-//   Auto ("auto")    : adaptive 0-KL tree up to T <= 1.20 (using unsharpened Pass-0 draft scale
-//                      at T > 0.35 so sibling b1 stays alive under residual r_1 = max(0, p-q))
-//                      or confident PromptLookup (>=3 toks).
+//   Auto ("auto")    : tree on greedy/low-temp (temp <= 0.35) or confident PromptLookup (>=3 toks);
+//                      keeps linear SPEC_CONF on high-temp free prose where single-draw Leviathan
+//                      beats extra MoE unique-expert DRAM reads (+5 tok/s measured on B=1 prose).
 //   All  ("1"/"all") : always use adaptive tree on B=1 (all temperatures).
 enum class SpecTreeMode : std::uint8_t {
     Off  = 0,
@@ -36,7 +36,7 @@ enum class SpecTreeMode : std::uint8_t {
     All  = 2,
 };
 
-inline constexpr float kSpecTreeAutoMaxTemp = 1.20f;
+inline constexpr float kSpecTreeAutoMaxTemp = 0.35f;
 
 // 0-KL q_0 distribution-stat thresholds for dynamic B=1 speculative tree topology selection
 // and confidence-gated MTP early exit. All decisions depend strictly on fixed proposal
