@@ -748,6 +748,71 @@ void test_fast_raw_chat_json_parity_and_4mb_speed() {
               << dom_ms << " ms (" << (dom_ms / std::max(raw_ms, 0.01)) << "x speedup)\n";
 }
 
+void test_direct_answer_multiturn_prefix_cache(const std::filesystem::path& tekken_path) {
+    const auto frontend = text::Frontend::load(tekken_path);
+
+    auto make_turn1 = [&](bool use_effort_none) {
+        Json body = {
+            {"model", "m5"},
+            {"messages", Json::array({{{"role", "system"}, {"content", "Be concise."}},
+                                      {{"role", "user"}, {"content", "Capital of France?"}}})},
+        };
+        if (use_effort_none) {
+            body["reasoning_effort"] = "none";
+        } else {
+            body["chat_template_kwargs"] = {{"enable_thinking", false}};
+        }
+        return translate(body);
+    };
+    auto make_turn2 = [&](bool use_effort_none) {
+        Json body = {
+            {"model", "m5"},
+            {"messages", Json::array({{{"role", "system"}, {"content", "Be concise."}},
+                                      {{"role", "user"}, {"content", "Capital of France?"}},
+                                      {{"role", "assistant"}, {"content", "Paris."}},
+                                      {{"role", "user"}, {"content", "And Germany?"}}})},
+        };
+        if (use_effort_none) {
+            body["reasoning_effort"] = "none";
+        } else {
+            body["chat_template_kwargs"] = {{"enable_thinking", false}};
+        }
+        return translate(body);
+    };
+
+    const Translated t1_none  = make_turn1(true);
+    const Translated t1_false = make_turn1(false);
+    const Translated t2_none  = make_turn2(true);
+    const Translated t2_false = make_turn2(false);
+
+    REQUIRE(t1_none.options.output.disallow_thinking);
+    REQUIRE(t1_false.options.output.disallow_thinking);
+
+    const text::PreparedText p1_none  = frontend.prepare(t1_none.input);
+    const text::PreparedText p1_false = frontend.prepare(t1_false.input);
+    const text::PreparedText p2_none  = frontend.prepare(t2_none.input);
+    const text::PreparedText p2_false = frontend.prepare(t2_false.input);
+
+    // reasoning_effort="none" and enable_thinking=false must render byte-identical prefixes.
+    REQUIRE(p1_none.token_ids == p1_false.token_ids);
+    REQUIRE(p2_none.token_ids == p2_false.token_ids);
+
+    // Zero transient [THINK]/[/THINK] markers injected at the end of turn 1.
+    REQUIRE(!p1_none.token_ids.empty());
+    REQUIRE(p1_none.token_ids.back() != dims::kTokBeginThink);
+    REQUIRE(p1_none.token_ids.back() != dims::kTokEndThink);
+
+    // Turn 1 prompt + generated assistant reply + EOS must be an exact prefix of Turn 2 so
+    // Radix prefix cache achieves 100% reuse across multi-turn direct-answer chats.
+    std::vector<TokenId> expected_prefix = p1_none.token_ids;
+    for (const TokenId id : frontend.tokenize_text("Paris.")) expected_prefix.push_back(id);
+    expected_prefix.push_back(dims::kTokEos);
+    REQUIRE(p2_none.token_ids.size() > expected_prefix.size());
+    for (std::size_t i = 0; i < expected_prefix.size(); ++i) {
+        REQUIRE(p2_none.token_ids[i] == expected_prefix[i]);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -764,7 +829,8 @@ int main() {
     const char* tekken_env = std::getenv("CHONKENGINE_TEST_TEKKEN");
     if (tekken_env && tekken_env[0] != '\0' && std::filesystem::exists(tekken_env)) {
         test_tool_choice_none_rendering(tekken_env, with_auto, with_none, without_tools);
-        std::cout << "PASS: tool_choice translation + rendering and output against real tekken.json\n";
+        test_direct_answer_multiturn_prefix_cache(tekken_env);
+        std::cout << "PASS: tool_choice + direct-answer prefix cache rendering against real tekken.json\n";
     } else {
         std::cout << "PASS: tool_choice translation (set CHONKENGINE_TEST_TEKKEN to check rendering)\n";
     }

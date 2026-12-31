@@ -12,6 +12,10 @@
 
 namespace chonkengine {
 
+// Single source of truth for CHONKENGINE_GRAPH_NODE_PRIO (default ON): enables greatest/least
+// stream priority separation and cudaGraphInstantiateFlagUseNodePriority.
+[[nodiscard]] bool graph_node_priority_enabled() noexcept;
+
 class DecodeGraphDefinition {
 public:
     DecodeGraphDefinition() = default;

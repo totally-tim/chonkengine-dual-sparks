@@ -1623,7 +1623,8 @@ __device__ __forceinline__ void wr_quantize_block32_mxfp8(const float (&vals)[8]
                                                           int lane,
                                                           std::uint8_t* __restrict__ q_row,
                                                           std::uint8_t* __restrict__ s_row,
-                                                          int col_base) {
+                                                          int col_base,
+                                                          std::uint8_t* __restrict__ ag_tx_row = nullptr) {
     float local_max = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -1657,11 +1658,18 @@ __device__ __forceinline__ void wr_quantize_block32_mxfp8(const float (&vals)[8]
         make_float2(fminf(fmaxf(vals[6] * inv_scale, -448.0f), 448.0f),
                     fminf(fmaxf(vals[7] * inv_scale, -448.0f), 448.0f)),
         __NV_SATFINITE, __NV_E4M3);
-    *reinterpret_cast<uint2*>(q_row + col_base) = make_uint2(
+    const uint2 packed_q = make_uint2(
         static_cast<std::uint32_t>(p0) | (static_cast<std::uint32_t>(p1) << 16),
         static_cast<std::uint32_t>(p2) | (static_cast<std::uint32_t>(p3) << 16));
+    *reinterpret_cast<uint2*>(q_row + col_base) = packed_q;
     if ((lane & 3) == 0) {
         s_row[col_base >> 5] = static_cast<std::uint8_t>(e8);
+    }
+    if (ag_tx_row != nullptr) {
+        *reinterpret_cast<uint2*>(ag_tx_row + col_base) = packed_q;
+        if ((lane & 3) == 0) {
+            ag_tx_row[kWrHidden + (col_base >> 5)] = static_cast<std::uint8_t>(e8);
+        }
     }
 }
 
@@ -1693,7 +1701,8 @@ __device__ __forceinline__ void wr_store_norm_out(const float (&x)[8],
                                                   std::uint8_t* __restrict__ out_q,
                                                   std::uint8_t* __restrict__ out_s,
                                                   int col_base,
-                                                  int lane) {
+                                                  int lane,
+                                                  std::uint8_t* __restrict__ ag_tx_row = nullptr) {
     const float inv_rms = rsqrtf(total_sq * (1.0f / static_cast<float>(kWrHidden)) + eps);
     const __nv_bfloat162 b0 =
         __float22bfloat162_rn(make_float2(x[0] * inv_rms * w[0], x[1] * inv_rms * w[1]));
@@ -1718,7 +1727,7 @@ __device__ __forceinline__ void wr_store_norm_out(const float (&x)[8],
     if (out_q != nullptr && out_s != nullptr) {
         float out_f[8];
         wr_unpack_u4_to_f32(packed, out_f);
-        wr_quantize_block32_mxfp8(out_f, lane, out_q, out_s, col_base);
+        wr_quantize_block32_mxfp8(out_f, lane, out_q, out_s, col_base, ag_tx_row);
     }
 }
 
@@ -1729,12 +1738,13 @@ __device__ __forceinline__ void wr_store_read_row(const float (&x)[8],
                                                   const float (&w)[8],
                                                   std::size_t t,
                                                   int col_base,
-                                                  int lane) {
+                                                  int lane,
+                                                  std::uint8_t* __restrict__ ag_tx_row = nullptr) {
     wr_store_norm_out<StreamOut>(x, total_sq, r.eps, w,
                                  r.out_bf16 ? r.out_bf16 + t * kWrHidden : nullptr,
                                  r.out_q ? r.out_q + t * kWrHidden : nullptr,
                                  r.out_s ? r.out_s + t * (kWrHidden / 32u) : nullptr,
-                                 col_base, lane);
+                                 col_base, lane, ag_tx_row);
 }
 
 template <bool DoRead1, bool DoRead2, bool PreloadedW, bool StreamR2 = false>
@@ -1749,7 +1759,8 @@ __device__ __forceinline__ void wr_finish_reads(float (&mix1)[8],
                                                 int lane,
                                                 int warp,
                                                 float* smem1,
-                                                float* smem2) {
+                                                float* smem2,
+                                                std::uint8_t* __restrict__ ag_tx_row = nullptr) {
     static_assert(DoRead1, "wr_finish_reads requires DoRead1");
     if constexpr (DoRead2) {
         // Reduce both reads with disjoint SMEM arrays and a single pair of CTA barriers,
@@ -1798,14 +1809,14 @@ __device__ __forceinline__ void wr_finish_reads(float (&mix1)[8],
         const float total_sq2 = smem2[0];
 
         if constexpr (PreloadedW) {
-            wr_store_read_row<false>(mix1, total_sq1, r1, w1_pre, t, col_base, lane);
+            wr_store_read_row<false>(mix1, total_sq1, r1, w1_pre, t, col_base, lane, ag_tx_row);
             wr_store_read_row<StreamR2>(mix2, total_sq2, r2, w2_pre, t, col_base, lane);
         } else {
             (void)w1_pre;
             (void)w2_pre;
             float nw1[8];
             wr_load_norm_w_nc(r1.norm_w, col_base, nw1);
-            wr_store_read_row<false>(mix1, total_sq1, r1, nw1, t, col_base, lane);
+            wr_store_read_row<false>(mix1, total_sq1, r1, nw1, t, col_base, lane, ag_tx_row);
             float nw2[8];
             wr_load_norm_w_nc(r2.norm_w, col_base, nw2);
             wr_store_read_row<StreamR2>(mix2, total_sq2, r2, nw2, t, col_base, lane);
@@ -1825,12 +1836,12 @@ __device__ __forceinline__ void wr_finish_reads(float (&mix1)[8],
         const float total_sq1 = wr_block_reduce_sum(sq1, smem1, lane, warp);
 
         if constexpr (PreloadedW) {
-            wr_store_read_row(mix1, total_sq1, r1, w1_pre, t, col_base, lane);
+            wr_store_read_row(mix1, total_sq1, r1, w1_pre, t, col_base, lane, ag_tx_row);
         } else {
             (void)w1_pre;
             float nw1[8];
             wr_load_norm_w_nc(r1.norm_w, col_base, nw1);
-            wr_store_read_row(mix1, total_sq1, r1, nw1, t, col_base, lane);
+            wr_store_read_row(mix1, total_sq1, r1, nw1, t, col_base, lane, ag_tx_row);
         }
     }
 }
@@ -2282,9 +2293,9 @@ __global__ __launch_bounds__(kWrThreads) void tp2_allreduce_wide_res_multi_kerne
     }
 }
 
-// Wave-aligned R2 stripe descriptor and disjoint trailer slot allocator.
-// Uses 14 free % 3 == 2 slots per large AR slot (26..65 for slot 129, 68..107 for slot 128).
-constexpr std::uint32_t kR2MaxStripes = PrefillArTilePlan::kMaxStripes;  // 14
+// Wave-aligned R2 stripe descriptor (14 free % 3 == 2 slots per large AR slot, validated in comm_protocol.h).
+static_assert(kR2MaxStripes == PrefillArTilePlan::kMaxStripes,
+              "kR2MaxStripes must match PrefillArTilePlan::kMaxStripes");
 
 struct R2StripePlan {
     std::uint32_t count;
@@ -2292,40 +2303,6 @@ struct R2StripePlan {
     std::uint32_t rows[kR2MaxStripes];
     std::uint32_t bytes[kR2MaxStripes];
 };
-
-constexpr std::uint32_t r2_geom_trailer_base(std::uint32_t large_slot) noexcept {
-    return (large_slot == kSmallSlots) ? 68u : 26u;
-}
-
-constexpr bool verify_r2_geom_trailers_disjoint() noexcept {
-    bool used[kTotalSlots]{};
-    auto claim = [&](std::uint32_t s) noexcept -> bool {
-        if (s >= kTotalSlots || used[s]) return false;
-        used[s] = true;
-        return true;
-    };
-    for (std::uint32_t b = 0; b < 40; ++b) {
-        if (!claim(trunk_mixer_slot(b)) || !claim(trunk_ffn_slot(b))) return false;
-    }
-    for (std::uint32_t d = 0; d < 8; ++d) {
-        if (!claim(dsa_exchange_small_slot(d))) return false;
-    }
-    for (std::uint32_t ls = kSmallSlots; ls < kSmallSlots + kLargeArSlots; ++ls) {
-        if (!claim(ls)) return false;
-        for (std::uint32_t j = 0; j < kR2MaxStripes; ++j) {
-            if (!claim(r2_geom_trailer_base(ls) + j * kR2TrailerStride)) return false;
-        }
-        if (!claim(r1_trailer_mixer(ls)) || !claim(r1_trailer_latent(ls))) return false;
-    }
-    if (!claim(kDsaPrefillExchangeSlot)) return false;
-    for (std::uint32_t s : {kMtpCacheOnlySlot, kMtpLinearSlot, kMtpPackedSlot, 123u, kMtpFfnSlot,
-                            kMtpDsaExchangeSlot, kTopKVerifySlot, kTopKMtpSlot}) {
-        if (!claim(s)) return false;
-    }
-    return true;
-}
-static_assert(verify_r2_geom_trailers_disjoint(),
-              "R2 14-stripe trailers must be strictly disjoint from all other RDMA slots");
 
 constexpr std::uint32_t wire_row_bytes(PrefillArWireMode mode) noexcept {
     return (mode == PrefillArWireMode::Fp8)
@@ -2757,9 +2734,10 @@ __global__ __launch_bounds__(kWrThreads, DoRead2 ? 3 : 4) void tp2_wide_res_redu
     }
 }
 
-// Standalone 96-thread/CTA (3 warps = 768 BF16) PDL-overlapped y_lat reduce + exact RMSNorm
-// for R1 MoE mixers: overlaps WideRes's tail wave, checks already-arrived tr_lat in-kernel,
-// writes this rank's [T][384] y_lat_norm slice, and calls pdl_wait() at exit.
+// Standalone 96-thread/CTA (3 warps = 768 BF16) y_lat reduce + exact RMSNorm
+// for R1 MoE mixers: waits on tr_lat in-kernel with configurable wait_seq_back,
+// writes this rank's [T][384] y_lat_norm slice, and optionally waits PDL at exit.
+template <bool UsePdl = true>
 __global__ __launch_bounds__(kWrLatVecsPerRow, 4) void tp2_y_lat_reduce_norm_kernel(
     const __nv_bfloat16* __restrict__ tx_y,
     const __nv_bfloat16* __restrict__ rx_y,
@@ -2770,10 +2748,13 @@ __global__ __launch_bounds__(kWrLatVecsPerRow, 4) void tp2_y_lat_reduce_norm_ker
     DeviceSeqState* wait_state,
     std::uint32_t wait_bytes,
     int tp_size,
-    int tp_rank) {
-    tx_y       = kernels::pdl_coherent(tx_y);
-    rx_y       = kernels::pdl_coherent(rx_y);
-    wait_state = kernels::pdl_coherent(wait_state);
+    int tp_rank,
+    std::uint32_t wait_seq_back = 0u) {
+    if constexpr (UsePdl) {
+        tx_y       = kernels::pdl_coherent(tx_y);
+        rx_y       = kernels::pdl_coherent(rx_y);
+        wait_state = kernels::pdl_coherent(wait_state);
+    }
 
     const std::size_t t = static_cast<std::size_t>(blockIdx.x);
     const int tid       = static_cast<int>(threadIdx.x);
@@ -2784,8 +2765,9 @@ __global__ __launch_bounds__(kWrLatVecsPerRow, 4) void tp2_y_lat_reduce_norm_ker
     __shared__ float smem_lat[3];
 
     if (tid == 0) {
-        const std::uint64_t expected_tag =
-            make_trailer_tag(ld_ar_seq(wait_state), wait_bytes, wait_trailer_b != nullptr);
+        const std::uint64_t expected_tag = make_trailer_tag(
+            ld_ar_seq(wait_state) - static_cast<std::uint64_t>(wait_seq_back), wait_bytes,
+            wait_trailer_b != nullptr);
         const unsigned sleep_ns = (blockIdx.x == 0) ? kDefaultTrailerSleepNs : 256u;
         wait_for_trailer_ns<true>(wait_state, wait_trailer_a, expected_tag, sleep_ns);
         if (wait_trailer_b != nullptr) {
@@ -2842,8 +2824,10 @@ __global__ __launch_bounds__(kWrLatVecsPerRow, 4) void tp2_y_lat_reduce_norm_ker
         }
     }
 
-    // Ensure preceding WideRes grid is strictly complete before the next kernel starts.
-    kernels::pdl_wait();
+    if constexpr (UsePdl) {
+        // Ensure preceding WideRes grid is strictly complete before the next kernel starts.
+        kernels::pdl_wait();
+    }
 }
 
 template <bool DoRead1, bool DoRead2, bool Fp8Wire>
@@ -4318,11 +4302,11 @@ void launch_tp2_wide_res_r1_pipelined(cudaStream_t stream,
 
     // 2. PDL-overlapped y_lat reduce + exact RMSNorm (tr_lat finished ~0.5 ms ago -> 0 wait!).
     check_comm_launch(
-        kernels::pdl_launch(tp2_y_lat_reduce_norm_kernel, dim3(static_cast<unsigned int>(T)),
+        kernels::pdl_launch(tp2_y_lat_reduce_norm_kernel<true>, dim3(static_cast<unsigned int>(T)),
                             dim3(kWrLatVecsPerRow), 0, stream,
                             tx + mixer_elems, rx + mixer_elems, y_lat_out, y_lat_norm_w,
                             lat_tr_a, lat_tr_b, handle.d_seq, lat_bytes, handle.world_size,
-                            handle.rank),
+                            handle.rank, 0u),
         "tp2_y_lat_reduce_norm_kernel");
 }
 
@@ -4399,6 +4383,707 @@ void launch_tp2_wide_res_reduce_ready(cudaStream_t stream,
         else if (do_r1)     run.template operator()<true, false, false>();
         else                run.template operator()<false, false, false>();
     }
+}
+
+namespace {
+
+struct SpWaitResolved {
+    DeviceSeqState* state          = nullptr;
+    const std::uint64_t* tr0_a     = nullptr;
+    const std::uint64_t* tr0_b     = nullptr;
+    std::uint32_t bytes0           = 0u;
+    std::uint32_t seq_back0        = 0u;
+    const std::uint64_t* tr1_a     = nullptr;
+    const std::uint64_t* tr1_b     = nullptr;
+    std::uint32_t bytes1           = 0u;
+    std::uint32_t seq_back1        = 0u;
+};
+
+inline SpWaitResolved resolve_sp_waits(const DeviceCommHandle& handle,
+                                       const SpWaitStripe* stripes,
+                                       std::uint32_t count) {
+    SpWaitResolved out{};
+    if (count == 0u || stripes == nullptr) return out;
+    if (count > 2u) {
+        throw std::invalid_argument("resolve_sp_waits: at most 2 RS stripes supported");
+    }
+    out.state = handle.d_seq;
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        const SpWaitStripe& s = stripes[i];
+        if (!is_valid_slot(s.trailer_slot) || s.bytes == 0u) {
+            throw std::invalid_argument("resolve_sp_waits: invalid stripe descriptor");
+        }
+        const DualRailSplit sp = compute_dual_rail_split(
+            s.bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+        const auto* ta = &handle.d_rx_trailer_a[s.trailer_slot].seq;
+        const auto* tb = sp.use_dual_rail ? &handle.d_rx_trailer_b[s.trailer_slot].seq : nullptr;
+        if (i == 0u) {
+            out.tr0_a     = ta;
+            out.tr0_b     = tb;
+            out.bytes0    = s.bytes;
+            out.seq_back0 = s.seq_back;
+        } else {
+            out.tr1_a     = ta;
+            out.tr1_b     = tb;
+            out.bytes1    = s.bytes;
+            out.seq_back1 = s.seq_back;
+        }
+    }
+    return out;
+}
+
+// Sequence-Parallel owned-row WideRes superkernel (T_own CTAs, 384 threads/CTA, 0.0000 KL):
+//   WriteMode == 0 (ReadOnly):      read owned X only (no RS wait, no X write)
+//   WriteMode == 1 (StandardWrite): wait RS, update owned X, read + optional AG_MX8 pack
+//   WriteMode == 2 (DeferWrite):    wait RS, save upd_m to defer_upd, skip X_mid write, read + AG_MX8
+//   WriteMode == 3 (ApplyDeferred): wait RS, apply exact deferred mixer + FFN BF16 writes to X once
+template <int WriteMode, bool Tp2, bool DoRead1, bool DoRead2, bool PackAgMx8>
+__global__ __launch_bounds__(kWrThreads, (WriteMode == 3 || DoRead2) ? 3 : 4)
+void tp2_sp_owner_wide_res_kernel(
+    const __nv_bfloat16* __restrict__ tx_own,
+    const __nv_bfloat16* __restrict__ rx_own,
+    __nv_bfloat16* __restrict__ X_own,
+    WideResWriteSpec write_spec,
+    WideResReadSpec r1_own,
+    WideResReadSpec r2_own,
+    __nv_bfloat16* __restrict__ defer_upd,
+    WideResWriteSpec defer_write_spec,
+    SpWaitResolved wait,
+    std::uint8_t* __restrict__ ag_tx_base) {
+    static_assert(!DoRead2 || DoRead1, "DoRead2 requires DoRead1");
+    static_assert(!PackAgMx8 || DoRead1, "PackAgMx8 requires DoRead1");
+
+    const std::size_t t = static_cast<std::size_t>(blockIdx.x);
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int lane      = tid & 31;
+    const int warp      = tid >> 5;
+    const int col_base  = tid * 8;
+
+    __shared__ float s_wr[WriteMode != 0 ? kWrStreams : 1];
+    __shared__ float s_ret[WriteMode != 0 ? kWrStreams : 1];
+    __shared__ float s_wr_m[WriteMode == 3 ? kWrStreams : 1];
+    __shared__ float s_ret_m[WriteMode == 3 ? kWrStreams : 1];
+    __shared__ float s_f1[DoRead1 ? kWrStreams : 1];
+    __shared__ float s_f2[DoRead2 ? kWrStreams : 1];
+    __shared__ float smem1[DoRead1 ? kWrWarps : 1];
+    __shared__ float smem2[DoRead2 ? kWrWarps : 1];
+
+    if (tid < kWrStreams) {
+        if constexpr (WriteMode != 0) {
+            s_wr[tid]  = wr_fast_sigmoid(ld_nc_f32(write_spec.write_logit + tid)) * 2.0f;
+            s_ret[tid] = fmaf(wr_fast_sigmoid(-ld_nc_f32(write_spec.retention_logit + tid)),
+                              -write_spec.max_forget, 1.0f);
+        }
+        if constexpr (WriteMode == 3) {
+            s_wr_m[tid] = wr_fast_sigmoid(ld_nc_f32(defer_write_spec.write_logit + tid)) * 2.0f;
+            s_ret_m[tid] =
+                fmaf(wr_fast_sigmoid(-ld_nc_f32(defer_write_spec.retention_logit + tid)),
+                     -defer_write_spec.max_forget, 1.0f);
+        }
+        if constexpr (DoRead1) {
+            s_f1[tid] = __bfloat162float(
+                __float2bfloat16_rn(wr_fast_sigmoid(ld_nc_f32(r1_own.read_logit + tid))));
+        }
+        if constexpr (DoRead2) {
+            s_f2[tid] = __bfloat162float(
+                __float2bfloat16_rn(wr_fast_sigmoid(ld_nc_f32(r2_own.read_logit + tid))));
+        }
+    }
+
+    if constexpr (WriteMode != 0 && Tp2) {
+        if (tid == 0 && wait.tr0_a != nullptr) {
+            const std::uint64_t ar_seq = ld_ar_seq(wait.state);
+            const unsigned sleep_ns    = (blockIdx.x == 0) ? kDefaultTrailerSleepNs : 256u;
+            const std::uint64_t tag0   = make_trailer_tag(
+                ar_seq - static_cast<std::uint64_t>(wait.seq_back0), wait.bytes0,
+                wait.tr0_b != nullptr);
+            wait_for_trailer_ns<true>(wait.state, wait.tr0_a, tag0, sleep_ns);
+            if (wait.tr0_b != nullptr) {
+                wait_for_trailer_ns<true>(wait.state, wait.tr0_b, tag0, sleep_ns);
+            }
+            if (wait.tr1_a != nullptr) {
+                const std::uint64_t tag1 = make_trailer_tag(
+                    ar_seq - static_cast<std::uint64_t>(wait.seq_back1), wait.bytes1,
+                    wait.tr1_b != nullptr);
+                wait_for_trailer_ns<true>(wait.state, wait.tr1_a, tag1, sleep_ns);
+                if (wait.tr1_b != nullptr) {
+                    wait_for_trailer_ns<true>(wait.state, wait.tr1_b, tag1, sleep_ns);
+                }
+            }
+        }
+    } else {
+        (void)wait;
+    }
+    __syncthreads();
+
+    float upd[8];
+    float upd_m[8];
+    if constexpr (WriteMode != 0) {
+        uint4 upd_u4{};
+        if constexpr (Tp2) {
+            const auto* tx4 = reinterpret_cast<const uint4*>(tx_own);
+            const auto* rx4 = reinterpret_cast<const uint4*>(rx_own);
+            const std::size_t vec = t * kWrVecsPerRow + static_cast<std::size_t>(tid);
+            const uint4 tx_v      = ld_cs_u4(tx4 + vec);
+            const uint4 rx_v      = (wait.tr0_a != nullptr) ? ld_rx_stream_u4(rx4 + vec)
+                                                            : ld_cv_u4(rx4 + vec);
+            upd_u4                = wr_add_u4_bf16(tx_v, rx_v);
+        } else {
+            (void)rx_own;
+            upd_u4 = ld_cs_u4(reinterpret_cast<const uint4*>(tx_own) + t * kWrVecsPerRow +
+                              static_cast<std::size_t>(tid));
+        }
+        if constexpr (WriteMode == 2) {
+            st_cs_u4(defer_upd + t * kWrHidden + col_base, upd_u4);
+        }
+        wr_unpack_u4_to_f32(upd_u4, upd);
+        if constexpr (WriteMode == 3) {
+            const uint4 um_u4 = ld_cs_u4(defer_upd + t * kWrHidden + col_base);
+            wr_unpack_u4_to_f32(um_u4, upd_m);
+        }
+    } else {
+        (void)tx_own;
+        (void)rx_own;
+        (void)defer_upd;
+    }
+
+    float mix1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float mix2[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+    for (int s = 0; s < kWrStreams; ++s) {
+        __nv_bfloat16* x_ptr =
+            X_own + (t * kWrStreams + static_cast<std::size_t>(s)) * kWrHidden + col_base;
+        const uint4 x_raw = ld_cs_u4(x_ptr);
+        float xv[8];
+        wr_unpack_u4_to_f32(x_raw, xv);
+
+        if constexpr (WriteMode == 3) {
+            // Exact deferred mixer write + BF16 rounding, then exact FFN write + BF16 rounding.
+            const float wrm  = s_wr_m[s];
+            const float retm = s_ret_m[s];
+            const __nv_bfloat162 m0 = __float22bfloat162_rn(
+                make_float2(fmaf(upd_m[0], wrm, xv[0] * retm), fmaf(upd_m[1], wrm, xv[1] * retm)));
+            const __nv_bfloat162 m1 = __float22bfloat162_rn(
+                make_float2(fmaf(upd_m[2], wrm, xv[2] * retm), fmaf(upd_m[3], wrm, xv[3] * retm)));
+            const __nv_bfloat162 m2 = __float22bfloat162_rn(
+                make_float2(fmaf(upd_m[4], wrm, xv[4] * retm), fmaf(upd_m[5], wrm, xv[5] * retm)));
+            const __nv_bfloat162 m3 = __float22bfloat162_rn(
+                make_float2(fmaf(upd_m[6], wrm, xv[6] * retm), fmaf(upd_m[7], wrm, xv[7] * retm)));
+            const uint4 mid_packed = make_uint4(
+                *reinterpret_cast<const std::uint32_t*>(&m0),
+                *reinterpret_cast<const std::uint32_t*>(&m1),
+                *reinterpret_cast<const std::uint32_t*>(&m2),
+                *reinterpret_cast<const std::uint32_t*>(&m3));
+            wr_unpack_u4_to_f32(mid_packed, xv);
+        }
+
+        if constexpr (WriteMode != 0) {
+            const float wr  = s_wr[s];
+            const float ret = s_ret[s];
+            const __nv_bfloat162 b0 = __float22bfloat162_rn(
+                make_float2(fmaf(upd[0], wr, xv[0] * ret), fmaf(upd[1], wr, xv[1] * ret)));
+            const __nv_bfloat162 b1 = __float22bfloat162_rn(
+                make_float2(fmaf(upd[2], wr, xv[2] * ret), fmaf(upd[3], wr, xv[3] * ret)));
+            const __nv_bfloat162 b2 = __float22bfloat162_rn(
+                make_float2(fmaf(upd[4], wr, xv[4] * ret), fmaf(upd[5], wr, xv[5] * ret)));
+            const __nv_bfloat162 b3 = __float22bfloat162_rn(
+                make_float2(fmaf(upd[6], wr, xv[6] * ret), fmaf(upd[7], wr, xv[7] * ret)));
+            const uint4 out_packed = make_uint4(
+                *reinterpret_cast<const std::uint32_t*>(&b0),
+                *reinterpret_cast<const std::uint32_t*>(&b1),
+                *reinterpret_cast<const std::uint32_t*>(&b2),
+                *reinterpret_cast<const std::uint32_t*>(&b3));
+            if constexpr (WriteMode != 2) {
+                st_cs_u4(x_ptr, out_packed);
+            }
+            if constexpr (DoRead1 || DoRead2) {
+                wr_unpack_u4_to_f32(out_packed, xv);
+            }
+        }
+
+        if constexpr (DoRead1) {
+            const float fac = s_f1[s];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) mix1[i] = fmaf(fac, xv[i], mix1[i]);
+        }
+        if constexpr (DoRead2) {
+            const float fac = s_f2[s];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) mix2[i] = fmaf(fac, xv[i], mix2[i]);
+        }
+    }
+
+    if constexpr (DoRead1) {
+        float dummy_w[8] = {};
+        std::uint8_t* ag_row =
+            PackAgMx8 ? (ag_tx_base + t * static_cast<std::size_t>(kSpMx8RowBytes)) : nullptr;
+        wr_finish_reads<DoRead1, DoRead2, false, true>(
+            mix1, mix2, r1_own, r2_own, dummy_w, dummy_w, t, col_base, lane, warp, smem1, smem2,
+            ag_row);
+    } else {
+        (void)lane;
+        (void)warp;
+        (void)s_f1;
+        (void)s_f2;
+        (void)smem1;
+        (void)smem2;
+        (void)mix1;
+        (void)mix2;
+        (void)ag_tx_base;
+    }
+}
+
+// 192-thread/CTA coalesced 16B AG_MX8 unpack: 192 * 16 B = 3072 B codes + 6 * 16 B = 96 B scales.
+template <bool FuseWait>
+__global__ __launch_bounds__(192, 4) void tp2_sp_ag_mx8_wait_unpack_kernel(
+    const std::uint8_t* __restrict__ rx_base,
+    std::uint8_t* __restrict__ q_out,
+    std::uint8_t* __restrict__ s_out,
+    const std::uint64_t* wait_trailer_a,
+    const std::uint64_t* wait_trailer_b,
+    DeviceSeqState* wait_state,
+    std::uint32_t wait_bytes,
+    std::uint32_t wait_seq_back) {
+    const std::size_t t = static_cast<std::size_t>(blockIdx.x);
+    const int tid       = static_cast<int>(threadIdx.x);
+
+    if constexpr (FuseWait) {
+        if (tid == 0) {
+            const std::uint64_t expected_tag = make_trailer_tag(
+                ld_ar_seq(wait_state) - static_cast<std::uint64_t>(wait_seq_back), wait_bytes,
+                wait_trailer_b != nullptr);
+            const unsigned sleep_ns = (blockIdx.x == 0) ? kDefaultTrailerSleepNs : 256u;
+            wait_for_trailer_ns<true>(wait_state, wait_trailer_a, expected_tag, sleep_ns);
+            if (wait_trailer_b != nullptr) {
+                wait_for_trailer_ns<true>(wait_state, wait_trailer_b, expected_tag, sleep_ns);
+            }
+        }
+        __syncthreads();
+    } else {
+        (void)wait_trailer_a;
+        (void)wait_trailer_b;
+        (void)wait_state;
+        (void)wait_bytes;
+        (void)wait_seq_back;
+    }
+
+    const std::uint8_t* src_row = rx_base + t * static_cast<std::size_t>(kSpMx8RowBytes);
+    const uint4 qv = FuseWait ? ld_rx_stream_u4(src_row + tid * 16) : ld_cs_u4(src_row + tid * 16);
+    *reinterpret_cast<uint4*>(q_out + t * kWrHidden + tid * 16) = qv;
+    if (tid < 6) {
+        const uint4 sv = FuseWait ? ld_rx_stream_u4(src_row + kWrHidden + tid * 16)
+                                  : ld_cs_u4(src_row + kWrHidden + tid * 16);
+        *reinterpret_cast<uint4*>(s_out + t * (kWrHidden / 32u) + tid * 16) = sv;
+    }
+}
+
+__global__ __launch_bounds__(kBulkThreads, 4) void tp2_sp_db_wait_unpack_kernel(
+    const std::uint8_t* __restrict__ rx_base,
+    std::uint32_t beta_off,
+    std::uint32_t g_vecs,
+    std::uint32_t beta_vecs,
+    float* __restrict__ g_peer_out,
+    float* __restrict__ beta_peer_out,
+    const std::uint64_t* wait_trailer_a,
+    const std::uint64_t* wait_trailer_b,
+    DeviceSeqState* wait_state,
+    std::uint32_t wait_bytes,
+    std::uint32_t wait_seq_back) {
+    if (threadIdx.x == 0) {
+        const std::uint64_t expected_tag = make_trailer_tag(
+            ld_ar_seq(wait_state) - static_cast<std::uint64_t>(wait_seq_back), wait_bytes,
+            wait_trailer_b != nullptr);
+        const unsigned sleep_ns = (blockIdx.x == 0) ? kDefaultTrailerSleepNs : 256u;
+        wait_for_trailer_ns<true>(wait_state, wait_trailer_a, expected_tag, sleep_ns);
+        if (wait_trailer_b != nullptr) {
+            wait_for_trailer_ns<true>(wait_state, wait_trailer_b, expected_tag, sleep_ns);
+        }
+    }
+    __syncthreads();
+
+    const std::uint32_t tid    = static_cast<std::uint32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x * blockDim.x);
+    const auto* rx_g           = reinterpret_cast<const uint4*>(rx_base);
+    const auto* rx_b           = reinterpret_cast<const uint4*>(rx_base + beta_off);
+    auto* dst_g                = reinterpret_cast<uint4*>(g_peer_out);
+    auto* dst_b                = reinterpret_cast<uint4*>(beta_peer_out);
+
+    for (std::uint32_t i = tid; i < g_vecs; i += stride) {
+        dst_g[i] = ld_rx_stream_u4(rx_g + i);
+    }
+    for (std::uint32_t i = tid; i < beta_vecs; i += stride) {
+        dst_b[i] = ld_rx_stream_u4(rx_b + i);
+    }
+}
+
+__global__ __launch_bounds__(kBulkThreads, 4) void tp2_sp_aux_pack_kernel(
+    SpAuxPlan plan,
+    std::uint8_t* __restrict__ tx_aux_base) {
+    const std::uint32_t tid    = static_cast<std::uint32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x * blockDim.x);
+
+    for (int s = 0; s < plan.count; ++s) {
+        const auto* src_u8        = static_cast<const std::uint8_t*>(plan.segs[s].own_ptr);
+        std::uint8_t* dst_u8      = tx_aux_base + plan.off[s];
+        const std::uint32_t bytes = plan.segs[s].bytes;
+        const std::uintptr_t mask =
+            reinterpret_cast<std::uintptr_t>(src_u8) | reinterpret_cast<std::uintptr_t>(dst_u8) |
+            static_cast<std::uintptr_t>(bytes);
+        if ((mask & 15u) == 0u) {
+            const std::uint32_t n = bytes >> 4;
+            const auto* src4      = reinterpret_cast<const uint4*>(src_u8);
+            auto* dst4            = reinterpret_cast<uint4*>(dst_u8);
+            for (std::uint32_t i = tid; i < n; i += stride) {
+                dst4[i] = ld_cs_u4(src4 + i);
+            }
+        } else {
+            const std::uint32_t n = bytes >> 3;
+            const auto* src2      = reinterpret_cast<const uint2*>(src_u8);
+            auto* dst2            = reinterpret_cast<uint2*>(dst_u8);
+            for (std::uint32_t i = tid; i < n; i += stride) {
+                dst2[i] = ld_cs_u2(src2 + i);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(kBulkThreads, 4) void tp2_sp_aux_wait_unpack_kernel(
+    SpAuxPlan plan,
+    const std::uint8_t* __restrict__ rx_aux_base,
+    const std::uint64_t* wait_trailer_a,
+    const std::uint64_t* wait_trailer_b,
+    DeviceSeqState* wait_state,
+    std::uint32_t wait_seq_back) {
+    if (threadIdx.x == 0) {
+        const std::uint64_t expected_tag = make_trailer_tag(
+            ld_ar_seq(wait_state) - static_cast<std::uint64_t>(wait_seq_back), plan.total_bytes,
+            wait_trailer_b != nullptr);
+        const unsigned sleep_ns = (blockIdx.x == 0) ? kDefaultTrailerSleepNs : 256u;
+        wait_for_trailer_ns<true>(wait_state, wait_trailer_a, expected_tag, sleep_ns);
+        if (wait_trailer_b != nullptr) {
+            wait_for_trailer_ns<true>(wait_state, wait_trailer_b, expected_tag, sleep_ns);
+        }
+    }
+    __syncthreads();
+
+    const std::uint32_t tid    = static_cast<std::uint32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x * blockDim.x);
+
+    for (int s = 0; s < plan.count; ++s) {
+        const std::uint8_t* src_u8 = rx_aux_base + plan.off[s];
+        auto* dst_u8               = static_cast<std::uint8_t*>(plan.segs[s].peer_ptr);
+        const std::uint32_t bytes  = plan.segs[s].bytes;
+        const std::uintptr_t mask =
+            reinterpret_cast<std::uintptr_t>(src_u8) | reinterpret_cast<std::uintptr_t>(dst_u8) |
+            static_cast<std::uintptr_t>(bytes);
+        if ((mask & 15u) == 0u) {
+            const std::uint32_t n = bytes >> 4;
+            const auto* src4      = reinterpret_cast<const uint4*>(src_u8);
+            auto* dst4            = reinterpret_cast<uint4*>(dst_u8);
+            for (std::uint32_t i = tid; i < n; i += stride) {
+                dst4[i] = ld_rx_stream_u4(src4 + i);
+            }
+        } else {
+            const std::uint32_t n = bytes >> 3;
+            const auto* src2      = reinterpret_cast<const uint2*>(src_u8);
+            auto* dst2            = reinterpret_cast<uint2*>(dst_u8);
+            for (std::uint32_t i = tid; i < n; i += stride) {
+                dst2[i] = ld_rx_stream_u2(src2 + i);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void launch_tp2_sp_owner_wide_res(cudaStream_t stream,
+                                  const DeviceCommHandle& handle,
+                                  SpWideResMode mode,
+                                  std::uint32_t slot,
+                                  __nv_bfloat16* X,
+                                  std::int32_t my_row0,
+                                  std::int32_t T_own,
+                                  const WideResWriteSpec& write_spec,
+                                  const WideResReadSpec& r1,
+                                  const WideResReadSpec& r2,
+                                  __nv_bfloat16* defer_upd,
+                                  const WideResWriteSpec* defer_write_spec,
+                                  const SpWaitStripe* wait_stripes,
+                                  std::uint32_t num_wait_stripes,
+                                  std::uint32_t ag_trailer_slot,
+                                  const __nv_bfloat16* local_upd_override,
+                                  std::uint8_t* ag_tx_override) {
+    if (T_own <= 0) return;
+    if (X == nullptr) {
+        throw std::invalid_argument("launch_tp2_sp_owner_wide_res: null X");
+    }
+    if ((mode == SpWideResMode::DeferWrite || mode == SpWideResMode::ApplyDeferred) &&
+        defer_upd == nullptr) {
+        throw std::invalid_argument("launch_tp2_sp_owner_wide_res: null defer_upd");
+    }
+    if (mode == SpWideResMode::ApplyDeferred && defer_write_spec == nullptr) {
+        throw std::invalid_argument("launch_tp2_sp_owner_wide_res: null defer_write_spec");
+    }
+
+    WideResReadSpec eff_r1 = r1;
+    WideResReadSpec eff_r2 = r2;
+    if (eff_r1.read_logit == nullptr && eff_r2.read_logit != nullptr) {
+        eff_r1 = eff_r2;
+        eff_r2 = {};
+    }
+    const bool do_r1 = (eff_r1.read_logit != nullptr);
+    const bool do_r2 = (eff_r2.read_logit != nullptr);
+
+    const std::size_t row0_sz = static_cast<std::size_t>(my_row0);
+    auto offset_read = [row0_sz](const WideResReadSpec& rs) -> WideResReadSpec {
+        WideResReadSpec out = rs;
+        if (out.out_bf16 != nullptr) out.out_bf16 += row0_sz * kWrHidden;
+        if (out.out_q != nullptr) out.out_q += row0_sz * kWrHidden;
+        if (out.out_s != nullptr) out.out_s += row0_sz * (kWrHidden / 32u);
+        return out;
+    };
+    const WideResReadSpec r1_own = offset_read(eff_r1);
+    const WideResReadSpec r2_own = offset_read(eff_r2);
+    __nv_bfloat16* X_own         = X + row0_sz * kWrStreams * kWrHidden;
+
+    const bool tp2 = (handle.world_size > 1);
+    const __nv_bfloat16* tx_own = nullptr;
+    const __nv_bfloat16* rx_own = nullptr;
+    SpWaitResolved wait{};
+    if (mode != SpWideResMode::ReadOnly) {
+        if (tp2) {
+            if (!is_valid_slot(slot)) {
+                throw std::invalid_argument("launch_tp2_sp_owner_wide_res: invalid RDMA slot");
+            }
+            tx_own = handle.tx_buf_as<const __nv_bfloat16>(slot) + row0_sz * kWrHidden;
+            rx_own = handle.rx_buf_as<const __nv_bfloat16>(slot) + row0_sz * kWrHidden;
+            wait   = resolve_sp_waits(handle, wait_stripes, num_wait_stripes);
+        } else {
+            tx_own = (local_upd_override != nullptr) ? (local_upd_override + row0_sz * kWrHidden)
+                                                     : nullptr;
+            if (tx_own == nullptr) {
+                throw std::invalid_argument(
+                    "launch_tp2_sp_owner_wide_res: TP=1 write requires local_upd_override");
+            }
+        }
+    }
+
+    const std::uint32_t ag_bytes = static_cast<std::uint32_t>(T_own) * kSpMx8RowBytes;
+    const bool want_ag_signal    = tp2 && (ag_trailer_slot != 0u);
+    const bool r1_has_mxfp8      = (r1_own.out_q != nullptr) && (r1_own.out_s != nullptr);
+    if (want_ag_signal && (!do_r1 || !r1_has_mxfp8 || ag_trailer_slot >= kSmallSlots)) {
+        throw std::invalid_argument(
+            "launch_tp2_sp_owner_wide_res: ag_trailer_slot requires valid small trailer slot and "
+            "active r1 with non-null out_q and out_s");
+    }
+    std::uint8_t* ag_tx_base     = nullptr;
+    if (want_ag_signal) {
+        if (ag_bytes > kSpAuxSlotOffset) {
+            throw std::invalid_argument("launch_tp2_sp_owner_wide_res: AG_MX8 exceeds 8 MiB");
+        }
+        ag_tx_base = handle.tx_buf_as<std::uint8_t>(kDsaPrefillExchangeSlot);
+    } else if (ag_tx_override != nullptr) {
+        ag_tx_base = ag_tx_override;
+    }
+    const bool pack_ag = (ag_tx_base != nullptr) && do_r1 && r1_has_mxfp8;
+
+    const WideResWriteSpec defer_ws = defer_write_spec ? *defer_write_spec : WideResWriteSpec{};
+    const auto grid                 = static_cast<unsigned int>(T_own);
+
+    auto launch_one = [&]<int Mode, bool IsTp2, bool R1, bool R2, bool PackAg>() {
+        tp2_sp_owner_wide_res_kernel<Mode, IsTp2, R1, R2, PackAg><<<grid, kWrThreads, 0, stream>>>(
+            tx_own, rx_own, X_own, write_spec, r1_own, r2_own, defer_upd, defer_ws, wait,
+            ag_tx_base);
+        check_comm_launch(cudaGetLastError(), "tp2_sp_owner_wide_res_kernel");
+    };
+
+    auto dispatch_reads = [&]<int Mode, bool IsTp2>() {
+        if (do_r1 && do_r2) {
+            if (pack_ag) launch_one.template operator()<Mode, IsTp2, true, true, true>();
+            else         launch_one.template operator()<Mode, IsTp2, true, true, false>();
+        } else if (do_r1) {
+            if (pack_ag) launch_one.template operator()<Mode, IsTp2, true, false, true>();
+            else         launch_one.template operator()<Mode, IsTp2, true, false, false>();
+        } else {
+            launch_one.template operator()<Mode, IsTp2, false, false, false>();
+        }
+    };
+
+    auto dispatch_mode = [&]<bool IsTp2>() {
+        switch (mode) {
+            case SpWideResMode::ReadOnly:
+                dispatch_reads.template operator()<0, IsTp2>();
+                break;
+            case SpWideResMode::StandardWrite:
+                dispatch_reads.template operator()<1, IsTp2>();
+                break;
+            case SpWideResMode::DeferWrite:
+                dispatch_reads.template operator()<2, IsTp2>();
+                break;
+            case SpWideResMode::ApplyDeferred:
+                dispatch_reads.template operator()<3, IsTp2>();
+                break;
+        }
+    };
+
+    if (tp2) dispatch_mode.template operator()<true>();
+    else     dispatch_mode.template operator()<false>();
+
+    if (want_ag_signal) {
+        tp2_signal_stripes_range_kernel<<<1, 32, 0, stream>>>(
+            handle, kDsaPrefillExchangeSlot, 0u, 1u, ag_bytes, ag_bytes, ag_trailer_slot, 1u);
+        check_comm_launch(cudaGetLastError(), "tp2_signal_sp_ag_mx8");
+    }
+}
+
+void launch_tp2_sp_ag_mx8_wait_unpack(cudaStream_t stream,
+                                      const DeviceCommHandle& handle,
+                                      std::uint32_t ag_trailer_slot,
+                                      std::uint32_t seq_back,
+                                      std::int32_t peer_row0,
+                                      std::int32_t T_own,
+                                      std::uint8_t* norm_a_q,
+                                      std::uint8_t* norm_a_s) {
+    if (T_own <= 0 || handle.world_size <= 1) return;
+    if (!is_valid_slot(ag_trailer_slot) || norm_a_q == nullptr || norm_a_s == nullptr) {
+        throw std::invalid_argument("launch_tp2_sp_ag_mx8_wait_unpack: invalid args");
+    }
+    const std::uint32_t ag_bytes = static_cast<std::uint32_t>(T_own) * kSpMx8RowBytes;
+    if (ag_bytes > kSpAuxSlotOffset) {
+        throw std::invalid_argument("launch_tp2_sp_ag_mx8_wait_unpack: exceeds 8 MiB");
+    }
+    const DualRailSplit sp = compute_dual_rail_split(
+        ag_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+    const auto* tr_a = &handle.d_rx_trailer_a[ag_trailer_slot].seq;
+    const auto* tr_b = sp.use_dual_rail ? &handle.d_rx_trailer_b[ag_trailer_slot].seq : nullptr;
+    const auto* rx   = handle.rx_buf_as<const std::uint8_t>(kDsaPrefillExchangeSlot);
+    const auto p0    = static_cast<std::size_t>(peer_row0);
+
+    tp2_sp_ag_mx8_wait_unpack_kernel<true><<<static_cast<unsigned int>(T_own), 192, 0, stream>>>(
+        rx, norm_a_q + p0 * kWrHidden, norm_a_s + p0 * (kWrHidden / 32u), tr_a, tr_b, handle.d_seq,
+        ag_bytes, seq_back);
+    check_comm_launch(cudaGetLastError(), "tp2_sp_ag_mx8_wait_unpack_kernel");
+}
+
+void launch_sp_ag_mx8_unpack_local(cudaStream_t stream,
+                                   const std::uint8_t* packed_in,
+                                   std::int32_t T_own,
+                                   std::uint8_t* q_out,
+                                   std::uint8_t* s_out) {
+    if (T_own <= 0) return;
+    tp2_sp_ag_mx8_wait_unpack_kernel<false><<<static_cast<unsigned int>(T_own), 192, 0, stream>>>(
+        packed_in, q_out, s_out, nullptr, nullptr, nullptr, 0u, 0u);
+    check_comm_launch(cudaGetLastError(), "tp2_sp_ag_mx8_wait_unpack_kernel(local)");
+}
+
+void launch_tp2_sp_y_lat_reduce_norm(cudaStream_t stream,
+                                     const DeviceCommHandle& handle,
+                                     std::uint32_t slot,
+                                     std::int32_t T,
+                                     std::uint32_t seq_back,
+                                     __nv_bfloat16* y_lat_out,
+                                     const float* y_lat_norm_w) {
+    if (T <= 0 || handle.world_size <= 1) return;
+    if (y_lat_out == nullptr) {
+        throw std::invalid_argument("launch_tp2_sp_y_lat_reduce_norm: null y_lat_out");
+    }
+    const std::size_t mixer_elems = static_cast<std::size_t>(T) * kWrHidden;
+    const std::uint32_t lat_bytes =
+        static_cast<std::uint32_t>(static_cast<std::size_t>(T) * kWrLatent * sizeof(__nv_bfloat16));
+    const std::uint32_t tr_lat = r1_trailer_latent(slot);
+    const DualRailSplit lat_sp = compute_dual_rail_split(
+        lat_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+    const auto* tr_a = &handle.d_rx_trailer_a[tr_lat].seq;
+    const auto* tr_b = lat_sp.use_dual_rail ? &handle.d_rx_trailer_b[tr_lat].seq : nullptr;
+    const auto* tx   = handle.tx_buf_as<const __nv_bfloat16>(slot) + mixer_elems;
+    const auto* rx   = handle.rx_buf_as<const __nv_bfloat16>(slot) + mixer_elems;
+
+    tp2_y_lat_reduce_norm_kernel<false><<<static_cast<unsigned int>(T), kWrLatVecsPerRow, 0, stream>>>(
+        tx, rx, y_lat_out, y_lat_norm_w, tr_a, tr_b, handle.d_seq, lat_bytes, handle.world_size,
+        handle.rank, seq_back);
+    check_comm_launch(cudaGetLastError(), "tp2_y_lat_reduce_norm_kernel(sp)");
+}
+
+void launch_tp2_sp_db_wait_unpack(cudaStream_t stream,
+                                  const DeviceCommHandle& handle,
+                                  std::uint32_t db_slot,
+                                  std::uint32_t seq_back,
+                                  std::int32_t peer_row0,
+                                  std::int32_t T_own,
+                                  float* g_out,
+                                  float* beta_out) {
+    if (T_own <= 0 || handle.world_size <= 1) return;
+    std::uint32_t beta_off    = 0u;
+    std::uint32_t total_bytes = 0u;
+    sp_db_exchange_layout(T_own, beta_off, total_bytes);
+    if (!is_valid_slot(db_slot) || total_bytes > slot_capacity(db_slot)) {
+        throw std::invalid_argument("launch_tp2_sp_db_wait_unpack: invalid db_slot or size");
+    }
+    const DualRailSplit sp = compute_dual_rail_split(
+        total_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+    const auto* tr_a            = &handle.d_rx_trailer_a[db_slot].seq;
+    const auto* tr_b            = sp.use_dual_rail ? &handle.d_rx_trailer_b[db_slot].seq : nullptr;
+    const auto* rx              = handle.rx_buf_as<const std::uint8_t>(db_slot);
+    const std::uint32_t g_vecs  = static_cast<std::uint32_t>(T_own) * 3u;  // 12 floats = 3 uint4
+    const std::uint32_t b_vecs  = static_cast<std::uint32_t>(T_own) * 9u;  // 36 floats = 9 uint4
+    const int grid              = bulk_grid_size(static_cast<std::size_t>(std::max(g_vecs, b_vecs)));
+    const auto p0               = static_cast<std::size_t>(peer_row0);
+
+    tp2_sp_db_wait_unpack_kernel<<<grid, kBulkThreads, 0, stream>>>(
+        rx, beta_off, g_vecs, b_vecs, g_out + p0 * 12u, beta_out + p0 * 36u, tr_a, tr_b,
+        handle.d_seq, total_bytes, seq_back);
+    check_comm_launch(cudaGetLastError(), "tp2_sp_db_wait_unpack_kernel");
+}
+
+void launch_tp2_sp_aux_pack(cudaStream_t stream,
+                            const DeviceCommHandle& handle,
+                            const SpAuxPlan& plan) {
+    if (plan.count <= 0 || plan.total_bytes == 0u || handle.world_size <= 1) return;
+    if (plan.total_bytes > kDsaPrefillSlotBytes - kSpAuxSlotOffset) {
+        throw std::invalid_argument("launch_tp2_sp_aux_pack: exceeds 8 MiB Region B");
+    }
+    auto* tx_aux = handle.tx_buf_as<std::uint8_t>(kDsaPrefillExchangeSlot) + kSpAuxSlotOffset;
+    const int grid = bulk_grid_size(static_cast<std::size_t>(plan.total_bytes + 15u) >> 4);
+    tp2_sp_aux_pack_kernel<<<grid, kBulkThreads, 0, stream>>>(plan, tx_aux);
+    check_comm_launch(cudaGetLastError(), "tp2_sp_aux_pack_kernel");
+}
+
+void launch_tp2_sp_aux_publish(cudaStream_t stream,
+                               const DeviceCommHandle& handle,
+                               const SpAuxPlan& plan,
+                               std::uint32_t aux_trailer_slot) {
+    if (plan.count <= 0 || plan.total_bytes == 0u || handle.world_size <= 1) return;
+    if (!is_valid_slot(aux_trailer_slot) ||
+        plan.total_bytes > kDsaPrefillSlotBytes - kSpAuxSlotOffset) {
+        throw std::invalid_argument("launch_tp2_sp_aux_publish: invalid slot or size");
+    }
+    tp2_signal_stripes_range_kernel<<<1, 32, 0, stream>>>(
+        handle, kDsaPrefillExchangeSlot, kSpAuxSlotOffset, 1u, plan.total_bytes, plan.total_bytes,
+        aux_trailer_slot, 1u);
+    check_comm_launch(cudaGetLastError(), "tp2_signal_sp_aux");
+}
+
+void launch_tp2_sp_aux_wait_unpack(cudaStream_t stream,
+                                   const DeviceCommHandle& handle,
+                                   const SpAuxPlan& plan,
+                                   std::uint32_t aux_trailer_slot,
+                                   std::uint32_t seq_back) {
+    if (plan.count <= 0 || plan.total_bytes == 0u || handle.world_size <= 1) return;
+    if (!is_valid_slot(aux_trailer_slot) ||
+        plan.total_bytes > kDsaPrefillSlotBytes - kSpAuxSlotOffset) {
+        throw std::invalid_argument("launch_tp2_sp_aux_wait_unpack: invalid slot or size");
+    }
+    const DualRailSplit sp = compute_dual_rail_split(
+        plan.total_bytes, handle.dual_rail_threshold_bytes, handle.dual_rail_active != 0u);
+    const auto* tr_a   = &handle.d_rx_trailer_a[aux_trailer_slot].seq;
+    const auto* tr_b   = sp.use_dual_rail ? &handle.d_rx_trailer_b[aux_trailer_slot].seq : nullptr;
+    const auto* rx_aux = handle.rx_buf_as<const std::uint8_t>(kDsaPrefillExchangeSlot) +
+                         kSpAuxSlotOffset;
+    const int grid = bulk_grid_size(static_cast<std::size_t>(plan.total_bytes + 15u) >> 4);
+    tp2_sp_aux_wait_unpack_kernel<<<grid, kBulkThreads, 0, stream>>>(
+        plan, rx_aux, tr_a, tr_b, handle.d_seq, seq_back);
+    check_comm_launch(cudaGetLastError(), "tp2_sp_aux_wait_unpack_kernel");
 }
 
 } // namespace chonkengine::comm

@@ -23,9 +23,10 @@ struct DeviceExecutionView {
     std::int32_t multiprocessor_count = 0;
 };
 
-// A second compute stream, at the compute stream's priority, for work that a sequence of Ops forks
-// from `stream` and joins back into it through `events` (recorded on one stream, waited on the
-// other). Every fork is joined before the sequence ends, so no work stays pending on it.
+// A second compute stream (at least priority when CHONKENGINE_GRAPH_NODE_PRIO=1, matching the
+// compute stream's priority when disabled) for work that a sequence of Ops forks from `stream`
+// and joins back into it through `events` (recorded on one stream, waited on the other). Every
+// fork is joined before the sequence ends, so no work stays pending on it.
 struct ConcurrentStream {
     static constexpr std::size_t kEvents = 3;
     cudaStream_t stream                  = nullptr;

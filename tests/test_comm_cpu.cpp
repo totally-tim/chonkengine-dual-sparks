@@ -885,6 +885,69 @@ void test_sub_stripe_protocol() {
         require(collective_bytes(32u, sizeof(TopKPair)) == 256u, "T=1 draft K=32 == 256 B");
     }
 
+    // Verify Sequence-Parallel owned-row prefill slot 130 split & trailer disjointness.
+    {
+        require(kSpMx8RowBytes == 3168u && (kSpMx8RowBytes % 32u) == 0u,
+                "kSpMx8RowBytes is 3168 B and 32B-aligned");
+        require(2048u * kSpMx8RowBytes <= kSpAuxSlotOffset,
+                "T=4096 AG_MX8 fits in slot 130 Region A (8 MiB)");
+
+        // Verify SP AG/Aux trailers are pairwise distinct and disjoint from RS j=0..3,
+        // R1 trailers, trunk mixer/ffn slots, DSA small slots, and MTP/TopK slots.
+        const std::uint32_t sp_tr[4] = {
+            sp_ag_trailer_slot(false),
+            sp_aux_trailer_slot(false),
+            sp_ag_trailer_slot(true),
+            sp_aux_trailer_slot(true),
+        };
+        for (int i = 0; i < 4; ++i) {
+            require(sp_tr[i] < kSmallSlots && (sp_tr[i] % 3u) == 2u,
+                    "SP trailer slot in %3==2 small slot band");
+            for (int j = i + 1; j < 4; ++j) {
+                require(sp_tr[i] != sp_tr[j], "SP trailer slots pairwise distinct");
+            }
+            for (std::uint32_t ls = kSmallSlots; ls < kSmallSlots + kLargeArSlots; ++ls) {
+                require(sp_tr[i] != r1_trailer_mixer(ls) && sp_tr[i] != r1_trailer_latent(ls),
+                        "SP trailer disjoint from R1 trailers");
+                for (std::uint32_t k = 0; k < 4u; ++k) {
+                    require(sp_tr[i] != r2_geom_trailer_base(ls) + k * kR2TrailerStride,
+                            "SP trailer disjoint from SP RS stripes j=0..3");
+                }
+            }
+            for (std::uint32_t d = 0; d < 8u; ++d) {
+                require(sp_tr[i] != dsa_exchange_small_slot(d),
+                        "SP trailer disjoint from DSA small slots");
+            }
+            require(sp_tr[i] < kMtpCacheOnlySlot, "SP trailer disjoint from MTP/TopK slots");
+        }
+
+        // Verify asymmetric RS RingCmd (Rank 0 peer_row0=2048, Rank 1 peer_row0=0) at T=4096.
+        for (std::uint32_t peer_row0 : {0u, 2048u}) {
+            RingCmd rs{};
+            rs.slot         = kSmallSlots;
+            rs.bytes        = 2048u * 6144u;
+            rs.flags        = kRingFlagDualRail | kRingFlagSubStripe;
+            rs.byte_offset  = peer_row0 * 6144u;
+            rs.trailer_slot = r1_trailer_mixer(kSmallSlots);
+            require(validate_ring_cmd(rs), "T=4096 asymmetric RS RingCmd valid");
+        }
+        RingCmd ag{};
+        ag.slot         = kDsaPrefillExchangeSlot;
+        ag.bytes        = 2048u * kSpMx8RowBytes;
+        ag.flags        = kRingFlagDualRail | kRingFlagSubStripe;
+        ag.byte_offset  = 0u;
+        ag.trailer_slot = sp_ag_trailer_slot(false);
+        require(validate_ring_cmd(ag), "T=4096 AG_MX8 RingCmd valid");
+
+        RingCmd aux{};
+        aux.slot         = kDsaPrefillExchangeSlot;
+        aux.bytes        = 5948416u;  // worst-case DSA+MoE AuxExchange @ T=4096
+        aux.flags        = kRingFlagDualRail | kRingFlagSubStripe;
+        aux.byte_offset  = kSpAuxSlotOffset;
+        aux.trailer_slot = sp_aux_trailer_slot(false);
+        require(validate_ring_cmd(aux), "T=4096 DSA+MoE AuxExchange RingCmd valid");
+    }
+
     std::cout << "  sub-stripe RingCmd protocol & boundary math ok\n";
 }
 

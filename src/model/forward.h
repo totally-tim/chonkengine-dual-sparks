@@ -176,7 +176,9 @@ private:
                  cudaStream_t s, __nv_bfloat16* defer_ar_dst = nullptr, bool prequant_a = false,
                  bool reuse_selected_from_prev = false,
                  std::uint32_t* defer_ar_slot_out = nullptr, std::size_t defer_ar_elems = 0,
-                 bool use_mtp_cached_nvfp4 = false);
+                 bool use_mtp_cached_nvfp4 = false, bool sp_precomputed_qkv_idx = false);
+    [[nodiscard]] bool can_sp_prefill(const StepIo& io, bool prequant_a) const noexcept;
+    void run_trunk_sp_prefill(const StepIo& io, cudaStream_t s, const kernels::HeadTiles* tiles);
     void run_moe_routed_partial(const MoeWeights& w, const __nv_bfloat16* shortcut_in,
                                 __nv_bfloat16* lat_partial_dst, std::int32_t T, Pass pass,
                                 cudaStream_t s, const std::int32_t* row_positions = nullptr);
@@ -192,6 +194,8 @@ private:
     cudaEvent_t join_ev_           = nullptr;
     std::uint32_t large_ar_toggle_ = 0;
     bool dsa_tp_shard_             = true;
+    bool sp_prefill_               = true;
+    bool sp_weights_ready_         = false;
 };
 
 }  // namespace chonkengine::model

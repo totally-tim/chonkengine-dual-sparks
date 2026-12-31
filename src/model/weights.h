@@ -75,13 +75,17 @@ struct WideResConnWeights {
 };
 
 struct GdpWeights {
-    DenseWeight wqkv_gate;         // [18432 / tp, 3072] = wq | wk | wv | wo_gate
-    kernels::Bf16Weight w_decay_beta; // [96 / tp, 3072] = w_decay | w_beta
-    F32Weight conv;                // [16896 / tp, 4] = q_conv | k_conv | v_conv
-    F32Weight A_log;               // [24 / tp]
-    F32Weight dt_bias;             // [24 / tp]
-    F32Weight o_norm;              // [1536 / tp]
-    DenseWeight wo;                // [3072, 1536 / tp]
+    DenseWeight wqkv_gate;              // [18432 / tp, 3072] = wq | wk | wv | wo_gate
+    kernels::Bf16Weight w_decay_beta;   // [96 / tp, 3072] = w_decay | w_beta
+    F32Weight conv;                     // [16896 / tp, 4] = q_conv | k_conv | v_conv
+    F32Weight A_log;                    // [24 / tp]
+    F32Weight dt_bias;                  // [24 / tp]
+    F32Weight o_norm;                   // [1536 / tp]
+    DenseWeight wo;                     // [3072, 1536 / tp]
+    // TP=2 peer-rank copies (9 MiB total across 32 layers) for SP owned-row prefill gating.
+    kernels::Bf16Weight w_decay_beta_peer; // [48, 3072] BF16 (TP=2 only)
+    F32Weight A_log_peer;                  // [12] FP32 (TP=2 only)
+    F32Weight dt_bias_peer;                // [12] FP32 (TP=2 only)
 };
 
 struct DsaWeights {

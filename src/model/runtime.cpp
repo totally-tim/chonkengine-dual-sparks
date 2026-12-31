@@ -1,5 +1,7 @@
 #include "model/runtime.h"
 
+#include "core/decode_graph.h"
+
 #include "comm/allreduce_kernels.cuh"
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -13,9 +15,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace chonkengine::model {
 namespace {
@@ -58,8 +62,16 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options, PoolSizer size_pools) 
             sizeof(__nv_bfloat16)));
     }
 
-    CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
-    CUDA_CHECK(cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking));
+    if (graph_node_priority_enabled()) {
+        int least_prio    = 0;
+        int greatest_prio = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
+        CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, greatest_prio));
+        CUDA_CHECK(cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, least_prio));
+    } else {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking));
+    }
 
     if (options_.tp_size > 1) {
         comm::TpConfig tpc{};

@@ -467,6 +467,17 @@ void run_parity_case(const char* label, int T, int tp_size, const SyntheticExper
         CUDA_CHECK(cudaMemcpy(tmp.data(), dy_sp2.p, dy_sp2.bytes, cudaMemcpyDeviceToHost));
         check(std::memcmp(got_sp.data(), tmp.data(), dy_sp.bytes) == 0,
               "sparse w2_live_mask=nullptr != live_mask bit-for-bit!");
+
+        // Verify moe_prefill_prerouted matches moe_prefill bit-for-bit!
+        CUDA_CHECK(cudaMemsetAsync(dy_sp2.p, 0x3C, dy_sp2.bytes, stream));
+        moe_route(static_cast<const float*>(dlog.p), static_cast<const float*>(ex.dbias.p), T,
+                  ws.idx, ws.wts, stream);
+        moe_prefill_prerouted(static_cast<const __nv_bfloat16*>(dh.p), T, ex.sparse_s2,
+                              static_cast<__nv_bfloat16*>(dy_sp2.p), ws, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(tmp.data(), dy_sp2.p, dy_sp2.bytes, cudaMemcpyDeviceToHost));
+        check(std::memcmp(got_sp.data(), tmp.data(), dy_sp.bytes) == 0,
+              "moe_prefill_prerouted != moe_prefill bit-for-bit!");
     }
 
     std::cout << "[PASS] " << label << " T=" << T << " inter=" << ex.inter_dim
