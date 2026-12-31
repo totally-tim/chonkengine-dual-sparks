@@ -1,5 +1,7 @@
 #include "model/batch_step_runner.h"
 
+#include "core/decode_graph.h"
+
 #include "comm/allreduce_kernels.cuh"
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -40,6 +42,14 @@ bool parse_env_bool(const char* name, bool default_val) noexcept {
     if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF") return false;
     if (v == "1" || v == "true" || v == "TRUE" || v == "on" || v == "ON") return true;
     return default_val;
+}
+
+unsigned long long graph_instantiate_flags() noexcept {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    return graph_node_priority_enabled() ? cudaGraphInstantiateFlagUseNodePriority : 0ull;
+#else
+    return 0ull;
+#endif
 }
 
 float parse_env_float(const char* name, float default_val, float lo, float hi) noexcept {
@@ -253,7 +263,15 @@ BatchStepRunner::BatchStepRunner(ModelRuntime& rt, bool use_graphs)
             if (stream != nullptr) { (void)cudaStreamDestroy(stream); stream = nullptr; }
         }
     } handle_rollback{gdp_fold_stream_, gdp_fold_fork_ev_, gdp_fold_join_ev_};
-    CUDA_CHECK(cudaStreamCreateWithFlags(&gdp_fold_stream_, cudaStreamNonBlocking));
+    if (graph_node_priority_enabled()) {
+        int least_prio    = 0;
+        int greatest_prio = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
+        CUDA_CHECK(
+            cudaStreamCreateWithPriority(&gdp_fold_stream_, cudaStreamNonBlocking, least_prio));
+    } else {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&gdp_fold_stream_, cudaStreamNonBlocking));
+    }
     CUDA_CHECK(cudaEventCreateWithFlags(&gdp_fold_fork_ev_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&gdp_fold_join_ev_, cudaEventDisableTiming));
 
@@ -2245,7 +2263,7 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_batched_cond
     CUDA_CHECK(cudaGraphAddChildGraphNode(&finish_node, root, &prev_node, 1, finish_child));
     CUDA_CHECK(cudaGraphDestroy(finish_child));
 
-    CUDA_CHECK(cudaGraphInstantiate(&exec_ptr->exec, root, 0));
+    CUDA_CHECK(cudaGraphInstantiate(&exec_ptr->exec, root, graph_instantiate_flags()));
     CUDA_CHECK(cudaGraphUpload(exec_ptr->exec, s));
     return batched_cond_graphs_.insert(key, std::move(exec_ptr));
 #else
@@ -2732,7 +2750,7 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_graph(
     append_cond_mtp_tail(root, verify_node, W, depth, max_keys, tree_max_m, fused_mtp_head,
                          &in_dev_->seq_eos_tokens[0], switch_commit_h, run_mtp_h, cont_h);
 
-    CUDA_CHECK(cudaGraphInstantiate(&exec_ptr->exec, root, 0));
+    CUDA_CHECK(cudaGraphInstantiate(&exec_ptr->exec, root, graph_instantiate_flags()));
     CUDA_CHECK(cudaGraphUpload(exec_ptr->exec, s));
     return cond_graphs_.insert(key, std::move(exec_ptr));
 #else
@@ -2893,7 +2911,7 @@ BatchStepRunner::CondGraphExecutable& BatchStepRunner::get_or_build_cond_tree_gr
                          fused_mtp_head, &tree_in_dev_->eos_token, switch_commit_h, run_mtp_h,
                          cont_h);
 
-    CUDA_CHECK(cudaGraphInstantiate(&exec_ptr->exec, root, 0));
+    CUDA_CHECK(cudaGraphInstantiate(&exec_ptr->exec, root, graph_instantiate_flags()));
     CUDA_CHECK(cudaGraphUpload(exec_ptr->exec, s));
     return cond_tree_graphs_.insert(key, std::move(exec_ptr));
 #else

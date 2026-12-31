@@ -353,4 +353,141 @@ void launch_tp2_allreduce_mtp_add_rms_norm(cudaStream_t stream, const DeviceComm
                                            __nv_bfloat16* y_lat_out = nullptr,
                                            const float* y_lat_norm_w = nullptr);
 
+// ---------------------------------------------------------------------------
+// Sequence-Parallel Owned-Row Prefill Primitives (TP=2, T >= 512, 0.0000 KL)
+// ---------------------------------------------------------------------------
+
+// RS stripe completion waited in-kernel by `launch_tp2_sp_owner_wide_res` (up to 2 stripes).
+struct SpWaitStripe {
+    std::uint32_t trailer_slot = 0u;
+    std::uint32_t seq_back     = 0u;
+    std::uint32_t bytes        = 0u;
+};
+
+enum class SpWideResMode : std::uint8_t {
+    ReadOnly      = 0,  // Slice entry: read owned X[my_row0..] only (no RS wait, no X write)
+    StandardWrite = 1,  // FfnKind::None: wait RS, write X[my_row0..], read + pack AG_MX8
+    DeferWrite    = 2,  // Mixer exit (w/ FFN): wait RS, save upd_m_own to defer_upd, skip X_mid write
+    ApplyDeferred = 3,  // FFN exit: wait RS, apply deferred mixer + FFN BF16 writes to X_next once
+};
+
+// Shared layout for owned-row GDP decay_beta exchange inside a 1 MiB small slot (`db_slot`):
+//   [0, g_bytes)               = g_peer    FP32 [T_own][12]
+//   [beta_off, beta_off+b_b)   = beta_peer FP32 [T_own][36]
+inline void sp_db_exchange_layout(std::int32_t T_own,
+                                  std::uint32_t& beta_off_out,
+                                  std::uint32_t& total_bytes_out) noexcept {
+    const std::uint32_t g_bytes    = static_cast<std::uint32_t>(T_own) * 12u * sizeof(float);
+    const std::uint32_t beta_bytes = static_cast<std::uint32_t>(T_own) * 36u * sizeof(float);
+    beta_off_out                   = align_up_u32(g_bytes, 256u);
+    total_bytes_out                = beta_off_out + beta_bytes;
+}
+
+// Owned-row 3-stream WideRes (T_own CTAs on X[my_row0..my_row0+T_own)):
+// - `r1` and `r2` output pointers are full-T base pointers (offset by `my_row0` internally).
+// - When `ag_trailer_slot != 0` and `handle.world_size > 1`, packs r1 MXFP8 into slot 130
+//   [0, T_own * kSpMx8RowBytes) and signals `ag_trailer_slot` (bumps d_ar_seq by 1).
+// - Supports `handle.world_size <= 1` with `local_upd_override` / `ag_tx_override` for unit tests.
+void launch_tp2_sp_owner_wide_res(cudaStream_t stream,
+                                  const DeviceCommHandle& handle,
+                                  SpWideResMode mode,
+                                  std::uint32_t slot,
+                                  __nv_bfloat16* X,
+                                  std::int32_t my_row0,
+                                  std::int32_t T_own,
+                                  const WideResWriteSpec& write_spec,
+                                  const WideResReadSpec& r1,
+                                  const WideResReadSpec& r2 = {},
+                                  __nv_bfloat16* defer_upd = nullptr,
+                                  const WideResWriteSpec* defer_write_spec = nullptr,
+                                  const SpWaitStripe* wait_stripes = nullptr,
+                                  std::uint32_t num_wait_stripes = 0u,
+                                  std::uint32_t ag_trailer_slot = 0u,
+                                  const __nv_bfloat16* local_upd_override = nullptr,
+                                  std::uint8_t* ag_tx_override = nullptr);
+
+// Waits on `ag_trailer_slot` (`seq_back`, `T_own * kSpMx8RowBytes`) and unpacks peer's MXFP8
+// codes+scales from slot 130 [0..) into `norm_a_q + peer_row0 * 3072` & `norm_a_s + peer_row0 * 96`.
+void launch_tp2_sp_ag_mx8_wait_unpack(cudaStream_t stream,
+                                      const DeviceCommHandle& handle,
+                                      std::uint32_t ag_trailer_slot,
+                                      std::uint32_t seq_back,
+                                      std::int32_t peer_row0,
+                                      std::int32_t T_own,
+                                      std::uint8_t* norm_a_q,
+                                      std::uint8_t* norm_a_s);
+
+// Single-GPU helper unpacking `T_own` packed AG_MX8 rows (`kSpMx8RowBytes`/row) into q_out/s_out.
+void launch_sp_ag_mx8_unpack_local(cudaStream_t stream,
+                                   const std::uint8_t* packed_in,
+                                   std::int32_t T_own,
+                                   std::uint8_t* q_out,
+                                   std::uint8_t* s_out);
+
+// Standalone y_lat reduce + exact RMSNorm for SP R1 MoE mixers (overlapped behind AG_MX8_m):
+// waits on `r1_trailer_latent(slot)` with explicit `seq_back`.
+void launch_tp2_sp_y_lat_reduce_norm(cudaStream_t stream,
+                                     const DeviceCommHandle& handle,
+                                     std::uint32_t slot,
+                                     std::int32_t T,
+                                     std::uint32_t seq_back,
+                                     __nv_bfloat16* y_lat_out,
+                                     const float* y_lat_norm_w);
+
+// Waits on `db_slot` (`seq_back`) and unpacks peer's owned [g | beta] into
+// `g_out + peer_row0 * 12` and `beta_out + peer_row0 * 36`.
+void launch_tp2_sp_db_wait_unpack(cudaStream_t stream,
+                                  const DeviceCommHandle& handle,
+                                  std::uint32_t db_slot,
+                                  std::uint32_t seq_back,
+                                  std::int32_t peer_row0,
+                                  std::int32_t T_own,
+                                  float* g_out,
+                                  float* beta_out);
+
+// Planar multi-segment AuxExchange in slot 130 Region B ([kSpAuxSlotOffset, 16 MiB)).
+struct SpAuxSegment {
+    const void* own_ptr = nullptr;
+    void* peer_ptr      = nullptr;
+    std::uint32_t bytes = 0u;  // must be a multiple of 8 bytes
+};
+
+struct SpAuxPlan {
+    static constexpr int kMaxSegs = 5;
+    SpAuxSegment segs[kMaxSegs]{};
+    std::uint32_t off[kMaxSegs]{};
+    int count                 = 0;
+    std::uint32_t total_bytes = 0u;
+
+    void add(const void* own_ptr, void* peer_ptr, std::uint32_t bytes) {
+        if (bytes == 0u) return;
+        if (count >= kMaxSegs) {
+            throw std::invalid_argument("SpAuxPlan: exceeded kMaxSegs");
+        }
+        if ((bytes & 7u) != 0u) {
+            throw std::invalid_argument("SpAuxPlan: segment bytes must be 8-byte aligned");
+        }
+        const std::uint32_t aligned_off = align_up_u32(total_bytes, 256u);
+        segs[count]                     = SpAuxSegment{own_ptr, peer_ptr, bytes};
+        off[count]                      = aligned_off;
+        ++count;
+        total_bytes = aligned_off + bytes;
+    }
+};
+
+void launch_tp2_sp_aux_pack(cudaStream_t stream,
+                            const DeviceCommHandle& handle,
+                            const SpAuxPlan& plan);
+
+void launch_tp2_sp_aux_publish(cudaStream_t stream,
+                               const DeviceCommHandle& handle,
+                               const SpAuxPlan& plan,
+                               std::uint32_t aux_trailer_slot);
+
+void launch_tp2_sp_aux_wait_unpack(cudaStream_t stream,
+                                   const DeviceCommHandle& handle,
+                                   const SpAuxPlan& plan,
+                                   std::uint32_t aux_trailer_slot,
+                                   std::uint32_t seq_back);
+
 } // namespace chonkengine::comm

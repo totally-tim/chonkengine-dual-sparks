@@ -2,7 +2,7 @@
 
 A C++20 and CUDA inference engine for Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`). It runs the model across two NVIDIA DGX Sparks with a 1M-token context and serves an OpenAI-compatible API. It also runs on one Blackwell GPU with enough memory.
 
-- **6.3 to 8.6x faster than official vLLM on DGX Spark:** about 166 tokens/s for one user on two Sparks (152 to 176 tokens/s at 215K context, 119 to 123 tokens/s at 1M context) and 443 tokens/s in total for eight (up to 448 peak), versus 19 to 27 tokens/s for Mistral's official single-Spark vLLM recipe, with 4x the context window (1M vs 262K) and no quality, feature, or driver downsides.
+- **6.3 to 8.6x faster than official vLLM on DGX Spark:** about 166 tokens/s for one user on two Sparks (145 to 176 tokens/s at 215K context, 124 to 128 tokens/s at 1M context), 443 tokens/s in total for eight (up to 448 peak), and up to 9,607 tokens/s long-context prefill (8,105 tokens/s across 1M tokens), versus 19 to 27 tokens/s decode and 2,457 tokens/s prefill for Mistral's official single-Spark vLLM recipe, with 4x the context window (1M vs 262K) and no quality, feature, or driver downsides.
 - **No conversion step:** it loads the official Hugging Face checkpoint directly.
 - **Complete API:** streaming, reasoning effort, tool calls, JSON schema, images and prefix caching.
 
@@ -27,16 +27,16 @@ One user is the average of seven task types: prose (130), code generation (182),
 | Other workloads, one user | Result |
 |---|---:|
 | Forced tool call, with thinking (cold) | 199 to 324 tokens/s |
-| 4K-token cold prefill | 0.53 s (8,188 tokens/s) |
-| 32K-token cold prefill | 3.7 s (9,000 tokens/s) |
-| 215K-token cold prefill | 24.8 s (8,722 tokens/s) |
-| 215K-token decode (cold / warm) | 152 / 176 tokens/s (`p95 ITL 23.2 to 28.4 ms`) |
-| 1M-token cold prefill (1,002,621 tokens) | 131.9 s HTTP (7,600 tokens/s) / 131.9 s GPU (7,604 tokens/s) |
-| 1M-token decode (cold / warm) | 123 / 119 tokens/s HTTP (`128 / 125` engine, `p95 ITL 26.5 to 27.7 ms`) |
-| Warm 215K / 1M prefix-cache hit (first token) | 0.07 s / 0.11 s |
-| Concurrent 215K decode during 6K peer prefill | 144 tokens/s (`p95 ITL 18.1 ms`) |
+| 4K-token cold prefill | 0.50 s (8,691 tokens/s) |
+| 32K-token cold prefill | 3.4 s (9,607 tokens/s) |
+| 215K-token cold prefill | 22.7 s (9,523 tokens/s) |
+| 215K-token decode (cold / warm) | 145 / 176 tokens/s (`p95 ITL 20.0 to 23.9 ms`) |
+| 1M-token cold prefill (1,000,429 tokens) | 123.4 s HTTP (8,105 tokens/s) / 123.4 s GPU (8,109 tokens/s) |
+| 1M-token decode (cold / warm) | 124 / 128 tokens/s HTTP (`131 / 133` engine, `p95 ITL 29.4 to 30.1 ms`) |
+| Warm 215K / 1M prefix-cache hit (first token) | 0.08 s / 0.13 s |
+| Concurrent 215K decode during 6K peer prefill | 144 tokens/s (`p95 ITL 21.1 ms`) |
 
-**How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`), the 32K FR-Spec draft shortlist (`CHONKENGINE_MTP_ID_MAP`), and the fine-tuned MTP safetensors overlay (`CHONKENGINE_MTP_OVERLAY`), no other traffic, measured on 2026-12-28.
+**How it was measured:** two DGX Sparks over dual-rail RoCEv2, default settings with a 1M context (`--checkpoint-interval 4096`), the 32K FR-Spec draft shortlist (`CHONKENGINE_MTP_ID_MAP`), and the fine-tuned MTP safetensors overlay (`CHONKENGINE_MTP_OVERLAY`), no other traffic. Multi-user decode throughput (1 to 8 users) and forced tool call speed were measured on 2026-12-28 (verified neutral in step latency on 2026-12-31); all prefill, long-context (4K to 1M), and concurrent interference rows were measured on 2026-12-31 with sequence-parallel owned-row prefill (`CHONKENGINE_SP_PREFILL=1`) and CUDA Graph node priority (`CHONKENGINE_GRAPH_NODE_PRIO=1`).
 
 ### Comparison with official vLLM on DGX Spark
 
@@ -46,7 +46,7 @@ The [official vLLM DGX Spark recipe](https://recipes.vllm.ai/mistralai/NemoChonk
 |---|---:|---:|---:|
 | 1 user decode | 19.3 to 26.5 tokens/s | 166 tokens/s | **6.3x to 8.6x** (~3.1 to 4.3x per Spark) |
 | 4 users total | 60.6 to 65.6 tokens/s | 307 tokens/s | **4.7x to 5.1x** |
-| Long-prompt prefill | 2,457 tokens/s (27K) | 9,000 tokens/s (32K) / 8,722 (215K) | **3.6x to 3.7x** |
+| Long-prompt prefill | 2,457 tokens/s (27K) | 9,607 tokens/s (32K) / 9,523 (215K) | **3.9x** |
 | Context window | 262,144 tokens | 1,048,576 tokens | **4.0x** |
 | DGX OS driver | R595+ required (`620.73`) | Stock R580 (`580.196`) | No driver upgrade |
 
@@ -59,7 +59,7 @@ The default weights save time on narrow decode steps by reading GDP QKV projecti
 | Check | Result |
 |---|---|
 | Difference from BF16 weights (mean KL & perplexity, 9,000 tokens, 6 domains) | KL 0.00536 (T=1) and 0.00527 (T=4); PPL 4.341 (T=1) / 4.339 (T=4) vs 4.336 BF16 (`1.0008x` to `1.0011x`) |
-| The same at 40K tokens of context (2,992 tokens) | KL 0.00555 (T=1), 0.00551 (T=4), 0.00537 (T=8); PPL 2.477 to 2.480 vs 2.480 to 2.481 BF16 (`0.9984x` to `1.0000x`), top-1 0.974 to 0.977 |
+| The same at 40K tokens of context (2,992 tokens) | KL 0.00536 (T=1), 0.00556 (T=4), 0.00533 (T=8); PPL 2.479 to 2.481 vs 2.480 to 2.481 BF16 (`0.9996x` to `1.0002x`), top-1 0.975 to 0.978 |
 | Exact 262,144-vocab TP=2 full-vocabulary comparison (1,536 tokens, 6 domains) | PPL 4.065 (T=1) / 4.071 (T=4) vs 4.070 / 4.071 BF16 (`0.9987x` to `1.0000x`, dNLL -0.0013 / 0.0000); exact tail beyond top-256 is +0.00041 to +0.00043 KL |
 | 7-domain live intelligence suite (`scripts/quality_eval.py`, TP=2 1M ctx) | 173/174 (99.4% in 82.9 s: Python 30/30, STEM 30/30, tools 20/20, JSON schema 20/20, long context 12/12, Pixtral vision 12/12, math CoT 49/50 with 1 hit on `max_tokens=1024`) |
 | Paired BFCL v4 tools and German evals (120 tasks, Q5+FR-Spec vs Q6) | -2.5 points (95% interval -7.0 to +2.1, McNemar p=0.45); LiveCodeBench 24/25 (96%) |
@@ -72,7 +72,7 @@ The coding runs rule out a large loss, not one of 2 or 3 points. The 400- and 46
 
 ## Recommended setup
 
-- **Use the defaults.** They are the fastest settings that passed the quality checks: `--spec auto`, `--kv fp8`, `--fp8-gdp` and `--fp8-lm-head`, with 5-bit Q5 copies for GDP QKV, 6-bit MXFP6 E2M3 copies for remaining dense decode projections, a screened 6-bit LM head on narrow decode steps, and ITL-deadline adaptive prefill slicing for low-jitter mixed serving. Add a frequency-ranked 32K draft map via `CHONKENGINE_MTP_ID_MAP` for another 3 to 4% gain at 0 KL, or pass a fine-tuned MTP safetensors overlay (`--mtp-overlay` / `CHONKENGINE_MTP_OVERLAY`) with an embedded `mtp_id_map` tensor from [`svpg-labs/mistral5-nano-mtp-overlay`](https://huggingface.co/svpg-labs/mistral5-nano-mtp-overlay) for a zero-overhead MTP acceptance lift.
+- **Use the defaults.** They are the fastest settings that passed the quality checks: `--spec auto`, `--kv fp8`, `--fp8-gdp` and `--fp8-lm-head`, with 5-bit Q5 copies for GDP QKV, 6-bit MXFP6 E2M3 copies for remaining dense decode projections, a screened 6-bit LM head on narrow decode steps, sequence-parallel owned-row prefill for `T >= 512`, and ITL-deadline adaptive prefill slicing for low-jitter mixed serving. Add a frequency-ranked 32K draft map via `CHONKENGINE_MTP_ID_MAP` for another 3 to 4% gain at 0 KL, or pass a fine-tuned MTP safetensors overlay (`--mtp-overlay` / `CHONKENGINE_MTP_OVERLAY`) with an embedded `mtp_id_map` tensor from [`svpg-labs/mistral5-nano-mtp-overlay`](https://huggingface.co/svpg-labs/mistral5-nano-mtp-overlay) for a zero-overhead MTP acceptance lift.
 - **Install the same build on both Sparks.** The message format between the ranks changes between versions. Both also need the same `CHONKENGINE_*` settings; they compare weight formats at startup and stop on a mismatch.
 - **Leave the cache sizes on auto.** With `--checkpoint-interval 4096`, the engine keeps about 40 GiB free on each Spark (target floor 24 GiB).
 - **Choose the effort per request.** Set `reasoning_effort` to `low` for quick answers, and `high` or `max` for hard problems.

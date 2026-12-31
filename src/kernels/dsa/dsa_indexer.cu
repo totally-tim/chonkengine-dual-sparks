@@ -1211,6 +1211,10 @@ __global__ __launch_bounds__(128, 4) void dsa_indexer_headpacked_mma_multiq_kern
     __shared__ int sMaxLocalN;
     __shared__ int sTreePos0;
     __shared__ int sTreeNodes;
+    __shared__ int sUniqSeq[Batched ? MaxQ : 1];
+    __shared__ unsigned sSeqMask[Batched ? MaxQ : 1];
+    __shared__ int sSeqMaxN[Batched ? MaxQ : 1];
+    __shared__ int sNumUniq;
 
     const std::int32_t* pos_ptr = pdl_coherent(positions);
     const std::uint8_t* q_in    = pdl_coherent(q_fp8);
@@ -1218,22 +1222,41 @@ __global__ __launch_bounds__(128, 4) void dsa_indexer_headpacked_mma_multiq_kern
     const SpecTreeDesc* t_ptr   = TreeMask ? pdl_coherent(tree) : nullptr;
 
     if (tid == 0) {
-        int mn  = 0;
-        int mln = 0;
+        int mn       = 0;
+        int mln      = 0;
+        int num_uniq = 0;
         if constexpr (TreeMask) {
             sTreePos0  = t_ptr->pos0;
             sTreeNodes = min(max(t_ptr->num_nodes, 0), kSpecTreeMaxNodes);
         }
         for (int r = 0; r < MaxQ; ++r) {
-            const int n = (r < chunk) ? (pos_ptr[row_base + r] + 1) : 0;
-            sN[r]       = n;
-            sSeq[r]     = Batched ? ((row_base + r) / T_per_seq) : 0;
+            const int n   = (r < chunk) ? (pos_ptr[row_base + r] + 1) : 0;
+            const int seq = Batched ? ((row_base + r) / T_per_seq) : 0;
+            sN[r]         = n;
+            sSeq[r]       = seq;
             if constexpr (TreeMask) {
                 sTreeMask[r] = (r < chunk) ? spec_tree_ancestor_mask(*t_ptr, row_base + r) : 0u;
             }
             if (n > kTopK) {
                 mn  = max(mn, n);
                 mln = max(mln, local_key_count<Sharded>(n, tp_rank));
+                if constexpr (Batched) {
+                    int found = -1;
+                    for (int u = 0; u < num_uniq; ++u) {
+                        if (sUniqSeq[u] == seq) {
+                            found = u;
+                            break;
+                        }
+                    }
+                    if (found < 0) {
+                        found            = num_uniq++;
+                        sUniqSeq[found]  = seq;
+                        sSeqMask[found]  = 0u;
+                        sSeqMaxN[found]  = 0;
+                    }
+                    sSeqMask[found] |= (1u << r);
+                    sSeqMaxN[found]  = max(sSeqMaxN[found], n);
+                }
             }
             if constexpr (Mode == HpMode::Filtered) {
                 if (r < chunk && n > kTopK) {
@@ -1248,6 +1271,7 @@ __global__ __launch_bounds__(128, 4) void dsa_indexer_headpacked_mma_multiq_kern
         }
         sMaxN      = mn;
         sMaxLocalN = mln;
+        sNumUniq   = num_uniq;
     }
     if (tid < chunk * kIdxH) {
         const int r = tid >> 2;
@@ -1498,8 +1522,86 @@ __global__ __launch_bounds__(128, 4) void dsa_indexer_headpacked_mma_multiq_kern
             hp = nxt_hp;
         }
     } else {
-        // Multi-sequence batched (B > 1, 5 <= T <= 32): group sequences sharing a physical prefix
-        // page so shared system/RAG prefixes load k_fp8 ONCE across all B sequences!
+        // Multi-sequence batched (B > 1, 5 <= T <= 32): deduplicate sequences by physical prefix
+        // page AND software-pipeline consecutive shared-prefix half-page loads behind FP8 MMA!
+        const int num_uniq = sNumUniq;
+        auto inspect_hp = [&](int q_hp, unsigned& out_mask, int& out_pp0, bool& out_same,
+                              int& out_mn) {
+            const int q_lp   = hp_to_lp(q_hp);
+            const int q_half = q_hp & 1;
+            const int q_ap   = Sharded ? (q_lp * 2 + tp_rank) : q_lp;
+            const int q_kb   = q_ap * kDsaPageTokens + q_half * 32;
+            unsigned amask   = 0u;
+            int first_pp     = -1;
+            bool same        = true;
+            int mn           = 0;
+            for (int u = 0; u < num_uniq; ++u) {
+                if (q_kb < sSeqMaxN[u]) {
+                    const int pp = bt_in
+                        ? bt_in[static_cast<std::int64_t>(sUniqSeq[u]) * max_pages_per_seq + q_ap]
+                        : q_ap;
+                    if (first_pp < 0) first_pp = pp;
+                    else if (pp != first_pp) same = false;
+                    amask |= sSeqMask[u];
+                    mn = max(mn, sSeqMaxN[u]);
+                }
+            }
+            out_mask = amask;
+            out_pp0  = first_pp;
+            out_same = same;
+            out_mn   = mn;
+        };
+
+        bool pref_valid   = false;
+        int pref_hp       = -1;
+        int pref_pp       = -1;
+        unsigned pref_msk = 0u;
+        uint4 pref_v0{}, pref_v1{};
+        float pref_ks     = 0.0f;
+
+        auto try_prefetch_next = [&](int cur_hp, int cur_pp, int cur_half, int cur_kb, int nxt_hp) {
+            pref_valid = false;
+            if (nxt_hp >= hp_end) return;
+            if (nxt_hp == cur_hp + 1 && cur_half == 0) {
+                // Second half of the same 64-token page shares cur_pp (zero bt_in loads!).
+                const int nxt_kb = cur_kb + 32;
+                unsigned nxt_m   = 0u;
+                int nxt_mn       = 0;
+                for (int u = 0; u < num_uniq; ++u) {
+                    if (nxt_kb < sSeqMaxN[u]) {
+                        nxt_m |= sSeqMask[u];
+                        nxt_mn = max(nxt_mn, sSeqMaxN[u]);
+                    }
+                }
+                if (nxt_m) {
+                    hp_load_8keys<Streaming>(cache, cur_pp, 1, warp, lane, nxt_mn - nxt_kb,
+                                             pref_v0, pref_v1, pref_ks);
+                    pref_valid = true;
+                    pref_hp    = nxt_hp;
+                    pref_pp    = cur_pp;
+                    pref_msk   = nxt_m;
+                }
+                return;
+            }
+            unsigned nxt_m = 0u;
+            int nxt_pp     = -1;
+            int nxt_mn     = 0;
+            bool nxt_same  = false;
+            inspect_hp(nxt_hp, nxt_m, nxt_pp, nxt_same, nxt_mn);
+            if (nxt_same && nxt_m) {
+                const int nlp = hp_to_lp(nxt_hp);
+                const int nap = Sharded ? (nlp * 2 + tp_rank) : nlp;
+                const int nhf = nxt_hp & 1;
+                hp_load_8keys<Streaming>(cache, nxt_pp, nhf, warp, lane,
+                                         nxt_mn - (nap * kDsaPageTokens + nhf * 32),
+                                         pref_v0, pref_v1, pref_ks);
+                pref_valid = true;
+                pref_hp    = nxt_hp;
+                pref_pp    = nxt_pp;
+                pref_msk   = nxt_m;
+            }
+        };
+
         int hp = hp_begin;
 #pragma unroll 1
         while (hp < hp_end) {
@@ -1508,44 +1610,59 @@ __global__ __launch_bounds__(128, 4) void dsa_indexer_headpacked_mma_multiq_kern
             const int ap     = Sharded ? (lp * 2 + tp_rank) : lp;
             const int k_base = ap * kDsaPageTokens + half * 32;
 
-            // Fast check whether all active rows share one physical page (common prefix!).
+            if (pref_valid && pref_hp == hp) {
+                hp_store_8keys_smem(sK[warp], lane, pref_v0, pref_v1);
+                const float cur_ks   = pref_ks;
+                const unsigned cur_m = pref_msk;
+                const int cur_pp     = pref_pp;
+                const int nxt_hp     = next_hp_fn(hp);
+                try_prefetch_next(hp, cur_pp, half, k_base, nxt_hp);
+                score_groups_from_sk(hp, ap, half, cur_ks, cur_m);
+                hp = nxt_hp;
+                continue;
+            }
+            pref_valid = false;
+
             unsigned active_mask = 0u;
             int first_pp         = -1;
+            int cur_mn           = 0;
             bool all_same_pp     = true;
-            for (int r = 0; r < chunk; ++r) {
-                if (sN[r] > kTopK && k_base < sN[r]) {
-                    const int pp = bt_in ? bt_in[static_cast<std::int64_t>(sSeq[r]) * max_pages_per_seq + ap]
-                                         : ap;
-                    if (first_pp < 0) first_pp = pp;
-                    else if (pp != first_pp) all_same_pp = false;
-                    active_mask |= (1u << r);
-                }
-            }
+            inspect_hp(hp, active_mask, first_pp, all_same_pp, cur_mn);
             if (all_same_pp && active_mask) {
                 uint4 v0, v1;
                 float ks;
-                hp_load_8keys<Streaming>(cache, first_pp, half, warp, lane, max_n - k_base,
+                hp_load_8keys<Streaming>(cache, first_pp, half, warp, lane, cur_mn - k_base,
                                          v0, v1, ks);
                 hp_store_8keys_smem(sK[warp], lane, v0, v1);
+                const int nxt_hp = next_hp_fn(hp);
+                try_prefetch_next(hp, first_pp, half, k_base, nxt_hp);
                 score_groups_from_sk(hp, ap, half, ks, active_mask);
+                hp = nxt_hp;
             } else {
-                unsigned rem = active_mask;
-                while (rem) {
-                    const int lead = __ffs(rem) - 1;
-                    const int pp   = bt_in ? bt_in[static_cast<std::int64_t>(sSeq[lead]) * max_pages_per_seq + ap]
-                                           : ap;
+                unsigned rem_u = 0u;
+                for (int u = 0; u < num_uniq; ++u) {
+                    if (k_base < sSeqMaxN[u]) rem_u |= (1u << u);
+                }
+                while (rem_u) {
+                    const int lu = __ffs(rem_u) - 1;
+                    const int pp = bt_in
+                        ? bt_in[static_cast<std::int64_t>(sUniqSeq[lu]) * max_pages_per_seq + ap]
+                        : ap;
                     unsigned grp_mask = 0u;
+                    unsigned grp_u    = 0u;
                     int grp_max_n     = 0;
-                    for (unsigned m = rem; m; m &= m - 1) {
-                        const int r = __ffs(m) - 1;
-                        const int pr = bt_in ? bt_in[static_cast<std::int64_t>(sSeq[r]) * max_pages_per_seq + ap]
-                                             : ap;
+                    for (unsigned mu = rem_u; mu; mu &= mu - 1) {
+                        const int u  = __ffs(mu) - 1;
+                        const int pr = bt_in
+                            ? bt_in[static_cast<std::int64_t>(sUniqSeq[u]) * max_pages_per_seq + ap]
+                            : ap;
                         if (pr == pp) {
-                            grp_mask |= (1u << r);
-                            grp_max_n = max(grp_max_n, sN[r]);
+                            grp_u |= (1u << u);
+                            grp_mask |= sSeqMask[u];
+                            grp_max_n = max(grp_max_n, sSeqMaxN[u]);
                         }
                     }
-                    rem &= ~grp_mask;
+                    rem_u &= ~grp_u;
                     uint4 v0, v1;
                     float ks;
                     hp_load_8keys<Streaming>(cache, pp, half, warp, lane, grp_max_n - k_base,
@@ -1553,8 +1670,8 @@ __global__ __launch_bounds__(128, 4) void dsa_indexer_headpacked_mma_multiq_kern
                     hp_store_8keys_smem(sK[warp], lane, v0, v1);
                     score_groups_from_sk(hp, ap, half, ks, grp_mask);
                 }
+                hp = next_hp_fn(hp);
             }
-            hp = next_hp_fn(hp);
         }
     }
     pdl_trigger();
@@ -1890,6 +2007,89 @@ __global__ __launch_bounds__(128, 4) void dsa_indexer_headpacked_mma_kernel(
             hp = nxt_hp;
         }
     } else {
+        // Multi-sequence tile (2..4 rows across B > 1): software-pipeline consecutive shared
+        // physical prefix pages behind FP8 MMA (0.0000 KL), falling back per-pp on diverged tails!
+        auto inspect_tile_hp = [&](int q_hp, unsigned& out_mask, int& out_pp0, bool& out_same,
+                                   int& out_mn, int (&out_pp)[4]) {
+            const int q_lp   = hp_to_lp(q_hp);
+            const int q_half = q_hp & 1;
+            const int q_ap   = Sharded ? (q_lp * 2 + tp_rank) : q_lp;
+            const int q_kb   = q_ap * kDsaPageTokens + q_half * 32;
+            unsigned amask   = 0u;
+            int first_pp     = -1;
+            bool same        = true;
+            int mn           = 0;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                out_pp[r] = -1;
+                if (r < tile_rows && n_arr[r] > kTopK && q_kb < n_arr[r]) {
+                    const int pp =
+                        bt_in[static_cast<std::int64_t>(seq_arr[r]) * max_pages_per_seq + q_ap];
+                    out_pp[r] = pp;
+                    if (first_pp < 0) first_pp = pp;
+                    else if (pp != first_pp) same = false;
+                    amask |= (1u << r);
+                    mn = max(mn, n_arr[r]);
+                }
+            }
+            out_mask = amask;
+            out_pp0  = first_pp;
+            out_same = same;
+            out_mn   = mn;
+        };
+
+        bool pref_valid   = false;
+        int pref_hp       = -1;
+        int pref_pp       = -1;
+        unsigned pref_msk = 0u;
+        uint4 pref_v0{}, pref_v1{};
+        float pref_ks     = 0.0f;
+
+        auto try_prefetch_tile_next = [&](int cur_hp, int cur_pp, int cur_half, int cur_kb,
+                                          int nxt_hp) {
+            pref_valid = false;
+            if (nxt_hp >= hp_end) return;
+            if (nxt_hp == cur_hp + 1 && cur_half == 0) {
+                const int nxt_kb = cur_kb + 32;
+                unsigned nxt_m   = 0u;
+                int nxt_mn       = 0;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if (r < tile_rows && n_arr[r] > kTopK && nxt_kb < n_arr[r]) {
+                        nxt_m |= (1u << r);
+                        nxt_mn = max(nxt_mn, n_arr[r]);
+                    }
+                }
+                if (nxt_m) {
+                    hp_load_8keys<Streaming>(cache, cur_pp, 1, warp, lane, nxt_mn - nxt_kb,
+                                             pref_v0, pref_v1, pref_ks);
+                    pref_valid = true;
+                    pref_hp    = nxt_hp;
+                    pref_pp    = cur_pp;
+                    pref_msk   = nxt_m;
+                }
+                return;
+            }
+            unsigned nxt_m = 0u;
+            int nxt_pp     = -1;
+            int nxt_mn     = 0;
+            bool nxt_same  = false;
+            int dummy_pp[4];
+            inspect_tile_hp(nxt_hp, nxt_m, nxt_pp, nxt_same, nxt_mn, dummy_pp);
+            if (nxt_same && nxt_m) {
+                const int nlp = hp_to_lp(nxt_hp);
+                const int nap = Sharded ? (nlp * 2 + tp_rank) : nlp;
+                const int nhf = nxt_hp & 1;
+                hp_load_8keys<Streaming>(cache, nxt_pp, nhf, warp, lane,
+                                         nxt_mn - (nap * kDsaPageTokens + nhf * 32),
+                                         pref_v0, pref_v1, pref_ks);
+                pref_valid = true;
+                pref_hp    = nxt_hp;
+                pref_pp    = nxt_pp;
+                pref_msk   = nxt_m;
+            }
+        };
+
         int hp = hp_begin;
 #pragma unroll 1
         while (hp < hp_end) {
@@ -1898,39 +2098,61 @@ __global__ __launch_bounds__(128, 4) void dsa_indexer_headpacked_mma_kernel(
             const int ap     = Sharded ? (lp * 2 + tp_rank) : lp;
             const int k_base = ap * kDsaPageTokens + half * 32;
 
-            int pp_arr[4] = {-1, -1, -1, -1};
-            unsigned rem  = 0u;
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                if (r < tile_rows && n_arr[r] > kTopK && k_base < n_arr[r]) {
-                    pp_arr[r] = bt_in[static_cast<std::int64_t>(seq_arr[r]) * max_pages_per_seq + ap];
-                    rem |= (1u << r);
-                }
+            if (pref_valid && pref_hp == hp) {
+                hp_store_8keys_smem(sK[warp], lane, pref_v0, pref_v1);
+                const float cur_ks   = pref_ks;
+                const unsigned cur_m = pref_msk;
+                const int cur_pp     = pref_pp;
+                const int nxt_hp     = next_hp_fn(hp);
+                try_prefetch_tile_next(hp, cur_pp, half, k_base, nxt_hp);
+                score_and_emit_hp(hp, ap, half, cur_ks, cur_m);
+                hp = nxt_hp;
+                continue;
             }
-            while (rem) {
-                const int lead = __ffs(rem) - 1;
-                const int pp = (lead == 0) ? pp_arr[0]
-                             : (lead == 1) ? pp_arr[1]
-                             : (lead == 2) ? pp_arr[2]
-                                           : pp_arr[3];
-                unsigned grp_mask = 0u;
-                int grp_max_n     = 0;
-#pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    if ((rem & (1u << r)) && pp_arr[r] == pp) {
-                        grp_mask |= (1u << r);
-                        grp_max_n = max(grp_max_n, n_arr[r]);
-                    }
-                }
-                rem &= ~grp_mask;
+            pref_valid = false;
+
+            int pp_arr[4];
+            unsigned rem = 0u;
+            int first_pp = -1;
+            int cur_mn   = 0;
+            bool same    = true;
+            inspect_tile_hp(hp, rem, first_pp, same, cur_mn, pp_arr);
+            if (same && rem) {
                 uint4 v0, v1;
                 float ks;
-                hp_load_8keys<Streaming>(cache, pp, half, warp, lane, grp_max_n - k_base,
+                hp_load_8keys<Streaming>(cache, first_pp, half, warp, lane, cur_mn - k_base,
                                          v0, v1, ks);
                 hp_store_8keys_smem(sK[warp], lane, v0, v1);
-                score_and_emit_hp(hp, ap, half, ks, grp_mask);
+                const int nxt_hp = next_hp_fn(hp);
+                try_prefetch_tile_next(hp, first_pp, half, k_base, nxt_hp);
+                score_and_emit_hp(hp, ap, half, ks, rem);
+                hp = nxt_hp;
+            } else {
+                while (rem) {
+                    const int lead = __ffs(rem) - 1;
+                    const int pp = (lead == 0) ? pp_arr[0]
+                                 : (lead == 1) ? pp_arr[1]
+                                 : (lead == 2) ? pp_arr[2]
+                                               : pp_arr[3];
+                    unsigned grp_mask = 0u;
+                    int grp_max_n     = 0;
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        if ((rem & (1u << r)) && pp_arr[r] == pp) {
+                            grp_mask |= (1u << r);
+                            grp_max_n = max(grp_max_n, n_arr[r]);
+                        }
+                    }
+                    rem &= ~grp_mask;
+                    uint4 v0, v1;
+                    float ks;
+                    hp_load_8keys<Streaming>(cache, pp, half, warp, lane, grp_max_n - k_base,
+                                             v0, v1, ks);
+                    hp_store_8keys_smem(sK[warp], lane, v0, v1);
+                    score_and_emit_hp(hp, ap, half, ks, grp_mask);
+                }
+                hp = next_hp_fn(hp);
             }
-            hp = next_hp_fn(hp);
         }
     }
 

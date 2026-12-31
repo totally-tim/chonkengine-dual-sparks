@@ -200,4 +200,9 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
                  std::int32_t T, const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
                  const MoePrefillWorkspace& ws, cudaStream_t stream);
 
+// Prefill MoE when ws.idx [T][10] and ws.wts [T][10] are already populated (e.g., TP=2 SP prefill).
+void moe_prefill_prerouted(const __nv_bfloat16* h_lat, std::int32_t T,
+                           const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
+                           const MoePrefillWorkspace& ws, cudaStream_t stream);
+
 }  // namespace chonkengine::kernels

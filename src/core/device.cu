@@ -5,6 +5,8 @@
 
 #include "core/device.h"
 
+#include "core/decode_graph.h"
+
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -93,7 +95,8 @@ DeviceContext::DeviceContext(int device_id) : device(device_id) {
     }
 
     ConcurrentStream side;
-    err = cudaStreamCreateWithPriority(&side.stream, cudaStreamNonBlocking, greatest_priority);
+    const int side_prio = graph_node_priority_enabled() ? least_priority : greatest_priority;
+    err = cudaStreamCreateWithPriority(&side.stream, cudaStreamNonBlocking, side_prio);
     for (cudaEvent_t& event : side.events) {
         if (err == cudaSuccess) { err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming); }
     }

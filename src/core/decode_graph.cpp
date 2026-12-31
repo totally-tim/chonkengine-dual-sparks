@@ -8,10 +8,24 @@
 #include "core/nvtx.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace chonkengine {
+
+bool graph_node_priority_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* raw = std::getenv("CHONKENGINE_GRAPH_NODE_PRIO");
+        if (!raw || !*raw) return true;
+        const std::string_view v(raw);
+        if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF") return false;
+        return true;
+    }();
+    return enabled;
+}
+
 namespace {
 
 void log_cuda_error(const char* op, cudaError_t err) noexcept {
@@ -132,8 +146,12 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
     }
     reset();
 
-    cudaGraphExec_t exec  = nullptr;
-    const cudaError_t err = cudaGraphInstantiate(&exec, definition.graph_, 0);
+    cudaGraphExec_t exec = nullptr;
+    unsigned long long flags = 0ull;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if (graph_node_priority_enabled()) flags = cudaGraphInstantiateFlagUseNodePriority;
+#endif
+    const cudaError_t err = cudaGraphInstantiate(&exec, definition.graph_, flags);
     if (err != cudaSuccess) {
         destroy_graph_exec(exec);
         CUDA_CHECK(err);

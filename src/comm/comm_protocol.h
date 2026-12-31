@@ -49,9 +49,21 @@ inline constexpr std::uint32_t kTotalSlots             = kSmallSlots + kLargeSlo
 // 3072 B E4M3FN codes + 192 B FP16 scales = 3264 B/row (64B-aligned; 12.750 MiB @ T=4096, -46.9% wire).
 inline constexpr std::uint32_t kFp8WireRowBytes        = 3264u;
 
+// Sequence-Parallel owned-row prefill constants (TP=2, T >= 512, even T, 0.0000 KL):
+// - AG_MX8 row wire size: 3072 B E4M3FN codes + 96 B UE8M0 scales = 3168 B/row (32B-aligned;
+//   6.1875 MiB @ T_own=2048). Lives in slot 130 [0, kSpAuxSlotOffset).
+// - AuxExchange (Shortcut MoE [h_lat|idx|wts] + optional DSA [idx_kw|idx_q]) lives in slot 130
+//   [kSpAuxSlotOffset, kDsaPrefillSlotBytes) = 8 MiB (5.67 MiB max @ T_own=2048).
+inline constexpr std::uint32_t kSpMx8RowBytes          = 3168u;
+inline constexpr std::uint32_t kSpAuxSlotOffset        = 8u * 1024u * 1024u;
+inline constexpr std::uint32_t kSpAgTrailerIdx         = 12u;
+inline constexpr std::uint32_t kSpAuxTrailerIdx        = 13u;
+static_assert(kSpAuxSlotOffset * 2u == kDsaPrefillSlotBytes,
+              "Slot 130 must split cleanly into two disjoint 8 MiB SP regions");
+
 // Canonical RDMA slot map (131 slots total, 0..130), shared by Forward, AllReduce, and
 // compile-time disjointness checks so no call site can drift into a slot collision.
-inline constexpr std::uint32_t kR2TrailerStripes    = 4u;
+inline constexpr std::uint32_t kR2MaxStripes        = 14u;
 inline constexpr std::uint32_t kR2TrailerStride     = 3u;
 inline constexpr std::uint32_t kMtpCacheOnlySlot    = 120u;
 inline constexpr std::uint32_t kMtpLinearSlot       = 121u;
@@ -71,8 +83,16 @@ CHONKENGINE_COMM_CONSTEXPR std::uint32_t dsa_exchange_small_slot(std::uint32_t c
                                                                  std::uint32_t mtp_cache_idx = 8u) noexcept {
     return (cache_idx == mtp_cache_idx) ? kMtpDsaExchangeSlot : (2u + cache_idx * 3u);
 }
-CHONKENGINE_COMM_CONSTEXPR std::uint32_t r2_trailer_base(std::uint32_t large_slot) noexcept {
-    return (large_slot == kSmallSlots) ? 86u : 98u;
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t r2_geom_trailer_base(std::uint32_t large_slot) noexcept {
+    return (large_slot == kSmallSlots) ? 68u : 26u;
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t sp_ag_trailer_slot(bool alt) noexcept {
+    return r2_geom_trailer_base(alt ? (kSmallSlots + 1u) : kSmallSlots) +
+           kSpAgTrailerIdx * kR2TrailerStride;
+}
+CHONKENGINE_COMM_CONSTEXPR std::uint32_t sp_aux_trailer_slot(bool alt) noexcept {
+    return r2_geom_trailer_base(alt ? (kSmallSlots + 1u) : kSmallSlots) +
+           kSpAuxTrailerIdx * kR2TrailerStride;
 }
 CHONKENGINE_COMM_CONSTEXPR std::uint32_t r1_trailer_mixer(std::uint32_t large_slot) noexcept {
     return (large_slot == kSmallSlots) ? 110u : 116u;
@@ -96,8 +116,8 @@ inline constexpr bool verify_rdma_slot_map_disjoint() noexcept {
     }
     for (std::uint32_t ls = kSmallSlots; ls < kSmallSlots + kLargeArSlots; ++ls) {
         if (!claim(ls)) return false;
-        for (std::uint32_t j = 0; j < kR2TrailerStripes; ++j) {
-            if (!claim(r2_trailer_base(ls) + j * kR2TrailerStride)) return false;
+        for (std::uint32_t j = 0; j < kR2MaxStripes; ++j) {
+            if (!claim(r2_geom_trailer_base(ls) + j * kR2TrailerStride)) return false;
         }
         if (!claim(r1_trailer_mixer(ls)) || !claim(r1_trailer_latent(ls))) return false;
     }
@@ -108,6 +128,9 @@ inline constexpr bool verify_rdma_slot_map_disjoint() noexcept {
     }
     return true;
 }
+static_assert(kSpAgTrailerIdx < kR2MaxStripes && kSpAuxTrailerIdx < kR2MaxStripes &&
+                  kSpAgTrailerIdx != kSpAuxTrailerIdx,
+              "SP AG/Aux trailers must sit inside the reserved 14-stripe R2 trailer range");
 static_assert(verify_rdma_slot_map_disjoint(), "RDMA slot assignments must be pairwise disjoint");
 
 // Lock-free GPU -> CPU proxy command ring. Power-of-two size strictly greater than kTotalSlots.

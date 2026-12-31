@@ -1208,6 +1208,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 L.gdp.A_log   = bd.alloc_f32(kGdpValueHeads / tp);
                 L.gdp.dt_bias = bd.alloc_f32(kGdpValueHeads / tp);
                 L.gdp.o_norm  = bd.alloc_f32(kGdpOutDim / tp);
+                if (tp == 2) {
+                    L.gdp.A_log_peer   = bd.alloc_f32(kGdpValueHeads / tp);
+                    L.gdp.dt_bias_peer = bd.alloc_f32(kGdpValueHeads / tp);
+                }
             } else {
                 L.dsa.idx_q_norm_w = bd.alloc_f32(kHidden);
                 L.dsa.idx_q_norm_b = bd.alloc_f32(kHidden);
@@ -1292,6 +1296,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                     gdp_nvfp4_layer ? WeightFormat::Nvfp4 : sw.trunk_gdp_qkv;
                 L.gdp.wqkv_gate = trunk(kGdpQkvGateRows / tp, kHidden, use_mxfp8_gdp, gdp_qkv_fmt);
                 bd.alloc_bf16_cold_raw(L.gdp.w_decay_beta, kGdpDecayBetaRows / tp, kHidden, use_lbf12);
+                if (tp == 2) {
+                    bd.alloc_bf16_hot(L.gdp.w_decay_beta_peer, kGdpDecayBetaRows / tp, kHidden,
+                                      /*lbf12=*/false);
+                }
                 L.gdp.wo        = trunk(kHidden, kGdpOutDim / tp, use_mxfp8_gdp, sw.trunk_gdp_wo);
             } else {
                 L.dsa.qkv      = trunk(kDsaAttnOut / tp + 2 * kDsaKvDim, kHidden, use_mxfp8_scaled, sw.trunk_dsa);
@@ -1459,6 +1467,16 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                             kHidden, stg.host_bf16.data() + static_cast<std::size_t>(h_l) * kHidden);
             upload_bf16_mat(stg.host_bf16.data(), L.gdp.w_decay_beta, stream, w.stats_);
 
+            if (tp == 2) {
+                const int peer_r = 1 - r;
+                read_bf16_slice(model, mpref + ".attention.w_decay.weight", peer_r * h_l, h_l, 0,
+                                kHidden, stg.host_bf16.data());
+                read_bf16_slice(model, mpref + ".attention.w_beta.weight", peer_r * (h_l * 3),
+                                h_l * 3, 0, kHidden,
+                                stg.host_bf16.data() + static_cast<std::size_t>(h_l) * kHidden);
+                upload_bf16_mat(stg.host_bf16.data(), L.gdp.w_decay_beta_peer, stream, w.stats_);
+            }
+
             // Pack q_conv1d | k_conv1d | v_conv1d -> FP32 [(q_l + k_l + v_l) * 4].
             std::vector<float> conv_all;
             conv_all.reserve(static_cast<std::size_t>(q_l + k_l + v_l) * kGdpConvWidth);
@@ -1477,6 +1495,14 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                        L.gdp.A_log, stream, w.stats_);
             upload_f32(read_as_f32(model, mpref + ".attention.decay.dt_bias", r * h_l, h_l),
                        L.gdp.dt_bias, stream, w.stats_);
+            if (tp == 2) {
+                const int peer_r = 1 - r;
+                upload_f32(read_as_f32(model, mpref + ".attention.decay.A_log", peer_r * h_l, h_l),
+                           L.gdp.A_log_peer, stream, w.stats_);
+                upload_f32(
+                    read_as_f32(model, mpref + ".attention.decay.dt_bias", peer_r * h_l, h_l),
+                    L.gdp.dt_bias_peer, stream, w.stats_);
+            }
             upload_f32(read_as_f32(model, mpref + ".attention.o_norm.weight", r * o_l, o_l),
                        L.gdp.o_norm, stream, w.stats_);
 

@@ -2676,6 +2676,14 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
                  std::int32_t T, const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
                  const MoePrefillWorkspace& ws, cudaStream_t stream) {
     if (T <= 0) return;
+    moe_route(router_logits, router_biases, T, ws.idx, ws.wts, stream);
+    moe_prefill_prerouted(h_lat, T, experts, y_lat, ws, stream);
+}
+
+void moe_prefill_prerouted(const __nv_bfloat16* h_lat, std::int32_t T,
+                           const Mxfp4Experts& experts, __nv_bfloat16* y_lat,
+                           const MoePrefillWorkspace& ws, cudaStream_t stream) {
+    if (T <= 0) return;
     if ((experts.inter_dim & 127) != 0) {
         throw std::invalid_argument("moe_prefill: inter_dim must be a multiple of 128");
     }
@@ -2696,7 +2704,6 @@ void moe_prefill(const __nv_bfloat16* h_lat, const float* router_logits, const f
             : (b2 ? W2Layout::Blk8 : W2Layout::Raw);
     const std::uint8_t* w2_hot_ptr = (w2_layout == W2Layout::Col) ? experts.w2_col : w2_dense_ptr;
 
-    moe_route(router_logits, router_biases, T, ws.idx, ws.wts, stream);
     CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, kE * sizeof(std::int32_t), stream));
     moe_count_kernel<<<div_up(num_pairs, 256), 256, 0, stream>>>(ws.idx, num_pairs, ws.counts);
     quantize_activations_mxfp8(h_lat, T, kLatent, ws.x_q, ws.x_s, stream);

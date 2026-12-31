@@ -69,10 +69,12 @@ if(NOT CHONKENGINE_CPU_ONLY)
 
   if(TARGET chonkengine_kernels_wide_res AND TARGET chonkengine_kernels_linear AND
      TARGET chonkengine_kernels_moe AND TARGET chonkengine_kernels_gdp AND
-     TARGET chonkengine_kernels_dsa AND TARGET chonkengine_kernels_vision)
+     TARGET chonkengine_kernels_dsa AND TARGET chonkengine_kernels_vision AND
+     TARGET chonkengine_comm)
     add_executable(test_superkernels test_superkernels.cu)
     chonkengine_internal_includes(test_superkernels)
     target_link_libraries(test_superkernels PRIVATE
+      chonkengine_comm
       chonkengine_kernels_wide_res
       chonkengine_kernels_linear
       chonkengine_kernels_moe

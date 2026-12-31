@@ -8,6 +8,7 @@
 //   6. Pixtral 2D RoPE + Bidirectional FlashAttention + 2x2 Channel-Major Patch Merger + GeLU-tanh
 //   7. MTP input prep & fused residual+RMSNorm
 
+#include "comm/allreduce_kernels.cuh"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -5942,6 +5943,209 @@ void test_hadamard_nvfp4_and_wave3_linear(cudaStream_t stream) {
                  "MXFP8 wave-tile parity!\n";
 }
 
+// Verify Sequence-Parallel Owned-Row Deferred Mixer WideRes (DeferWrite + ApplyDeferred) +
+// AG_MX8 pack/unpack bit-for-bit against standard 2-pass wide_res_write_read_norm.
+void test_sp_deferred_wideres_and_ag_mx8(cudaStream_t stream) {
+    constexpr int T     = 512;
+    constexpr int T_own = T / 2;
+    constexpr int H     = dims::kHidden;
+    constexpr int S     = dims::kStreams;
+
+    std::mt19937 rng(424242);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::uniform_real_distribution<float> ldist(-1.5f, 1.5f);
+    std::uniform_real_distribution<float> wdist(0.5f, 1.5f);
+
+    std::vector<__nv_bfloat16> h_X(std::size_t(T) * S * H);
+    std::vector<__nv_bfloat16> h_upd_m(std::size_t(T) * H);
+    std::vector<__nv_bfloat16> h_upd_f(std::size_t(T) * H);
+    for (auto& v : h_X) v = f2bf(dist(rng));
+    for (auto& v : h_upd_m) v = f2bf(dist(rng));
+    for (auto& v : h_upd_f) v = f2bf(dist(rng));
+
+    auto rand_vec = [&](int n, auto& d) {
+        std::vector<float> v(n);
+        for (float& x : v) x = d(rng);
+        return v;
+    };
+    TestBuffer<float> m_wl(rand_vec(S, ldist)), m_rl(rand_vec(S, ldist));
+    TestBuffer<float> f_rl1(rand_vec(S, ldist)), f_nw1(rand_vec(H, wdist));
+    TestBuffer<float> f_wl(rand_vec(S, ldist)), f_ret(rand_vec(S, ldist));
+    TestBuffer<float> n_rl1(rand_vec(S, ldist)), n_nw1(rand_vec(H, wdist));
+    TestBuffer<float> n_rl2(rand_vec(S, ldist)), n_nw2(rand_vec(H, wdist));
+
+    TestBuffer<__nv_bfloat16> d_X_ref(h_X), d_X_sp(h_X);
+    TestBuffer<__nv_bfloat16> d_upd_m(h_upd_m), d_upd_f(h_upd_f);
+    TestBuffer<__nv_bfloat16> d_defer(std::size_t(T_own) * H);
+
+    // Reference 2-pass wide_res_write_read_norm across all T rows.
+    TestBuffer<std::uint8_t> d_ffn_q_ref(std::size_t(T) * H), d_ffn_s_ref(std::size_t(T) * (H / 32));
+    TestBuffer<__nv_bfloat16> d_na_ref(std::size_t(T) * H), d_nb_ref(std::size_t(T) * H);
+    TestBuffer<std::uint8_t> d_na_q_ref(std::size_t(T) * H), d_na_s_ref(std::size_t(T) * (H / 32));
+
+    WideResWriteParams ref_mw{d_upd_m.p, nullptr, m_wl.p, m_rl.p, dims::kWideResMaxForget};
+    WideResReadParams ref_fr1{f_rl1.p, f_nw1.p, nullptr, d_ffn_q_ref.p, d_ffn_s_ref.p, dims::kRmsEps};
+    wide_res_write_read_norm(d_X_ref.p, T, ref_mw, ref_fr1, {}, stream);
+
+    WideResWriteParams ref_fw{d_upd_f.p, nullptr, f_wl.p, f_ret.p, dims::kWideResMaxForget};
+    WideResReadParams ref_nr1{n_rl1.p, n_nw1.p, d_na_ref.p, d_na_q_ref.p, d_na_s_ref.p, dims::kRmsEps};
+    WideResReadParams ref_nr2{n_rl2.p, n_nw2.p, d_nb_ref.p, nullptr, nullptr, dims::kRmsEps};
+    wide_res_write_read_norm(d_X_ref.p, T, ref_fw, ref_nr1, ref_nr2, stream);
+
+    // SP Deferred Mixer + ApplyDeferred + AG_MX8 pack/unpack across BOTH halves (rank 0 and rank 1).
+    TestBuffer<std::uint8_t> d_ffn_q_sp(std::size_t(T) * H), d_ffn_s_sp(std::size_t(T) * (H / 32));
+    TestBuffer<__nv_bfloat16> d_na_sp(std::size_t(T) * H), d_nb_sp(std::size_t(T) * H);
+    TestBuffer<std::uint8_t> d_na_q_sp(std::size_t(T) * H), d_na_s_sp(std::size_t(T) * (H / 32));
+    TestBuffer<std::uint8_t> d_ag_wire(std::size_t(T_own) * comm::kSpMx8RowBytes);
+    TestBuffer<std::uint8_t> d_unp_q(std::size_t(T_own) * H), d_unp_s(std::size_t(T_own) * (H / 32));
+
+    comm::DeviceCommHandle tp1{};
+    tp1.world_size = 1;
+    const comm::WideResWriteSpec sp_mw{m_wl.p, m_rl.p, dims::kWideResMaxForget};
+    const comm::WideResWriteSpec sp_fw{f_wl.p, f_ret.p, dims::kWideResMaxForget};
+    const comm::WideResReadSpec sp_fr1{f_rl1.p, f_nw1.p, nullptr, d_ffn_q_sp.p, d_ffn_s_sp.p, dims::kRmsEps};
+    const comm::WideResReadSpec sp_nr1{n_rl1.p, n_nw1.p, d_na_sp.p, d_na_q_sp.p, d_na_s_sp.p, dims::kRmsEps};
+    const comm::WideResReadSpec sp_nr2{n_rl2.p, n_nw2.p, d_nb_sp.p, nullptr, nullptr, dims::kRmsEps};
+
+    for (int rank = 0; rank < 2; ++rank) {
+        const int my_row0 = rank * T_own;
+        comm::launch_tp2_sp_owner_wide_res(stream, tp1, comm::SpWideResMode::DeferWrite, 0u,
+                                           d_X_sp.p, my_row0, T_own, sp_mw, sp_fr1, {}, d_defer.p,
+                                           nullptr, nullptr, 0u, 0u, d_upd_m.p, d_ag_wire.p);
+        comm::launch_sp_ag_mx8_unpack_local(stream, d_ag_wire.p, T_own, d_unp_q.p, d_unp_s.p);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // Verify packed+unpacked AG_MX8 matches reference FFN MXFP8 bit-for-bit!
+        const auto h_uq = d_unp_q.read();
+        const auto h_us = d_unp_s.read();
+        const auto h_rq = d_ffn_q_ref.read();
+        const auto h_rs = d_ffn_s_ref.read();
+        CHECK(std::memcmp(h_uq.data(), h_rq.data() + std::size_t(my_row0) * H, h_uq.size()) == 0,
+              "SP AG_MX8 unpacked codes differ from reference wide_res");
+        CHECK(std::memcmp(h_us.data(), h_rs.data() + std::size_t(my_row0) * (H / 32), h_us.size()) == 0,
+              "SP AG_MX8 unpacked scales differ from reference wide_res");
+
+        comm::launch_tp2_sp_owner_wide_res(stream, tp1, comm::SpWideResMode::ApplyDeferred, 0u,
+                                           d_X_sp.p, my_row0, T_own, sp_fw, sp_nr1, sp_nr2,
+                                           d_defer.p, &sp_mw, nullptr, 0u, 0u, d_upd_f.p,
+                                           d_ag_wire.p);
+        comm::launch_sp_ag_mx8_unpack_local(stream, d_ag_wire.p, T_own, d_unp_q.p, d_unp_s.p);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto h_uq2 = d_unp_q.read();
+        const auto h_us2 = d_unp_s.read();
+        const auto h_rq2 = d_na_q_ref.read();
+        const auto h_rs2 = d_na_s_ref.read();
+        CHECK(std::memcmp(h_uq2.data(), h_rq2.data() + std::size_t(my_row0) * H, h_uq2.size()) == 0,
+              "SP ApplyDeferred AG_MX8 codes differ from reference");
+        CHECK(std::memcmp(h_us2.data(), h_rs2.data() + std::size_t(my_row0) * (H / 32), h_us2.size()) == 0,
+              "SP ApplyDeferred AG_MX8 scales differ from reference");
+    }
+
+    auto cmp_bf16 = [](const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * 2u) == 0;
+    };
+    CHECK(cmp_bf16(d_X_ref.read(), d_X_sp.read()), "SP Deferred WideRes X_next != 2-pass bit-exact");
+    CHECK(cmp_bf16(d_na_ref.read(), d_na_sp.read()), "SP Deferred WideRes norm_a != 2-pass bit-exact");
+    CHECK(cmp_bf16(d_nb_ref.read(), d_nb_sp.read()), "SP Deferred WideRes norm_b != 2-pass bit-exact");
+    CHECK(d_ffn_q_ref.read() == d_ffn_q_sp.read(), "SP Deferred WideRes ffn norm_a_q != bit-exact");
+    CHECK(d_ffn_s_ref.read() == d_ffn_s_sp.read(), "SP Deferred WideRes ffn norm_a_s != bit-exact");
+    CHECK(d_na_q_ref.read() == d_na_q_sp.read(), "SP Deferred WideRes next norm_a_q != bit-exact");
+    CHECK(d_na_s_ref.read() == d_na_s_sp.read(), "SP Deferred WideRes next norm_a_s != bit-exact");
+    std::cout << "[PASS] SP Owned-Row Deferred Mixer WideRes + AG_MX8 pack/unpack (0-ULP bit-exact)\n";
+}
+
+// Verify batched shared-prefix software-pipelined DSA indexer (both B=2..4 single-tile and
+// B=4..16 multi-Q Batched=true with unique-seq bt_in deduplication) against single-seq oracle.
+void test_dsa_batched_shared_prefix_indexer(cudaStream_t stream) {
+    constexpr int top_k = dims::kIndexerTopK;
+    struct SharedCase {
+        int B;
+        int T_per_seq;
+        int shared_pages;
+        int unique_pages;
+    };
+    for (const SharedCase sc : {SharedCase{2, 1, 96, 16}, SharedCase{4, 1, 96, 16},
+                                SharedCase{8, 1, 80, 16}, SharedCase{8, 4, 80, 16},
+                                SharedCase{16, 1, 64, 12}}) {
+        const int rows       = sc.B * sc.T_per_seq;
+        const int pages_seq  = sc.shared_pages + sc.unique_pages;
+        const int max_keys   = pages_seq * 64;
+        const int total_phys = sc.shared_pages + sc.B * sc.unique_pages;
+        const int slots      = total_phys * 64;
+
+        // Build Radix-style shared-prefix page tables: pages [0..shared_pages) are shared across
+        // ALL B sequences (with non-identity permutation); [shared_pages..pages_seq) diverge!
+        std::vector<int> tables(std::size_t(sc.B) * pages_seq);
+        for (int b = 0; b < sc.B; ++b) {
+            for (int p = 0; p < sc.shared_pages; ++p) {
+                tables[std::size_t(b) * pages_seq + p] = (p * 17 + 3) % sc.shared_pages;
+            }
+            for (int u = 0; u < sc.unique_pages; ++u) {
+                tables[std::size_t(b) * pages_seq + sc.shared_pages + u] =
+                    sc.shared_pages + b * sc.unique_pages + u;
+            }
+        }
+        std::vector<int> positions(rows);
+        for (int b = 0; b < sc.B; ++b) {
+            for (int t = 0; t < sc.T_per_seq; ++t) {
+                const int r = b * sc.T_per_seq + t;
+                // Mix shared-only lengths, sparse lengths crossing shared->unique boundary, and max_keys-1.
+                if (b == 0 && t == 0) positions[r] = 2047;  // dense boundary
+                else if (b == 1 && t == 0) positions[r] = sc.shared_pages * 64 - 1;  // exact shared edge
+                else positions[r] = max_keys - 1 - ((b * 37 + t * 5) % (sc.unique_pages * 32));
+            }
+        }
+
+        std::mt19937 rng(9191 + sc.B * 101 + sc.T_per_seq);
+        auto code = [&] {
+            const auto bits = rng();
+            return static_cast<std::uint8_t>((bits & 0x80) | ((bits >> 8) % 124));
+        };
+        std::vector<std::uint8_t> k(std::size_t(slots) * 128), q(std::size_t(rows) * 512);
+        std::vector<float> scales(slots), weights(rows * 4);
+        for (auto& x : k) x = code();
+        for (auto& x : q) x = code();
+        for (auto& x : weights) x = (int(rng() % 37) - 18) * 0.03125f;
+        for (int s = 0; s < slots; ++s) scales[s] = std::ldexp(1.0f, (s % 5) - 2);
+
+        TestBuffer<std::uint8_t> dk(k), dq(q);
+        TestBuffer<float> ds(scales), dw(weights);
+        TestBuffer<int> dp(positions), dt(tables);
+        TestBuffer<int> ids_bat(rows * top_k), cnt_bat(rows), ids_ref(rows * top_k), cnt_ref(rows);
+        DsaIndexerCache cache{total_phys, dk.p, ds.p};
+
+        const std::size_t ws_bytes = dsa_indexer_workspace_bytes(rows, max_keys);
+        DeviceBuffer ws_bat(ws_bytes), ws_ref(dsa_indexer_workspace_bytes(1, max_keys));
+        ids_bat.storage.fill(0xff);
+        cnt_bat.storage.fill(0xff);
+
+        dsa_indexer_score_topk_batched(dq.p, dw.p, cache, dp.p, dt.p, pages_seq, sc.B, sc.T_per_seq,
+                                       max_keys, ws_bat.p, ws_bat.bytes, ids_bat.p, cnt_bat.p,
+                                       stream);
+        for (int r = 0; r < rows; ++r) {
+            const int b = r / sc.T_per_seq;
+            dsa_indexer_score_topk(dq.p + std::size_t(r) * 512, dw.p + std::size_t(r) * 4, cache,
+                                   dp.p + r, 1, max_keys, ws_ref.p, ws_ref.bytes,
+                                   ids_ref.p + std::size_t(r) * top_k, cnt_ref.p + r, stream,
+                                   dt.p + std::size_t(b) * pages_seq);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        CHECK(cnt_bat.read() == cnt_ref.read(), "shared-prefix batched indexer counts mismatch");
+        const auto ib = ids_bat.read();
+        const auto ir = ids_ref.read();
+        for (int r = 0; r < rows; ++r) {
+            if (positions[r] + 1 <= top_k) continue;
+            CHECK(std::equal(ir.begin() + std::size_t(r) * top_k,
+                             ir.begin() + std::size_t(r + 1) * top_k,
+                             ib.begin() + std::size_t(r) * top_k),
+                  "shared-prefix batched indexer top-2048 differs from single-seq oracle");
+        }
+        std::cout << "[PASS] DSA batched shared-prefix pipelined indexer (B=" << sc.B
+                  << ", T=" << sc.T_per_seq << ", shared_pg=" << sc.shared_pages
+                  << ", unique_pg=" << sc.unique_pages << ", bit-exact)\n";
+    }
+}
+
 int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
     if (argc > 2 || (!mode.empty() && mode != "--dsa-only" && mode != "--dsa-quick" &&
@@ -5964,6 +6168,7 @@ int main(int argc, char** argv) {
     if (mode.empty()) {
         test_native_mx_mma(stream);
         test_wide_res(stream);
+        test_sp_deferred_wideres_and_ag_mx8(stream);
         test_mxfp8_linear(stream);
         test_hadamard_nvfp4_and_wave3_linear(stream);
         test_lbf12_linear(stream);
@@ -5985,6 +6190,7 @@ int main(int argc, char** argv) {
     if (mode != "--dsa-quick") {
         test_dsa_sparse_and_dense(stream);
         test_indexer_headpacked_mma_and_argmin_reuse(stream);
+        test_dsa_batched_shared_prefix_indexer(stream);
         test_attention_tc_split_and_packed(stream);
     }
 
