@@ -24,6 +24,7 @@ pub struct E2m3Config {
     pub prefetch_depth: u32
     pub epilogue_relu2: bool = false
     pub maxnreg: u32 = 0
+    pub sm_arch: u32 = 121
 }
 
 pub fn e2m3_kernel_name(cfg: E2m3Config) -> str {
@@ -287,7 +288,7 @@ pub fn emit_e2m3_gemv_ptx(cfg: E2m3Config) -> str {
     let toks: u32 = cfg.tokens
 
     let p: PtxBuf = PtxBuf.new(32768)
-    p.header()
+    p.header_for_arch(cfg.sm_arch)
     p.line(".visible .entry $kname(")
     p.line("    .param .u64 p_x,")
     p.line("    .param .u64 p_lo4,")
@@ -535,6 +536,7 @@ pub struct FusedE2m3LbfConfig {
     pub k_e2m3: u32
     pub k_bf: u32
     pub maxnreg: u32 = 0
+    pub sm_arch: u32 = 121
 }
 
 pub fn fused_e2m3_lbf_kernel_name(cfg: FusedE2m3LbfConfig) -> str {
@@ -562,10 +564,11 @@ pub fn emit_e2m3_plus_lbf12_ptx(cfg: FusedE2m3LbfConfig) -> str {
         k_split: 1,
         k_dim: cfg.k_e2m3,
         prefetch_depth: 2,
+        sm_arch: cfg.sm_arch,
     }
 
     let p: PtxBuf = PtxBuf.new(32768)
-    p.header()
+    p.header_for_arch(cfg.sm_arch)
     p.line(".visible .entry $kname(")
     p.line("    .param .u64 p_x_e2m3,")
     p.line("    .param .u64 p_lo4,")

@@ -584,6 +584,14 @@ TokenFilter OutputSession::next_token_filter() const {
     return filters.empty() ? TokenFilter{} : std::move(filters.front());
 }
 
+bool OutputSession::has_constraints() const noexcept {
+    if (!impl_) return false;
+    return impl_->require_tool_call || !impl_->tool_headers.empty() ||
+           !impl_->allowed_auto_headers.empty() || !impl_->active_auto_headers.empty() ||
+           impl_->disallow_thinking || impl_->disallow_tool_calls ||
+           !impl_->allow_parallel_tool_calls || impl_->semantic.budget.has_value();
+}
+
 OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
                                                      std::uint32_t total_budget_remaining,
                                                      FinishReason limit_reason) {

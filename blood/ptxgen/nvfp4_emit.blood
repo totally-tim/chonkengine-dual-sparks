@@ -20,6 +20,7 @@ pub struct Nvfp4Config {
     pub k_dim: u32           // 3072 (any multiple of 32 supported)
     pub prefetch_depth: u32  // 1 for zero-loop ks=3, 2 for multi-iter ks=1
     pub maxnreg: u32 = 0
+    pub sm_arch: u32 = 121
 }
 
 pub fn nvfp4_kernel_name(cfg: Nvfp4Config) -> str {
@@ -194,7 +195,7 @@ pub fn emit_nvfp4_gemv_ptx(cfg: Nvfp4Config) -> str {
     let reg_toks: u32 = if toks <= 4 { toks } else { 4 }
 
     let p: PtxBuf = PtxBuf.new(32768)
-    p.header()
+    p.header_for_arch(cfg.sm_arch)
     p.line(".visible .entry $kname(")
     p.line("    .param .u64 p_x,")
     p.line("    .param .u64 p_codes,")

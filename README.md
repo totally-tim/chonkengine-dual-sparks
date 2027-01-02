@@ -81,7 +81,7 @@ The coding runs rule out a large loss, not one of 2 or 3 points. The 400- and 46
 
 Tested on DGX OS 7.6.0 with kernel 7.0.0-1028-nvidia, driver 580.196.07 and CUDA 13.0.88.
 
-**Known issue:** a forced tool call with a fixed seed does not always repeat exactly. `CHONKENGINE_CONSTRAINED_SPEC=0` should restore that, at lower speed.
+Seeded constrained requests (including forced tool calls and structured outputs with a fixed seed) automatically use deterministic one-token decoding even when `CHONKENGINE_CONSTRAINED_SPEC=1`; unseeded requests keep full constrained speculation speed.
 
 ## Quick start
 

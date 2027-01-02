@@ -21,23 +21,23 @@
 
 namespace chonkengine::engine {
 
-// Constrained speculation is disabled under seeded stochastic replay (replay_seed && temperature >
-// 0), matching block_verify in step_kernels.cu so seeded forced tool calls and structured outputs
-// remain bit-exact with one-token decode while keeping full speed on unseeded and greedy runs.
+// Constrained speculation is disabled whenever replay_seed is set (both greedy and stochastic),
+// matching block_verify in step_kernels.cu so seeded forced tool calls and structured outputs
+// execute the same single-token schedule as CHONKENGINE_CONSTRAINED_SPEC=0 and repeat bit-identically
+// across runs while keeping full constrained-spec speed on all unseeded requests.
 [[nodiscard]] constexpr bool allow_constrained_spec(
     const ResolvedSamplingParameters& sampling) noexcept {
-    return !(sampling.replay_seed && sampling.temperature > 0.0f);
+    return !sampling.replay_seed;
 }
 
-// Overload accepting kernels::SamplingConfig (or any sampling struct exposing replay_seed and
-// temperature) without pulling CUDA headers into CPU targets.
+// Overload accepting kernels::SamplingConfig (or any sampling struct exposing replay_seed)
+// without pulling CUDA headers into CPU targets.
 template <typename SamplingLike>
 requires requires(const SamplingLike& s) {
     { s.replay_seed } -> std::convertible_to<bool>;
-    { s.temperature } -> std::convertible_to<float>;
 } && (!std::same_as<std::remove_cvref_t<SamplingLike>, ResolvedSamplingParameters>)
 [[nodiscard]] constexpr bool allow_constrained_spec(const SamplingLike& sampling) noexcept {
-    return !(sampling.replay_seed && sampling.temperature > 0.0f);
+    return !sampling.replay_seed;
 }
 
 // Enforces the core constrained-round invariant: verified drafts may never be truncated below the
@@ -58,7 +58,30 @@ struct ConstraintState {
     [[nodiscard]] std::span<const TokenId> control() const;
     // True when the next token is forced or masked.
     [[nodiscard]] bool active() const;
+    // True when the request carries any output constraint across its lifecycle (active mask,
+    // structured output matcher, required/forced/allowed tool calls, or thinking budget).
+    [[nodiscard]] bool has_request_constraint() const;
 };
+
+// Decides whether a decode round may speculate. Under replay_seed, any request carrying an output
+// constraint (including forced tool calls after [ARGS] completes) stays on deterministic one-token
+// decoding even when CHONKENGINE_CONSTRAINED_SPEC=1.
+[[nodiscard]] constexpr bool allow_round_speculation(
+    bool constrained_spec_enabled, const ResolvedSamplingParameters& sampling,
+    bool constraint_active, bool request_has_output_constraint = false) noexcept {
+    if (!allow_constrained_spec(sampling) &&
+        (constraint_active || request_has_output_constraint)) {
+        return false;
+    }
+    return constrained_spec_enabled || !constraint_active;
+}
+
+[[nodiscard]] inline bool allow_round_speculation(
+    bool constrained_spec_enabled, const ResolvedSamplingParameters& sampling,
+    const ConstraintState& state) noexcept {
+    return allow_round_speculation(constrained_spec_enabled, sampling, state.active(),
+                                   state.has_request_constraint());
+}
 
 // Up to max_tokens tokens that must come next, whatever the model says.
 [[nodiscard]] std::vector<TokenId> forced_run(const ConstraintState& state, std::size_t max_tokens);

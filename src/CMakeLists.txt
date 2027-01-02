@@ -9,9 +9,9 @@
 #   serve    -> chonkengine_serve
 
 if(CHONKENGINE_CPU_ONLY)
-  set(_components text cache serve)
+  set(_components text cache engine serve)
 elseif(CHONKENGINE_SMOKE_ONLY)
-  set(_components core comm cache kernels text model)
+  set(_components core comm cache kernels text model engine)
 else()
   set(_components core comm cache kernels text model engine serve)
 endif()

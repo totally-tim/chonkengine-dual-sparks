@@ -23,12 +23,10 @@ add_executable(test_spec_policy test_spec_policy.cpp)
 chonkengine_internal_includes(test_spec_policy)
 add_test(NAME spec_policy COMMAND test_spec_policy)
 
-if(TARGET chonkengine_text)
-  add_executable(test_prompt_lookup
-    test_prompt_lookup.cpp
-    ${PROJECT_SOURCE_DIR}/src/engine/constrained_round.cpp)
+if(TARGET chonkengine_constrained_round)
+  add_executable(test_prompt_lookup test_prompt_lookup.cpp)
   chonkengine_internal_includes(test_prompt_lookup)
-  target_link_libraries(test_prompt_lookup PRIVATE chonkengine_text)
+  target_link_libraries(test_prompt_lookup PRIVATE chonkengine_constrained_round)
   add_test(NAME prompt_lookup COMMAND test_prompt_lookup)
 endif()
 
@@ -47,9 +45,8 @@ endif()
 if(TARGET chonkengine_constrained_round)
   add_executable(test_constrained_round test_constrained_round.cpp)
   chonkengine_internal_includes(test_constrained_round)
-  target_link_libraries(test_constrained_round PRIVATE chonkengine_constrained_round)
+  target_link_libraries(test_constrained_round PRIVATE chonkengine_constrained_round chonkengine::json)
   add_test(NAME constrained_round COMMAND test_constrained_round)
-  set_tests_properties(constrained_round PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 if(NOT CHONKENGINE_CPU_ONLY)

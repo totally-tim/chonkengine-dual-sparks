@@ -12,6 +12,7 @@ pub struct Mxfp8Config {
     pub use_l2_hint: bool
     pub maxnreg: u32 = 0
     pub epilogue_relu2: bool = false
+    pub sm_arch: u32 = 121
 }
 
 pub fn mxfp8_kernel_name(cfg: Mxfp8Config) -> str {
@@ -350,7 +351,7 @@ pub fn emit_mxfp8_gemv_ptx(cfg: Mxfp8Config) -> str {
     let toks: u32 = cfg.tokens
 
     let p: PtxBuf = PtxBuf.new(32768)
-    p.header()
+    p.header_for_arch(cfg.sm_arch)
     p.line(".visible .entry $kname(")
     p.line("    .param .u64 p_x,")
     p.line("    .param .u64 p_codes,")
@@ -617,6 +618,7 @@ pub struct FusedMxBfConfig {
     pub maxnreg: u32 = 0
     pub use_lbf12: bool = false
     pub fast_lbf12: bool = false
+    pub sm_arch: u32 = 121
 }
 
 pub fn fused_mx_bf_kernel_name(cfg: FusedMxBfConfig) -> str {
@@ -648,10 +650,11 @@ pub fn emit_mxfp8_plus_bf16_ptx(cfg: FusedMxBfConfig) -> str {
         prefetch_depth: 2,
         use_half2: cfg.use_half2,
         use_l2_hint: cfg.use_l2_hint,
+        sm_arch: cfg.sm_arch,
     }
 
     let p: PtxBuf = PtxBuf.new(32768)
-    p.header()
+    p.header_for_arch(cfg.sm_arch)
     p.line(".visible .entry $kname(")
     p.line("    .param .u64 p_x_mx,")
     p.line("    .param .u64 p_mx_codes,")

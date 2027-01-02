@@ -280,3 +280,109 @@ test "emit_lbf12_gate_q8_down_ptx and emit_nvfp4_gemv_ptx emit PTX 8.8 Blackwell
     assert !pnv4.contains("L2::cache_hint")
     assert pnv4.contains("griddepcontrol.wait;")
 }
+
+test "PtxBuf header and all emitters parameterize sm_120a alongside sm_121a" {
+    assert ptx_target_name(PTX_ARCH_SM_120A) == "sm_120a"
+    assert ptx_target_name(PTX_ARCH_SM_121A) == "sm_121a"
+    assert ptx_target_cc_minor(PTX_ARCH_SM_120A) == 0
+    assert ptx_target_cc_minor(PTX_ARCH_SM_121A) == 1
+    assert parse_ptx_arch("sm_120a") == PTX_ARCH_SM_120A
+    assert parse_ptx_arch("120a") == PTX_ARCH_SM_120A
+    assert parse_ptx_arch("sm_121a") == PTX_ARCH_SM_121A
+    assert parse_ptx_arch("all") == PTX_ARCH_ALL
+    assert parse_ptx_arch("both") == PTX_ARCH_ALL
+    assert parse_ptx_arch("sm_120a,sm_121a") == PTX_ARCH_ALL
+    assert parse_ptx_arch("sm_90a") == PTX_ARCH_INVALID
+
+    let b_def: PtxBuf = PtxBuf.new(256)
+    b_def.header()
+    let s_def: str = b_def.to_str()
+    assert s_def.contains(".target sm_121a\n")
+    assert !s_def.contains(".target sm_120a\n")
+
+    let b_120: PtxBuf = PtxBuf.new(256)
+    b_120.header_for_target("sm_120a")
+    let s_120: str = b_120.to_str()
+    assert s_120.contains(".version 8.8\n")
+    assert s_120.contains(".target sm_120a\n")
+    assert !s_120.contains(".target sm_121a\n")
+
+    let b_121: PtxBuf = PtxBuf.new(256)
+    b_121.header_for_arch(PTX_ARCH_SM_121A)
+    let s_121: str = b_121.to_str()
+    assert s_121.contains(".target sm_121a\n")
+
+    // Verify all 11 kernel emitters emit `.target sm_120a` cleanly without `.target sm_121a`.
+    let p_mx: str = emit_mxfp8_gemv_ptx(Mxfp8Config {
+        tokens: 1, rows_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072,
+        prefetch_depth: 1, use_half2: false, use_l2_hint: false, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_mx.contains(".target sm_120a\n")
+    assert !p_mx.contains(".target sm_121a\n")
+
+    let p_fmx: str = emit_mxfp8_plus_bf16_ptx(FusedMxBfConfig {
+        tokens: 1, rows_per_warp: 1, row_warps: 4, k_mx: 2048, k_bf: 384,
+        use_half2: false, use_l2_hint: false, use_lbf12: true, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_fmx.contains(".target sm_120a\n")
+    assert !p_fmx.contains(".target sm_121a\n")
+
+    let p_q5: str = emit_q5_gemv_ptx(Q5Config {
+        tokens: 1, rows_per_warp: 1, row_warps: 2, k_split: 3, k_dim: 3072,
+        prefetch_depth: 1, packed_layout: true, use_half2: false, use_l2_hint: false, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_q5.contains(".target sm_120a\n")
+    assert !p_q5.contains(".target sm_121a\n")
+
+    let p_q5a: str = emit_q5_8x16_ptx(Q5AlignedConfig {
+        tokens: 1, n8_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072,
+        use_half2: false, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_q5a.contains(".target sm_120a\n")
+    assert !p_q5a.contains(".target sm_121a\n")
+
+    let p_q5r: str = emit_q5_8x16_rolling_ptx(Q5AlignedConfig {
+        tokens: 4, n8_per_warp: 1, row_warps: 2, k_split: 3, k_dim: 3072,
+        use_half2: false, rolling_pf: true, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_q5r.contains(".target sm_120a\n")
+    assert !p_q5r.contains(".target sm_121a\n")
+
+    let p_lgd: str = emit_lbf12_gate_down_ptx(Lbf12GateDownConfig {
+        tokens: 1, rows_per_warp: 2, row_warps: 1, k_split: 3, k_dim: 3072, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_lgd.contains(".target sm_120a\n")
+    assert !p_lgd.contains(".target sm_121a\n")
+
+    let p_lgq: str = emit_lbf12_gate_q8_down_ptx(Lbf12GateQ8DownConfig {
+        tokens: 1, rows_per_warp: 2, row_warps: 1, k_split: 6, k_dim: 3072, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_lgq.contains(".target sm_120a\n")
+    assert !p_lgq.contains(".target sm_121a\n")
+
+    let p_q6: str = emit_q6_hi3_sb8x16_ptx(Q6Hi3Config {
+        tokens: 1, n8_per_warp: 1, row_warps: 2, k_split: 6, k_dim: 3072, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_q6.contains(".target sm_120a\n")
+    assert !p_q6.contains(".target sm_121a\n")
+
+    let p_e2: str = emit_e2m3_gemv_ptx(E2m3Config {
+        tokens: 1, rows_per_warp: 1, row_warps: 4, k_split: 1, k_dim: 768,
+        prefetch_depth: 2, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_e2.contains(".target sm_120a\n")
+    assert !p_e2.contains(".target sm_121a\n")
+
+    let p_fe2: str = emit_e2m3_plus_lbf12_ptx(FusedE2m3LbfConfig {
+        tokens: 1, rows_per_warp: 1, row_warps: 4, k_e2m3: 2048, k_bf: 384, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_fe2.contains(".target sm_120a\n")
+    assert !p_fe2.contains(".target sm_121a\n")
+
+    let p_nv4: str = emit_nvfp4_gemv_ptx(Nvfp4Config {
+        tokens: 1, rows_per_warp: 2, row_warps: 1, k_split: 3, k_dim: 3072,
+        prefetch_depth: 1, sm_arch: PTX_ARCH_SM_120A,
+    })
+    assert p_nv4.contains(".target sm_120a\n")
+    assert !p_nv4.contains(".target sm_121a\n")
+}

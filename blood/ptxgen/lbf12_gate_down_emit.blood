@@ -22,6 +22,7 @@ pub struct Lbf12GateDownConfig {
     pub k_split: u32         // 6 (1 iter zero-loop!) or 3 (2 iters pipelined!)
     pub k_dim: u32           // 3072
     pub maxnreg: u32 = 0
+    pub sm_arch: u32 = 121
 }
 
 pub fn lbf12_gd_kernel_name(cfg: Lbf12GateDownConfig) -> str {
@@ -215,7 +216,7 @@ pub fn emit_lbf12_gate_down_ptx(cfg: Lbf12GateDownConfig) -> str {
     let use_acc2: bool = toks <= 2
 
     let p: PtxBuf = PtxBuf.new(32768)
-    p.header()
+    p.header_for_arch(cfg.sm_arch)
     p.line(".visible .entry $kname(")
     p.line("    .param .u64 p_x,")
     p.line("    .param .u64 p_g_raw,")
@@ -515,9 +516,10 @@ pub fn emit_lbf12_gate_down_ptx(cfg: Lbf12GateDownConfig) -> str {
     p.to_str()
 }
 
-pub fn run_lbf12_gd_sweep(out_dir: str, ptxas_bin: str)
+pub fn run_lbf12_gd_sweep(out_dir: str, ptxas_bin: str, sm_arch: u32)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { GenError } {
+    let target_arch: str = ptx_target_name(sm_arch)
     std.sys.Fs.make_dir_all(out_dir) catch {
         std.sys.IoError { path, kind } => {
             let msg: str = kind.message()
@@ -530,12 +532,12 @@ pub fn run_lbf12_gd_sweep(out_dir: str, ptxas_bin: str)
     for t in toks {
         let cfgs: Vec<Lbf12GateDownConfig> = [
             // KSplit=6: 1-iter ZERO-LOOP! (192t: rpw=1 -> 1280 CTAs; rpw=2 -> 640 CTAs)
-            Lbf12GateDownConfig { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072 },
-            Lbf12GateDownConfig { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 6, k_dim: 3072 },
+            Lbf12GateDownConfig { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 6, k_dim: 3072, sm_arch: sm_arch },
+            Lbf12GateDownConfig { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 6, k_dim: 3072, sm_arch: sm_arch },
             // KSplit=3: 2-iter double-buffered! (96t/192t)
-            Lbf12GateDownConfig { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 3, k_dim: 3072 },
-            Lbf12GateDownConfig { tokens: t, rows_per_warp: 1, row_warps: 2, k_split: 3, k_dim: 3072 },
-            Lbf12GateDownConfig { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 3, k_dim: 3072 },
+            Lbf12GateDownConfig { tokens: t, rows_per_warp: 1, row_warps: 1, k_split: 3, k_dim: 3072, sm_arch: sm_arch },
+            Lbf12GateDownConfig { tokens: t, rows_per_warp: 1, row_warps: 2, k_split: 3, k_dim: 3072, sm_arch: sm_arch },
+            Lbf12GateDownConfig { tokens: t, rows_per_warp: 2, row_warps: 1, k_split: 3, k_dim: 3072, sm_arch: sm_arch },
         ]
         for cfg in cfgs {
             let ptx: str = emit_lbf12_gate_down_ptx(cfg)
@@ -543,7 +545,7 @@ pub fn run_lbf12_gd_sweep(out_dir: str, ptxas_bin: str)
             let threads: u32 = cfg.row_warps * cfg.k_split * 32
             let rcta: u32 = cfg.row_warps * cfg.rows_per_warp
             let meta: str = "lbf12_gd\t${cfg.tokens}\t${cfg.k_dim}\t$rcta\t$threads"
-            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone() }, mut manifest)?
+            emit_and_build_one(BuildJob { out_dir: out_dir.clone(), ptxas_bin: ptxas_bin.clone(), base_name: kname.clone(), ptx_text: ptx.clone(), maxrreg: cfg.maxnreg, meta_cols: meta.clone(), sm_arch: sm_arch }, mut manifest)?
             count += 1
         }
     }
@@ -555,7 +557,7 @@ pub fn run_lbf12_gd_sweep(out_dir: str, ptxas_bin: str)
             fail GenError { message: "write $path failed: $msg" }
         },
     }
-    write_stdout("blood-ptxgen: emitted & assembled $count LBF12 gate_down sm_121a cubins -> $out_dir/manifest.tsv\n")?
+    write_stdout("blood-ptxgen: emitted & assembled $count LBF12 gate_down $target_arch cubins -> $out_dir/manifest.tsv\n")?
 }
 
 // ============================================================================
@@ -576,6 +578,7 @@ pub struct Lbf12GateQ8DownConfig {
     pub k_split: u32         // 6 (1 iter zero-loop!) or 3 (2 iters pipelined)
     pub k_dim: u32           // 3072
     pub maxnreg: u32 = 0
+    pub sm_arch: u32 = 121
 }
 
 pub fn lbf12_g_q8_d_kernel_name(cfg: Lbf12GateQ8DownConfig) -> str {
@@ -843,7 +846,7 @@ pub fn emit_lbf12_gate_q8_down_ptx(cfg: Lbf12GateQ8DownConfig) -> str {
     let reg_toks: u32 = if toks <= 4 { toks } else { 4 }
 
     let p: PtxBuf = PtxBuf.new(40960)
-    p.header()
+    p.header_for_arch(cfg.sm_arch)
     p.line(".visible .entry $kname(")
     p.line("    .param .u64 p_x,")
     p.line("    .param .u64 p_g_raw,")

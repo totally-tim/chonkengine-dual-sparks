@@ -27,6 +27,7 @@ pub struct Q5Config {
     pub use_l2_hint: bool
     pub use_bf16x2: bool = false
     pub maxnreg: u32 = 0
+    pub sm_arch: u32 = 121
 }
 
 pub fn q5_kernel_name(cfg: Q5Config) -> str {
@@ -588,7 +589,7 @@ pub fn emit_q5_gemv_ptx(cfg: Q5Config) -> str {
     let row_bytes_packed: u32 = tiles_per_row * 672
 
     let p: PtxBuf = PtxBuf.new(32768)
-    p.header()
+    p.header_for_arch(cfg.sm_arch)
     p.line(".visible .entry $kname(")
     p.line("    .param .u64 p_x,")
     if cfg.packed_layout {
