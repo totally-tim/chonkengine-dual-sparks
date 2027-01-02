@@ -71,11 +71,6 @@ pub fn PtxBuf.header_for_arch(mut p: PtxBuf, sm_arch: u32) {
     p.header_for_target(target)
 }
 
-/// Emit the default Blackwell `sm_121a` PTX 8.8 module header.
-pub fn PtxBuf.header(mut p: PtxBuf) {
-    p.header_for_arch(PTX_ARCH_SM_121A)
-}
-
 pub fn PtxBuf.to_str(p: PtxBuf) -> str {
     (try p.buf.to_str()).ok() ?? ""
 }

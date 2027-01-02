@@ -210,7 +210,7 @@ priv fn add_bundle_entry(
         k_dim: k_dim,
         rcta: rcta,
         threads: threads,
-        name: kname,
+        name: kname.clone(),
         sym_name: sym_name,
         cubin_path: cubin_path,
         regs: reg_info,

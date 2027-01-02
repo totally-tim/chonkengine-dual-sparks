@@ -27,7 +27,7 @@ Embedded Blood PTX cubins in `src/kernels/linear/blood_ptx_kernels.{h,cpp}` requ
 
 ```bash
 cd blood/ptxgen
-blood build blood_ptxgen --opt 3 -o blood-ptxgen
+blood build --opt 3 -o blood-ptxgen
 ./blood-ptxgen --mode bundle --arch sm_121a --out-dir /tmp/blood_bundle --ptxas /usr/local/cuda/bin/ptxas
 # Or embed sm_120a alongside sm_121a in a single bundle:
 ./blood-ptxgen --mode bundle --arch all --out-dir /tmp/blood_bundle --ptxas /usr/local/cuda/bin/ptxas

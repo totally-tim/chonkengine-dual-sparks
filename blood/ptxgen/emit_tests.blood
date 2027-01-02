@@ -294,12 +294,6 @@ test "PtxBuf header and all emitters parameterize sm_120a alongside sm_121a" {
     assert parse_ptx_arch("sm_120a,sm_121a") == PTX_ARCH_ALL
     assert parse_ptx_arch("sm_90a") == PTX_ARCH_INVALID
 
-    let b_def: PtxBuf = PtxBuf.new(256)
-    b_def.header()
-    let s_def: str = b_def.to_str()
-    assert s_def.contains(".target sm_121a\n")
-    assert !s_def.contains(".target sm_120a\n")
-
     let b_120: PtxBuf = PtxBuf.new(256)
     b_120.header_for_target("sm_120a")
     let s_120: str = b_120.to_str()

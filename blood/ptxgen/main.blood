@@ -412,7 +412,7 @@ pub fn main() -> u8 {
                     continue(i + 2)
                 } else if (a == "--arch" || a == "--target") && i + 1 < n {
                     let raw_arch: str = args[i + 1].clone()
-                    let parsed: u32 = parse_ptx_arch(raw_arch.clone())
+                    let parsed: u32 = parse_ptx_arch(raw_arch)
                     if parsed == PTX_ARCH_INVALID {
                         bad_arch = raw_arch
                         break
@@ -433,13 +433,13 @@ pub fn main() -> u8 {
             if sm_arch == PTX_ARCH_ALL && mode != "bundle" {
                 let dir_120: str = std.path.join(out_dir, "sm_120a")
                 let dir_121: str = std.path.join(out_dir, "sm_121a")
-                run_mode_for_arch(mode.clone(), dir_120, ptxas_bin.clone(), PTX_ARCH_SM_120A) catch {
+                run_mode_for_arch(mode, dir_120, ptxas_bin, PTX_ARCH_SM_120A) catch {
                     GenError { message } => {
                         std.sys.Stdio.eprintln("error: $message")
                         return 1u8
                     },
                 }
-                run_mode_for_arch(mode.clone(), dir_121, ptxas_bin.clone(), PTX_ARCH_SM_121A) catch {
+                run_mode_for_arch(mode, dir_121, ptxas_bin, PTX_ARCH_SM_121A) catch {
                     GenError { message } => {
                         std.sys.Stdio.eprintln("error: $message")
                         return 1u8
