@@ -338,13 +338,14 @@ void test_long_context_200k_latency_and_coverage() {
 }
 
 void test_seeded_constrained_spec_invariants() {
-    // 1. allow_constrained_spec on ResolvedSamplingParameters.
+    // 1. allow_constrained_spec on ResolvedSamplingParameters: disabled for ANY replay_seed
+    //    (both greedy and stochastic), enabled for all unseeded requests.
     ResolvedSamplingParameters greedy_unseeded{.temperature = 0.0f, .replay_seed = false};
     ResolvedSamplingParameters greedy_seeded{.temperature = 0.0f, .replay_seed = true};
     ResolvedSamplingParameters sampled_unseeded{.temperature = 1.0f, .replay_seed = false};
     ResolvedSamplingParameters sampled_seeded{.temperature = 1.0f, .replay_seed = true};
     CHECK(allow_constrained_spec(greedy_unseeded));
-    CHECK(allow_constrained_spec(greedy_seeded));
+    CHECK(!allow_constrained_spec(greedy_seeded));
     CHECK(allow_constrained_spec(sampled_unseeded));
     CHECK(!allow_constrained_spec(sampled_seeded));
 
@@ -354,11 +355,25 @@ void test_seeded_constrained_spec_invariants() {
         bool replay_seed  = false;
     };
     CHECK(allow_constrained_spec(MockSamplingConfig{0.0f, false}));
-    CHECK(allow_constrained_spec(MockSamplingConfig{0.0f, true}));
+    CHECK(!allow_constrained_spec(MockSamplingConfig{0.0f, true}));
     CHECK(allow_constrained_spec(MockSamplingConfig{0.7f, false}));
     CHECK(!allow_constrained_spec(MockSamplingConfig{0.7f, true}));
 
-    // 3. forced_count <= max_valid_drafts invariant helper.
+    // 3. allow_round_speculation: under CHONKENGINE_CONSTRAINED_SPEC=1, seeded requests with
+    //    output constraints (active or request-level, e.g. forced tool call after [ARGS]) never
+    //    speculate, while unseeded requests keep full constrained speculation speed.
+    CHECK(allow_round_speculation(/*constrained_spec=*/true, greedy_unseeded, true, true));
+    CHECK(allow_round_speculation(/*constrained_spec=*/true, sampled_unseeded, true, true));
+    CHECK(!allow_round_speculation(/*constrained_spec=*/false, greedy_unseeded, true, true));
+    CHECK(allow_round_speculation(/*constrained_spec=*/false, greedy_unseeded, false, true));
+    CHECK(!allow_round_speculation(/*constrained_spec=*/true, greedy_seeded, true, true));
+    CHECK(!allow_round_speculation(/*constrained_spec=*/true, greedy_seeded, false, true));
+    CHECK(!allow_round_speculation(/*constrained_spec=*/true, sampled_seeded, true, true));
+    CHECK(!allow_round_speculation(/*constrained_spec=*/true, sampled_seeded, false, true));
+    CHECK(allow_round_speculation(/*constrained_spec=*/true, greedy_seeded, false, false));
+    CHECK(allow_round_speculation(/*constrained_spec=*/true, sampled_seeded, false, false));
+
+    // 4. forced_count <= max_valid_drafts invariant helper.
     CHECK(check_forced_draft_invariant(0, 0) == 0);
     CHECK(check_forced_draft_invariant(2, 2) == 2);
     CHECK(check_forced_draft_invariant(2, 5) == 5);
@@ -370,10 +385,11 @@ void test_seeded_constrained_spec_invariants() {
     }
     CHECK(threw);
 
-    // 4. constrain_round directly rejects forced > drafts.size() even with empty OutputSession.
+    // 5. constrain_round directly rejects forced > drafts.size() even with empty OutputSession.
     OutputSession empty_session;
     StructuredOutputMatcher empty_matcher;
     ConstraintState st{empty_session, empty_matcher, 0};
+    CHECK(!st.has_request_constraint());
     const std::array<TokenId, 2> drafts{100, 101};
     bool threw_round = false;
     try {

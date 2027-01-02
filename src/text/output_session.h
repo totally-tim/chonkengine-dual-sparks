@@ -80,6 +80,9 @@ public:
     OutputSession& operator=(const OutputSession&) = delete;
 
     [[nodiscard]] TokenFilter next_token_filter() const;
+    // True when the session carries any output constraint that may activate on this or another
+    // round (forced/required/allowed tool calls, thinking budget, or disallow flags).
+    [[nodiscard]] bool has_constraints() const noexcept;
     // The next_token_filter() of every column while verifying `drafts`: entry i applies after
     // drafts[0..i). The list ends after the first draft its own filter rejects. Empty when the
     // request has no required tool call left to constrain.

@@ -1141,11 +1141,12 @@ private:
                                     : static_cast<int32_t>(req.prompt.token_ids.size() +
                                                            req.generated_tokens.size());
             const int b_int     = static_cast<int>(std::max<std::size_t>(1, batch));
-            const bool allow_z  = (b_int >= 2);
+            const bool allow_z     = (b_int >= 2);
+            const bool use_dynamic = dynamic && !req.sampling.replay_seed;
             int32_t chosen =
-                dynamic ? spec_policy_.choose_depth(b_int, ctx, req.draft_depth, depth, allow_z)
-                        : std::min<int32_t>(depth, req.sampling.temperature > 0.0f ? 2 : 3);
-            if (dynamic && allow_probe && depth > 0) {
+                use_dynamic ? spec_policy_.choose_depth(b_int, ctx, req.draft_depth, depth, allow_z)
+                            : std::min<int32_t>(depth, req.sampling.temperature > 0.0f ? 2 : 3);
+            if (use_dynamic && allow_probe && depth > 0) {
                 chosen = spec_policy_.maybe_probe_depth(b_int, ctx, chosen, depth, allow_z);
             }
             depth = std::min(depth, chosen);
@@ -1167,12 +1168,16 @@ private:
             std::min<std::size_t>(raw_eff_batch, static_cast<std::size_t>(rt_->state().max_running()));
         int32_t depth =
             cache && room > 1 ? std::min(mtp_depth(eff_batch, req, end_len), room - 1) : 0;
-        if (depth > 0 && req.constraints().active()) {
-            // The next round takes a longer forced run instead of these drafts.
-            const auto run = engine::forced_run(req.constraints(), static_cast<std::size_t>(depth));
-            if (!constrained_spec() || !engine::allow_constrained_spec(req.sampling) ||
-                run.size() == static_cast<std::size_t>(depth)) {
+        if (depth > 0) {
+            const auto constr = req.constraints();
+            if (!engine::allow_round_speculation(constrained_spec(), req.sampling, constr)) {
                 depth = 0;
+            } else if (constr.active()) {
+                // The next round takes a longer forced run instead of these drafts.
+                const auto run = engine::forced_run(constr, static_cast<std::size_t>(depth));
+                if (run.size() == static_cast<std::size_t>(depth)) {
+                    depth = 0;
+                }
             }
         }
         req.ready_drafts = depth;
@@ -2079,12 +2084,14 @@ private:
             const std::size_t n_plan =
                 std::min<std::size_t>(B, static_cast<std::size_t>(engine::BatchDepthPlan::kMaxSlots));
             int32_t max_ctx_pos = 0;
+            bool any_replay_seed = false;
             for (std::size_t b = 0; b < n_plan; ++b) {
                 const auto& de       = decode_entries[b];
                 const auto& req      = *active_.at(de.request_id);
                 const auto constr    = req.constraints();
-                const bool may_draft = (constrained_spec() && engine::allow_constrained_spec(req.sampling)) ||
-                                       !constr.active();
+                const bool may_draft =
+                    engine::allow_round_speculation(constrained_spec(), req.sampling, constr);
+                any_replay_seed = any_replay_seed || req.sampling.replay_seed;
                 const int32_t model_tokens = req.remaining_model_tokens();
                 const int32_t budget =
                     constr.control().empty() ? model_tokens : req.remaining_output_tokens();
@@ -2102,14 +2109,14 @@ private:
             }
             const auto plan = spec_policy_.choose_batch_plan(
                 static_cast<int>(B), max_ctx_pos, slot_inputs.data(), static_cast<int>(n_plan),
-                batch_max_mtp_cap, /*allow_probe=*/true, /*allow_uneven=*/true);
+                batch_max_mtp_cap, /*allow_probe=*/!any_replay_seed, /*allow_uneven=*/true);
             chosen_batch_depth = plan.batch_depth;
             for (std::size_t b = 0; b < B; ++b) {
                 const auto& de       = decode_entries[b];
                 const auto& req      = *active_.at(de.request_id);
                 const auto constr    = req.constraints();
-                const bool may_draft = (constrained_spec() && engine::allow_constrained_spec(req.sampling)) ||
-                                       !constr.active();
+                const bool may_draft =
+                    engine::allow_round_speculation(constrained_spec(), req.sampling, constr);
                 const int32_t model_tokens = req.remaining_model_tokens();
                 const int32_t budget =
                     constr.control().empty() ? model_tokens : req.remaining_output_tokens();
@@ -2129,8 +2136,8 @@ private:
                 const auto& de       = decode_entries[b];
                 const auto& req      = *active_.at(de.request_id);
                 const auto constr    = req.constraints();
-                const bool may_draft = (constrained_spec() && engine::allow_constrained_spec(req.sampling)) ||
-                                       !constr.active();
+                const bool may_draft =
+                    engine::allow_round_speculation(constrained_spec(), req.sampling, constr);
                 const int32_t model_tokens = req.remaining_model_tokens();
                 const int32_t budget =
                     constr.control().empty() ? model_tokens : req.remaining_output_tokens();
@@ -2171,8 +2178,7 @@ private:
             const auto constraints = req.constraints();
             const auto control     = constraints.control();
             const bool may_draft =
-                (constrained_spec() && engine::allow_constrained_spec(req.sampling)) ||
-                !constraints.active();
+                engine::allow_round_speculation(constrained_spec(), req.sampling, constraints);
             const int32_t model_tokens = req.remaining_model_tokens();
             const int32_t budget = control.empty() ? model_tokens : e.remaining_output_tokens;
             const int32_t room =
@@ -2277,7 +2283,8 @@ private:
                 const auto ctx = scheduler_->decode_context(de);
                 auto& proposal = lookup_drafts[b];
                 proposal.resize(static_cast<std::size_t>(size));
-                const auto* corpus = (req.options.execution.allow_prefix_reuse &&
+                const auto* corpus = (!req.sampling.replay_seed &&
+                                      req.options.execution.allow_prefix_reuse &&
                                       req.prompt.allow_prefix_reuse)
                                          ? cross_request_corpus_.get()
                                          : nullptr;
@@ -2339,8 +2346,8 @@ private:
             // Graft EV-positive divergent SAM continuations onto B=1 greedy/low-temp MTP trees at
             // 0.0000 KL by default (disable via CHONKENGINE_LOOKUP_GRAFT=0).
             static const bool graft_on = env_on("CHONKENGINE_LOOKUP_GRAFT");
-            if (graft_on && B == 1 && e.enable_mtp && req.lookup && lookup_found > 0 &&
-                e.max_valid_drafts > 0 && !e.has_any_logit_mask &&
+            if (graft_on && !req.sampling.replay_seed && B == 1 && e.enable_mtp && req.lookup &&
+                lookup_found > 0 && e.max_valid_drafts > 0 && !e.has_any_logit_mask &&
                 e.sampling.target_filter.size == 0) {
                 const int graft_n = engine::choose_lookup_graft(
                     static_cast<int>(B), req.sampling.temperature,

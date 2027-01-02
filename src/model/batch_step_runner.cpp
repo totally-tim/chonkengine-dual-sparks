@@ -911,7 +911,7 @@ void BatchStepRunner::run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, in
     const bool tree_eligible =
         allow_tree && (spec_tree_mode_ != k::SpecTreeMode::Off) && (depth >= 2) &&
         (commit_count <= kStepMaxTokens) && (d0 + 2 < max_pos) &&
-        (sampling.target_filter.size == 0) &&
+        (sampling.target_filter.size == 0) && !sampling.replay_seed &&
         k::spec_tree_should_dispatch(spec_tree_mode_, sampling.temperature, false, 0,
                                      spec_tree_auto_max_temp_);
 
@@ -960,7 +960,7 @@ void BatchStepRunner::run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, in
         for (int32_t d = 0; d < kMtpDrafts; ++d) {
             mtp_in_host_->dpos[d] = std::min(d0 + d, max_dpos);
         }
-        mtp_in_host_->draw_ctr = rt_.next_seq();
+        mtp_in_host_->draw_ctr = sampling.replay_seed ? 0u : rt_.next_seq();
         mtp_in_host_->cfg      = sampling;
         mtp_in_host_->cfg.seed = seed;
 
@@ -1019,10 +1019,10 @@ void BatchStepRunner::run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, in
         // Case 2: Tree-5 (2+2), Tree-6 (3+2), or Tree-7 (3+3) via parallel T=2 MTP tail.
         if (chosen_M >= 5) {
             const int32_t M     = chosen_M;
-            const uint32_t d1_a = rt_.next_seq();
-            const uint32_t d1_b = rt_.next_seq();
-            const uint32_t d2_a = (M >= 6) ? rt_.next_seq() : 0u;
-            const uint32_t d2_b = (M >= 7) ? rt_.next_seq() : 0u;
+            const uint32_t d1_a = sampling.replay_seed ? 0x11111111u : rt_.next_seq();
+            const uint32_t d1_b = sampling.replay_seed ? 0x22222222u : rt_.next_seq();
+            const uint32_t d2_a = (M >= 6) ? (sampling.replay_seed ? 0x33333333u : rt_.next_seq()) : 0u;
+            const uint32_t d2_b = (M >= 7) ? (sampling.replay_seed ? 0x44444444u : rt_.next_seq()) : 0u;
 
             mtp_tail_in_host_->slot          = slot;
             mtp_tail_in_host_->tree_nodes    = M;
@@ -1117,7 +1117,7 @@ void BatchStepRunner::run_mtp_draft_slot(int32_t slot, int32_t mtp_start_pos, in
     for (int32_t d = 0; d < kMtpDrafts; ++d) {
         mtp_in_host_->dpos[d] = std::min(d0 + d, last_pos);
     }
-    mtp_in_host_->draw_ctr = depth > 0 ? rt_.next_seq() : 0;
+    mtp_in_host_->draw_ctr = (depth > 0 && !sampling.replay_seed) ? rt_.next_seq() : 0u;
     mtp_in_host_->cfg      = sampling;
     mtp_in_host_->cfg.seed = seed;
 
@@ -1385,7 +1385,7 @@ int32_t BatchStepRunner::run_mtp_draft_batch(std::span<const MtpBatchJob> jobs) 
                 in.copy_pages[b] =
                     std::min(max_pages, (vp > 0) ? std::min(vp, needed_pages) : needed_pages);
                 in.term_toks[b]    = j.commit_toks[static_cast<std::size_t>(j.commit_count - 1)];
-                in.draw_ctr[b]     = (group_depth > 0) ? rt_.next_seq() : 0u;
+                in.draw_ctr[b]     = (group_depth > 0 && !j.sampling.replay_seed) ? rt_.next_seq() : 0u;
                 in.cfgs[b]         = j.sampling;
                 in.cfgs[b].seed    = j.seed;
                 for (int32_t d = 0; d < kMtpDrafts; ++d) {
@@ -1496,6 +1496,7 @@ void BatchStepRunner::draft_after_prefill(int32_t active_slot, int32_t first_tok
         cudaMemcpyDeviceToDevice, rt_.stream()));
     const int32_t toks[1] = {first_token};
     const bool allow_tree = (spec_tree_mode_ != k::SpecTreeMode::Off) &&
+                            !sampling.replay_seed &&
                             (prompt_len + 4 <= rt_.state().capacity()) && (max_drafts >= 2);
     run_mtp_draft_slot(active_slot, prompt_len - 1, 1, toks, sampling, seed, max_drafts,
                        allow_tree, dims::kTokEos);
@@ -3008,7 +3009,7 @@ bool BatchStepRunner::try_run_single_cond_verify_and_mtp_draft(const BatchDecode
         (spec_tree_mode_ != k::SpecTreeMode::Off) && tree_temp_ok && (depth >= 2) &&
         (remaining - W >= need_tree_room) && (e.pos0 + W + need_tree_room <= max_pos) &&
         (e.forced_count == 0) && e.override_drafts.empty() &&
-        (e.sampling.target_filter.size == 0);
+        (e.sampling.target_filter.size == 0) && !e.sampling.replay_seed;
     int32_t tree_max_m = allow_tree4 ? 4 : 0;
     if (allow_tree4 && weights_support_screened_t5_plus(rt_.weights()) && spec_tree_max_m_ >= 5 &&
         max_keys < 131072 && depth >= 3 && (remaining - W >= 5) && (e.pos0 + W + 4 <= max_pos) &&
@@ -3053,7 +3054,7 @@ bool BatchStepRunner::try_run_single_cond_verify_and_mtp_draft(const BatchDecode
         in_host_->mask_row_idx[j] = -1;
     }
 
-    mtp_in_host_->draw_ctr      = rt_.next_seq();
+    mtp_in_host_->draw_ctr      = e.sampling.replay_seed ? 0u : rt_.next_seq();
     mtp_out_host_->actual_depth = 0;
     mtp_out_host_->choose_tree4 = 0;
     mtp_out_host_->b1           = -1;
@@ -3609,7 +3610,7 @@ bool BatchStepRunner::try_run_single_tree_verify_and_draft(const BatchDecodeEntr
             (spec_tree_mode_ != k::SpecTreeMode::Off) && tree_temp_ok && (depth >= 2) &&
             (remaining - max_commit >= need_tree_room) &&
             (e.pos0 + max_commit + need_tree_room <= max_pos) &&
-            (e.sampling.target_filter.size == 0);
+            (e.sampling.target_filter.size == 0) && !e.sampling.replay_seed;
         int32_t tree_max_m = allow_tree4 ? 4 : 0;
         if (allow_tree4 && weights_support_screened_t5_plus(rt_.weights()) && spec_tree_max_m_ >= 5 &&
             max_keys < 131072 && depth >= 3 && (remaining - max_commit >= 5) &&
@@ -3639,7 +3640,7 @@ bool BatchStepRunner::try_run_single_tree_verify_and_draft(const BatchDecodeEntr
             tree_in_host_->positions[i] = (i < M) ? (e.pos0 + i) : -1;
         }
 
-        mtp_in_host_->draw_ctr      = rt_.next_seq();
+        mtp_in_host_->draw_ctr      = e.sampling.replay_seed ? 0u : rt_.next_seq();
         mtp_out_host_->actual_depth = 0;
         mtp_out_host_->choose_tree4 = 0;
         mtp_out_host_->b1           = -1;
@@ -3953,7 +3954,7 @@ bool BatchStepRunner::try_run_single_verify_and_mtp_draft(const BatchDecodeEntry
         in_host_->mask_row_idx[j] = -1;
     }
 
-    mtp_in_host_->draw_ctr = rt_.next_seq();
+    mtp_in_host_->draw_ctr = e.sampling.replay_seed ? 0u : rt_.next_seq();
     std::memset(fused_timing_host_, 0, sizeof(FusedStepTimingDev));
 
     cudaStream_t s = rt_.stream();
@@ -4213,7 +4214,7 @@ bool BatchStepRunner::try_run_batched_verify_and_mtp_draft(
             mtp_batch_in_host_->depth[b]      = e.enable_mtp ? p.target_depth : 0;
             mtp_batch_in_host_->copy_pages[b] = st.slot_valid_pages(e.active_slot);
             mtp_batch_in_host_->draw_ctr[b] =
-                (e.enable_mtp && p.target_depth > 0) ? rt_.next_seq() : 0u;
+                (e.enable_mtp && p.target_depth > 0 && !e.sampling.replay_seed) ? rt_.next_seq() : 0u;
 
             const bool seq_needs_exact = requires_exact_head(e.sampling);
 
@@ -4719,7 +4720,7 @@ std::vector<BatchDecodeOutput> BatchStepRunner::step_two_graph(
             job.allow_tree = (B == 1) && (spec_tree_mode_ != k::SpecTreeMode::Off) && !has_masks &&
                              (e.forced_token < 0) && (e.forced_count == 0) &&
                              e.override_drafts.empty() && (e.sampling.target_filter.size == 0) &&
-                             (remaining >= 4);
+                             !e.sampling.replay_seed && (remaining >= 4);
             job.eos_token = e.eos_token;
             mtp_jobs.push_back(job);
         } else if (e.active_slot >= 0 && e.active_slot < max_running_) {

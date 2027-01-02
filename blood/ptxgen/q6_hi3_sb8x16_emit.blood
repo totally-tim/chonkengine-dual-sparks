@@ -17,6 +17,7 @@ pub struct Q6Hi3Config {
     pub k_split: u32       // divides 6 (= 3072 / 512): 1, 2, 3, or 6
     pub k_dim: u32         // 3072
     pub maxnreg: u32 = 0
+    pub sm_arch: u32 = 121
 }
 
 pub fn q6_hi3_kernel_name(cfg: Q6Hi3Config) -> str {
@@ -191,7 +192,7 @@ pub fn emit_q6_hi3_sb8x16_ptx(cfg: Q6Hi3Config) -> str {
     let all_mask: u32 = (1u32 << toks) - 1u32
 
     let p: PtxBuf = PtxBuf.new(32768)
-    p.header()
+    p.header_for_arch(cfg.sm_arch)
     p.line(".visible .entry $kname(")
     p.line("    .param .u64 p_x,")
     p.line("    .param .u64 p_hi3,")

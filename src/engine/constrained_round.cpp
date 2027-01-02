@@ -36,6 +36,10 @@ bool ConstraintState::active() const {
     return !session.next_token_filter().ids.empty();
 }
 
+bool ConstraintState::has_request_constraint() const {
+    return active() || matcher.valid() || session.has_constraints();
+}
+
 std::vector<TokenId> forced_run(const ConstraintState& state, std::size_t max_tokens) {
     if (const auto control = state.control(); !control.empty()) {
         const auto run = control.first(std::min(max_tokens, control.size()));

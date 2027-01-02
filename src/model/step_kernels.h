@@ -21,11 +21,11 @@ inline constexpr int32_t kMaxBatchTokens = kMaxBatchSeqs * kStepMaxTokens;  // 2
 static_assert(kMtpDrafts >= dims::kMtpDepth && kMtpDrafts < kStepMaxTokens,
               "kMtpDrafts must fit verify width");
 
-// Matches block_verify gating in batched_verify_accept_kernel: disable constrained speculation
-// under seeded stochastic replay (replay_seed && temperature > 0) for bit-exact determinism.
+// Matches engine::allow_constrained_spec: disable constrained speculation / block_verify under
+// replay_seed (both greedy and stochastic) for bit-exact repeatability across runs.
 __host__ __device__ inline constexpr bool allow_constrained_spec(
     const kernels::SamplingConfig& cfg) noexcept {
-    return !(cfg.replay_seed && cfg.temperature > 0.0f);
+    return !cfg.replay_seed;
 }
 
 struct alignas(16) BatchStepInDev {
